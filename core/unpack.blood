@@ -17,6 +17,7 @@ pub struct Table {
     pub crcs: Vec<u32>
     pub ids: Vec<bgit.Id>
     pub sum: bgit.Id
+    order: Vec<u32>
 }
 
 priv fn bad(why: str) -> bgit.Refusal { bgit.Refusal { code: "bad-pack", message: why.clone() } }
@@ -132,20 +133,18 @@ priv struct Frame {
 }
 
 priv struct Wait {
-    lists: Map<bgit.Id, Vec<u32>>
+    lists: Map<bgit.Id, u32>
+    held: Vec<Vec<u32>>
     begun: Vec<std.sync.Atomic<u32>>
 }
 
 priv fn Wait.on(w: Wait, id: bgit.Id) -> Vec<u32> {
     if w.begun.len() == 0 { return [] }
-    let ready: Vec<u32> = []
     let row = w.begun.view_of()
-    let .Some(list) = w.lists.get_view(id) else { return ready }
-    for i in 0..list.len() {
-        let (_, won) = row[list[i].to_u64()].compare_exchange(0, 1, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
-        if won { ready.push(list[i]) }
-    }
-    ready
+    let .Some(k) = w.lists.lookup(id) else { return [] }
+    let (_, won) = row[k.to_u64()].compare_exchange(0, 1, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+    if !won { return [] }
+    w.held[k.to_u64()].clone()
 }
 
 priv fn spread(
@@ -230,7 +229,7 @@ pub fn read(body: [u8]) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal 
     let parts: Vec<(u64, Part)> = []
     for haul in move hauls { for one in move haul { parts.push(move one) } }
     parts.sort_by { a, b => a.0.cmp(b.0) }
-    let t = Table { offsets: Vec.with_capacity(count), crcs: Vec.with_capacity(count), ids: Vec.with_capacity(count), sum: bgit.Id.at(sum, 0) }
+    let t = Table { offsets: Vec.with_capacity(count), crcs: Vec.with_capacity(count), ids: Vec.with_capacity(count), sum: bgit.Id.at(sum, 0), order: [] }
     let codes: Vec<u8> = Vec.with_capacity(count)
     let backs: Vec<u64> = Vec.with_capacity(count)
     let names: Vec<(u64, bgit.Id)> = []
@@ -283,12 +282,16 @@ priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move n
         }
     }
     if wrong.load(std.sync.Ordering.Relaxed) { fail bad("a piece builds on something that is not in the pack") }
-    let wait = Wait { lists: Map.new(), begun: std.Vec.zeroed_atomic_u32(if names.len() > 0 { n } else { 0 }) }
+    let wait = Wait { lists: Map.new(), held: [], begun: [] }
     for one in names {
-        let list = wait.lists.remove(one.1) ?? []
-        list.push(one.0.to_u32())
-        wait.lists.insert(one.1, move list)
+        let k = wait.lists.lookup(one.1) ?? wait.held.len().to_u32()
+        if k.to_u64() == wait.held.len() {
+            wait.lists.insert(one.1, k)
+            wait.held.push([])
+        }
+        wait.held[k.to_u64()].push(one.0.to_u32())
     }
+    wait.begun = std.Vec.zeroed_atomic_u32(wait.held.len())
     let starts: Vec<u32> = std.Vec.filled(n + 1, 0)
     for i in 0..n { if up[i] != NOBODY { starts[up[i].to_u64() + 1] += 1 } }
     for i in 0..n { starts[i + 1] += starts[i] }
@@ -328,6 +331,71 @@ priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move n
         for row in rows { t.ids[row.0.to_u64()] = row.1 }
     }
     for i in 0..n { if t.ids[i].is_none() { fail bad("a piece builds on something that is not in the pack") } }
+    t.order = sorted(t.ids)
+    let twice: Vec<bgit.Id> = []
+    for i in 1..n {
+        let here = t.ids[t.order[i].to_u64()]
+        if here == t.ids[t.order[i - 1].to_u64()] { twice.push(here) }
+    }
+    if twice.len() == 0 { return }
+    let edges: Vec<(bgit.Id, bgit.Id)> = []
+    for i in 0..n { if codes[i] == 6 { edges.push((t.ids[i], t.ids[up[i].to_u64()])) } }
+    for one in names { edges.push((t.ids[one.0], one.1)) }
+    if ringed(edges, twice) { fail bad("a piece builds on itself, so nothing was changed") }
+}
+
+pub fn ringed(edges: Vec<(bgit.Id, bgit.Id)>, from: Vec<bgit.Id>) -> bool {
+    let next: Map<bgit.Id, Vec<bgit.Id>> = Map.new()
+    for e in edges { next.push_entry(e.0, e.1) }
+    let state: Map<bgit.Id, bool> = Map.new()
+    for start in from {
+        if state.contains(start) { continue }
+        state.insert(start, false)
+        let line: Vec<(bgit.Id, u64)> = [(start, 0)]
+        while line.len() > 0 {
+            let top = line.len() - 1
+            let (id, k) = line[top]
+            let to: Option<bgit.Id> = if next.get_view(id) is .Some(list) && k < list.len() { .Some(list[k]) } else { .None }
+            if to is .Some(b) {
+                line[top] = (id, k + 1)
+                if state.lookup(b) is .Some(done) {
+                    if !done { return true }
+                } else {
+                    state.insert(b, false)
+                    line.push((b, 0))
+                }
+            } else {
+                state.insert(id, true)
+                line.truncate(top)
+            }
+        }
+    }
+    false
+}
+
+priv fn sorted(ids: Vec<bgit.Id>) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n = ids.len()
+    let counts: Vec<u64> = std.Vec.filled(257, 0)
+    for id in ids { counts[(id.a >> 56) + 1] += 1 }
+    for i in 0u64..256u64 { counts[i + 1] += counts[i] }
+    let fill = counts.clone()
+    let order: Vec<u32> = std.Vec.filled(n, 0)
+    for i in 0..n {
+        let b = ids[i].a >> 56
+        order[fill[b]] = i.to_u32()
+        fill[b] += 1
+    }
+    let lots: Vec<u64> = []
+    for b in 0u64..256u64 { lots.push(b) }
+    let parts = std.tasks.par_map_dynamic(lots, 1) { b =>
+        let mine: Vec<u32> = []
+        for i in counts[b]..counts[b + 1] { mine.push(order[i]) }
+        mine.sort_unstable_by { x, y => ids[x.to_u64()].cmp(ids[y.to_u64()]) }
+        mine
+    }
+    let flat: Vec<u32> = Vec.with_capacity(n)
+    for s in parts { flat.append_copy(s) }
+    flat
 }
 
 @derive(Copy)
@@ -336,36 +404,19 @@ priv struct Slot {
     n: u32
 }
 
-pub fn index(t: Table) -> (Vec<u8>, Vec<u8>) needs { std.tasks.Tasks } {
+pub fn index(t: Table) -> (Vec<u8>, Vec<u8>) {
     let n = t.ids.len()
-    let counts: Vec<u64> = std.Vec.filled(257, 0)
-    for id in t.ids { counts[(id.a >> 56) + 1] += 1 }
-    for i in 0u64..256u64 { counts[i + 1] += counts[i] }
-    let fill = counts.clone()
-    let order: Vec<u32> = std.Vec.filled(n, 0)
-    for i in 0..n {
-        let b = t.ids[i].a >> 56
-        order[fill[b]] = i.to_u32()
-        fill[b] += 1
-    }
-    let lots: Vec<u64> = []
-    for b in 0u64..256u64 { lots.push(b) }
-    let sorted = std.tasks.par_map_dynamic(lots, 1) { b =>
-        let mine: Vec<u32> = []
-        for i in counts[b]..counts[b + 1] { mine.push(order[i]) }
-        mine.sort_unstable_by { x, y => t.ids[x.to_u64()].cmp(t.ids[y.to_u64()]) }
-        mine
-    }
-    let flat: Vec<u32> = Vec.with_capacity(n)
-    for s in sorted { flat.append_copy(s) }
+    let counts: Vec<u64> = std.Vec.filled(256, 0)
+    for id in t.ids { counts[id.a >> 56] += 1 }
+    for i in 1u64..256u64 { counts[i] += counts[i - 1] }
     let out: Vec<u8> = Vec.with_capacity(1072 + n * 28)
     out.push_u32_be(0xFF74_4F63)
     out.push_u32_be(2)
-    for b in 0u64..256u64 { out.push_u32_be(counts[b + 1].to_u32()) }
-    for i in flat { t.ids[i.to_u64()].push_raw(mut out) }
-    for i in flat { out.push_u32_be(t.crcs[i.to_u64()]) }
+    for b in 0u64..256u64 { out.push_u32_be(counts[b].to_u32()) }
+    for i in t.order { t.ids[i.to_u64()].push_raw(mut out) }
+    for i in t.order { out.push_u32_be(t.crcs[i.to_u64()]) }
     let far: Vec<u64> = []
-    for i in flat {
+    for i in t.order {
         let at = t.offsets[i.to_u64()]
         if at < 0x8000_0000 {
             out.push_u32_be(at.to_u32())
@@ -379,7 +430,7 @@ pub fn index(t: Table) -> (Vec<u8>, Vec<u8>) needs { std.tasks.Tasks } {
     let own = std.crypto.sha1(out)
     out.push_bytes(own)
     let rank: Vec<u32> = std.Vec.filled(n, 0)
-    for i in 0..n { rank[flat[i].to_u64()] = i.to_u32() }
+    for i in 0..n { rank[t.order[i].to_u64()] = i.to_u32() }
     let rev: Vec<u8> = Vec.with_capacity(n * 4 + 52)
     rev.push_str("RIDX")
     rev.push_u32_be(1)
