@@ -622,11 +622,11 @@ pub fn write_log(
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let look = q.look
     let show = q.show
-    let ends = match look.kind {
+    let ends = look.listed || (match look.kind {
         .Oneline => true,
         .Custom { format: _, ends } => ends,
         _ => false,
-    }
+    })
     let custom = look.kind is .Custom { .. }
     let diffs = show.any()
     let picky = show.needle != "" || show.filter != "" || show.grep.is_some()
@@ -713,7 +713,7 @@ priv fn write_one(
         out.truncate(out.len() - 1)
         out.push(0)
     }
-    if custom && ends { out.push(stop) }
+    if ends && (if q.look.listed { !custom && !(q.look.kind is .Oneline) } else { custom }) { out.push(stop) }
     if diffs && list.len() > 0 {
             if !(q.look.kind is .Oneline) {
             if q.show.both() { out.push_str("---") }
@@ -726,7 +726,7 @@ priv fn write_one(
 priv fn ids_only(v: bgit.vault.Vault, h: bgit.history.History, look: bgit.pretty.Look, list: [u32]) -> bool needs { std.sys.Stdio } {
     let out: Vec<u8> = Vec.with_capacity(list.len() * 41)
     for n in list {
-        h.id(v, n).push_hex(mut out, 40)
+        bgit.pretty.push_id(mut out, v, h.id(v, n), look.short_ids, look.digits)
         if look.show_parents {
             for k in 0..h.parents(n) {
                 out.push(' ')
@@ -738,8 +738,20 @@ priv fn ids_only(v: bgit.vault.Vault, h: bgit.history.History, look: bgit.pretty
     try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
 }
 
+priv fn logs_only(a: str) -> bool {
+    let whole = ["-p", "-u", "--patch", "--name-only", "--name-status", "--raw", "--cc", "--patch-with-stat", "--numstat", "--shortstat", "--summary", "-q", "--cached", "--staged", "--no-pager", "--no-decorate", "--full-diff", "--notes"]
+    let starts = ["--decorate", "--stat", "--diff-filter", "-U", "--unified", "-S", "-G", "--src-prefix", "--dst-prefix"]
+    whole.any({ w => w == a }) || starts.any({ w => a.starts_with(w) })
+}
+
 pub fn log(at: Where, args: [str], plain: bool, tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
-    let q = read_args(args, tty, if plain { bgit.settings.Settings { pretty: "", short_ids: false, ..at.set.clone() } } else { at.set.clone() })?
+    let q = read_args(args, tty, if plain { bgit.settings.Settings { pretty: "", short_ids: false, date: .None, decorate: .Some(false), ..at.set.clone() } } else { at.set.clone() })?
+    if plain {
+        for a in args {
+            if a == "--" { break }
+            if a != "-s" && logs_only(a) { fail usage("$a is for bgit log, not rev-list") }
+        }
+    }
     let v = bgit.vault.open(at.repo.objects_dir())?
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
@@ -759,9 +771,13 @@ pub fn log(at: Where, args: [str], plain: bool, tty: bool) -> u8 needs { std.sys
     if plain && q.revs.len() == 0 && !q.every && !q.branches && !q.tags && !q.remotes { fail usage("say which version bgit rev-list starts from") }
     q.show.digits = q.look.digits
     if q.show.width == 0 { q.show.width = at.wide }
-    let bare = plain && q.look.kind is .Medium
+    let bare = plain && q.look.kind is .Medium && !q.formed
     if !bare {
-        q.look.people = bgit.mailmap.load(at.repo, v, mut r)
+        let mapped = !plain || (match q.look.kind {
+            .Custom { format, ends: _ } => ["%aN", "%aE", "%aL", "%cN", "%cE", "%cL"].any({ w => format.contains(w) }),
+            _ => false,
+        })
+        if mapped { q.look.people = bgit.mailmap.load(at.repo, v, mut r) }
         let wants = q.look.decorate || (match q.look.kind {
             .Custom { format, ends: _ } => format.contains("%d") || format.contains("%D"),
             _ => false,
@@ -780,7 +796,6 @@ pub fn log(at: Where, args: [str], plain: bool, tty: bool) -> u8 needs { std.sys
         q.choice.modest = most.is_some()
         q.choice.most = .None
         q.choice.skip = 0
-        if bare { q.look.people = bgit.mailmap.load(at.repo, v, mut r) }
         h.patience = 5000
     }
     let s = bgit.choose.Stream.open(q.choice, mut h, v, mut r)?
@@ -845,6 +860,7 @@ pub fn run(verb: str, args: [str], dir: str) -> Option<u8> needs { http.Client, 
         at.set.color = at.set.patch_color
         if at.set.decorate.is_none() { at.set.decorate = .Some(seen) }
     }
+    if verb == "rev-list" { at.set.color = .None }
     let term = std.sys.Env.var("TERM") ?? "dumb"
     let auto = seen && term != "dumb" && term != ""
     if args.any({ a => a == "--color=auto" }) { at.set.color = .None }
@@ -853,7 +869,7 @@ pub fn run(verb: str, args: [str], dir: str) -> Option<u8> needs { http.Client, 
     let at = Where { wide: std.num.max(wide, 20), ..at }
     if ["log", "rev-list", "show", "diff", "blame"].any({ k => k == verb }) { unfollowed(verb, args, at.set.text, tty)? }
     .Some(match verb {
-        "rev-list" => log(at, args, true, false)?,
+        "rev-list" => log(at, args, true, tty)?,
         "diff" => bgit.cli.diff.run(at, args, tty)?,
         "show" => bgit.cli.diff.show(at, args, tty)?,
         "fetch" => bgit.cli.remote.run_fetch(at, args, std.sys.Stdio.is_tty(2))?,
