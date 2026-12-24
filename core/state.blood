@@ -14,10 +14,12 @@ pub struct Found {
     pub fresh: Vec<(u32, u64, u64)>
     pub clash: Vec<str>
     pub trouble: str
+    pub unknown: str
 }
 
 pub fn Found.sound(f: Found) fails { bgit.Refusal } {
     if !f.trouble.is_empty() { fail bgit.Refusal { code: "failed", message: f.trouble.clone() } }
+    if !f.unknown.is_empty() { fail bgit.Refusal { code: "unsupported", message: f.unknown.clone() } }
     if f.clash.len() > 0 { fail bgit.Refusal { code: "unsupported", message: "the folder ${f.clash[0]} is in Git with different capital letters, which bgit does not sort out; use git for this one" } }
 }
 
@@ -148,9 +150,9 @@ priv fn Rules.enter(mut r: Rules, x: bgit.index.Index, p: Plan, root: str, d: u3
     !r.line[r.line.len() - 1].shut
 }
 
-priv fn explore(mut ig: walk.Ignore, root: str, path: str, every: bool, mut out: Vec<Vec<u8>>, depth: u64) -> bool needs { std.sys.Fs } {
+priv fn explore(mut ig: walk.Ignore, root: str, path: str, every: bool, mut out: Vec<Vec<u8>>, depth: u64, mut unknown: str) -> bool needs { std.sys.Fs } {
     if depth > 200 { return false }
-    let list = try { std.sys.Fs.list("$root/$path")? } catch { std.sys.IoError { .. } => return false }
+    let std.os.DirListing { entries: list, invalid } = listed("$root/$path")
     if list.any({ e => e.name == ".git" }) {
         if every {
             let whole: Vec<u8> = []
@@ -161,6 +163,7 @@ priv fn explore(mut ig: walk.Ignore, root: str, path: str, every: bool, mut out:
     }
     let mark = ig.mark()
     if list.any({ e => e.name == ".gitignore" }) { add_file(mut ig, root, path) }
+    unspelled(path, invalid.view_of(), ig, mut unknown)
     let any = false
     for pass in 0u64..2u64 {
         for e in list {
@@ -169,7 +172,7 @@ priv fn explore(mut ig: walk.Ignore, root: str, path: str, every: bool, mut out:
             let rel = "$path/${e.name}"
             if ig.ignored_bytes(rel, if dir { walk.EntryKind.Dir } else { walk.EntryKind.File }) { continue }
             if dir {
-                if explore(mut ig, root, rel, every, mut out, depth + 1) { any = true }
+                if explore(mut ig, root, rel, every, mut out, depth + 1, mut unknown) { any = true }
             } else {
                 any = true
                 if every {
@@ -195,6 +198,24 @@ pub fn settled(e: bgit.index.Entry, st: std.sys.Stat, stamp: u64) -> bool {
     e.mtime == st.modified.ns.to_u64() && e.ctime == st.changed.ns.to_u64() && e.size == st.len.to_u32() && (e.ino == 0 || e.ino == st.inode.to_u32()) && e.mtime < stamp
 }
 
+priv fn odd(name: [u8]) -> str { "${std.text.from_utf8_lossy(name)} has a name that is not UTF-8 text, which bgit cannot keep track of; use git here" }
+
+priv fn listed(full: str) -> std.os.DirListing needs { std.sys.Fs } {
+    try { std.sys.Fs.list_lossless(full)? } catch { std.sys.IoError { .. } => std.os.DirListing { entries: [], invalid: [] } }
+}
+
+priv fn unspelled(under: str, names: [Vec<u8>], ig: walk.Ignore, mut unknown: str) {
+    for raw in names {
+        let path: Vec<u8> = []
+        if !under.is_empty() {
+            path.push_str(under)
+            path.push('/')
+        }
+        path.push_bytes(raw)
+        if !ig.ignored_bytes(path, walk.EntryKind.File) { unknown = odd(path) }
+    }
+}
+
 priv fn head_of(path: str) -> Option<bgit.Id> needs { std.sys.Fs } {
     let there: Option<git.Repo> = try git.open(path)
     let .Some(repo) = there else { return .None }
@@ -205,6 +226,10 @@ priv fn head_of(path: str) -> Option<bgit.Id> needs { std.sys.Fs } {
 priv fn check(root: str, x: bgit.index.Index, i: u32, full: str, modes: bool, real: bool, mut attrs: bgit.attrs.Attrs, mut out: Found) needs { std.sys.Fs } {
     let e = x.entries[i.to_u64()]
     if e.stage() != 0 || e.assumed() || e.skipped() { return }
+    if bgit.text_of(x.path(i.to_u64())).is_none() {
+        out.unknown = odd(x.path(i.to_u64()))
+        return
+    }
     if !real {
         out.local.push(Local { entry: i, what: 'D', mode: 0 })
         return
@@ -325,7 +350,8 @@ priv fn one_dir(
         check(root, x, i, "$full/${std.text.from_utf8_lossy(leaf)}", modes, real, mut attrs, mut out)
     }
     if loose is .None || !real { return }
-    let list = try { std.sys.Fs.list(full)? } catch { std.sys.IoError { .. } => return }
+    let std.os.DirListing { entries: list, invalid } = listed(full)
+    if invalid.len() > 0 && rules.enter(x, p, root, d) { unspelled(name, invalid.view_of(), rules.ig, mut out.unknown) }
     let entered = false
     for e in list {
         if e.name == ".git" || e.kind is .Other { continue }
@@ -353,7 +379,7 @@ priv fn one_dir(
         if rules.ig.ignored_bytes(bare, if is_dir { walk.EntryKind.Dir } else { walk.EntryKind.File }) { continue }
         if is_dir {
             let every = loose is .All
-            if explore(mut rules.ig, root, bare, every, mut out.loose, 0) && !every {
+            if explore(mut rules.ig, root, bare, every, mut out.loose, 0, mut out.unknown) && !every {
                 let whole: Vec<u8> = []
                 whole.push_str(rel)
                 out.loose.push(move whole)
@@ -373,7 +399,7 @@ pub fn look(root: str, x: bgit.index.Index, loose: Loose, s: Shared) -> Found ne
     let fold = !(loose is .None) && bgit.plant.folds(root)
     let workers = std.num.clamp((p.dirs.len() + x.entries.len() / 32) / 8, 1, std.tasks.Tasks.width())
     let parts = std.tasks.run_workers(workers) { _n =>
-        let out = Found { local: [], loose: [], hidden: [], fresh: [], clash: [], trouble: "" }
+        let out = Found { local: [], loose: [], hidden: [], fresh: [], clash: [], trouble: "", unknown: "" }
         let links: Map<Vec<u8>, bool> = Map.new()
         let rules = Rules.new(s)
         let attrs = bgit.attrs.Attrs.new(root)
@@ -384,11 +410,12 @@ pub fn look(root: str, x: bgit.index.Index, loose: Loose, s: Shared) -> Found ne
         }
         out
     }
-    let all = Found { local: [], loose: [], hidden: [], fresh: [], clash: [], trouble: "" }
+    let all = Found { local: [], loose: [], hidden: [], fresh: [], clash: [], trouble: "", unknown: "" }
     for part in move parts {
-        let Found { local, loose, hidden: _, fresh, clash, trouble } = move part
+        let Found { local, loose, hidden: _, fresh, clash, trouble, unknown } = move part
         for c in clash { all.clash.push(c.clone()) }
         if !trouble.is_empty() { all.trouble = trouble }
+        if !unknown.is_empty() { all.unknown = unknown }
         for l in local { all.local.push(l) }
         for f in fresh { all.fresh.push(f) }
         for path in move loose { all.loose.push(move path) }
