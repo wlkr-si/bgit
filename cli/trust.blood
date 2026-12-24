@@ -24,37 +24,80 @@ priv fn owned(paths: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.
     true
 }
 
-priv fn named(all: Vec<str>, path: str) -> bool {
+priv fn resolved(path: str) -> str needs { std.sys.Fs } {
+    std.path.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+}
+
+priv fn named(all: Vec<str>, real: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let good = false
     for want in all {
         if want.is_empty() {
             good = false
-        } else if want == "*" || want == path || (want.ends_with("/*") && path.starts_with(want[0..want.len() - 1])) {
+            continue
+        }
+        if want == "*" {
+            good = true
+            continue
+        }
+        let path = want.clone()
+        if path.starts_with("~/") {
+            let .Some(home) = std.sys.Env.var("HOME") else { continue }
+            path = "$home/${want[2..want.len()]}"
+        }
+        if path == "." { path = resolved(".") }
+        if !path.starts_with("/") { continue }
+        if path.ends_with("/*") {
+            let under: str = path[0..path.len() - 2].clone()
+            let lead = if under.is_empty() { "" } else { resolved(under) }
+            if real.starts_with("$lead/") { good = true }
+        } else if resolved(path) == real {
             good = true
         }
     }
     good
 }
 
+priv fn settings(key: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    bgit.config.every(bgit.config.personal(""), "safe", key)
+}
+
 priv fn allowed(path: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
-    let real = std.path.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
-    let all = bgit.config.every(bgit.config.personal(""), "safe", "directory")
-    (named(all, path) || named(all, real), real)
+    let real = resolved(path)
+    (named(settings("directory"), real), real)
 }
 
 priv fn stranger(real: str) -> bgit.Refusal {
     bgit.Refusal { code: "refused", message: "$real belongs to somebody else, so nothing was done; if you trust it: git config --global --add safe.directory $real" }
 }
 
+priv fn explicit_only() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let set = settings("barerepository")
+    set.len() > 0 && set[set.len() - 1] == "explicit"
+}
+
+priv fn chosen(repo: git.Repo) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(given) = std.sys.Env.var("GIT_DIR") else { return false }
+    !given.is_empty() && resolved(given) == resolved(repo.git_dir)
+}
+
+priv fn inside_dot_git(dir: str) -> bool {
+    dir.ends_with("/.git") || dir.contains("/.git/worktrees/") || dir.contains("/.git/modules/")
+}
+
 pub fn trust(repo: git.Repo) needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } fails { bgit.Refusal } {
-    let top = if repo.root.is_empty() { repo.git_dir.clone() } else { repo.root.clone() }
-    if owned([top.clone(), repo.git_dir.clone(), repo.common_dir.clone(), bgit.join(top, ".git")]) { return }
+    if chosen(repo) { return }
+    let bare = repo.root.is_empty()
+    if bare && !inside_dot_git(resolved(repo.git_dir)) && explicit_only() {
+        fail bgit.Refusal { code: "refused", message: "safe.bareRepository is explicit and this is a bare repository, so nothing was done; name it with GIT_DIR if you mean it" }
+    }
+    let top = if bare { repo.git_dir.clone() } else { repo.root.clone() }
+    if owned([top.clone(), repo.git_dir.clone(), bgit.join(top, ".git")]) { return }
     let (good, real) = allowed(top)
     if !good { fail stranger(real) }
 }
 
 pub fn trust_source(repo: git.Repo) needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } fails { bgit.Refusal } {
-    if owned([repo.git_dir.clone(), repo.common_dir.clone()]) { return }
+    if owned([repo.git_dir.clone()]) { return }
     let (good, real) = allowed(repo.git_dir)
     if !good { fail stranger(real) }
 }
