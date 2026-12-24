@@ -698,6 +698,7 @@ pub fn trouble(text: str, writing: bool) fails { bgit.Refusal } {
 
 pub enum Edit {
     Put { head: str, sub: str, key: str, value: str }
+    Fill { head: str, sub: str, key: str, value: str }
     Drop { head: str, sub: str }
     Move { head: str, sub: str, to: str }
 }
@@ -808,6 +809,10 @@ priv fn put(data: [u8], head: str, sub: str, key: str, value: str) -> Vec<u8> fa
 
 priv fn strange() -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "the settings file has a line bgit cannot read, so it was left alone" } }
 
+priv fn has_section(data: [u8], head: str, sub: str) -> bool {
+    scan(data, true).items.any({ item => item.header && item.named && lossy(item.head) == head && lossy(item.sub) == sub })
+}
+
 priv fn moved(data: [u8], head: str, sub: str, to: Option<str>) -> Vec<u8> fails { bgit.Refusal } {
     if scan(data, true).bad > 0 { fail strange() }
     if sub.contains("]") {
@@ -859,7 +864,7 @@ priv fn moved(data: [u8], head: str, sub: str, to: Option<str>) -> Vec<u8> fails
 
 pub fn edited(data: [u8], edit: Edit) -> Vec<u8> fails { bgit.Refusal } {
     match edit {
-        .Put { head, sub, key, value } => put(data, head, sub, key, value)?,
+        .Put { head, sub, key, value } | .Fill { head, sub, key, value } => put(data, head, sub, key, value)?,
         .Drop { head, sub } => moved(data, head, sub, .None)?,
         .Move { head, sub, to } => moved(data, head, sub, .Some(to.clone()))?,
     }
@@ -881,14 +886,9 @@ priv fn whole(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } 
 
 pub fn save(repo: git.Repo, held: std.os.Fd, path: str, edits: Vec<Edit>) -> bool needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
     let real = path.clone()
-    let there = try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { kind, .. } => if kind is .NotFound { false } else { fail unread(path, "cannot be read (${kind.message()})") } }
-    if there { real = std.path.resolve(path) catch { std.sys.IoError { .. } => fail unread(path, "is a link to nothing") } }
-    let old = whole(real)?
-    let new: Vec<u8> = []
-    new.push_bytes(old)
-    for edit in edits { new = edited(new, edit)? }
-    if new.view_of().eq(old) { return false }
-    let home = std.path.resolve(repo.common_dir)?
+    let linked = try { std.sys.Fs.lstat(path)?.kind is .Symlink } catch { std.sys.IoError { kind, .. } => if kind is .NotFound { false } else { fail unread(path, "cannot be read (${kind.message()})") } }
+    if linked { real = std.path.resolve(path) catch { std.sys.IoError { .. } => fail unread(path, "is a link to nothing") } }
+    let home = if linked { std.path.resolve(repo.common_dir)? } else { repo.common_dir.clone() }
     let inside = real.starts_with("$home/")
     let lock = "$real.lock"
     if inside {
@@ -899,14 +899,20 @@ pub fn save(repo: git.Repo, held: std.os.Fd, path: str, edits: Vec<Edit>) -> boo
             _ => ?,
         }
     }
-    let moved = false
-    errdefer if !moved { std.sys.Fs.remove(lock) ?? () }
-    let draft = if there { "$real.bgit-new" } else { lock.clone() }
-    if there {
-        std.sys.Fs.remove(draft) ?? ()
-        let _ = std.sys.Fs.copy_file(real, draft)?
+    defer if inside { bgit.refs.unlock(held, lock) } else { std.sys.Fs.remove(lock) ?? () }
+    let there = std.sys.Fs.exists(real)?
+    let old = whole(real)?
+    let new: Vec<u8> = []
+    new.push_bytes(old)
+    for edit in edits {
+        if edit is .Fill { head, sub, .. } && has_section(old, head, sub) { continue }
+        new = edited(new, edit)?
     }
-    let fd = std.sys.Fs.open(draft, .Truncate)?
+    if new.view_of().eq(old) { return false }
+    let draft = "$real.bgit-new"
+    std.sys.Fs.remove(draft) ?? ()
+    if there { let _ = std.sys.Fs.copy_file(real, draft)? }
+    let fd = std.sys.Fs.open(draft, if there { std.sys.OpenHow.Truncate } else { std.sys.OpenHow.CreateNew })?
     let wrote: Option<std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, new)?
         std.sys.Fs.sync(fd, .Stable)?
@@ -918,11 +924,6 @@ pub fn save(repo: git.Repo, held: std.os.Fd, path: str, edits: Vec<Edit>) -> boo
         fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
     }
     std.sys.Fs.rename(draft, real)?
-    moved = !there
     bgit.shelf.sync_dir(std.path.parent(real) ?? "/")?
-    if there {
-        moved = true
-        std.sys.Fs.remove(lock) ?? ()
-    }
     true
 }
