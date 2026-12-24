@@ -85,6 +85,8 @@ Where Git carries on and bgit stops instead, touching nothing:
 - Unsaved files that `restore` or `checkout` would delete to put a file or a folder in their place.
 - `status` and `diff` when a submodule has changes inside.
 
+`switch`, `checkout`, `restore`, `add`, `status` and `branch` were also run through more than 400 made-up situations and every line they print was compared, on both output and error, with the exit code and what they left behind: the same as git 2.56.1, or a refusal that touched nothing. That run uses no settings of its own beyond the ones a situation names.
+
 A kill between writing the list of tracked files and moving `HEAD` leaves the new list beside the old `HEAD`, as a killed `git switch` does, and `status` then shows the difference as staged. Running the same command again finishes it.
 
 ## Repositories and servers made by somebody else

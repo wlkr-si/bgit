@@ -101,6 +101,8 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 - Git filters, such as large file storage, and `working-tree-encoding`. Where Git would run one, `switch`, `restore`, `pull`, `add`, `status`, `diff` and `blame` stop and touch nothing. `clone` writes those files exactly as they are stored and says how many.
 - SHA-256 repositories, partial clones, and split or sparse indexes.
 - In a sparse checkout, `switch`, `pull`, the long `status` and adding a new file.
+- The long `status` during a rebase or `git am`.
+- `branch` can list, make, delete and rename with `-m`. Its other flags, such as `-u`, `-M` and `--contains`, stop.
 - Changing branch during a merge, rebase, cherry-pick or revert.
 - Changing branch when a staged file would have to make way, or when ignored files would have to be deleted to put a file where their folder is. Git carries on in some of these.
 - `status` and `diff` when a submodule holds changes of its own.
