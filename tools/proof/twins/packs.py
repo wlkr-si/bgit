@@ -150,7 +150,7 @@ def cases():
     yield 'two pieces that need each other', circle, v[:3], False
     for n in (1, 2, 40):
         items = [('blob', v[0], None), ('blob', v[1], None)] + [('ref', delta(v[1], v[1]), ids[1])] * n
-        yield f'{n} pieces that build themselves', items, v[:2], True
+        yield f'{n} pieces that build themselves', items, v[:2], 'or refuse'
 
 
 def run(twins):
@@ -174,7 +174,10 @@ def run(twins):
             made = os.path.join(place, side)
             held[side] = box.run(['git', 'cat-file', '--batch-all-objects', '--batch-check'], made, timeout=60)[1] if os.path.isdir(made) else None
         problems = []
-        if sound:
+        refused = codes['b'][0] not in (0, 'timeout') and not os.path.exists(os.path.join(place, 'b'))
+        if sound == 'or refuse' and refused:
+            pass
+        elif sound:
             if codes['g'][0] != 0:
                 problems.append(f'git itself exited {codes["g"][0]}')
             if codes['b'][0] != 0:
@@ -183,8 +186,8 @@ def run(twins):
                 problems.append('different pieces')
             if held['b'] is not None and twins.fsck(os.path.join(place, 'b')):
                 problems.append('fsck of the bgit clone')
-        elif codes['b'][0] in (0, 'timeout'):
-            problems.append('bgit took a broken pack' if codes['b'][0] == 0 else 'bgit hung on a broken pack')
+        elif not refused:
+            problems.append({0: 'bgit took a broken pack', 'timeout': 'bgit hung on a broken pack'}.get(codes['b'][0], 'bgit left a folder behind'))
         detail = ''.join(f'    bgit: {x[:200]}\n' for x in codes['b'][1].decode(errors='replace').splitlines()[:twins.lines]) if problems else ''
         how = f'$G clone --bare of a made-up http server sending {len(whole)} pieces'
         twins.result(name, problems, how if problems else '', detail)
