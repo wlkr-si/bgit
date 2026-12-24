@@ -95,18 +95,19 @@ priv fn crowded(repo: git.Repo, commands: Vec<Command>) -> bool needs { std.sys.
     false
 }
 
-pub fn move_all(repo: git.Repo, held: std.os.Fd, a: Ask) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+pub fn move_all(repo: git.Repo, held: std.os.Fd, a: Ask, holed: Set<str>) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let out: Vec<Outcome> = []
     let store = git.object.Store.open(repo)?
     let blocked = false
     if a.atomic {
         blocked = crowded(repo, a.commands)?
-        for c in a.commands { if refuse(c, repo, mut store)? is .Some(_) { blocked = true } }
+        for c in a.commands { if refuse(c, repo, mut store)? is .Some(_) || holed.contains(c.name) { blocked = true } }
     }
     for turn in 0u8..2u8 {
         for c in a.commands {
             if (c.new is .None) != (turn == 0) { continue }
             let problem = refuse(c, repo, mut store)?
+            if problem is .None && holed.contains(c.name) { problem = .Some("its history was not sent whole") }
             if problem is .None && blocked { problem = .Some("another change in this group was refused") }
             let kept: Option<str> = .None
             if problem is .None {
@@ -140,7 +141,7 @@ pub fn report(a: Ask, unpack: str, outcomes: Vec<Outcome>) -> Vec<u8> {
     out
 }
 
-pub fn answer(root: str, name: str, body: [u8]) -> Done needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+pub fn answer(root: str, name: str, body: [u8]) -> Done needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let a = read(body)?
     if a.commands.len() == 0 { return Done { reply: [], outcomes: [] } }
     let brings = false
@@ -164,7 +165,21 @@ pub fn answer(root: str, name: str, body: [u8]) -> Done needs { std.sys.Fs, std.
     Done { reply: report(a, "ok", outcomes), outcomes }
 }
 
-priv fn settle(root: str, repo: git.Repo, a: Ask, pack: [u8], checked: Option<bgit.shelf.Checked>) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn holed(repo: git.Repo, commands: Vec<Command>) -> Set<str> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let bad: Set<str> = Set.new()
+    let have: Vec<bgit.Id> = []
+    for r in git.refs.list_refs(repo, "")? { if r.target is .Direct(oid) { have.push(bgit.Id.of(oid)) } }
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    for c in commands {
+        let .Some(to) = c.new else { continue }
+        let found: Option<Set<bgit.Id>> = try bgit.fetch.whole(v, repo.common_dir, [bgit.Id.of(to)], have.clone())
+        if found is .None { let _ = bad.insert(c.name.clone()) }
+    }
+    bad
+}
+
+priv fn settle(root: str, repo: git.Repo, a: Ask, pack: [u8], checked: Option<bgit.shelf.Checked>) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let held = bgit.refs.hold(repo)?
     defer std.sys.Fs.close_quiet(move held)
     bgit.refs.begin(held)?
@@ -173,7 +188,7 @@ priv fn settle(root: str, repo: git.Repo, a: Ask, pack: [u8], checked: Option<bg
         bgit.shelf.keep(repo, pack, c)?
     }
     let n = std.sys.Fs.size(held)?
-    let outcomes = move_all(repo, held, a)?
+    let outcomes = move_all(repo, held, a, holed(repo, a.commands)?)?
     if std.sys.Fs.size(held)? == n { bgit.refs.finish(held)? }
     outcomes
 }
