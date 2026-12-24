@@ -280,6 +280,38 @@ priv fn drop_packed(repo: git.Repo, held: std.os.Fd, name: str) needs { std.sys.
     if found { seal(lock, path, out)? } else { unlock(lock) }
 }
 
+pub fn add_packed(repo: git.Repo, held: std.os.Fd, news: Vec<(str, git.Oid)>) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+    for one in news { if !sound(one.0) || !spelled(repo, one.0)? { fail bgit.Refusal { code: "conflict", message: "${one.0} cannot be kept on this disk" } } }
+    let path = bgit.join(repo.common_dir, "packed-refs")
+    let lock = lock_file(repo, held, path)?
+    errdefer unlock(lock)
+    let raw: Vec<u8> = []
+    if std.sys.Fs.exists(path)? { raw = std.sys.Fs.read(path)? }
+    let rows: Vec<(str, Vec<u8>)> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.num.min(std.bytes.find_byte(raw, at, raw.len(), '\n') + 1, raw.len())
+        let line = bgit.wire.chomp(raw.view_of()[at..end])
+        if line.len() > 0 && line[0] == '^' && rows.len() > 0 {
+            let row: Vec<u8> = []
+            row.push_bytes(raw.view_of()[at..end])
+            let last = rows.len() - 1
+            rows[last].1.push_bytes(row)
+        } else if line.len() > 41 && line[0] != '#' {
+            let block: Vec<u8> = []
+            block.push_bytes(raw.view_of()[at..end])
+            rows.push((std.text.from_utf8_lossy(line[41..line.len()]), move block))
+        }
+        at = end
+    }
+    for one in news { rows.push((one.0.clone(), std.bytes.of_str("${one.1.to_hex()} ${one.0}\n"))) }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<u8> = []
+    out.push_str("# pack-refs with: sorted \n")
+    for row in rows { out.push_bytes(row.1) }
+    seal(lock, path, out)?
+}
+
 pub fn over(a: str, b: str) -> bool { b.starts_with("$a/") }
 
 priv fn check_room(repo: git.Repo, name: str) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -290,12 +322,16 @@ priv fn check_room(repo: git.Repo, name: str) needs { std.sys.Fs } fails { bgit.
 }
 
 pub fn put(repo: git.Repo, held: std.os.Fd, name: str, old: Option<git.Oid>, new: Option<git.Oid>) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if new is .Some(_) && old is .None { check_room(repo, name)? }
+    place_ref(repo, held, name, old, new)?
+}
+
+priv fn place_ref(repo: git.Repo, held: std.os.Fd, name: str, old: Option<git.Oid>, new: Option<git.Oid>) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let path = bgit.join(repo.common_dir, name)
     let dir = std.path.parent(path) ?? repo.common_dir.clone()
     if new is .Some(_) && !sound(name) { fail bgit.Refusal { code: "usage", message: "'$name' is not a name Git allows" } }
     if !spelled(repo, name)? { fail bgit.Refusal { code: "conflict", message: "$name differs only in spelling from a name that is already here, and this disk cannot tell them apart; use git for this one" } }
     if new is .Some(_) && alias(repo, path) { fail bgit.Refusal { code: "unsupported", message: "$name is a symbolic ref, which bgit does not write through; use git for this one" } }
-    if new is .Some(_) && old is .None { check_room(repo, name)? }
     let n = std.sys.Fs.size(held)?
     note(held, "moving")?
     std.sys.Fs.make_dir_all(dir)?
@@ -340,11 +376,18 @@ pub fn stamp(now: std.time.Timestamp) -> str {
 pub fn keep(repo: git.Repo, held: std.os.Fd, name: str, oid: git.Oid) -> str needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let kept = "${KEPT}${name[5..name.len()]}/${stamp(std.sys.Clock.wall())}-${oid.short_hex(12)}"
     let there = read(repo, kept)?
-    if there is .None { put(repo, held, kept, .None, .Some(oid))? }
+    if there is .None { place_ref(repo, held, kept, .None, .Some(oid))? }
     kept
 }
 
 pub fn change(
+    repo: git.Repo, mut store: git.object.Store, held: std.os.Fd, name: str, old: Option<git.Oid>, new: Option<git.Oid>,
+) -> Moved needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if new is .Some(_) && old is .None { check_room(repo, name)? }
+    change_roomed(repo, mut store, held, name, old, new)?
+}
+
+pub fn change_roomed(
     repo: git.Repo, mut store: git.object.Store, held: std.os.Fd, name: str, old: Option<git.Oid>, new: Option<git.Oid>,
 ) -> Moved needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let now = read(repo, name)?
@@ -358,6 +401,6 @@ pub fn change(
         }
         if !follows { kept = .Some(keep(repo, held, name, was)?) }
     }
-    put(repo, held, name, old, new)?
+    place_ref(repo, held, name, old, new)?
     Moved { name: name.clone(), kept }
 }
