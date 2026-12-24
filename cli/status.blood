@@ -406,6 +406,25 @@ priv fn line(mut out: Vec<u8>, a: Ask, color: str, text: str, r: Row, prefix: st
     out.push('\n')
 }
 
+priv fn unstage(p: Place) -> str { if p.head.is_none() { "  (use \"git rm --cached <file>...\" to unstage)\n" } else { "  (use \"git restore --staged <file>...\" to unstage)\n" } }
+
+priv fn under_way(mut out: Vec<u8>, repo: git.Repo, v: bgit.vault.Vault, verb: str, mark: str, clashes: bool) needs { std.sys.Fs } {
+    let head = bgit.Id.from_hex((bgit.disk.text("${repo.git_dir}/$mark") ?? "").trim())
+    if head is .None {
+        let next = (bgit.disk.text("${repo.git_dir}/sequencer/todo") ?? "").trim().split(" ")
+        if next.len() < 2 || next[0] != (if verb == "revert" { "revert" } else { "pick" }) { return }
+    }
+    if head is .Some(id) {
+        out.push_str(if verb == "revert" { "You are currently reverting commit " } else { "You are currently cherry-picking commit " })
+        id.push_hex(mut out, v.digits(id, v.short()))
+        out.push_str(".\n")
+    } else {
+        out.push_str(if verb == "revert" { "Revert currently in progress.\n" } else { "Cherry-pick currently in progress.\n" })
+    }
+    out.push_str(if clashes { "  (fix conflicts and run \"git $verb --continue\")\n" } else if head.is_none() { "  (run \"git $verb --continue\" to continue)\n" } else { "  (all conflicts fixed: run \"git $verb --continue\")\n" })
+    out.push_str("  (use \"git $verb --skip\" to skip this patch)\n  (use \"git $verb --abort\" to cancel the ${verb} operation)\n\n")
+}
+
 fn parted(repo: git.Repo, v: bgit.vault.Vault, head: bgit.Id) -> (str, bool) needs { std.sys.Fs } {
     let .Some(text) = bgit.disk.text("${repo.git_dir}/logs/HEAD") else { return ("", true) }
     let lines = text.lines()
@@ -470,18 +489,34 @@ priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<
     if p.head.is_none() { out.push_str(if a.committing { "\nInitial commit\n\n" } else { "\nNo commits yet\n\n" }) }
     let merging = std.sys.Fs.exists("${repo.git_dir}/MERGE_HEAD") ?? false
     let clashes = list.any({ r => r.clash.len() > 0 })
+    let picking = !merging && (std.sys.Fs.exists("${repo.git_dir}/CHERRY_PICK_HEAD") ?? false)
+    if !merging {
+        under_way(mut out, repo, v, "cherry-pick", "CHERRY_PICK_HEAD", clashes)
+        if !picking { under_way(mut out, repo, v, "revert", "REVERT_HEAD", clashes) }
+    }
+    if std.sys.Fs.exists("${repo.git_dir}/BISECT_LOG") ?? false {
+        let from: str = (bgit.disk.text("${repo.git_dir}/BISECT_START") ?? "").trim().clone()
+        if bgit.Id.from_hex(from) is .Some(id) {
+            let short: Vec<u8> = []
+            id.push_hex(mut short, v.digits(id, v.short()))
+            from = std.text.from_utf8_lossy(short)
+        }
+        out.push_str(if from.is_empty() { "You are currently bisecting.\n" } else { "You are currently bisecting, started from branch '$from'.\n" })
+        out.push_str("  (use \"git bisect reset\" to get back to the original branch)\n\n")
+    }
     if merging {
         out.push_str(if clashes { "You have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)\n\n" } else { "All conflicts fixed but you are still merging.\n  (use \"git commit\" to conclude merge)\n\n" })
     }
     let ready = list.any({ r => r.clash.len() == 0 && r.x != ' ' })
     if ready {
         out.push_str("Changes to be committed:\n")
-        if !merging { out.push_str(if p.head.is_none() { "  (use \"git rm --cached <file>...\" to unstage)\n" } else { "  (use \"git restore --staged <file>...\" to unstage)\n" }) }
+        if !merging && !picking { out.push_str(unstage(p)) }
         for r in list { if r.clash.len() == 0 && r.x != ' ' { line(mut out, a, GREEN, label(r.x), r, repo.prefix, r.from.len() > 0) } }
         out.push('\n')
     }
     if clashes {
         out.push_str("Unmerged paths:\n")
+        if !merging && !picking { out.push_str(unstage(p)) }
         let gone = list.any({ r => r.clash.len() > 0 && (r.x == 'D' || r.y == 'D') })
         out.push_str(if gone { "  (use \"git add/rm <file>...\" as appropriate to mark resolution)\n" } else { "  (use \"git add <file>...\" to mark resolution)\n" })
         for r in list {
@@ -547,6 +582,7 @@ pub fn told(at: bgit.cli.look.Where, args: [str], tty: bool, committing: bool) -
     let x = bgit.index.read(repo.git_dir)?
     let plain = a.porcelain == 0 && !a.short
     if plain && bgit.cli.switch.sparse(repo) { fail bgit.Refusal { code: "unsupported", message: "this is a sparse checkout, which bgit status does not describe; use git status, or bgit status --porcelain" } }
+    if plain && ["rebase-merge", "rebase-apply"].any({ name => std.sys.Fs.exists("${repo.git_dir}/$name") ?? true }) { fail bgit.Refusal { code: "unsupported", message: "a rebase or am is under way, which bgit status does not describe; use git status, or bgit status --porcelain" } }
     let p = if plain || a.branch { where_at(repo, v, mut r)? } else {
         Place { branch: .None, head: bgit.names.read(repo, "HEAD"), upstream: .None, gone: false, ahead: 0, behind: 0 }
     }
