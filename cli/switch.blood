@@ -120,13 +120,17 @@ priv fn replaced(root: str, x: bgit.index.Index, since: Vec<bgit.compare.Change>
     }
 }
 
-pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, force: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let d = bgit.cli.add.take(repo, held)?
-    defer bgit.cli.add.leave(d)
-    for e in d.index.entries { if e.stage() != 0 { fail bgit.Refusal { code: "conflict", message: "some files still have conflicts; settle them first" } } }
+priv fn calm(repo: git.Repo, x: bgit.index.Index) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+    for e in x.entries { if e.stage() != 0 { fail bgit.Refusal { code: "conflict", message: "some files still have conflicts; settle them first" } } }
     for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
         if std.sys.Fs.exists("${repo.git_dir}/$name")? { fail bgit.Refusal { code: "refused", message: "a merge, rebase, pick or revert is under way, so nothing was touched; finish it with git first" } }
     }
+}
+
+pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, force: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let d = bgit.cli.add.take(repo, held)?
+    defer bgit.cli.add.leave(d)
+    calm(repo, d.index)?
     if sparse(repo) { fail bgit.Refusal { code: "unsupported", message: "this is a sparse checkout, which bgit does not keep; nothing was touched, use git for this one" } }
     let changes = bgit.state.staged(v, d.index, to)?
     let shared = bgit.state.shared(repo)
@@ -263,7 +267,7 @@ priv fn ready(repo: git.Repo, name: str, old: Option<bgit.Id>) needs { std.sys.F
     for one in git.refs.list_refs(repo, "")? { if bgit.refs.over(whole, one.name) || bgit.refs.over(one.name, whole) { fail bgit.Refusal { code: "conflict", message: "$whole cannot sit beside ${one.name}" } } }
 }
 
-pub fn go(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, id: bgit.Id, branch: Option<str>, shown: str, force: bool, moving: Option<(Option<bgit.Id>, str)>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+pub fn go(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, id: bgit.Id, branch: Option<str>, shown: str, force: bool, moving: Option<(Option<bgit.Id>, str)>, keeping: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     if branch is .Some(b) { if bgit.names.elsewhere(repo, b) { fail bgit.Refusal { code: "refused", message: "$b is in use in another worktree; two folders cannot be on one branch" } } }
     if branch is .Some(b) { if !bgit.refs.spelled(repo, "refs/heads/$b")? { fail bgit.Refusal { code: "not-found", message: "there is no branch spelled exactly $b, and this disk would take it for another one" } } }
     let r = bgit.vault.Reader.new()
@@ -275,7 +279,7 @@ pub fn go(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, id: bgit.Id, bra
     let was = git.refs.head_branch(repo)? ?? (if old is .Some(o) { o.hex() } else { "" })
     bgit.cli.commit.log_ready(repo, "HEAD")?
     if moving is .Some(m) { ready(repo, branch ?? "", m.0)? }
-    lay(repo, held, v, tree, force)?
+    if keeping { calm(repo, bgit.index.read(repo.git_dir)?)? } else { lay(repo, held, v, tree, force)? }
     if moving is .Some(m) {
         made(repo, held, branch ?? "", id, m.0, m.1)?
         if git.refs.head_branch(repo)? == branch {
@@ -322,6 +326,62 @@ priv fn carried(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id) needs { std.sy
         out.push('\n')
     }
     std.sys.Stdio.write_out(out)?
+}
+
+priv fn advised(repo: git.Repo, key: str) -> bool needs { std.sys.Fs, std.sys.Env } { bgit.config.yes(bgit.config.all(repo), "advice", key, true) }
+
+priv fn subject(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    let line: Vec<u8> = []
+    id.push_hex(mut line, v.digits(id, v.short()))
+    line.push(' ')
+    r.expect(v, id, bgit.vault.COMMIT)?
+    let p = bgit.pretty.parts(r.data)?
+    bgit.pretty.title(mut line, r.data, p.message)
+    std.text.from_utf8_lossy(line)
+}
+
+priv fn left(repo: git.Repo, v: bgit.vault.Vault, was: bgit.Id, now: bgit.Id) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let r = bgit.vault.Reader.new()
+    let tips: Vec<bgit.Id> = [now]
+    for f in bgit.names.all(repo, "refs/") {
+        let found = bgit.names.read(repo, f.name) ?? bgit.NONE
+        if found.is_none() { continue }
+        let tip: Option<bgit.Id> = try bgit.names.peel(v, mut r, found, bgit.vault.COMMIT)
+        if tip is .Some(id) { tips.push(id) }
+    }
+    let h = bgit.history.History.new()
+    h.shallow(v, repo.common_dir)
+    let none = bgit.same.Same.new([], false)
+    let lost = bgit.choose.between(mut h, v, mut r, [was], tips, false, .None, mut none)?
+    if lost.len() == 0 {
+        std.sys.Stdio.eprintln("Previous HEAD position was ${subject(v, mut r, was)?}")
+        return
+    }
+    let listed = ""
+    let n: u64 = 0
+    let last = was
+    for one in lost {
+        let id = h.id(v, one)
+        if n < 4 { listed.push("  ${subject(v, mut r, id)?}\n") }
+        last = id
+        n += 1
+    }
+    if n == 5 { listed.push("  ${subject(v, mut r, last)?}\n") }
+    if n > 5 { listed.push(" ... and ${n - 4} more.\n") }
+    std.sys.Stdio.eprintln("Warning: you are leaving $n ${if n == 1 { "commit" } else { "commits" }} behind, not connected to\nany of your branches:\n\n$listed")
+    if !advised(repo, "detachedhead") { return }
+    let short: Vec<u8> = []
+    was.push_hex(mut short, v.digits(was, v.short()))
+    std.sys.Stdio.eprintln("If you want to keep ${if n == 1 { "it" } else { "them" }} by creating a new branch, this may be a good time\nto do so with:\n\n git branch <new-branch-name> ${std.text.from_utf8_lossy(short)}\n")
+}
+
+priv fn detaching(name: str) -> str {
+    "Note: switching to '$name'.\n\nYou are in 'detached HEAD' state. You can look around, make experimental\nchanges and commit them, and you can discard any commits you make in this\nstate without impacting any branches by switching back to a branch.\n\nIf you want to create a new branch to retain commits you create, you may\ndo so (now or later) by using -c with the switch command. Example:\n\n  git switch -c <new-branch-name>\n\nOr undo this operation with:\n\n  git switch -\n\nTurn off this advice by setting config variable advice.detachedHead to false\n"
+}
+
+priv fn told(repo: git.Repo, v: bgit.vault.Vault) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+    let text = bgit.cli.status.follows(repo, v)?
+    if !text.is_empty() { std.sys.Stdio.write_out(std.bytes.of_str(text))? }
 }
 
 pub fn run(at: bgit.cli.look.Where, args: [str], old_style: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -376,7 +436,7 @@ priv fn move_to(at: bgit.cli.look.Where, args: [str], old_style: bool, mut files
         }
     }
     if files.len() > 0 && (create || !old_style) { fail bad("files cannot be named while changing branch") }
-    if old_style && !create && (dashes || files.len() > 0) {
+    if old_style && !create && files.len() > 0 {
         let rest: Vec<str> = []
         if words.len() > 0 {
             rest.push("--source")
@@ -397,13 +457,16 @@ priv fn move_to(at: bgit.cli.look.Where, args: [str], old_style: bool, mut files
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
     let current = git.refs.head_branch(repo)?
+    let before = bgit.names.read(repo, "HEAD")
     if create {
         if words.len() == 0 || words.len() > 2 { fail bad("say what to call the new branch") }
         let name = words[0].clone()
         let from = if words.len() == 2 { words[1].clone() } else { "HEAD" }
         let had = bgit.names.read(repo, "refs/heads/$name")
         if had.is_some() && !reset { fail bgit.Refusal { code: "refused", message: "there is already a branch called $name" } }
-        if bgit.names.read(repo, "HEAD").is_none() && from == "HEAD" {
+        let tracked = false
+        let keeping = words.len() == 1 && !dashes && (!old_style || (!reset && !force))
+        if before.is_none() && from == "HEAD" {
             let path = "${repo.git_dir}/HEAD"
             if !git.refs.is_safe_ref_name("refs/heads/$name") { fail bad("'$name' is not a name a branch can have") }
             bgit.refs.seal(bgit.refs.lock_file(repo, held, path)?, path, "ref: refs/heads/$name\n")?
@@ -411,23 +474,49 @@ priv fn move_to(at: bgit.cli.look.Where, args: [str], old_style: bool, mut files
             let which = bgit.names.parse(repo, v, mut r, from)?
             let id = bgit.names.peel(v, mut r, which, bgit.vault.COMMIT)?
             if !git.refs.is_safe_ref_name("refs/heads/$name") || name.starts_with("-") { fail bad("'$name' is not a name a branch can have") }
-            go(repo, held, v, id, .Some(name.clone()), name, force, .Some((had, "branch: ${if had.is_some() { "Reset to" } else { "Created from" }} $from")))?
+            go(repo, held, v, id, .Some(name.clone()), name, force, .Some((had, "branch: ${if had.is_some() { "Reset to" } else { "Created from" }} $from")), keeping)?
+            if !quiet && !force && !keeping { carried(repo, v, id)? }
+            if current.is_none() && !quiet && before is .Some(was) { if was != id { left(repo, v, was, id)? } }
             if words.len() == 2 && bgit.names.full(repo, from) is .Some(whole) {
-                if whole.starts_with("refs/remotes/") { track(repo, held, name, whole, quiet)? }
+                if whole.starts_with("refs/remotes/") { tracked = track(repo, held, name, whole, quiet)? }
             }
         }
+        if !quiet {
+            std.sys.Stdio.eprintln(if had.is_none() { "Switched to a new branch '$name'" } else if current == .Some(name.clone()) { "Reset branch '$name'" } else { "Switched to and reset branch '$name'" })
+            if !tracked && before.is_some() { told(repo, v)? }
+        }
         bgit.refs.finish(held)?
-        if !quiet && bgit.names.read(repo, "HEAD") is .Some(id) { carried(repo, v, id)? }
-        if !quiet { std.sys.Stdio.eprintln(if had.is_some() { "Switched to and reset branch '$name'" } else { "Switched to a new branch '$name'" }) }
         return 0
     }
-    if old_style && !detach && (words.len() == 0 || (words.len() == 1 && (words[0] == "HEAD" || words[0] == "@"))) {
-        let .Some(id) = bgit.names.read(repo, "HEAD") else { fail bgit.Refusal { code: "not-found", message: "there is no commit yet, so there is nothing to check out" } }
+    let stay = old_style && !detach && !dashes && (words.len() == 0 || (words.len() == 1 && (words[0] == "HEAD" || words[0] == "@")))
+    if stay || (old_style && !detach && dashes && words.len() == 0) {
+        let .Some(id) = before else { fail bgit.Refusal { code: "not-found", message: "there is no commit yet, so there is nothing to check out" } }
         if force { lay(repo, held, v, bgit.names.peel(v, mut r, id, bgit.vault.TREE)?, true)? }
+        if !quiet {
+            if !force { carried(repo, v, id)? }
+            if current.is_some() { told(repo, v)? }
+        }
         bgit.refs.finish(held)?
-        if !quiet && !force { carried(repo, v, id)? }
         return 0
     }
+    if old_style && !detach && !dashes && words.len() > 1 {
+        let known: Option<bgit.Id> = try bgit.names.parse(repo, v, mut r, words[0])
+        if known.is_some() && there("${repo.root}/${bgit.cli.look.clean(repo.prefix, words[0])}") { fail bgit.Refusal { code: "usage", message: "${words[0]} is both a version and a file; put -- before the file names" } }
+        let rest: Vec<str> = []
+        if known.is_some() {
+            rest.push("--source")
+            rest.push(words[0].clone())
+            rest.push("--staged")
+            rest.push("--worktree")
+            rest.push("--overlay")
+        }
+        rest.push("--")
+        for i in (if known.is_some() { 1u64 } else { 0 })..words.len() { rest.push(words[i].clone()) }
+        std.sys.Fs.sync(held, .Ordered) ?? ()
+        files_only = true
+        return restore_held(at, held, rest, !quiet)?
+    }
+    let bare = detach && !old_style && words.len() == 0 && !dashes
     if detach && words.len() == 0 { words.push("HEAD") }
     if words.len() != 1 {
         bgit.refs.finish(held)?
@@ -446,22 +535,20 @@ priv fn move_to(at: bgit.cli.look.Where, args: [str], old_style: bool, mut files
         if name == "@{-1}" { fail bad("there is no earlier branch to go back to") }
     }
     if !detach && bgit.names.read(repo, "refs/heads/$name") is .Some(id) {
-        if current == .Some(name.clone()) && !force {
+        let same = current == .Some(name.clone())
+        if same && !force {
             bgit.cli.commit.log_ready(repo, "HEAD")?
-            bgit.cli.commit.log_move(repo, "HEAD", .Some(id), id, bgit.cli.commit.person(repo, "COMMITTER") catch { bgit.Refusal { .. } => "bgit <bgit>" }, bgit.cli.commit.moment(repo, "COMMITTER")?, "checkout: moving from $name to $name")?
-            bgit.refs.finish(held)?
-            if !quiet {
-                std.sys.Stdio.eprintln("Already on '$name'")
-                carried(repo, v, id)?
-            }
-            return 0
+            bgit.cli.commit.log_move(repo, "HEAD", before, id, bgit.cli.commit.person(repo, "COMMITTER") catch { bgit.Refusal { .. } => "bgit <bgit>" }, bgit.cli.commit.moment(repo, "COMMITTER")?, "checkout: moving from $name to $name")?
+        } else {
+            go(repo, held, v, id, .Some(name.clone()), name, force, .None, false)?
         }
-        go(repo, held, v, id, .Some(name.clone()), name, force, .None)?
-        bgit.refs.finish(held)?
         if !quiet {
-            std.sys.Stdio.eprintln("Switched to branch '$name'")
-            carried(repo, v, id)?
+            if !force { carried(repo, v, id)? }
+            if current.is_none() && before is .Some(was) { if was != id { left(repo, v, was, id)? } }
+            std.sys.Stdio.eprintln(if same { "Already on '$name'" } else { "Switched to branch '$name'" })
+            told(repo, v)?
         }
+        bgit.refs.finish(held)?
         return 0
     }
     let known: Option<bgit.Id> = try { .Some(bgit.names.parse(repo, v, mut r, name)?) } catch { bgit.Refusal { .. } => .None }
@@ -471,33 +558,37 @@ priv fn move_to(at: bgit.cli.look.Where, args: [str], old_style: bool, mut files
             if sources(repo, f.name).any({ one => one.1 == "refs/heads/$name" }) { hits.push(f.name.clone()) }
         }
         if hits.len() == 1 && bgit.names.read(repo, hits[0]) is .Some(id) {
-            go(repo, held, v, id, .Some(name.clone()), name, force, .Some((.None, "branch: Created from ${hits[0]}")))?
-            if !quiet { std.sys.Stdio.eprintln("Switched to a new branch '$name'") }
-            track(repo, held, name, hits[0], quiet)?
+            go(repo, held, v, id, .Some(name.clone()), name, force, .Some((.None, "branch: Created from ${hits[0]}")), false)?
+            if !quiet {
+                if !force { carried(repo, v, id)? }
+                if current.is_none() && before is .Some(was) { if was != id { left(repo, v, was, id)? } }
+                std.sys.Stdio.eprintln("Switched to a new branch '$name'")
+            }
+            if !track(repo, held, name, hits[0], quiet)? && !quiet { told(repo, v)? }
             bgit.refs.finish(held)?
             return 0
         }
-        bgit.refs.finish(held)?
         if old_style && ((try std.sys.Fs.lstat("${repo.root}/${bgit.cli.look.clean(repo.prefix, name)}")).is_ok() || bgit.index.read(repo.git_dir)?.find(bgit.cli.look.clean(repo.prefix, name)).is_some()) {
             std.sys.Fs.sync(held, .Ordered) ?? ()
             files_only = true
-            return restore_held(at, held, ["--", name])?
+            return restore_held(at, held, ["--", name], !quiet)?
         }
+        bgit.refs.finish(held)?
         fail bgit.Refusal { code: "not-found", message: "there is no branch called $name" }
     }
     let id = bgit.names.peel(v, mut r, known ?? bgit.NONE, bgit.vault.COMMIT)?
     if !detach && !old_style { fail bad("$name is not a branch; add --detach to look at it anyway") }
-    go(repo, held, v, id, .None, name, force, .None)?
-    bgit.refs.finish(held)?
+    go(repo, held, v, id, .None, name, force, .None, bare)?
     if !quiet {
-        let line: Vec<u8> = []
-        r.expect(v, id, bgit.vault.COMMIT)?
-        let p = bgit.pretty.parts(r.data)?
-        id.push_hex(mut line, v.digits(id, v.short()))
-        line.push(' ')
-        bgit.pretty.title(mut line, r.data, p.message)
-        std.sys.Stdio.eprintln("HEAD is now at ${std.text.from_utf8_lossy(line)}")
+        if !force && !bare { carried(repo, v, id)? }
+        if current.is_none() {
+            if before is .Some(was) { if was != id { left(repo, v, was, id)? } }
+        } else if !detach && advised(repo, "detachedhead") {
+            std.sys.Stdio.eprintln(detaching(name))
+        }
+        std.sys.Stdio.eprintln("HEAD is now at ${subject(v, mut r, id)?}")
     }
+    bgit.refs.finish(held)?
     0
 }
 
@@ -519,10 +610,10 @@ pub fn sources(repo: git.Repo, whole: str) -> Vec<(str, str)> needs { std.sys.Fs
     out
 }
 
-pub fn track(repo: git.Repo, held: std.os.Fd, name: str, whole: str, quiet: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal, std.sys.IoError } {
-    if !bgit.config.yes(bgit.config.all(repo), "branch", "autosetupmerge", true) { return }
+pub fn track(repo: git.Repo, held: std.os.Fd, name: str, whole: str, quiet: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal, std.sys.IoError } {
+    if !bgit.config.yes(bgit.config.all(repo), "branch", "autosetupmerge", true) { return false }
     let found = sources(repo, whole)
-    if found.len() == 0 { return }
+    if found.len() == 0 { return false }
     if found.len() > 1 { fail bgit.Refusal { code: "unsupported", message: "more than one remote fetches into $whole, so bgit cannot tell which to follow; use git branch --set-upstream-to" } }
     let path = "${repo.common_dir}/config"
     let _ = bgit.config.save(repo, held, path, [
@@ -530,6 +621,11 @@ pub fn track(repo: git.Repo, held: std.os.Fd, name: str, whole: str, quiet: bool
         .Put { head: "branch", sub: name.clone(), key: "merge", value: found[0].1.clone() },
     ])?
     if !quiet { std.sys.Stdio.write_out("branch '$name' set up to track '${found[0].0}/${if found[0].1.starts_with("refs/heads/") { found[0].1[11..found[0].1.len()].clone() } else { found[0].1.clone() }}'.\n") ?? () }
+    true
+}
+
+priv fn untouched(e: bgit.index.Entry, one: bgit.plant.Leaf, changed: Set<Vec<u8>>) -> bool {
+    e.stage() == 0 && !e.promised() && !e.assumed() && !e.skipped() && e.id == one.id && e.mode == one.mode && !changed.contains(one.path)
 }
 
 priv fn unmarked(x: bgit.index.Index, path: [u8]) fails { bgit.Refusal } {
@@ -540,10 +636,10 @@ priv fn unmarked(x: bgit.index.Index, path: [u8]) fails { bgit.Refusal } {
 pub fn restore(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let held = bgit.refs.hold(at.repo)?
     defer std.sys.Fs.close_quiet(move held)
-    restore_held(at, held, args)?
+    restore_held(at, held, args, false)?
 }
 
-priv fn restore_held(at: bgit.cli.look.Where, held: std.os.Fd, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn restore_held(at: bgit.cli.look.Where, held: std.os.Fd, args: [str], counting: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
     if repo.root.is_empty() { fail bad("this repository has no folder of files") }
     let source = ""
@@ -592,6 +688,7 @@ priv fn restore_held(at: bgit.cli.look.Where, held: std.os.Fd, args: [str]) -> u
         }
     }
     let _ = quiet
+    let read_from = ""
     if specs.none() { fail bad("say which files to restore") }
     if !staged { files = true }
     bgit.refs.begin(held)?
@@ -621,13 +718,26 @@ priv fn restore_held(at: bgit.cli.look.Where, held: std.os.Fd, args: [str]) -> u
     let edits: Vec<bgit.stage.Edit> = []
     let empty = std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
     if from is .Some(tree) {
+        let short: Vec<u8> = []
+        tree.push_hex(mut short, v.digits(tree, v.short()))
+        read_from = std.text.from_utf8_lossy(short)
+        let changed: Set<Vec<u8>> = Set.new()
+        if files {
+            let found = bgit.state.look(repo.root, d.index, .None, bgit.state.shared(repo))
+            found.sound()?
+            for l in found.local {
+                let path: Vec<u8> = []
+                path.push_bytes(d.index.path(l.entry.to_u64()))
+                let _ = changed.insert(path)
+            }
+        }
         let (list, _) = bgit.plant.leaves(v, mut r, tree)?
         let there: Set<Vec<u8>> = Set.new()
         for one in list {
             if !specs.has(one.path) { continue }
             for w in 0..each.len() { if !met[w] && each[w].has(one.path) { met[w] = true } }
             let _ = there.insert(one.path.clone())
-            if files { writes.push(bgit.plant.Leaf { path: one.path.clone(), mode: one.mode, id: one.id }) }
+            if files && !(d.index.find(one.path) is .Some(k) && untouched(d.index.entries[k], one, changed)) { writes.push(bgit.plant.Leaf { path: one.path.clone(), mode: one.mode, id: one.id }) }
             if staged && !files {
                 let same = if d.index.find(one.path) is .Some(k) { d.index.entries[k].stage() == 0 && d.index.entries[k].id == one.id && d.index.entries[k].mode == one.mode } else { false }
                 if !same { edits.push(.Put { fresh: bgit.stage.Fresh { path: one.path.clone(), id: one.id, mode: one.mode, st: empty } }) }
@@ -679,5 +789,9 @@ priv fn restore_held(at: bgit.cli.look.Where, held: std.os.Fd, args: [str]) -> u
         bgit.cli.add.give(repo, mut d)?
     }
     bgit.refs.finish(held)?
+    if counting && !quiet {
+        let n = writes.len()
+        std.sys.Stdio.eprintln("Updated $n ${if n == 1 { "path" } else { "paths" }} from ${if read_from.is_empty() { "the index" } else { read_from }}")
+    }
     0
 }
