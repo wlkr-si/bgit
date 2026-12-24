@@ -35,27 +35,87 @@ priv fn one(repo: git.Repo, to: str) needs { std.sys.Fs, std.sys.Clock } fails {
         defer std.sys.Fs.close_quiet(move held)
         for r in bgit.upload.refs_of(repo)? { refs.push("${r.oid.to_hex()} ${r.name}\n") }
         for f in ["HEAD", "config"] { std.sys.Fs.write(bgit.join(to, f), std.sys.Fs.read(bgit.join(repo.common_dir, f))?)? }
+        let shallow = bgit.join(repo.common_dir, "shallow")
+        if std.sys.Fs.exists(shallow)? { std.sys.Fs.write(bgit.join(to, "shallow"), std.sys.Fs.read(shallow)?)? }
     }
     std.sys.Fs.write(bgit.join(to, "packed-refs"), std.bytes.of_str(refs))?
     objects(repo.objects_dir(), bgit.join(to, "objects"))?
 }
 
+priv fn no(message: str) -> bgit.Refusal { bgit.Refusal { code: "refused", message: message.clone() } }
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { kind, path: at } => if kind is .NotFound { false } else { fail std.sys.IoError { kind, path: at } } }
+}
+
+priv fn settled(path: str) -> str needs { std.sys.Fs } {
+    let head = path.clone()
+    let tail = ""
+    while true {
+        let found: Option<str> = try { .Some(std.sys.Fs.resolve(head)?) } catch { std.sys.IoError { .. } => .None }
+        if found is .Some(real) { return if tail.is_empty() { real } else { bgit.join(real, tail) } }
+        let up = std.path.parent(head) ?? ""
+        if up == head { break }
+        let name = head[(if up.is_empty() { 0 } else if up.ends_with("/") { up.len() } else { up.len() + 1 })..head.len()].clone()
+        tail = if tail.is_empty() { name } else { bgit.join(name, tail) }
+        head = if up.is_empty() { "." } else { up }
+    }
+    path.clone()
+}
+
+priv fn within(path: str, other: str) -> bool needs { std.sys.Fs } {
+    let want = try { std.sys.Fs.lstat(other)? } catch { std.sys.IoError { .. } => return false }
+    let at = path.clone()
+    while true {
+        let same = try { let st = std.sys.Fs.lstat(at)?; st.inode == want.inode && st.dev == want.dev } catch { std.sys.IoError { .. } => false }
+        if same || at == other { return true }
+        let up = std.path.parent(at) ?? ""
+        if up.is_empty() || up == at { break }
+        at = up
+    }
+    false
+}
+
+priv fn ours(path: str) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+    if !there(path)? { return }
+    if !(std.sys.Fs.lstat(path)?.kind is .Dir) { fail no("$path is not a folder, so nothing was copied or removed") }
+    let list = std.sys.Fs.list_lossless(path)?
+    if list.entries.len() == 0 && list.invalid.len() == 0 { return }
+    let marked = list.entries.any({ e => e.name == "taken" && e.kind is .File })
+    let only = list.invalid.len() == 0 && list.entries.all({ e => (e.name == "taken" && e.kind is .File) || (e.name.ends_with(".git") && e.kind is .Dir) })
+    if !marked || !only { fail no("$path holds files that bgit snapshot did not put there, and it would be replaced, so nothing was copied or removed; give a folder that is new or empty") }
+}
+
 pub fn take(root: str, to: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let home = std.path.resolve(root)?
-    let new = "$to.new"
-    let old = "$to.old"
+    let target = settled(to)
+    if target == "/" || within(target, home) || within(home, target) { fail no("the copy cannot be the folder of repositories, or be inside or around it") }
+    let new = "$target.new"
+    let old = "$target.old"
+    for place in [target.clone(), new.clone(), old.clone()] {
+        ours(place)?
+        if within(home, place) || within(place, home) { fail no("$place is, holds or is inside the folder of repositories") }
+    }
+    let repos: Vec<str> = []
+    for e in std.sys.Fs.list(home)? {
+        if !e.name.ends_with(".git") || e.name.starts_with(".") { continue }
+        if e.kind is .Symlink { fail no("${e.name} is a link, which a snapshot would leave out, so nothing was copied") }
+        if !(e.kind is .Dir) { continue }
+        if std.sys.Fs.exists(bgit.join(home, "${e.name}/objects/info/alternates"))? { fail no("${e.name} borrows pieces from another repository, so a copy of it would be incomplete; nothing was copied") }
+        repos.push(e.name.clone())
+    }
     std.sys.Fs.remove_tree(new)?
     std.sys.Fs.make_dir_all(new)?
+    std.sys.Fs.write(bgit.join(new, "taken"), std.bytes.of_str("unfinished\n"))?
     let n: u64 = 0
-    for e in std.sys.Fs.list(home)? {
-        if !(e.kind is .Dir) || !e.name.ends_with(".git") || e.name.starts_with(".") { continue }
-        one(git.open_bare(bgit.join(home, e.name))?, bgit.join(new, e.name))?
+    for name in repos {
+        one(git.open_bare(bgit.join(home, name))?, bgit.join(new, name))?
         n += 1
     }
     std.sys.Fs.write(bgit.join(new, "taken"), std.bytes.of_str("${std.time.format_rfc3339(std.sys.Clock.wall())} $n\n"))?
     std.sys.Fs.remove_tree(old)?
-    if std.sys.Fs.exists(to)? { std.sys.Fs.rename(to, old)? }
-    std.sys.Fs.rename(new, to)?
+    if there(target)? { std.sys.Fs.rename(target, old)? }
+    std.sys.Fs.rename(new, target)?
     std.sys.Fs.remove_tree(old)?
     n
 }
