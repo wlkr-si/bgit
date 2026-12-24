@@ -1,0 +1,306 @@
+=== setup
+export LC_ALL=C TZ=UTC GIT_AUTHOR_NAME=T GIT_COMMITTER_NAME=T GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_EMAIL=t@example.invalid
+unset GIT_EDITOR GIT_CONFIG_COUNT XDG_CONFIG_HOME
+seed() { git init -q -b main .; echo base > f; git add f; git commit -qm base; }
+hook() { mkdir -p .git/hooks; printf '#!/bin/sh\n%s\n' "$2" > .git/hooks/$1; chmod +x .git/hooks/$1; }
+export -f seed hook
+printf '#!/bin/sh\nprintf "subj\\n\\n#gone\\nkeep ; this\\n" > "$1"\n' > ../ed; chmod +x ../ed; export ED=$PWD/../ed
+
+=== check unborn state 
+git init -q -b main .; echo n>f; git add f; $G commit -qm first
+
+=== check detached state 
+seed; git switch -q --detach; echo n>f; $G commit -qam n
+
+=== check editor state 
+seed; echo n>f; git add f; GIT_EDITOR=$ED $G commit -q; git log -1 --format=%B
+
+=== refuse editor-commentchar
+seed; git config core.commentChar ";"; echo n>f; git add f
+--- then
+GIT_EDITOR=$ED $G commit -q
+
+=== refuse cleanup-verbatim
+seed; git config commit.cleanup verbatim; echo n>f; git add f
+--- then
+$G commit -qm "  a  "
+
+=== refuse commit-encoding
+seed; git config i18n.commitEncoding ISO-8859-1; echo n>f; git add f
+--- then
+$G commit -qm n
+
+=== refuse latin1-argument
+seed; echo n>f; git add f
+--- then
+$G commit -qm "$(printf "caf\351")"
+
+=== refuse latin1-file
+seed; echo n>f; git add f; printf "caf\351\n" > ../m
+--- then
+$G commit -qF ../m
+
+=== refuse gpg-true
+seed; git config commit.gpgsign TRUE; echo n>f; git add f
+--- then
+$G commit -qm n
+
+=== refuse gpg-on
+seed; git config commit.gpgsign on; echo n>f; git add f
+--- then
+$G commit -qm n
+
+=== refuse gpg-number
+seed; git config commit.gpgsign 2; echo n>f; git add f
+--- then
+$G commit -qm n
+
+=== refuse gpg-included
+seed; printf "[commit]\n\tgpgsign = true\n" > .git/signing; git config include.path signing; echo n>f; git add f
+--- then
+$G commit -qm n
+
+=== refuse gpg-env-count
+seed; echo n>f; git add f
+--- then
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=true $G commit -qm n
+
+=== refuse gpg-env-parameters
+seed; echo n>f; git add f
+--- then
+GIT_CONFIG_PARAMETERS="'commit.gpgsign'='true'" $G commit -qm n
+
+=== check gpg-off-here state 
+seed; printf "[commit]\n\tgpgsign = true\n" > ../global; export GIT_CONFIG_GLOBAL=$(dirname "$PWD")/global; git config commit.gpgsign false; echo n>f; git add f; $G commit -qm n
+
+=== check included-identity state 
+seed; printf "[user]\n\tname = Incl\n\temail = i@example.invalid\n" > .git/who; git config include.path who; unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL; echo n>f; git add f; $G commit -qm n
+
+=== check author-name-setting state 
+seed; git config user.name U; git config user.email u@u; git config author.name Other; git config committer.email c@c; unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL; echo n>f; git add f; $G commit -qm n
+
+=== check identity-from-env-count state 
+seed; unset GIT_AUTHOR_NAME GIT_COMMITTER_NAME; echo n>f; git add f; GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0="From Env" $G commit -qm n
+
+=== check no-reflog-setting state 
+seed; git config core.logAllRefUpdates false; rm -rf .git/logs; $G branch o; echo n>f; git add f; $G commit -qm n; ls .git/logs 2>/dev/null
+
+=== check crlf state 
+seed; echo n>f; git add f; $G commit -qm "$(printf "a\r\nb\r\n")"
+
+=== check signoff-one-line state 
+seed; echo n>f; git add f; $G commit -qsm "subj"
+
+=== check signoff-subject-like-trailer state 
+seed; echo n>f; git add f; $G commit -qsm "fix: thing"
+
+=== check signoff-no-blank state 
+seed; echo n>f; git add f; $G commit -qs -m "subj
+Acked-by: x <y>"
+
+=== check signoff-trailers state 
+seed; echo n>f; git add f; $G commit -qs -m subj -m "Acked-by: x <y>"
+
+=== check signoff-mixed state 
+seed; echo n>f; git add f; $G commit -qs -m subj -m "some words
+Acked-by: x <y>"
+
+=== check signoff-there-not-last state 
+seed; echo n>f; git add f; $G commit -qs -m s -m "Signed-off-by: T <t@example.invalid>
+Acked-by: z <z>"
+
+=== check signoff-there-last state 
+seed; echo n>f; git add f; $G commit -qs -m s -m "Signed-off-by: T <t@example.invalid>"
+
+=== check signoff-empty state 
+seed; echo n>f; git add f; $G commit -qsm "" 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check nothing state 
+seed; $G commit -qm x >/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check empty-message state 
+seed; echo n>f; git add f; $G commit -q -m "" 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check amend-root state 
+seed; $G commit -q --amend -m r2
+
+=== refuse amend-to-empty
+seed; echo n>f; git commit -qam n; echo base>f; git add f
+--- then
+$G commit -q --amend --no-edit
+
+=== check amend-to-empty-allowed state 
+seed; echo n>f; git commit -qam n; echo base>f; git add f; $G commit -q --amend --no-edit --allow-empty; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check merge-resolved state 
+seed; git switch -qc o; echo o>f; git commit -qam o; git switch -q main; echo m>f; git commit -qam m; git merge o >/dev/null 2>&1; echo r>f; git add f; GIT_EDITOR=true $G commit -q; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== refuse merge-unresolved
+seed; git switch -qc o; echo o>f; git commit -qam o; git switch -q main; echo m>f; git commit -qam m; git merge o
+--- then
+$G commit -qm x
+
+=== check merge-nocommit state 
+seed; git switch -qc o; echo n>n; git add n; git commit -qm o; git switch -q main; echo m>m; git add m; git commit -qm m; git merge -q --no-commit o >/dev/null 2>&1; $G commit -qm merged
+
+=== check squash-then-commit state 
+seed; git switch -qc o; echo n>n; git add n; git commit -qm o; git switch -q main; git merge -q --squash o >/dev/null 2>&1; $G commit -qm s; ls .git/SQUASH_MSG 2>/dev/null
+
+=== refuse cherry-pick
+seed; git switch -qc o; echo o>f; GIT_AUTHOR_NAME=Other git commit -qam theirs; git switch -q main; echo m>f; git commit -qam m; git cherry-pick o; echo r>f; git add f
+--- then
+$G commit -qm picked
+
+=== refuse cherry-pick-amend
+seed; git switch -qc o; echo o>f; git commit -qam theirs; git switch -q main; echo m>f; git commit -qam m; git cherry-pick o; echo r>f; git add f
+--- then
+$G commit -q --amend -m am
+
+=== check revert-conflict state 
+seed; echo 2>f; git commit -qam 2; echo 3>f; git commit -qam 3; git revert HEAD~ >/dev/null 2>&1; echo r>f; git add f; $G commit -qm reverted
+
+=== check rebase-conflict state 
+seed; git switch -qc o; echo o>f; GIT_AUTHOR_NAME=Other git commit -qam theirs; git switch -q main; echo m>f; git commit -qam m; git switch -q o; git rebase main >/dev/null 2>&1; echo r>f; git add f; $G commit -qm resolved; git rebase --continue >/dev/null 2>&1; git log --format="%an %s"
+
+=== refuse switch-while-merging
+seed; git branch x; git switch -qc o; echo n>n; git add n; git commit -qm o; git switch -q main; echo m>m; git add m; git commit -qm m; git merge -q --no-commit o
+--- then
+$G switch x
+
+=== refuse checkout-while-merging
+seed; git branch x; git switch -qc o; echo n>n; git add n; git commit -qm o; git switch -q main; echo m>m; git add m; git commit -qm m; git merge -q --no-commit o
+--- then
+$G checkout x
+
+=== refuse switch-while-rebasing
+seed; git branch x; git switch -qc o; echo o>f; git commit -qam o; git switch -q main; echo m>f; git commit -qam m; git switch -q o; git rebase main
+--- then
+$G switch -f x
+
+=== refuse reset-branch-being-rebased
+seed; git switch -qc topic; echo t>f; git commit -qam t; git switch -q main; echo m>f; git commit -qam m; git switch -q topic; git rebase main; echo r>f; git add f
+--- then
+$G checkout -B topic main
+
+=== check a-partial state 
+seed; echo s>f; git add f; echo w>f; echo u>untracked; $G commit -qam n; git show HEAD:f
+
+=== check a-deleted state 
+seed; rm f; $G commit -qam n
+
+=== check a-empty-message state 
+seed; echo s>f; git add f; echo w>f; $G commit -qam "" 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad; git show :f
+
+=== check a-msghook-fail state 
+seed; echo s>f; git add f; echo w>f; hook commit-msg "exit 1"; $G commit -qam x 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad; git show :f
+
+=== check submodule state 
+seed; git init -q sub; (cd sub; echo s>s; git add s; git commit -qm s); git add sub 2>/dev/null; $G commit -qm sub; git ls-tree HEAD; echo t>>sub/s; (cd sub; git commit -qam t); $G commit -qam bump; git ls-tree HEAD
+
+=== check intent-to-add state 
+seed; echo i>i; git add -N i; echo n>f; git add f; $G commit -qm n
+
+=== check skip-worktree state 
+seed; git update-index --skip-worktree f; rm f; echo n>n; git add n; $G commit -qam n; git ls-tree HEAD
+
+=== refuse paths-given
+seed; echo n>f
+--- then
+$G commit -qm x f
+
+=== refuse dash-dash
+seed; echo n>f
+--- then
+$G commit -qm x -- f
+
+=== check file-becomes-folder state 
+seed; rm f; mkdir f; echo draft>f/new; git add -A; $G commit -qm r; git ls-tree -r HEAD
+
+=== check folder-becomes-file state 
+seed; mkdir d; echo 1>d/a; git add d; git commit -qm d; rm -r d; echo now>d; git add -A; $G commit -qm r; git ls-tree -r HEAD
+
+=== check refused-switch-leaves-no-history state 
+seed; echo 2>f; git commit -qam 2; echo draft>f; $G switch -q -c n HEAD~ 2>/dev/null; ls .git/logs/refs/heads; cat f
+=== refuse lock-branch
+seed; git branch side; echo n>f; git add f; touch .git/refs/heads/main.lock
+--- then
+$G commit -qm n
+
+=== refuse lock-head-amend
+seed; git branch side; echo n>f; git add f; touch .git/HEAD.lock
+--- then
+$G commit -q --amend -m n
+
+=== refuse lock-head-detached
+seed; git branch side; echo n>f; git add f; git switch -q --detach; touch .git/HEAD.lock
+--- then
+$G commit -qm n
+
+=== refuse lock-index-all
+seed; git branch side; echo n>f; git add f; echo w>f; touch .git/index.lock
+--- then
+$G commit -qam n
+
+=== refuse lock-head-worktree
+seed; git worktree add -qb t ../w; echo n>../w/f; touch .git/worktrees/w/HEAD.lock
+--- then
+(cd ../w && $G commit -qam n)
+
+=== refuse lock-head-rename
+seed; touch .git/HEAD.lock
+--- then
+$G branch -m trunk
+
+=== refuse lock-ref-delete
+seed; git branch side; touch .git/refs/heads/side.lock
+--- then
+$G branch -D side
+
+=== refuse lock-ref-force
+seed; git branch side; echo n>f; git commit -qam n; touch .git/refs/heads/side.lock
+--- then
+$G branch -f side main
+
+=== refuse log-head notroot
+seed; echo n>f; git add f; rm .git/logs/HEAD; mkdir -p .git/logs/HEAD/x; echo keep>.git/logs/HEAD/x/y
+--- then
+$G commit -qm n
+
+=== refuse log-new-branch notroot
+seed; rm -rf .git/logs/refs/heads; echo file > .git/logs/refs/heads
+--- then
+$G branch other
+
+=== refuse delete-head-nowhere
+seed; git switch -qc x; echo n>f; git commit -qam n; git switch -q main; git symbolic-ref HEAD refs/heads/none
+--- then
+$G branch -d x
+
+=== refuse delete-detached-behind
+seed; git switch -qc x; echo n>f; git commit -qam n; git switch -q --detach main
+--- then
+$G branch -d x
+
+=== hold killed-in-hook
+set +e
+seed; echo staged>f; git add f; echo working>f; hook pre-commit "kill -9 \$PPID; sleep 1"; $G commit -qam x; rm .git/hooks/pre-commit; [ "$(git show :f)" = staged ] && $G branch after && [ ! -e .git/index.lock ] && [ "$(git show :f)" = staged ] && [ "$(cat f)" = working ] && git commit -qm after && git fsck --full
+
+=== hold killed-in-hook-plain
+set +e
+seed; echo staged>f; git add f; hook commit-msg "kill -9 \$PPID; sleep 1"; $G commit -qm x; rm .git/hooks/commit-msg; [ "$(git show :f)" = staged ] && $G commit -qm again && [ "$(git log -1 --format=%s)" = again ] && [ -z "$(find .git -name "*.lock" ! -name bgit.lock)" ] && git fsck --full
+
+=== hold hook-moves-head-to-a-new-branch
+set +e
+seed; echo n>f; git add f; hook prepare-commit-msg "git checkout -q -b other"; ! $G commit -qm n && [ "$(git log -1 --format=%s main)" = base ] && [ "$(git log -1 --format=%s other)" = base ] && [ "$(git show :f)" = n ]
+
+=== hold hook-moves-the-branch
+set +e
+seed; echo n>f; git add f; hook commit-msg "git update-ref refs/heads/main \$(git commit-tree -m theirs -p HEAD HEAD^{tree})"; ! $G commit -qm n && [ "$(git log -1 --format=%s)" = theirs ] && [ "$(git show :f)" = n ]
+
+=== hold hook-adds-during-message
+set +e
+seed; echo n>f; git add f; hook commit-msg "echo other>g; git add g"; $G commit -qm n && [ "$(git ls-files)" = "$(printf "f\ng")" ] && [ "$(git log -1 --format=%s)" = n ]
+
+=== hold fetch-setting-from-environment
+set +e
+seed; git init -q --bare ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git branch saved; ! GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.fetch GIT_CONFIG_VALUE_0=+refs/heads/main:refs/heads/saved $G fetch -q && [ "$(git log -1 --format=%s saved)" = base ]

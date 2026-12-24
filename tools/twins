@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 import argparse
+import concurrent.futures
 import hashlib
 import importlib.util
 import os
 import platform
 import re
+import shutil
 import sys
 
 sys.dont_write_bytecode = True
@@ -13,7 +15,27 @@ sys.path.insert(0, HERE)
 import sandbox
 
 CASES = os.path.join(HERE, 'twins')
-HEADING = re.compile(r'^=== (setup|step|check)\b *(\S*) *(.*)$')
+HEADING = re.compile(r'^=== (setup|step|check|refuse|hold)\b *(\S*) *(.*)$')
+THEN = '\n--- then\n'
+
+
+COVERS = """what a default run covers:
+  writing         commits, committing, adding, restoring, switching, moving, shapes, branches, worktrees
+  sharing         network, pushing, fetching, clone, clonekinds
+  surroundings    hooks, hookruns, kinds, endings, ignoring, paths, filenames, flush
+  lost work       lostwork, and many of the cases above
+  hostile input   hostile, endless, packs, server, patterns
+With --slow: very deep folders, many damaged repositories and edits made within one clock tick.
+Left out on purpose: anything that needs root, user namespaces or a full disk, and a power cut.
+"""
+
+OWN = """A set of your own is a file of blocks of shell, where $G is git or bgit; see tools/proof/twins/.
+  === setup          run before every block
+  === check NAME     fresh twins; the output must be the same ("check NAME state": the repositories too)
+  === step NAME      one story across the steps; output and repositories must be the same
+  === refuse NAME    what follows "--- then" must be refused by bgit and change nothing
+  === hold NAME      run with $G as bgit; every command in it must succeed
+"""
 
 
 def parse(path):
@@ -35,18 +57,43 @@ def parse(path):
     return '\n'.join(setup), [(k, n, f, '\n'.join(body).strip()) for k, n, f, body in cases]
 
 
-def wanted(flags):
+def unwanted(flags, slow):
+    if 'slow' in flags and not slow:
+        return 'slow'
     if 'mac' in flags and platform.system() != 'Darwin':
-        return False
-    return not ('notroot' in flags and os.getuid() == 0)
+        return 'mac'
+    if 'linux' in flags and platform.system() != 'Linux':
+        return 'linux'
+    if 'cc' in flags and not shutil.which('cc'):
+        return 'cc'
+    if 'notroot' in flags and os.getuid() == 0:
+        return 'notroot'
+    return ''
+
+
+def seconds(flags):
+    return next((int(f.split('=')[1]) for f in flags if f.startswith('seconds=')), 120)
+
+
+def writable(top):
+    for folder, dirs, names in os.walk(top):
+        for name in dirs + names:
+            path = os.path.join(folder, name)
+            if not os.path.islink(path):
+                try:
+                    os.chmod(path, os.stat(path).st_mode | (0o700 if name in dirs else 0o600))
+                except OSError:
+                    pass
 
 
 class Twins:
-    def __init__(self, box, lines):
+    def __init__(self, box, lines, slow, jobs):
         self.box = box
         self.lines = lines
+        self.slow = slow
+        self.jobs = jobs
         self.total = 0
-        self.skipped = 0
+        self.skipped = {}
         self.wrong = []
         self.file = ''
 
@@ -73,10 +120,12 @@ class Twins:
         lines += [f'    bgit: {x[:200]}' for x in b[at:at + self.lines]]
         return ''.join(line + '\n' for line in lines)
 
-    def script(self, side, place, setup, body, when, merge):
+    def environment(self, side, when):
         program = 'git' if side == 'g' else self.box.bgit
-        env = dict(self.box.env, G=program, B=self.box.bgit, GIT_AUTHOR_DATE=f'{when} +0300', GIT_COMMITTER_DATE=f'{when} +0300')
-        code, out, _ = self.box.run(['bash', '-c', setup + '\n' + body], place, env, timeout=120, merge=merge)
+        return dict(self.box.env, G=program, B=self.box.bgit, PROOF=HERE, GIT_AUTHOR_DATE=f'{when} +0300', GIT_COMMITTER_DATE=f'{when} +0300')
+
+    def script(self, side, place, setup, body, when, merge, limit):
+        code, out, _ = self.box.run(['bash', '-c', setup + '\n' + body], place, self.environment(side, when), timeout=limit, merge=merge)
         if code == 'timeout':
             return out + b'[timed out]\n'
         return out + (f'[exit {code}]\n'.encode() if merge else b'')
@@ -100,37 +149,73 @@ class Twins:
         out = []
         for folder, dirs, names in os.walk(repo):
             dirs[:] = sorted(d for d in dirs if d != '.git' and os.path.join(folder, d) not in others)
-            for name in sorted(names + [d for d in dirs if os.path.islink(os.path.join(folder, d))]):
+            for name in sorted(names + dirs):
                 if name == '.git':
                     continue
                 path = os.path.join(folder, name)
                 if os.path.islink(path):
                     what = 'link ' + os.readlink(path)
-                else:
+                elif os.path.isdir(path):
+                    what = 'folder'
+                elif os.path.isfile(path):
                     with open(path, 'rb') as f:
                         what = f'{"x" if os.stat(path).st_mode & 0o111 else "-"} {hashlib.sha1(f.read()).hexdigest()}'
+                else:
+                    what = 'other'
                 out.append(f'{os.path.relpath(path, repo)} {what}')
-        return ''.join(line + '\n' for line in out).encode(errors='surrogateescape')
+        return ''.join(line + '\n' for line in sorted(out)).encode(errors='surrogateescape')
 
-    def state(self, top, name, names):
+    def left(self, repo, bare):
+        found = []
+        for folder, dirs, names in os.walk(repo if bare else os.path.join(repo, '.git')):
+            dirs[:] = [d for d in dirs if d != 'objects']
+            for name in names:
+                if name.endswith('.lock') and name != 'bgit.lock' or (name.endswith('_HEAD') and name != 'FETCH_HEAD') or name.startswith('MERGE_') or name == 'SQUASH_MSG':
+                    found.append(os.path.relpath(os.path.join(folder, name), repo))
+        return ''.join(line + '\n' for line in sorted(found)).encode()
+
+    def state(self, top, name, names, files=True):
         repo = os.path.join(top, name)
-        bare = not os.path.isdir(os.path.join(repo, '.git'))
+        bare = not os.path.exists(os.path.join(repo, '.git'))
         parts = {
-            'head': self.query(repo, 'rev-parse', 'HEAD'),
+            'head': self.query(repo, 'rev-parse', 'HEAD') + self.query(repo, 'symbolic-ref', '-q', 'HEAD'),
             'refs': self.query(repo, 'for-each-ref', '--format=%(refname) %(objectname) %(symref)'),
             'reflog': self.query(repo, 'reflog', '--format=%H %gs'),
+            'branch reflogs': self.query(repo, 'log', '-g', '--all', '--format=%gD %H %gs'),
             'settings': self.query(repo, 'config', '--local', '--list'),
+            'leftovers': self.left(repo, bare),
         }
         if not bare:
-            parts['index'] = self.query(repo, 'ls-files', '-s')
+            parts['index'] = self.query(repo, 'ls-files', '-s', '-v')
             parts['status'] = self.query(repo, 'status', '--porcelain', '-b')
-            parts['files'] = self.files(repo, {os.path.join(top, n) for n in names if n != name})
+            if files:
+                parts['files'] = self.files(repo, {os.path.join(top, n) for n in names if n != name})
         return {k: v.replace(top.encode(), b'TWIN') for k, v in parts.items()}
 
     def fsck(self, repo):
         code, out, _ = self.box.run(['git', 'fsck', '--full', '--strict'], repo, timeout=120)
-        bad = [line for line in out.decode(errors='replace').splitlines() if not line.startswith(('dangling', 'notice', 'Checking', 'warning in'))]
+        bad = [line for line in out.decode(errors='replace').splitlines() if not line.startswith(('dangling', 'notice', 'Checking', 'warning in', 'Verifying'))]
         return (bad or [f'git fsck exited {code}']) if code or bad else []
+
+    def snapshot(self, top):
+        writable(top)
+        names = self.repositories(top)
+        bare = {os.path.join(top, n) for n in names if not os.path.exists(os.path.join(top, n, '.git'))}
+        parts = {('', 'files'): self.files(top, bare).replace(top.encode(), b'TWIN')}
+        for name in names:
+            for part, value in self.state(top, name, names, files=False).items():
+                parts[name, part] = value
+            parts[name, 'fsck'] = '\n'.join(self.fsck(os.path.join(top, name))).replace(top, 'TWIN').encode()
+        return parts
+
+    def differences(self, mine, theirs):
+        problems, detail = [], ''
+        for key in sorted(set(mine) | set(theirs)):
+            if mine.get(key) != theirs.get(key):
+                name, part = key
+                problems.append(part if name in ('', 'in') else f'{name} {part}')
+                detail = detail or self.show(mine.get(key, b''), theirs.get(key, b''))
+        return problems, detail
 
     def compare_state(self, g, b, seen):
         problems, detail = [], ''
@@ -153,15 +238,14 @@ class Twins:
                 detail += ''.join(f'    fsck: {line[:200]}\n' for line in bad[:5])
         return problems, detail
 
-    def one(self, kind, place, setup, body, when, seen):
+    def one(self, kind, flags, place, setup, body, when, seen):
         sides, out = [], []
         for side in ('g', 'b'):
-            here = os.path.join(place, side, 'in')
-            os.makedirs(here, exist_ok=True)
-            sides.append(here)
             top = os.path.join(place, side)
-            sides[-1] = top
-            out.append(self.script(side, here, setup, body, when, kind == 'step').replace(top.encode(), b'TWIN'))
+            here = os.path.join(top, 'in')
+            os.makedirs(here, exist_ok=True)
+            sides.append(top)
+            out.append(self.script(side, here, setup, body, when, kind == 'step', seconds(flags)).replace(top.encode(), b'TWIN'))
         problems, detail = [], ''
         if out[0] != out[1]:
             problems, detail = ['output'], self.show(out[0], out[1])
@@ -169,23 +253,86 @@ class Twins:
             problems.append('timed out')
         if kind == 'step':
             more, extra = self.compare_state(*sides, seen)
-            problems += more
-            detail += extra
+        elif 'state' in flags:
+            more, extra = self.differences(self.snapshot(sides[0]), self.snapshot(sides[1]))
+        else:
+            more, extra = [], ''
+        return problems + more, detail + extra
+
+    def refuse(self, flags, place, setup, body, when):
+        if THEN not in body:
+            return ['a refuse block needs a "--- then" line'], ''
+        before, command = body.split(THEN, 1)
+        tops = []
+        code, said = 0, b''
+        for side, then in (('a', 'true'), ('b', 'G="$B"\n' + command)):
+            top = os.path.join(place, side)
+            here = os.path.join(top, 'in')
+            os.makedirs(here)
+            tops.append(top)
+            text = f'{setup}\n{{\n{before}\n}} >/dev/null 2>&1\n{then}'
+            code, _, said = self.box.run(['bash', '-c', text], here, self.environment('g', when), timeout=seconds(flags), merge=False)
+        problems, detail = self.differences(self.snapshot(tops[0]), self.snapshot(tops[1]))
+        if code == 'timeout' or not 0 < code < 128:
+            problems.insert(0, f'did not refuse (exit {code})')
+        if problems:
+            detail += ''.join(f'    bgit said: {line[:200]}\n' for line in said.decode(errors='replace').splitlines()[:self.lines])
         return problems, detail
 
-    def shell(self, path, number):
+    def hold(self, flags, place, setup, body, when):
+        here = os.path.join(place, 'b', 'in')
+        os.makedirs(here)
+        code, out, _ = self.box.run(['bash', '-c', f'{setup}\nset -eo pipefail\n{body}'], here, self.environment('b', when), timeout=seconds(flags))
+        writable(place)
+        if code == 0:
+            return [], ''
+        return [f'does not hold (exit {code})'], ''.join(f'    {line[:200]}\n' for line in out.decode(errors='replace').splitlines()[-self.lines:])
+
+    def case(self, kind, flags, place, setup, body, when, seen):
+        if kind == 'refuse':
+            return self.refuse(flags, place, setup, body, when)
+        if kind == 'hold':
+            return self.hold(flags, place, setup, body, when)
+        return self.one(kind, flags, place, setup, body, when, seen)
+
+    def shell(self, path, number, pool):
         setup, cases = parse(path)
         story = os.path.join(self.box.root, str(number), 'story')
         when = 1700000000
         seen = {}
+        steps = None
+        waiting = []
         for i, (kind, name, flags, body) in enumerate(cases):
-            if not wanted(flags):
-                self.skipped += 1
+            why = unwanted(flags, self.slow)
+            if why:
+                self.skipped[why] = self.skipped.get(why, 0) + 1
                 continue
             when += 60
-            place = story if kind == 'step' else os.path.join(self.box.root, str(number), str(i))
-            problems, detail = self.one(kind, place, setup, body, when, seen)
+            if kind == 'step':
+                if steps is None:
+                    steps = concurrent.futures.ThreadPoolExecutor(1)
+                waiting.append((name, body, steps.submit(self.case, kind, flags, story, setup, body, when, seen)))
+            else:
+                place = os.path.join(self.box.root, str(number), str(i))
+                waiting.append((name, body, pool.submit(self.case, kind, flags, place, setup, body, when, {})))
+        for name, body, future in waiting:
+            problems, detail = future.result()
             self.result(name, problems, body if problems else '', detail)
+
+    def script_of(self, name, args=(), limit=600):
+        code, out, _ = self.box.run([*args, os.path.join(HERE, 'scripts', name)], self.box.root, dict(self.box.env, BGIT=self.box.bgit), timeout=limit)
+        judged = 0
+        lines = out.decode(errors='replace').splitlines()
+        for line in lines:
+            word, _, rest = line.partition(' ')
+            if word in ('ok', 'safe:'):
+                judged += 1
+                self.result(rest.strip(), [])
+            elif word in ('FAIL', 'UNSAFE:', 'DIFFERS'):
+                judged += 1
+                self.result(rest.strip(), ['does not hold'])
+        if code != 0 or not judged:
+            self.result(name, [f'ended with exit {code}'], '', ''.join(f'    {line[:200]}\n' for line in lines[-self.lines:]))
 
     def python(self, path):
         spec = importlib.util.spec_from_file_location('case', path)
@@ -199,12 +346,15 @@ def main():
     names = [os.path.splitext(n)[0] for n in available]
     ap = argparse.ArgumentParser(
         prog='tools/twins',
-        description='Run the same steps through git and bgit in twin made-up repositories and compare what each prints and leaves behind. Run by hand; needs git, bash and Python 3.',
-        epilog=f'Sets: {", ".join(names)}. A set of your own is a file of "=== setup", "=== step NAME" and "=== check NAME" blocks of shell, where $G is git or bgit; see tools/proof/twins/.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description='Run the same steps through git and bgit in twin made-up repositories and compare what each prints\nand leaves behind. Run by hand; needs git, bash and Python 3. A default run takes a few minutes.',
+        epilog=COVERS + f'\nSets: {", ".join(names)}.\n\n' + OWN,
     )
     ap.add_argument('sets', nargs='*', help='sets to run, or paths to set files (default: all)')
     ap.add_argument('--bgit', help='the program to check (default: $BGIT, or build/bgit)')
     ap.add_argument('--keep', action='store_true', help='keep the temporary folder')
+    ap.add_argument('--slow', action='store_true', help='also run the cases that take many minutes or many rounds')
+    ap.add_argument('--jobs', '-j', type=int, default=min(8, os.cpu_count() or 1), help='cases run side by side (default: up to 8)')
     ap.add_argument('--memory', type=float, default=2.0, help='GB one command may use (default 2)')
     ap.add_argument('--lines', type=int, default=6, help='lines shown of a difference (default 6)')
     ap.add_argument('--random', metavar='REPOSITORY', help='instead, put random flags through both on a repository you have; only reads it')
@@ -226,17 +376,19 @@ def main():
     if repository:
         import flags
         return flags.run(box, repository, a.count, a.seed)
-    twins = Twins(box, a.lines)
+    twins = Twins(box, a.lines, a.slow, max(a.jobs, 1))
     version = box.git_version()
     os.chdir(box.root)
-    for number, path in enumerate(chosen):
-        twins.file = os.path.splitext(os.path.basename(path))[0]
-        if path.endswith('.py'):
-            twins.python(path)
-        else:
-            twins.shell(path, number)
+    with concurrent.futures.ThreadPoolExecutor(twins.jobs) as pool:
+        for number, path in enumerate(chosen):
+            twins.file = os.path.splitext(os.path.basename(path))[0]
+            if path.endswith('.py'):
+                twins.python(path)
+            else:
+                twins.shell(path, number, pool)
     if twins.skipped:
-        print(f'{twins.skipped} left out: they need a Mac, or a user who is not root')
+        reasons = {'slow': 'run only with --slow', 'mac': 'need a Mac', 'linux': 'need Linux', 'cc': 'need a C compiler', 'notroot': 'need a user who is not root'}
+        print('left out: ' + ', '.join(f'{n} that {reasons[why]}' for why, n in sorted(twins.skipped.items())))
     if twins.wrong:
         print(f'NOT PROVEN: {len(twins.wrong)} of {twins.total} steps and checks differ from {version}: {", ".join(twins.wrong)}')
         return 1

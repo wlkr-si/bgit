@@ -1,4 +1,5 @@
 import atexit
+import itertools
 import os
 import shutil
 import signal
@@ -78,7 +79,7 @@ class Sandbox:
         self.root = os.path.realpath(tempfile.mkdtemp(prefix=f'bgit-{name}-'))
         self.groups = {}
         self.lock = threading.Lock()
-        self.count = 0
+        self.numbers = itertools.count()
         self.closed = False
         for d in ('home', 'tmp', 'out', 'bin'):
             os.mkdir(os.path.join(self.root, d))
@@ -163,8 +164,7 @@ class Sandbox:
             self.groups.pop(p.pid, None)
 
     def run(self, args, cwd=None, env=None, timeout=300, merge=True, data=None):
-        self.count += 1
-        base = os.path.join(self.root, 'out', str(self.count))
+        base = os.path.join(self.root, 'out', str(next(self.numbers)))
         with open(base + '.in', 'wb') as f:
             f.write(data or b'')
         with open(base + '.in', 'rb') as i, open(base, 'w+b') as o, open(base + '.err', 'w+b') as e:
