@@ -96,7 +96,9 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 - Git's other ways of comparing text. bgit always uses Git's default, even if your settings ask for `histogram` or `patience`.
 - Hunk headings for languages other than C, Python, Rust, Perl, Go, shell, Markdown and device trees, when `.gitattributes` asks for them. Those get Git's plain headings.
 - Commit signing. If `commit.gpgsign` is on, `bgit commit` stops and says so.
-- Git filters, such as large file storage, and `working-tree-encoding`. Where Git would run one, `switch`, `restore`, `pull`, `add` and `status` stop and touch nothing. `clone` writes those files exactly as they are stored and says how many.
+- `textconv`, other diff drivers and external diff programs. Where Git would use one, bgit stops.
+- Settings given with `git -c` that reach bgit through an alias or a hook. It stops instead of ignoring them.
+- Git filters, such as large file storage, and `working-tree-encoding`. Where Git would run one, `switch`, `restore`, `pull`, `add`, `status`, `diff` and `blame` stop and touch nothing. `clone` writes those files exactly as they are stored and says how many.
 - SHA-256 repositories, partial clones, and split or sparse indexes.
 - In a sparse checkout, `switch`, `pull`, the long `status` and adding a new file.
 - Changing branch during a merge, rebase, cherry-pick or revert.
