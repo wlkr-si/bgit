@@ -56,10 +56,46 @@ priv fn cut_off(o: bgit.fetch.Offer, p: Pick) fails { bgit.Refusal } {
     if p.cut.len() > 0 && !o.has("shallow") { fail bgit.Refusal { code: "unsupported", message: "that server cannot be told that history here is cut short; use git for this one" } }
 }
 
-priv fn drain(mut c: std.sys.IoChild, mut f: bgit.fetch.Funnel, path: str, loud: bool) needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+pub fn relayed(mut held: Vec<u8>, words: [u8], last: bool, wipe: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    held.push_bytes(words)
+    let from: u64 = 0
+    for i in 0..held.len() {
+        if held[i] != '\n' && held[i] != '\r' { continue }
+        out.push_str("remote: ")
+        if i > from {
+            out.push_bytes(bgit.wire.clean(held[from..i]))
+            if wipe {
+                out.push(27)
+                out.push_str("[K")
+            } else {
+                out.push_str("        ")
+            }
+        }
+        out.push(held[i])
+        from = i + 1
+    }
+    held.consume(from)
+    if last && held.len() > 0 {
+        out.push_str("remote: ")
+        out.push_bytes(bgit.wire.clean(held))
+        out.push('\n')
+        held.clear()
+    }
+    out
+}
+
+pub fn wipes() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let term = std.sys.Env.var("TERM") ?? "dumb"
+    std.sys.Stdio.is_tty(2) && term != "dumb"
+}
+
+priv fn drain(mut c: std.sys.IoChild, mut f: bgit.fetch.Funnel, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
     let some = std.bytes.Bytes.new()
     let pack: Vec<u8> = []
     let fd = std.sys.Fs.open(path, .CreateNew) catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "$path: ${kind.message()}" } }
+    let held: Vec<u8> = []
+    let wipe = wipes()
     let done: Result<(), bgit.Refusal> = loop {
         some.clear()
         let step: Result<u64, bgit.Refusal> = try {
@@ -74,7 +110,9 @@ priv fn drain(mut c: std.sys.IoChild, mut f: bgit.fetch.Funnel, path: str, loud:
             bgit.Refusal { code, message } => .Err(bgit.Refusal { code, message }),
             std.sys.IoError { kind, path: at } => .Err(bgit.Refusal { code: "failed", message: "$at: ${kind.message()}" }),
         }
-        if loud && f.words.len() > 0 { std.sys.Stdio.write_err_bytes(bgit.wire.clean(f.words)) ?? () }
+        let ended = if step is .Ok(n) { n == 0 } else { true }
+        let said = relayed(mut held, f.words, ended, wipe)
+        if said.len() > 0 { std.sys.Stdio.write_err_bytes(said) ?? () }
         f.words.clear()
         match step {
             .Ok(n) => if n == 0 { break .Ok(()) },
@@ -85,13 +123,13 @@ priv fn drain(mut c: std.sys.IoChild, mut f: bgit.fetch.Funnel, path: str, loud:
     if done is .Err(e) { fail e }
 }
 
-priv fn send_and_drain(mut c: std.sys.IoChild, body: [u8], mut f: bgit.fetch.Funnel, path: str, loud: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal } {
+priv fn send_and_drain(mut c: std.sys.IoChild, body: [u8], mut f: bgit.fetch.Funnel, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal } {
     bgit.cli.pipe.write_all(mut c, body)?
     c.close_stdin()
-    drain(mut c, mut f, path, loud)?
+    drain(mut c, mut f, path)?
 }
 
-priv fn over_ssh(mut c: std.sys.IoChild, p: Pick, v: bgit.vault.Vault, path: str, loud: bool, mut had: Set<str>) -> (bgit.fetch.Offer, bgit.fetch.Funnel) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal } {
+priv fn over_ssh(mut c: std.sys.IoChild, p: Pick, v: bgit.vault.Vault, path: str, loud: bool, mut had: Set<str>) -> (bgit.fetch.Offer, bgit.fetch.Funnel) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal } {
     let o = bgit.fetch.offer(bgit.cli.pipe.advert(mut c)?)?
     cut_off(o, p)?
     let wants = choose(o, p, v, mut had)
@@ -101,7 +139,7 @@ priv fn over_ssh(mut c: std.sys.IoChild, p: Pick, v: bgit.vault.Vault, path: str
         c.close_stdin()
         return (o, f)
     }
-    send_and_drain(mut c, bgit.fetch.ask(o, wants, p.haves, p.cut, p.depth, !loud), mut f, path, loud)?
+    send_and_drain(mut c, bgit.fetch.ask(o, wants, p.haves, p.cut, p.depth, !loud), mut f, path)?
     (o, f)
 }
 
@@ -205,7 +243,7 @@ pub fn bring(repo: git.Repo, url: str, p: Pick, loud: bool) -> Haul needs { http
             let f = bgit.fetch.Funnel.new(o.has("side-band-64k"))
             if secure {
                 let c = bgit.cli.pipe.curl(["--location", "--max-redirs", "0", "-X", "POST", "-H", "Content-Type: application/x-git-upload-pack-request", "-H", "Accept: application/x-git-upload-pack-result", "--data-binary", "@-", "$to/git-upload-pack"])?
-                let sent = try send_and_drain(mut c, body, mut f, path, loud)
+                let sent = try send_and_drain(mut c, body, mut f, path)
                 if sent is .Err(e) {
                     std.sys.IoChild.abort(move c)
                     std.sys.Fs.remove(path) ?? ()
@@ -219,6 +257,9 @@ pub fn bring(repo: git.Repo, url: str, p: Pick, loud: bool) -> Haul needs { http
             } else {
                 let pack: Vec<u8> = []
                 f.pour(bgit.cli.post(at, "git-upload-pack", move body)?, mut pack)?
+                let held: Vec<u8> = []
+                let said = relayed(mut held, f.words, true, wipes())
+                if said.len() > 0 { std.sys.Stdio.write_err_bytes(said) ?? () }
                 std.sys.Fs.write(path, pack)?
             }
             return Haul { offer: o, pieces: bgit.fetch.land(repo, path)?.0, bytes: f.bytes, shallow: f.shallow.clone(), had }
