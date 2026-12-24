@@ -84,10 +84,13 @@ pub fn set_server(repo: git.Repo, url: str, branch: str) -> bool needs { std.sys
 
 pub fn server_of(repo: git.Repo) -> Option<str> needs { std.sys.Fs, std.sys.Env } { bgit.config.get(bgit.config.all(repo), "remote.origin", "url") }
 
+priv fn claim(repo: git.Repo, held: std.os.Fd) -> str needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } { bgit.refs.lock_file(repo, held, repo.index_path())? }
+
 priv fn fill(
     p: Place, held: std.os.Fd, lock: str, mut store: git.object.Store, plan: bgit.lay.Plan, new: Vec<bgit.folder.File>, known: bgit.folder.Known,
 ) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     errdefer bgit.refs.unlock(held, lock)
+    whole(store, new)?
     if bgit.refs.read(p.repo, p.ref_name())? != p.head { fail bgit.Refusal { code: "conflict", message: "Git moved ${p.branch} while bgit was working; nothing was changed, so try again" } }
     bgit.lay.apply(p.repo, mut store, plan, new)?
     bgit.folder.index_bytes(bgit.lay.marked(p.repo.root, new.clone(), plan, known)?)
@@ -100,14 +103,10 @@ priv fn whole(store: git.object.Store, files: Vec<bgit.folder.File>) needs { std
 }
 
 priv fn lay_down(
-    p: Place, held: std.os.Fd, mut store: git.object.Store, plan: bgit.lay.Plan, new: Vec<bgit.folder.File>, known: bgit.folder.Known, to: git.Oid,
+    p: Place, held: std.os.Fd, lock: str, mut store: git.object.Store, plan: bgit.lay.Plan, new: Vec<bgit.folder.File>, known: bgit.folder.Known, to: git.Oid,
 ) needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    whole(store, new)?
-    bgit.refs.begin(held)?
-    let path = p.repo.index_path()
-    let lock = bgit.refs.lock_file(p.repo, held, path)?
     let index = fill(p, held, lock, mut store, plan, new, known)?
-    bgit.refs.seal(lock, path, index)?
+    bgit.refs.seal(lock, p.repo.index_path(), index)?
     let _ = bgit.refs.change(p.repo, mut store, held, p.ref_name(), p.head, .Some(to))?
     bgit.refs.finish(held)?
 }
@@ -121,13 +120,21 @@ priv fn blocked_text(names: Vec<str>) -> str {
 pub fn switch_to(p: Place, held: std.os.Fd, to: git.Oid, dry: bool) -> Vec<bgit.folder.Change> needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     quiet(p.repo)?
     let store = git.object.Store.open(p.repo)?
+    let lock = ""
+    defer if !lock.is_empty() { bgit.refs.unlock(held, lock) }
+    if !dry {
+        bgit.refs.begin(held)?
+        lock = claim(p.repo, held)?
+    }
     let known = bgit.folder.known(p.repo)?
     let old = bgit.folder.flatten(mut store, p.head)?
     let new = bgit.folder.flatten(mut store, .Some(to))?
     let plan = bgit.lay.plan(p.repo.root, old, new)?
     if plan.blocked.len() > 0 { fail bgit.Refusal { code: "unsaved", message: blocked_text(plan.blocked) } }
     if dry { return plan.changes.clone() }
-    lay_down(p, held, mut store, plan, new, known, to)?
+    let mine = lock.clone()
+    lock = ""
+    lay_down(p, held, mine, mut store, plan, new, known, to)?
     plan.changes.clone()
 }
 
@@ -159,6 +166,12 @@ pub fn restore(dir: str, from: git.Oid, paths: Vec<str>, dry: bool, people: str)
     let p = open(dir)?
     quiet(p.repo)?
     let store = git.object.Store.open(p.repo)?
+    let lock = ""
+    defer if !lock.is_empty() { bgit.refs.unlock(held, lock) }
+    if !dry {
+        bgit.refs.begin(held)?
+        lock = claim(p.repo, held)?
+    }
     let known = bgit.folder.known(p.repo)?
     let old = bgit.folder.flatten(mut store, p.head)?
     let then = bgit.folder.flatten(mut store, .Some(from))?
@@ -175,8 +188,10 @@ pub fn restore(dir: str, from: git.Oid, paths: Vec<str>, dry: bool, people: str)
     new.sort_by { a, b => a.path.cmp(b.path) }
     let plan = bgit.lay.plan(p.repo.root, old, new)?
     if plan.blocked.len() > 0 { fail bgit.Refusal { code: "unsaved", message: blocked_text(plan.blocked) } }
-    if plan.changes.len() == 0 || dry { return Saved { version: p.head, changed: plan.changes.len() > 0, changes: plan.changes.clone(), skipped: [] } }
-    bgit.refs.begin(held)?
+    if plan.changes.len() == 0 || dry {
+        if !dry { bgit.refs.finish(held)? }
+        return Saved { version: p.head, changed: plan.changes.len() > 0, changes: plan.changes.clone(), skipped: [] }
+    }
     let sink = bgit.sink.Sink.new(true)
     let tree = bgit.folder.trees(p.repo, store, mut sink, new)?
     let up = if p.head is .Some(h) { "parent ${h.to_hex()}\n" } else { "" }
@@ -185,7 +200,9 @@ pub fn restore(dir: str, from: git.Oid, paths: Vec<str>, dry: bool, people: str)
     sink.put(p.repo, store, id, .Commit, move text)?
     sink.settle(p.repo, store)?
     let ready = git.object.Store.open(p.repo)?
-    lay_down(p, held, mut ready, plan, new, known, id)?
+    let mine = lock.clone()
+    lock = ""
+    lay_down(p, held, mine, mut ready, plan, new, known, id)?
     Saved { version: .Some(id), changed: true, changes: plan.changes.clone(), skipped: [] }
 }
 
