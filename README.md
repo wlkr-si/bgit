@@ -30,7 +30,7 @@ The Linux kernel, 1.5 million commits:
 | `status` | 151 ms | 68 ms | 2.2x | 2.9x |
 | `log -20` | 5.5 ms | 8.1 ms | 0.7x | 0.9x |
 
-The times are from a six-core desktop with Git 2.56. The last column is an older 16-thread server with Git 2.43. Each is the middle of several runs, with the repository already in memory and no commit-graph file, which is how a new clone arrives. Git's commit-graph file helps both, and bgit more: with one, `log -- kernel/sched` takes 0.28 s against 1.1 s. [Every number is here](docs/proof.md#speed).
+The times are from a six-core desktop with Git 2.56. The last column is an older 16-thread server with Git 2.43. Each is the middle of several runs, with the repository already in memory and no commit-graph file, which is how a new clone arrives. Git's commit-graph file helps both, and on most commands it helps bgit more: with one, `log -- kernel/sched` takes 0.28 s against 1.1 s. [Every number is here](docs/proof.md#speed).
 
 Adding the kernel's 98,249 files to a new repository takes 3.4 s against 24.2 s, and leaves 345 MB on the disk instead of 726 MB, with the same commit id.
 
