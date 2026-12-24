@@ -14,8 +14,9 @@ What was run, and what it showed. Standard `git` 2.56 worked beside bgit to chec
 
 - **Merges.** The combined patches of 3,000 merges in git/git match, in colour and with less context too, and so does `show` on 437 merges one at a time.
 - **Colour.** The whole coloured history of git/git, `log -p --color=always`, is the same: 14.7 million lines, with whitespace mistakes marked by the project's own rules.
-- **Random flags.** A throwaway script put several thousand random combinations of flags, versions and paths through both programs on three repositories. Each difference they turned up was fixed and the script run again. In the last round, 750 commands got 331 answers, all the same as Git's, and 419 refusals of a flag bgit does not know.
+- **Random flags.** A throwaway script put several thousand random combinations of flags, versions and paths through both programs on three repositories. Each difference they turned up was fixed and the script run again. In the last full round, 760 commands got 305 answers, all the same as Git's, and 455 refusals of a flag bgit does not know.
 - **Blame.** 190 files of git/git picked at random, through all their renames: the same.
+- **Uncommitted work.** `diff` between a folder with uncommitted changes and 29 older versions, six ways each: 174 of 174 the same.
 - **An older Git.** On a Mac with Apple's Git 2.54, 57 of 59 match on Blood. Both differences are `blame`, where older versions of Git print one more digit of each commit id.
 - **The Linux kernel.** 20 commands match, including the whole `log` (30 million lines), `log -p` over 5,000 commits, `diff v6.0 v6.1` and `blame` on `MAINTAINERS`.
 
