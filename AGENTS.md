@@ -21,4 +21,6 @@ Blood is pinned to 0.0.21. `core/` is the library and `cli/` is the command and 
 tools/check                  # check, lint and build into build/bgit; run before a commit
 tools/compare REPOSITORY     # 59 commands through git and bgit, every byte compared
 tools/bench REPOSITORY       # times both and prints the table in the README
+tools/twins                  # the same writes through git and bgit in twin repositories
+tools/kill                   # kills bgit partway and checks nothing is lost
 ```

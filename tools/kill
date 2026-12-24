@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+import argparse
+import hashlib
+import os
+import random
+import socket
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'proof'))
+import sandbox
+
+PARTS = ('commit', 'switch', 'gc', 'server', 'sync')
+
+
+class Lost(Exception):
+    pass
+
+
+class Kills:
+    def __init__(self, box, rounds, seed):
+        self.box = box
+        self.rounds = rounds
+        self.chance = random.Random(seed)
+        self.killed = 0
+        self.again = 0
+        self.waits = {}
+
+    def run(self, args, cwd, ok=(0,), timeout=300):
+        code, out, _ = self.box.run(args, cwd, timeout=timeout)
+        out = out.decode(errors='replace')
+        if ok is not None and code not in ok:
+            raise Lost(f'{" ".join(args)}\n  in {cwd}\n  exited {code}: {out[:1500]}')
+        return code, out
+
+    def git(self, cwd, *args, ok=(0,)):
+        return self.run(['git', *args], cwd, ok)[1].strip()
+
+    def bgit(self, cwd, *args, ok=(0,)):
+        return self.run([self.box.bgit, *args], cwd, ok)
+
+    def interrupt(self, args, cwd, first):
+        most = self.waits.get(args[0], first)
+        p = self.box.spawn([self.box.bgit, *args], cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            code = p.wait(self.chance.random() * most)
+            self.waits[args[0]] = max(most * 0.8, 0.002)
+        except subprocess.TimeoutExpired:
+            code = -9
+            self.killed += 1
+            self.waits[args[0]] = min(most * 1.15, 20)
+        finally:
+            self.box.finish(p)
+        return code
+
+    def quiet(self, repo):
+        end = time.monotonic() + 180
+        while True:
+            busy = {pid: what for pid, what in sandbox.holders(repo).items() if 'git' in what}
+            if not busy:
+                return
+            if time.monotonic() > end:
+                raise Lost(f'git was still working in {repo} after 180 seconds: {list(busy.values())[:3]}')
+            time.sleep(0.2)
+
+    def fsck(self, repo):
+        for attempt in (1, 2):
+            code, out = self.run(['git', 'fsck', '--full', '--strict'], repo, None)
+            bad = [x for x in out.splitlines() if not x.startswith(('dangling', 'notice', 'Checking'))]
+            if not code and not bad:
+                if attempt == 2:
+                    print(f'fsck of {repo} failed while git was working there, and passed once it was done')
+                return
+            if attempt == 1:
+                self.quiet(repo)
+        raise Lost(f'git fsck --full --strict in {repo} exited {code}: {bad[:5]}')
+
+    def objects(self, repo):
+        return set(self.git(repo, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)').split())
+
+    def absent(self, repo, ids):
+        data = ''.join(f'{x}\n' for x in ids).encode()
+        code, out, _ = self.box.run(['git', 'cat-file', '--batch-check'], repo, data=data, merge=False)
+        if code != 0:
+            return set(ids)
+        return {x.split()[0] for x in out.decode().splitlines() if x.endswith(' missing')}
+
+    def reachable(self, repo, ids):
+        return set(ids) - set(self.git(repo, 'rev-list', '--all').split())
+
+    def keep(self, what, repo, ids, look):
+        missed = look(repo, ids)
+        if not missed:
+            return
+        print(f'{what}: {len(missed)} not seen at first; waiting for git to finish in {repo} and looking again', flush=True)
+        self.quiet(repo)
+        gone = look(repo, missed)
+        if gone:
+            names = ' '.join(sorted(gone)[:10])
+            raise Lost(f'{what}: {len(gone)} of {len(ids)} are gone from {repo}, also after git finished: {names}')
+        self.again += len(missed)
+        print(f'{what}: all {len(missed)} were there on the second look')
+
+    def change(self, cwd, n=6):
+        for _ in range(n):
+            folder = self.chance.choice(['', 'a/', 'a/b/', 'c/', 'd d/', '\u00e9/'])
+            path = os.path.join(cwd, folder + self.chance.choice('mnopqrstuv') + '.txt')
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if os.path.exists(path) and self.chance.random() < .25:
+                os.remove(path)
+                continue
+            with open(path, 'w') as f:
+                f.write('\n'.join(self.chance.choice(['alpha', 'beta', 'gamma', 'delta']) + str(self.chance.randrange(40)) for _ in range(self.chance.randrange(1, 400))) + '\n')
+
+    def bulk(self, cwd, n=600):
+        for i in range(n):
+            folder = os.path.join(cwd, f'g{i % 20}')
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, f'{i}.txt'), 'w') as f:
+                f.write(f'{self.chance.random()}\n' * self.chance.randrange(5, 120))
+
+    def files(self, top):
+        out = {}
+        for folder, dirs, names in os.walk(top):
+            if '.git' in dirs:
+                dirs.remove('.git')
+            for name in names:
+                path = os.path.join(folder, name)
+                with open(path, 'rb') as f:
+                    out[os.path.relpath(path, top)] = hashlib.sha1(f.read()).hexdigest()
+        return out
+
+    def repository(self, name, commits=1):
+        repo = os.path.join(self.box.root, name)
+        os.mkdir(repo)
+        self.git(repo, 'init', '-q', '-b', 'main')
+        for i in range(commits):
+            self.change(repo)
+            self.git(repo, 'add', '-A')
+            self.git(repo, 'commit', '-qm', f'c{i}', '--allow-empty')
+        return repo
+
+    def commit(self):
+        repo = self.repository('commit')
+        confirmed = [self.git(repo, 'rev-parse', 'HEAD')]
+        before_kills = self.killed
+        for i in range(self.rounds):
+            if i % 7 == 0:
+                self.bulk(repo)
+            self.change(repo)
+            files = self.files(repo)
+            code = self.interrupt(['add', '-A'], repo, .06)
+            if code != -9:
+                code = self.interrupt(['commit', '-m', f'v{i}'], repo, .03)
+            if self.files(repo) != files:
+                raise Lost(f'bgit add -A or bgit commit, killed partway in {repo}, changed the files in the folder')
+            if code == 0:
+                confirmed.append(self.git(repo, 'rev-parse', 'HEAD'))
+            if i % 10 == 0:
+                self.fsck(repo)
+            self.bgit(repo, 'add', '-A')
+            self.bgit(repo, 'commit', '-m', f'w{i}', ok=(0, 1))
+            left = self.git(repo, 'status', '--porcelain')
+            if left:
+                raise Lost(f'bgit add -A and bgit commit after a kill left {repo} unclean: {left[:300]}')
+            confirmed.append(self.git(repo, 'rev-parse', 'HEAD'))
+        self.fsck(repo)
+        self.keep('confirmed commits', repo, confirmed, self.reachable)
+        return f'add and commit: {self.rounds} rounds, {self.killed - before_kills} killed, {len(confirmed)} confirmed versions, 0 lost'
+
+    def switch(self):
+        repo = self.repository('switch', 4)
+        self.bulk(repo, 300)
+        self.git(repo, 'add', '-A')
+        self.git(repo, 'commit', '-qm', 'many')
+        self.git(repo, 'branch', 'other', 'HEAD~3')
+        tips = self.git(repo, 'rev-parse', 'main', 'other').split()
+        before_kills, stuck = self.killed, 0
+        for _ in range(self.rounds):
+            want = self.chance.choice(['main', 'other'])
+            self.interrupt(['switch', want], repo, .05)
+            code, said = self.bgit(repo, 'switch', want, ok=(0, 1, 3, 6))
+            if code:
+                stuck += 1
+                self.git(repo, 'reset', '-q', '--hard')
+                self.git(repo, 'clean', '-fdq')
+                self.git(repo, 'checkout', '-q', '-f', want)
+            left = self.git(repo, 'status', '--porcelain') + self.git(repo, 'diff', 'HEAD', '--stat')
+            if left:
+                raise Lost(f'bgit switch {want} after a killed one left {repo} unclean (exit {code}: {said[:200]}): {left[:300]}')
+        self.fsck(repo)
+        if self.git(repo, 'rev-parse', 'main', 'other').split() != tips:
+            raise Lost(f'bgit switch moved a branch in {repo}')
+        return f'switch: {self.rounds} rounds, {self.killed - before_kills} killed, {stuck} needed a clean-up by git before switching again'
+
+    def gc(self):
+        repo = self.repository('gc', 3)
+        first = self.objects(repo)
+        before_kills = self.killed
+        for i in range(self.rounds):
+            if i % 7 == 0:
+                self.bulk(repo)
+            self.change(repo)
+            self.git(repo, 'add', '-A')
+            self.git(repo, 'commit', '-qm', f't{i}', '--allow-empty')
+            now = sorted(self.objects(repo))
+            self.interrupt(['gc'], repo, .25)
+            self.keep('pieces after a killed bgit gc', repo, now, self.absent)
+            if i % 10 == 0:
+                self.fsck(repo)
+        self.quiet(repo)
+        self.bgit(repo, 'gc')
+        everything = sorted(self.objects(repo) | first)
+        self.keep('pieces after bgit gc', repo, everything, self.absent)
+        self.fsck(repo)
+        return f'gc: {self.rounds} rounds, {self.killed - before_kills} killed, 0 of {len(everything)} pieces lost'
+
+    def serve(self, root, port):
+        p = self.box.spawn([self.box.bgit, 'serve', '--root', root, '--listen', f'127.0.0.1:{port}'], self.box.root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(500):
+            try:
+                socket.create_connection(('127.0.0.1', port), 1).close()
+                return p
+            except OSError:
+                time.sleep(.01)
+        raise Lost(f'bgit serve --root {root} --listen 127.0.0.1:{port} did not start')
+
+    def folder(self, name):
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            port = s.getsockname()[1]
+        top = os.path.join(self.box.root, name)
+        root, a, b = (os.path.join(top, x) for x in ('served', 'a', 'b'))
+        os.makedirs(root)
+        os.makedirs(a)
+        url = f'http://127.0.0.1:{port}/notes'
+        process = self.serve(root, port)
+        self.change(a, 20)
+        self.bgit(a, 'init', '--server', url)
+        self.bgit(a, 'save', '-m', 'one')
+        self.bgit(a, 'send')
+        self.bgit(top, 'clone', url, b)
+        store = os.path.join(root, 'notes.git')
+        if not os.path.isdir(store):
+            store = os.path.join(root, 'notes')
+        return top, root, port, url, a, b, store, process
+
+    def server(self):
+        top, root, port, url, a, b, store, process = self.folder('server')
+        work = os.path.join(top, 'work')
+        self.git(top, 'clone', '-q', url, work)
+        confirmed, during = [], 0
+        for i in range(self.rounds):
+            self.change(work, 4)
+            if i % 9 == 0:
+                self.bulk(work, 200)
+            self.git(work, 'add', '-A')
+            self.git(work, 'commit', '-qm', f'k{i}', ok=(0, 1))
+            head = self.git(work, 'rev-parse', 'HEAD')
+            push = self.box.spawn(['git', 'push', '-q'], work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(self.chance.random() * .05)
+            during += push.poll() is None
+            self.box.finish(process)
+            try:
+                code = push.wait(60)
+            except subprocess.TimeoutExpired:
+                code = 'timeout'
+            self.box.finish(push)
+            self.killed += 1
+            if code == 0:
+                confirmed.append(head)
+            process = self.serve(root, port)
+            if i % 10 == 0:
+                self.fsck(store)
+            self.run(['git', 'push', '-q'], work)
+            confirmed.append(head)
+        self.box.finish(process)
+        self.fsck(store)
+        self.keep('pushed commits on the server', store, confirmed, self.reachable)
+        return f'server: {self.rounds} kills, {during} during a push, {len(confirmed)} confirmed pushes, 0 lost'
+
+    def sync(self):
+        top, root, port, url, a, b, store, process = self.folder('sync')
+        confirmed, before_kills = [], self.killed
+        for i in range(self.rounds):
+            x, y = (a, b) if i % 2 else (b, a)
+            self.bgit(x, 'receive')
+            self.change(x, 4)
+            files = self.files(x)
+            code = self.interrupt(['save', '-m', f'q{i}'], x, .05)
+            if self.files(x) != files:
+                raise Lost(f'bgit save, killed partway in {x}, changed the files in the folder')
+            if code == 0:
+                confirmed.append(self.git(x, 'rev-parse', 'HEAD'))
+            self.bgit(x, 'save', '-m', f'q{i}')
+            self.bgit(x, 'send')
+            confirmed.append(self.git(x, 'rev-parse', 'HEAD'))
+            self.interrupt(['receive'], y, .05)
+            self.bgit(y, 'receive')
+            if self.files(x) != self.files(y):
+                raise Lost(f'bgit receive after a killed one did not make {y} the same as {x}')
+        self.box.finish(process)
+        self.fsck(a)
+        self.fsck(b)
+        self.fsck(store)
+        for repo in (a, store):
+            self.keep('saved versions', repo, confirmed, self.reachable)
+        return f'save and receive: {self.rounds} rounds, {self.killed - before_kills} killed, {len(confirmed)} confirmed versions, 0 lost'
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog='tools/kill',
+        description='Kill bgit partway through its writes, again and again, on made-up repositories, and let git check that nothing confirmed was lost. Run by hand; needs git and Python 3.',
+        epilog='parts: commit (add and commit), switch, gc, server (bgit serve during a push), sync (save, send and receive)',
+    )
+    ap.add_argument('parts', nargs='*', metavar='part', help='what to kill (default: all five)')
+    ap.add_argument('--rounds', type=int, default=50, help='rounds of each part (default 50)')
+    ap.add_argument('--seed', type=int, help='repeat the files and choices of a run; the moment of each kill still varies')
+    ap.add_argument('--git-tidying', action='store_true', help='let git commit start git gc in the background, as it does by default, so that two tidyings can meet')
+    ap.add_argument('--bgit', help='the program to check (default: $BGIT, or build/bgit)')
+    ap.add_argument('--keep', action='store_true', help='keep the temporary folder; it is always kept when something is lost')
+    ap.add_argument('--memory', type=float, default=4.0, help='GB one command may use (default 4)')
+    a = ap.parse_args()
+    for part in a.parts:
+        if part not in PARTS:
+            ap.error(f'no part called {part}')
+    seed = random.randrange(1_000_000) if a.seed is None else a.seed
+
+    box = sandbox.Sandbox('kill', a.bgit, a.memory, a.keep)
+    if a.git_tidying:
+        box.configure({'gc.auto': '1', 'gc.autoPackLimit': '2', 'gc.autoDetach': 'true', 'maintenance.auto': 'true', 'maintenance.strategy': 'gc'})
+    kills = Kills(box, a.rounds, seed)
+    version = box.git_version()
+    print(f'{version}, seed {seed}, in {box.root}', flush=True)
+    os.chdir(box.root)
+    part = ''
+    try:
+        for part in a.parts or PARTS:
+            print(getattr(kills, part)(), flush=True)
+    except Lost as e:
+        box.keep = True
+        print(e)
+        print(f'NOT PROVEN: {part} failed after {kills.killed} kills. Repeat with: tools/kill {part} --rounds {a.rounds} --seed {seed}{" --git-tidying" if a.git_tidying else ""}')
+        return 1
+    if not kills.killed:
+        print('NOT PROVEN: every command finished before it could be killed; try more rounds')
+        return 1
+    seen = f' {kills.again} pieces were missed once while git was tidying and were there on a second look.' if kills.again else ''
+    print(f'PROVEN: in {kills.killed} kills of {", ".join(a.parts or PARTS)} on made-up repositories, git found nothing confirmed missing.{seen} It does not try a power cut.')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

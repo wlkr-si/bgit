@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+import argparse
+import hashlib
+import importlib.util
+import os
+import platform
+import re
+import sys
+
+sys.dont_write_bytecode = True
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'proof')
+sys.path.insert(0, HERE)
+import sandbox
+
+CASES = os.path.join(HERE, 'twins')
+HEADING = re.compile(r'^=== (setup|step|check)\b *(\S*) *(.*)$')
+
+
+def parse(path):
+    setup, cases, current = [], [], None
+    with open(path, encoding='utf-8') as f:
+        for line in f.read().splitlines():
+            m = HEADING.match(line)
+            if m:
+                kind, name, flags = m.groups()
+                if kind == 'setup':
+                    current = setup
+                else:
+                    current = []
+                    cases.append((kind, name, flags.split(), current))
+            elif current is not None:
+                current.append(line)
+            elif line.strip():
+                raise SystemExit(f'{path}: text before the first "=== " line')
+    return '\n'.join(setup), [(k, n, f, '\n'.join(body).strip()) for k, n, f, body in cases]
+
+
+def wanted(flags):
+    if 'mac' in flags and platform.system() != 'Darwin':
+        return False
+    return not ('notroot' in flags and os.getuid() == 0)
+
+
+class Twins:
+    def __init__(self, box, lines):
+        self.box = box
+        self.lines = lines
+        self.total = 0
+        self.skipped = 0
+        self.wrong = []
+        self.file = ''
+
+    def result(self, name, problems, body='', detail=''):
+        self.total += 1
+        label = f'{self.file}: {name}'
+        if not problems:
+            print(f'same    {label}', flush=True)
+            return
+        self.wrong.append(label)
+        print(f'DIFFERS {label}: {", ".join(problems)}')
+        if body:
+            print('  commands ($G is git on one side and bgit on the other):')
+            print(''.join(f'    {line}\n' for line in body.splitlines()), end='')
+        if detail:
+            print(detail, end='', flush=True)
+
+    def show(self, git, bgit):
+        a = git.decode(errors='replace').splitlines()
+        b = bgit.decode(errors='replace').splitlines()
+        at = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), min(len(a), len(b)))
+        lines = [f'  first difference at line {at + 1}']
+        lines += [f'    git : {x[:200]}' for x in a[at:at + self.lines]]
+        lines += [f'    bgit: {x[:200]}' for x in b[at:at + self.lines]]
+        return ''.join(line + '\n' for line in lines)
+
+    def script(self, side, place, setup, body, when, merge):
+        program = 'git' if side == 'g' else self.box.bgit
+        env = dict(self.box.env, G=program, B=self.box.bgit, GIT_AUTHOR_DATE=f'{when} +0300', GIT_COMMITTER_DATE=f'{when} +0300')
+        code, out, _ = self.box.run(['bash', '-c', setup + '\n' + body], place, env, timeout=120, merge=merge)
+        if code == 'timeout':
+            return out + b'[timed out]\n'
+        return out + (f'[exit {code}]\n'.encode() if merge else b'')
+
+    def query(self, repo, *args):
+        env = dict(self.box.env, GIT_OPTIONAL_LOCKS='0')
+        code, out, _ = self.box.run(['git', *args], repo, env, timeout=120)
+        return out + f'[exit {code}]\n'.encode()
+
+    def repositories(self, top):
+        found = []
+        for folder, dirs, names in os.walk(top):
+            depth = 0 if folder == top else os.path.relpath(folder, top).count(os.sep) + 1
+            bare = 'HEAD' in names and 'objects' in dirs
+            if '.git' in dirs or '.git' in names or bare:
+                found.append(os.path.relpath(folder, top))
+            dirs[:] = sorted(d for d in dirs if d != '.git' and depth < 2 and not bare)
+        return sorted(found)
+
+    def files(self, repo, others):
+        out = []
+        for folder, dirs, names in os.walk(repo):
+            dirs[:] = sorted(d for d in dirs if d != '.git' and os.path.join(folder, d) not in others)
+            for name in sorted(names + [d for d in dirs if os.path.islink(os.path.join(folder, d))]):
+                if name == '.git':
+                    continue
+                path = os.path.join(folder, name)
+                if os.path.islink(path):
+                    what = 'link ' + os.readlink(path)
+                else:
+                    with open(path, 'rb') as f:
+                        what = f'{"x" if os.stat(path).st_mode & 0o111 else "-"} {hashlib.sha1(f.read()).hexdigest()}'
+                out.append(f'{os.path.relpath(path, repo)} {what}')
+        return ''.join(line + '\n' for line in out).encode(errors='surrogateescape')
+
+    def state(self, top, name, names):
+        repo = os.path.join(top, name)
+        bare = not os.path.isdir(os.path.join(repo, '.git'))
+        parts = {
+            'head': self.query(repo, 'rev-parse', 'HEAD'),
+            'refs': self.query(repo, 'for-each-ref', '--format=%(refname) %(objectname) %(symref)'),
+            'reflog': self.query(repo, 'reflog', '--format=%H %gs'),
+            'settings': self.query(repo, 'config', '--local', '--list'),
+        }
+        if not bare:
+            parts['index'] = self.query(repo, 'ls-files', '-s')
+            parts['status'] = self.query(repo, 'status', '--porcelain', '-b')
+            parts['files'] = self.files(repo, {os.path.join(top, n) for n in names if n != name})
+        return {k: v.replace(top.encode(), b'TWIN') for k, v in parts.items()}
+
+    def fsck(self, repo):
+        code, out, _ = self.box.run(['git', 'fsck', '--full', '--strict'], repo, timeout=120)
+        bad = [line for line in out.decode(errors='replace').splitlines() if not line.startswith(('dangling', 'notice', 'Checking', 'warning in'))]
+        return (bad or [f'git fsck exited {code}']) if code or bad else []
+
+    def compare_state(self, g, b, seen):
+        problems, detail = [], ''
+        names = self.repositories(g)
+        others = self.repositories(b)
+        if names != others:
+            return ['repositories'], f'    git : {names}\n    bgit: {others}\n'
+        for name in names:
+            mine, theirs = self.state(g, name, names), self.state(b, name, names)
+            for part in mine:
+                differs = None if mine[part] == theirs.get(part) else (mine[part], theirs.get(part, b''))
+                if differs != seen.pop((name, part), None) and differs:
+                    problems.append(part if name == 'in' else f'{name} {part}')
+                    detail = detail or self.show(*differs)
+                if differs:
+                    seen[name, part] = differs
+            bad = self.fsck(os.path.join(b, name))
+            if bad:
+                problems.append(f'fsck of {name}')
+                detail += ''.join(f'    fsck: {line[:200]}\n' for line in bad[:5])
+        return problems, detail
+
+    def one(self, kind, place, setup, body, when, seen):
+        sides, out = [], []
+        for side in ('g', 'b'):
+            here = os.path.join(place, side, 'in')
+            os.makedirs(here, exist_ok=True)
+            sides.append(here)
+            top = os.path.join(place, side)
+            sides[-1] = top
+            out.append(self.script(side, here, setup, body, when, kind == 'step').replace(top.encode(), b'TWIN'))
+        problems, detail = [], ''
+        if out[0] != out[1]:
+            problems, detail = ['output'], self.show(out[0], out[1])
+        if b'[timed out]' in out[0] + out[1]:
+            problems.append('timed out')
+        if kind == 'step':
+            more, extra = self.compare_state(*sides, seen)
+            problems += more
+            detail += extra
+        return problems, detail
+
+    def shell(self, path, number):
+        setup, cases = parse(path)
+        story = os.path.join(self.box.root, str(number), 'story')
+        when = 1700000000
+        seen = {}
+        for i, (kind, name, flags, body) in enumerate(cases):
+            if not wanted(flags):
+                self.skipped += 1
+                continue
+            when += 60
+            place = story if kind == 'step' else os.path.join(self.box.root, str(number), str(i))
+            problems, detail = self.one(kind, place, setup, body, when, seen)
+            self.result(name, problems, body if problems else '', detail)
+
+    def python(self, path):
+        spec = importlib.util.spec_from_file_location('case', path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.run(self)
+
+
+def main():
+    available = sorted(n for n in os.listdir(CASES) if n.endswith(('.sh', '.py')))
+    names = [os.path.splitext(n)[0] for n in available]
+    ap = argparse.ArgumentParser(
+        prog='tools/twins',
+        description='Run the same steps through git and bgit in twin made-up repositories and compare what each prints and leaves behind. Run by hand; needs git, bash and Python 3.',
+        epilog=f'Sets: {", ".join(names)}. A set of your own is a file of "=== setup", "=== step NAME" and "=== check NAME" blocks of shell, where $G is git or bgit; see tools/proof/twins/.',
+    )
+    ap.add_argument('sets', nargs='*', help='sets to run, or paths to set files (default: all)')
+    ap.add_argument('--bgit', help='the program to check (default: $BGIT, or build/bgit)')
+    ap.add_argument('--keep', action='store_true', help='keep the temporary folder')
+    ap.add_argument('--memory', type=float, default=2.0, help='GB one command may use (default 2)')
+    ap.add_argument('--lines', type=int, default=6, help='lines shown of a difference (default 6)')
+    ap.add_argument('--random', metavar='REPOSITORY', help='instead, put random flags through both on a repository you have; only reads it')
+    ap.add_argument('--count', type=int, default=1000, help='commands to try with --random (default 1000)')
+    ap.add_argument('--seed', type=int, help='repeat a --random run')
+    a = ap.parse_args()
+
+    chosen = []
+    for s in a.sets or names:
+        if s in names:
+            chosen.append(os.path.join(CASES, available[names.index(s)]))
+        elif os.path.isfile(s):
+            chosen.append(os.path.abspath(s))
+        else:
+            ap.error(f'no set or file called {s}')
+    repository = os.path.abspath(a.random) if a.random else None
+
+    box = sandbox.Sandbox('twins', a.bgit, a.memory, a.keep)
+    if repository:
+        import flags
+        return flags.run(box, repository, a.count, a.seed)
+    twins = Twins(box, a.lines)
+    version = box.git_version()
+    os.chdir(box.root)
+    for number, path in enumerate(chosen):
+        twins.file = os.path.splitext(os.path.basename(path))[0]
+        if path.endswith('.py'):
+            twins.python(path)
+        else:
+            twins.shell(path, number)
+    if twins.skipped:
+        print(f'{twins.skipped} left out: they need a Mac, or a user who is not root')
+    if twins.wrong:
+        print(f'NOT PROVEN: {len(twins.wrong)} of {twins.total} steps and checks differ from {version}: {", ".join(twins.wrong)}')
+        return 1
+    if not twins.total:
+        print('NOT PROVEN: nothing was run')
+        return 1
+    print(f'PROVEN: bgit did the same as {version} in all {twins.total} steps and checks of {", ".join(os.path.splitext(os.path.basename(p))[0] for p in chosen)}, on made-up repositories. It says nothing about commands or cases that are not in them.')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,134 @@
+=== setup
+seed() { git init -q -b main; echo base > f; git add f; git commit -qm base; }
+
+=== check gc-keep
+seed; git repack -adq; for p in .git/objects/pack/*.pack; do touch "${p%.pack}.keep"; done; echo secret > f; git commit -qam unique; echo final > f; git commit -qam final; $B gc >/dev/null; git show HEAD~:f; git rev-parse HEAD:f | git pack-objects -q .git/objects/pack/pack >/dev/null; $G gc >/dev/null; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git show HEAD~:f; git fsck --full; $G gc >/dev/null; $G gc --all >/dev/null; git log --format=%s; git fsck --full; echo $?
+
+=== check gc-all
+seed; for i in 1 2 3 4 5 6; do echo $i > f; git commit -qam $i; done; $B gc --all >/dev/null; $B gc --all > /dev/null; $B gc --all > /dev/null; git log --format=%s; git fsck --full; echo $?
+
+=== check restore-link
+seed; mkdir d; echo base > d/a; git add d; git commit -qm dir; mv d ../ext; ln -s ../ext d; echo draft > d/a; $G restore --source=HEAD~ -- d; cat ../ext/a
+
+=== check switch-link
+seed; git switch -qc other; mkdir d; echo base > d/a; git add d; git commit -qm dir; mv d ../ext; ln -s ../ext d; $G switch main >/dev/null; cat ../ext/a
+
+=== check switch-skip-worktree
+seed; git switch -qc other; echo new > f; git commit -qam new; git switch -q main; git update-index --skip-worktree f; echo draft > f; $G switch other; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat f; git branch --show-current
+
+=== check checkout-skip-worktree
+seed; git switch -qc other; echo new > f; git commit -qam new; git switch -q main; git update-index --skip-worktree f; echo draft > f; $G checkout other; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat f; git branch --show-current
+
+=== check switch-assume-unchanged
+seed; git switch -qc other; echo new > f; git commit -qam new; git switch -q main; git update-index --assume-unchanged f; echo draft > f; $G switch other; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat f; git branch --show-current
+
+=== check checkout-assume-unchanged
+seed; git switch -qc other; echo new > f; git commit -qam new; git switch -q main; git update-index --assume-unchanged f; echo draft > f; $G checkout other; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat f; git branch --show-current
+
+=== check restore-empty
+seed; echo draft > f; $G restore -- ""; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat f
+
+=== check checkout-empty
+seed; echo draft > f; $G checkout -- ""; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat f
+
+=== check restore-typo
+seed; echo draft > f; $G restore -- f typo; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat f
+
+=== check file-to-dir
+seed; rm f; mkdir f; echo draft > f/new; $G add f/new; git ls-files; $G commit -qm r; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git ls-tree -r HEAD; git fsck --full; echo $?
+
+=== check dir-to-link
+seed; mkdir d e; echo 1 > d/a; git add .; git commit -qm d; rm -r d; ln -s e d; $G add -A; git ls-files -s; $G commit -qm r; git ls-tree -r HEAD; git fsck --full; echo $?
+
+=== check dir-to-file
+seed; mkdir d; echo 1 > d/a; echo 2 > d/b; git add .; git commit -qm d; rm -r d; echo x > d; $G add d; git ls-files -s
+
+=== check index-lock-restore
+seed; touch .git/index.lock; echo draft > f; $G restore f; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat f; ls .git/index.lock
+
+=== check index-lock-commit
+seed; echo new > f; git add f; touch .git/index.lock; $G commit -qm change; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git log -1 --format=%s; ls .git/index.lock
+
+=== check index-lock-switch
+seed; git branch o; echo n > n; git add n; git commit -qm n; touch .git/index.lock; $G switch o; echo rc=$([ $? = 0 ] && echo 0 || echo bad); ls; git branch --show-current; ls .git/index.lock
+
+=== check index-lock-add
+seed; echo n > n; touch .git/index.lock; $G add n; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git ls-files; ls .git/index.lock
+
+=== check head-lock-commit
+seed; echo new > f; git add f; touch .git/HEAD.lock; $G commit -qm change; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git log -1 --format=%s; ls .git/HEAD.lock
+
+=== check commit-a-hook
+seed; echo staged > f; git add f; echo working > f; printf "#!/bin/sh\nexit 1\n" > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; $G commit -am attempt; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git show :f; ls .git/index.lock; git status --porcelain
+
+=== check commit-a-hook-adds
+seed; echo working > f; printf "#!/bin/sh\necho made > g; git add g\n" > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; $G commit -qam a; git ls-tree -r HEAD; git status --porcelain; ls .git/index.lock
+
+=== check hook-stages
+seed; echo staged > f; git add f; printf "#!/bin/sh\necho partial > g\ngit add g\necho later > g\n" > .git/hooks/prepare-commit-msg; chmod +x .git/hooks/prepare-commit-msg; $G commit -qm first; git show :g; cat g; git ls-tree -r HEAD
+
+=== check hook-commits
+seed; git switch -q --detach; echo first > f; git add f; printf "#!/bin/sh\necho other > f; git add f; git -c core.hooksPath=/dev/null commit -qm competing; echo outer > \"\$1\"\n" > .git/hooks/prepare-commit-msg; chmod +x .git/hooks/prepare-commit-msg; $G commit -qm outer; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git log --format=%s; git show :f
+
+=== check hook-commits-branch
+seed; echo first > f; git add f; printf "#!/bin/sh\necho other > f; git add f; git -c core.hooksPath=/dev/null commit -qm competing; echo outer > \"\$1\"\n" > .git/hooks/prepare-commit-msg; chmod +x .git/hooks/prepare-commit-msg; $G commit -qm outer; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git log --format=%s; git show :f
+
+=== check fetch-heads
+seed; git clone -q . ../src; echo remote > ../src/f; git -C ../src commit -qam remote; echo local > f; git commit -qam local; git branch saved; git remote add origin "$PWD/../src"; git config remote.origin.fetch refs/heads/main:refs/heads/saved; $G fetch origin; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git log -1 --format=%s saved
+
+=== check wt-delete
+seed; git worktree add -qb topic ../work; echo other > ../work/f; git -C ../work commit -qam other; $G branch -D topic; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git -C ../work log -1 --format=%s; git -C ../work status --porcelain
+
+=== check wt-force
+seed; git worktree add -qb topic ../work; echo other > ../work/f; git -C ../work commit -qam other; $G branch -f topic main; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git -C ../work log -1 --format=%s; git -C ../work status --porcelain
+
+=== check wt-switch
+seed; git worktree add -qb topic ../work; echo other > ../work/f; git -C ../work commit -qam other; $G switch topic; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git branch --show-current
+
+=== check wt-switch-C
+seed; git worktree add -qb topic ../work; echo other > ../work/f; git -C ../work commit -qam other; $G switch -C topic; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git branch --show-current; git -C ../work log -1 --format=%s
+
+=== check wt-rename
+seed; git worktree add -qb topic ../work; echo other > ../work/f; git -C ../work commit -qam other; $G branch -m topic done > /dev/null; git -C ../work log -1 --format=%s
+
+=== check wt-commit
+seed; git worktree add -qb topic ../work; echo other > ../work/f; git -C ../work commit -qam other; cd ../work; echo more > g; $G add g; $G commit -qm more; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git log --format=%s; git status --porcelain; $G switch -qc z; echo q>>g; $G commit -qam q; git log --format=%s; git fsck
+
+=== check unborn-delete
+seed; echo 2 > f; git commit -qam 2; git switch -q --orphan empty; $G branch -d main; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git branch; git rev-parse --verify -q main
+
+=== check case-rename mac
+seed; git branch other; mv f F; $G add -A; git ls-files; $G status --porcelain; $G switch other >/dev/null; cat f; git status --short
+
+=== check case-rename-real mac
+seed; git switch -qc r; git mv f F; git commit -qm ren; $G switch main; echo rc=$([ $? = 0 ] && echo 0 || echo bad); ls; $G switch r; echo rc=$([ $? = 0 ] && echo 0 || echo bad); ls; git status --short; cat F
+
+=== check unreadable notroot
+seed; mkdir d; echo file > d/a; git add d; git commit -qm dir; echo staged > d/a; git add d/a; echo working > d/a; chmod 000 d; $G add -A >/dev/null; chmod 755 d; git show :d/a; cat d/a
+
+=== check reflog-rename notroot
+seed; git branch side; echo p > f; git commit -qam p; git branch -f side main; chmod 000 .git/logs/refs/heads/side; $G branch -m side next; echo rc=$([ $? = 0 ] && echo 0 || echo bad); chmod 644 .git/logs/refs/heads/*; git reflog show --format=%gs side || git reflog show --format=%gs next
+
+=== check reflog-commit notroot
+seed; chmod 444 .git/logs/refs/heads/main; echo x > f; $G commit -qa --amend -m am; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git log --format=%s
+
+=== check init-bare
+printf "[user]\n\tname = MyName\n" > config; echo notes > description; $G init --bare -q; cat description; git config --file config --get user.name
+
+=== check switch-untracked-dir
+seed; git switch -qc o; echo file > x; git add x; git commit -qm x; git switch -q main; mkdir x; echo mine > x/mine; $G switch o; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat x/mine; git branch --show-current
+
+=== check switch-dir-file
+seed; mkdir d; echo 1 > d/a; git add .; git commit -qm d; git switch -qc o; git rm -rq d; echo now > d; git add d; git commit -qm f; $G switch main; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat d/a; $G switch o; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat d; git status --porcelain
+
+=== check switch-new-refused
+seed; echo 2 > f; git commit -qam 2; echo draft > f; $G switch -c n HEAD~; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git branch; cat f; ls .git/logs/refs/heads
+
+=== check switch-new-loose
+seed; git switch -qc o; echo n > n; git add n; git commit -qm n; git switch -q main; echo mine > n; $G switch o; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat n; $G switch -c z o; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git branch; cat n
+
+=== check stale-lock-kept
+seed; echo z > z; $G add z; touch .git/index.lock; $G add z; $G status >/dev/null; ls .git/index.lock
+
+=== check pull-ff
+seed; git clone -q . ../c; echo 2 > f; git commit -qam 2; cd ../c; echo keep > k; $G pull -q 2>/dev/null || git pull -q; git log --format=%s; cat k f; git status --porcelain
