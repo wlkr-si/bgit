@@ -208,7 +208,7 @@ priv fn yours(folder: str) needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } fail
     }
 }
 
-priv fn run(c: Command) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.Client, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError, http.WorkerLimitExceeded } {
+priv fn run_local(c: Command) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.FsSys, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     match c {
         .Save { message, folder, dry_run, json } => {
             yours(folder)?
@@ -239,6 +239,13 @@ priv fn run(c: Command) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.Client
             let words = if !s.changed { "The folder already matches ${short(from)}" } else { "${if dry_run { "Would bring back" } else { "Brought back" }} ${short(from)}, ${files(s.changes.len())}${listing(s.changes, [])}" }
             say(told(s), json, words)?
         },
+        _ => {},
+    }
+}
+
+priv fn run(c: Command) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.Client, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError, http.WorkerLimitExceeded } {
+    match c {
+        .Save { .. } | .Send { .. } | .Receive { .. } | .Kept { .. } | .Recover { .. } => run_local(c)?,
         .Serve { root, listen } => serve(root, read_place(listen)?)?,
         .Snapshot { root, to, json } => {
             let n = bgit.snapshot.take(root, to)?
@@ -303,17 +310,9 @@ pub fn main() -> u8 {
         }
         let json = words.any({ a => a == "--json" })
         if page && dir == "." && paged(words) is .Some(code) { return code }
-        let done = try { bgit.cli.look.run(words[0], words[1..words.len()], dir)? } catch {
-            bgit.Refusal { code, message } => .Some(sorry(code, message, json)),
-            std.sys.IoError { kind, path } => .Some(sorry("failed", "$path: ${kind.message()}", json)),
-            e => .Some(failure(bgit.wrong(e), json)),
-        }
-        if done is .Some(code) { return code }
-        if !abilities().any({ a => a.command == words[0] }) {
-            return sorry("usage", if words[0].starts_with("-") { "bgit does not know the option ${words[0]}; see bgit --help" } else { "bgit has no '${words[0]}'; git does, and works in the same folder" }, json)
-        }
-        let asked: Result<Command, cli.Usage> = try cli.parse<Command>(words)
-        match asked {
+        if locked_in(words, dir) is .Some(common) { provide { std.sys.Env.Snapshot } { return guarded(common, words, dir, json) } }
+        if as_git(words, dir, json) is .Some(code) { return code }
+        match try cli.parse<Command>(words) {
             .Err(usage) => if json && usage.code != 0 { sorry("usage", usage.message.trim(), true) } else { cli.report(usage) },
             .Ok(c) => try { run(c)? } catch {
                 bgit.Refusal { code, message } => sorry(code, message, json),
@@ -323,4 +322,79 @@ pub fn main() -> u8 {
             },
         }
     }
+}
+
+priv fn as_git(words: Vec<str>, dir: str, json: bool) -> Option<u8> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks } {
+    let done = try { bgit.cli.look.run(words[0], words[1..words.len()], dir)? } catch {
+        bgit.Refusal { code, message } => .Some(sorry(code, message, json)),
+        std.sys.IoError { kind, path } => .Some(sorry("failed", "$path: ${kind.message()}", json)),
+        e => .Some(failure(bgit.wrong(e), json)),
+    }
+    if done is .Some(code) { return .Some(code) }
+    if !abilities().any({ a => a.command == words[0] }) {
+        return .Some(sorry("usage", if words[0].starts_with("-") { "bgit does not know the option ${words[0]}; see bgit --help" } else { "bgit has no '${words[0]}'; git does, and works in the same folder" }, json))
+    }
+    .None
+}
+
+priv fn writing(words: Vec<str>, dir: str, json: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks } {
+    if as_git(words, dir, json) is .Some(code) { return code }
+    match try cli.parse<Command>(words) {
+        .Err(usage) => if json && usage.code != 0 { sorry("usage", usage.message.trim(), true) } else { cli.report(usage) },
+        .Ok(c) => try {
+            run_local(c)?
+            0
+        } catch {
+            bgit.Refusal { code, message } => sorry(code, message, json),
+            std.sys.IoError { kind, path } => sorry("failed", "$path: ${kind.message()}", json),
+            e => failure(bgit.wrong(e), json),
+        },
+    }
+}
+
+priv fn locked_in(words: Vec<str>, dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let verb = words[0].clone()
+    if !["add", "fetch", "push", "pull", "switch", "checkout", "restore", "branch", "gc", "init", "save", "send", "receive", "recover"].any({ w => w == verb }) { return .None }
+    let at = dir.clone()
+    for i in 1..words.len() {
+        let w = words[i].clone()
+        if (verb == "gc" || verb == "init") && !w.starts_with("-") { at = w }
+        else if (verb == "save" || verb == "send" || verb == "receive" || verb == "recover") && (w == "-C" || w == "--folder") && i + 1 < words.len() { at = words[i + 1].clone() }
+    }
+    let found: Option<git.Repo> = try bgit.house.find(at)
+    let .Some(repo) = found else { return .None }
+    .Some(repo.common_dir.clone())
+}
+
+priv fn guarded(common: str, words: Vec<str>, dir: str, json: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks } {
+    let watch = std.sys.Signals.open([.Int, .Term, .Hup, .Quit, .Usr1]) catch { std.sys.IoError { .. } => return writing(words, dir, json) }
+    let late = std.sys.Signals.open([.Usr1]) catch { std.sys.IoError { .. } => {
+        std.sys.SignalWatcher.close(move watch) ?? ()
+        return writing(words, dir, json)
+    } }
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let code: u8 = 0
+    scope {
+        let job = fork {
+            let c = writing(words, dir, json)
+            done.store(true, std.sync.Ordering.Release)
+            bgit.cli.stop.wake()
+            c
+        }
+        let stop = bgit.cli.stop.until(common, watch, done)
+        if stop is .Some(sig) {
+            let shut = bgit.refs.let_go(common)
+            std.sys.SignalWatcher.close(move watch) ?? ()
+            bgit.cli.stop.raise(sig)
+            match move shut {
+                .Some(fd) => std.sys.Fs.close_quiet(move fd),
+                .None => {},
+            }
+        } else {
+            std.sys.SignalWatcher.close(move watch) ?? ()
+        }
+        code = job.join_ok()
+    }
+    std.sys.SignalWatcher.close(move late) ?? ()
+    code
 }
