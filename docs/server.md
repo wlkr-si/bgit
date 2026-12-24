@@ -21,6 +21,13 @@ The first send makes the repository on the server. Plain `git` can use the same 
 - **It never replaces work you have not saved.**
 - One send may be up to 512 MB and one file up to 64 MiB.
 
+## What it takes at once
+
+- Pushes that are arriving may add up to 2 GB. Git does not say how big a push over 1 MiB is, so each of those counts as 128 MB, and 16 can arrive together. Past that the server answers 503 and the push has to be run again. A push that says it is 1 MiB or less is not counted.
+- Reading is never counted against that and never refused: clone, fetch and receive wait their turn.
+- There are 512 connections. A request has 5 minutes to arrive and may not stop for more than 1 minute.
+- The count is a guess for a push that does not say its size. Sixteen of them that each grew to 512 MB would reach the 8 GB the service file allows, and systemd would restart the server.
+
 ## Run it
 
 `bgit serve --root FOLDER --listen 100.x.y.z:8850` is the whole server. `deploy/` has a systemd service that keeps it running with little else allowed to it.
