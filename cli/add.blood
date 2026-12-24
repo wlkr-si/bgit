@@ -68,14 +68,73 @@ pub fn put(repo: git.Repo, v: bgit.vault.Vault, mut d: Desk, paths: Vec<Vec<u8>>
     d.index = bgit.stage.apply(d.index, move edits, mut d.cache)
 }
 
-priv fn all_under(root: str, path: str, mut out: Vec<Vec<u8>>) needs { std.sys.Fs } {
-    let st = try { std.sys.Fs.lstat("$root/$path")? } catch { std.sys.IoError { .. } => return }
-    if !(st.kind is .Dir) {
+priv fn all_under(root: str, path: str, mut out: Vec<Vec<u8>>, depth: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if depth > 200 { fail bgit.Refusal { code: "unsupported", message: "folders are nested too deeply" } }
+    let full = if path.is_empty() { root.clone() } else { "$root/$path" }
+    let st = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => return }
+    if !(st.kind is .Dir) || (!path.is_empty() && (std.sys.Fs.exists("$full/.git") ?? false)) {
         out.push(bytes(path))
         return
     }
-    let list = try { std.sys.Fs.list("$root/$path")? } catch { std.sys.IoError { .. } => return }
-    for e in list { if e.name != ".git" { all_under(root, if path.is_empty() { e.name.clone() } else { "$path/${e.name}" }, mut out) } }
+    let found = try { std.sys.Fs.list_lossless(full)? } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "$full: ${kind.message()}" } }
+    if found.invalid.len() > 0 { fail bgit.Refusal { code: "unsupported", message: "$full holds a name that is not UTF-8 text, which bgit cannot keep track of; use git here" } }
+    let std.os.DirListing { entries, invalid: _ } = move found
+    for e in entries { if e.name != ".git" { all_under(root, if path.is_empty() { e.name.clone() } else { "$path/${e.name}" }, mut out, depth + 1)? } }
+}
+
+priv fn within(root: str, x: bgit.index.Index, words: Vec<str>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    for w in words {
+        if w == ".." || w.starts_with("../") || w.starts_with("/") { fail bgit.Refusal { code: "refused", message: "$w is outside the repository" } }
+        for i in 0..w.len() {
+            if w.byte(i) != '/' { continue }
+            let above: str = w[0..i].clone()
+            if x.find(above) is .Some(k) { if x.entries[k].mode == bgit.index.LINK { fail bgit.Refusal { code: "refused", message: "$w is inside the submodule $above; add it from there" } } }
+            let st = try { std.sys.Fs.lstat("$root/$above")? } catch { std.sys.IoError { .. } => break }
+            if st.kind is .Symlink { fail bgit.Refusal { code: "refused", message: "$w is beyond the link $above, so nothing was touched" } }
+            if x.find(w).is_none() && x.find(above).is_none() && st.kind is .Dir && (std.sys.Fs.exists("$root/$above/.git") ?? false) { fail bgit.Refusal { code: "refused", message: "$w is inside another repository, $above; add it from there" } }
+        }
+    }
+}
+
+priv fn inode(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.inode } catch { std.sys.IoError { .. } => 0 } }
+
+priv fn forced(root: str, x: bgit.index.Index, specs: bgit.spec.Specs, words: Vec<str>) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let found: Vec<Vec<u8>> = []
+    if specs.every || specs.globs.len() > 0 { all_under(root, "", mut found, 0)? } else { for w in specs.plain { all_under(root, w, mut found, 0)? } }
+    let spelt: Map<str, str> = Map.new()
+    if bgit.plant.folds(root) {
+        for i in 0..x.entries.len() {
+            let whole = std.text.from_utf8_lossy(x.path(i))
+            spelt.insert(std.text.lower(whole), whole.clone())
+            for k in 0..whole.len() {
+                if whole.byte(k) != '/' { continue }
+                let above: str = whole[0..k].clone()
+                spelt.insert(std.text.lower(above), above.clone())
+            }
+        }
+    }
+    let out: Vec<Vec<u8>> = []
+    for one in found {
+        if one.len() == 0 || x.find(one).is_some() || !specs.has(one) { continue }
+        let name = std.text.from_utf8_lossy(one)
+        let other: Option<str> = .None
+        for k in 0..name.len() + 1 {
+            if k < name.len() && name.byte(k) != '/' { continue }
+            let part: str = name[0..k].clone()
+            if spelt.get_cloned(std.text.lower(part)) is .Some(was) {
+                if was != part && inode("$root/$was") == inode("$root/$part") {
+                    other = .Some(was)
+                    break
+                }
+            }
+        }
+        if other is .Some(was) {
+            if words.any({ w => w == name }) { fail bgit.Refusal { code: "refused", message: "$name is one file with $was on this disk, and Git has it as $was; name it that way" } }
+            continue
+        }
+        out.push(one.clone())
+    }
+    out
 }
 
 pub fn folder_only(root: str, x: bgit.index.Index, words: Vec<str>) needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -132,6 +191,7 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
     let d = if dry { desk(repo)? } else { take(repo, held)? }
     defer leave(d)
     folder_only(repo.root, d.index, slashed)?
+    within(repo.root, d.index, words)?
     let shared = bgit.state.shared(repo)
     let found = bgit.state.look(repo.root, d.index, if only_known { .None } else { .All }, shared)
     found.sound()?
@@ -159,13 +219,7 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
         }
         if specs.has(own) && had.insert(own.clone()) { paths.push(own) }
     }
-    if force {
-        for w in specs.plain {
-            let more: Vec<Vec<u8>> = []
-            all_under(repo.root, w, mut more)
-            for one in more { if d.index.find(one).is_none() && had.insert(one.clone()) { paths.push(one.clone()) } }
-        }
-    }
+    if force { for one in forced(repo.root, d.index, specs, words)? { if had.insert(one.clone()) { paths.push(one.clone()) } } }
     for w in words {
         if w.is_empty() { continue }
         let one = bgit.spec.Specs.new()
