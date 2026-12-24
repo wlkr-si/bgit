@@ -27,8 +27,17 @@ priv struct Haul {
 
 priv fn Haul.new() -> Haul { Haul { fresh: [], items: [], trouble: .None } }
 
+priv fn had_returns(v: bgit.vault.Vault, x: bgit.index.Index, path: [u8], data: [u8]) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    if std.bytes.find(data, 0, data.len(), "\r\n") == data.len() { return false }
+    let .Some(k) = x.find(path) else { return false }
+    if (x.entries[k].mode >> 12) != 8 || !v.has(x.entries[k].id) { return false }
+    let r = bgit.vault.Reader.new()
+    r.expect(v, x.entries[k].id, bgit.vault.BLOB)?
+    std.bytes.find(r.data, 0, r.data.len(), "\r\n") < r.data.len()
+}
+
 priv fn take_in(
-    root: str, v: bgit.vault.Vault, path: [u8], mut attrs: bgit.attrs.Attrs, mut haul: Haul,
+    root: str, v: bgit.vault.Vault, x: bgit.index.Index, path: [u8], mut attrs: bgit.attrs.Attrs, strict: bool, mut haul: Haul,
 ) -> Option<bgit.stow.Item> needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
     let name = bgit.text_of(path) ?? ""
     if name.is_empty() { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(path)} has a name that is not UTF-8 text" } }
@@ -45,19 +54,28 @@ priv fn take_in(
         return .None
     }
     let kind = attrs.of(path)
-    if kind.filter && !(st.kind is .Symlink) { fail bgit.Refusal { code: "unsupported", message: "$name uses a Git filter, such as large file storage, which bgit does not run" } }
+    if (kind.filter || kind.coded) && !(st.kind is .Symlink) { fail bgit.Refusal { code: "unsupported", message: "$name goes through a Git filter or re-encoding, such as large file storage, which bgit does not run" } }
     if st.len > bgit.MAX_READ { fail bgit.Refusal { code: "too-large", message: "$name is ${st.len} bytes, over the ${bgit.MAX_READ} byte limit" } }
     let data: Vec<u8> = []
     bgit.disk.read(mut data, full, st.kind is .Symlink)?
-    if !(st.kind is .Symlink) { bgit.dress.clean(mut data, kind) }
+    if !(st.kind is .Symlink) {
+        if kind.lines is .Auto && had_returns(v, x, path, data)? { kind.lines = .Never }
+        let plain = data.clone()
+        bgit.dress.clean(mut data, kind)
+        if strict && !(kind.lines is .Unset | .Never) {
+            let back = data.clone()
+            bgit.dress.wear(mut back, kind, bgit.NONE)
+            if !back.view_of().eq(plain) { fail bgit.Refusal { code: "refused", message: "$name would not come back with the same line endings, and core.safecrlf says to stop" } }
+        }
+    }
     let id = bgit.Id.hash_of("blob", data)
     haul.fresh.push(Fresh { path: own, id, mode: bgit.state.mode_of(st), st })
     if v.has(id) { return .None }
     .Some(bgit.stow.Item { kind: bgit.vault.BLOB, id, data })
 }
 
-priv fn attempt(root: str, v: bgit.vault.Vault, path: [u8], mut attrs: bgit.attrs.Attrs, mut haul: Haul) -> Option<bgit.stow.Item> needs { std.sys.Fs } {
-    try { take_in(root, v, path, mut attrs, mut haul)? } catch {
+priv fn attempt(root: str, v: bgit.vault.Vault, x: bgit.index.Index, path: [u8], mut attrs: bgit.attrs.Attrs, strict: bool, mut haul: Haul) -> Option<bgit.stow.Item> needs { std.sys.Fs } {
+    try { take_in(root, v, x, path, mut attrs, strict, mut haul)? } catch {
         bgit.Refusal { code, message } => {
             haul.trouble = .Some(bgit.Refusal { code, message })
             .None
@@ -81,15 +99,15 @@ priv fn merge(move hauls: Vec<Haul>) -> Haul {
     all
 }
 
-priv fn few(root: str, v: bgit.vault.Vault, paths: Vec<Vec<u8>>) -> Haul needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn few(root: str, v: bgit.vault.Vault, x: bgit.index.Index, paths: Vec<Vec<u8>>, habits: bgit.attrs.Habits) -> Haul needs { std.sys.Fs, std.tasks.Tasks } {
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let hauls = std.tasks.run_workers(std.num.clamp(paths.len() / 2, 1, std.tasks.Tasks.width())) { _n =>
         let haul = Haul.new()
-        let attrs = bgit.attrs.Attrs.new(root)
+        let attrs = bgit.attrs.Attrs.under(root, habits)
         while haul.trouble.is_none() {
             let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
             if i >= paths.len() { break }
-            if attempt(root, v, paths[i], mut attrs, mut haul) is .Some(one) { haul.items.push(one) }
+            if attempt(root, v, x, paths[i], mut attrs, habits.strict, mut haul) is .Some(one) { haul.items.push(one) }
         }
         haul
     }
@@ -98,19 +116,19 @@ priv fn few(root: str, v: bgit.vault.Vault, paths: Vec<Vec<u8>>) -> Haul needs {
 
 priv fn put_in(pen: std.sync.Mutex<bgit.stow.Packer>, id: bgit.Id, body: [u8], crc: u32) needs { std.sys.Fs } { pen.with { mut p => p.add(id, body, crc) } }
 
-priv fn many(root: str, v: bgit.vault.Vault, paths: Vec<Vec<u8>>, pen: std.sync.Mutex<bgit.stow.Packer>) -> Haul needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn many(root: str, v: bgit.vault.Vault, x: bgit.index.Index, paths: Vec<Vec<u8>>, habits: bgit.attrs.Habits, pen: std.sync.Mutex<bgit.stow.Packer>) -> Haul needs { std.sys.Fs, std.tasks.Tasks } {
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let size = std.num.clamp(paths.len() / 256, 1, 16)
     let hauls = std.tasks.run_workers(std.tasks.Tasks.width()) { _n =>
         let haul = Haul.new()
-        let attrs = bgit.attrs.Attrs.new(root)
+        let attrs = bgit.attrs.Attrs.under(root, habits)
         let s = std.compress.deflate.CompressScratch.new()
         let body: Vec<u8> = []
         while haul.trouble.is_none() {
             let c = next.fetch_add(size, std.sync.Ordering.Relaxed)
             if c >= paths.len() { break }
             for i in c..std.num.min(c + size, paths.len()) {
-                let .Some(one) = attempt(root, v, paths[i], mut attrs, mut haul) else { continue }
+                let .Some(one) = attempt(root, v, x, paths[i], mut attrs, habits.strict, mut haul) else { continue }
                 body.clear()
                 bgit.stow.entry(mut body, bgit.vault.BLOB, one.data, 3, mut s)
                 put_in(pen, one.id, body, bgit.crc.of(body))
@@ -121,16 +139,17 @@ priv fn many(root: str, v: bgit.vault.Vault, paths: Vec<Vec<u8>>, pen: std.sync.
     merge(move hauls)
 }
 
-pub fn gather(repo: git.Repo, v: bgit.vault.Vault, paths: Vec<Vec<u8>>) -> Vec<Fresh> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+pub fn gather(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, paths: Vec<Vec<u8>>) -> Vec<Fresh> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
     if paths.len() == 0 { return [] }
+    let habits = bgit.attrs.habits(repo)
     if paths.len() <= bgit.stow.FEW {
-        let Haul { fresh, items, trouble } = few(repo.root, v, paths)
+        let Haul { fresh, items, trouble } = few(repo.root, v, x, paths, habits)
         if trouble is .Some(t) { fail t }
         bgit.stow.loose(repo, items)?
         return fresh
     }
     let pen = std.sync.Mutex.new(bgit.stow.Packer.open(repo)?)
-    let Haul { fresh, items: _, trouble } = many(repo.root, v, paths, pen)
+    let Haul { fresh, items: _, trouble } = many(repo.root, v, x, paths, habits, pen)
     let p = std.sync.Mutex.into_inner(move pen)
     if trouble.is_some() || p.slips.len() == 0 { bgit.stow.Packer.drop(move p) } else { let _ = bgit.stow.Packer.finish(move p)? }
     if trouble is .Some(t) { fail t }
