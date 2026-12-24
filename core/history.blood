@@ -174,15 +174,18 @@ priv fn History.link(mut h: History, v: bgit.vault.Vault, n: u64, parents: [bgit
     if extra.len() > 0 { h.more.insert(n.to_u32(), move extra) }
 }
 
-priv fn History.copy_row(mut h: History, v: bgit.vault.Vault, i: u64) needs { std.tasks.Tasks } {
+priv fn torn_graph() -> bgit.Refusal { bgit.Refusal { code: "damaged", message: "the commit-graph file is damaged; remove .git/objects/info/commit-graph and it will be read the ordinary way" } }
+
+priv fn History.copy_row(mut h: History, v: bgit.vault.Vault, i: u64) needs { std.tasks.Tasks } fails { bgit.Refusal } {
     h.misses += 1
     if !h.whole && h.misses > std.num.min(v.known() / 64, h.patience) {
         h.whole = true
-        h.copy_all(v)
+        h.copy_all(v)?
         if (h.nodes[i].flags & LOADED) != 0 { return }
     }
     let up: Vec<u64> = []
     let (tree, time) = v.known_row(h.nodes[i].place.to_u64(), mut up)
+    if up.any({ p => p >= v.known() }) { fail torn_graph() }
     h.nodes[i].tree = tree
     h.nodes[i].time = time
     h.nodes[i].many = up.len().to_u32()
@@ -195,10 +198,14 @@ priv fn History.copy_row(mut h: History, v: bgit.vault.Vault, i: u64) needs { st
     h.nodes[i].flags = h.nodes[i].flags | LOADED
 }
 
-priv fn copy_part(v: bgit.vault.Vault, base: u64, at: u64, chart: [std.sync.Atomic<u32>], wide: std.sync.Mutex<Vec<(u64, Vec<u32>)>>, mut out: [Node]) {
+priv fn copy_part(v: bgit.vault.Vault, base: u64, at: u64, chart: [std.sync.Atomic<u32>], wide: std.sync.Mutex<Vec<(u64, Vec<u32>)>>, torn: std.sync.Atomic<u32>, mut out: [Node]) {
     let up: Vec<u64> = []
     for j in 0..out.len() {
         let (tree, time) = v.known_row(at + j, mut up)
+        if up.any({ p => p >= chart.len() }) {
+            torn.store(1, std.sync.Ordering.Relaxed)
+            continue
+        }
         out[j].pack = CHART
         out[j].place = (at + j).to_u32()
         out[j].tree = tree
@@ -215,7 +222,7 @@ priv fn copy_part(v: bgit.vault.Vault, base: u64, at: u64, chart: [std.sync.Atom
     }
 }
 
-priv fn History.copy_all(mut h: History, v: bgit.vault.Vault) needs { std.tasks.Tasks } {
+priv fn History.copy_all(mut h: History, v: bgit.vault.Vault) needs { std.tasks.Tasks } fails { bgit.Refusal } {
     let base = h.nodes.len()
     let total = v.known()
     let twins: Vec<(u64, u64)> = []
@@ -227,9 +234,11 @@ priv fn History.copy_all(mut h: History, v: bgit.vault.Vault) needs { std.tasks.
     for i in 0..base { grown[i] = h.nodes[i] }
     let wide: std.sync.Mutex<Vec<(u64, Vec<u32>)>> = std.sync.Mutex.new([])
     let chart = h.chart.view_of()
-    std.tasks.par_for_chunks_mut(mut grown.slice_mut(base, base + total), CHUNK * 4) { c, mut some => copy_part(v, base, c * CHUNK * 4, chart, wide, mut some) }
+    let torn: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    std.tasks.par_for_chunks_mut(mut grown.slice_mut(base, base + total), CHUNK * 4) { c, mut some => copy_part(v, base, c * CHUNK * 4, chart, wide, torn, mut some) }
     h.nodes = move grown
     let more = std.sync.Mutex.into_inner(move wide)
+    if torn.load(std.sync.Ordering.Relaxed) != 0 { fail torn_graph() }
     for one in move more {
         let (n, extra) = move one
         for t in twins { if t.1 == n { h.more.insert(t.0.to_u32(), extra.clone()) } }
@@ -246,7 +255,7 @@ pub fn History.load(mut h: History, v: bgit.vault.Vault, mut r: bgit.vault.Reade
     let i = n.to_u64()
     if (h.nodes[i].flags & LOADED) != 0 { return }
     if h.nodes[i].pack == CHART {
-        h.copy_row(v, i)
+        h.copy_row(v, i)?
         return
     }
     h.misses += 1
