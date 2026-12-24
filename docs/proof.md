@@ -116,9 +116,15 @@ The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already
 | `gc` on git/git from six packs, 414,729 pieces | 12,692 ms | 8,077 ms | 1.6x |
 | Size of its packs afterwards | 230 MB | 208 MB | |
 
+## Known differences
+
+- With `-U0` and colour together, a blank line added at the end of a file can be marked as a mistake where Git leaves it alone: one line in the last 20,000 commits of git/git.
+- Refusals are bgit's own words and exit codes, not Git's.
+- What bgit does not do at all is listed in the [README](../README.md#what-it-leaves-out).
+
 ## Not proven
 
-- Windows.
+- Windows, and Linux on ARM.
 - A power cut during `add`, `commit`, `switch` or `gc`. Only kills were tried.
 - `gc` on a repository of more than about 300 MB.
 - A folder synced through the server that is much larger than 10 MB.
