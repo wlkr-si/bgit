@@ -98,6 +98,9 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 - Commit signing. If `commit.gpgsign` is on, `bgit commit` stops and says so.
 - Git filters, such as large file storage, and `working-tree-encoding`. Where Git would run one, `switch`, `restore`, `pull`, `add` and `status` stop and touch nothing. `clone` writes those files exactly as they are stored and says how many.
 - SHA-256 repositories, partial clones, and split or sparse indexes.
+- In a sparse checkout, `switch`, `pull`, the long `status` and adding a new file.
+- Changing branch during a merge, rebase, cherry-pick or revert.
+- File names that are not UTF-8, and new names spelled with separate accent marks on a Mac.
 - Files over 2 GiB.
 - Git's check for forged SHA-1 collisions. bgit uses plain SHA-1.
 - Windows. It has not been tried.
