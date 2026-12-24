@@ -14,7 +14,8 @@ What was run, and what it showed. Standard `git` 2.56 worked beside bgit to chec
 
 - **Merges.** The combined patches of 3,000 merges in git/git match, in colour and with less context too, and so does `show` on 437 merges one at a time.
 - **Colour.** The whole coloured history of git/git, `log -p --color=always`, is the same: 14.7 million lines, with whitespace mistakes marked by the project's own rules.
-- **Random flags.** A throwaway script put thousands of random combinations of flags, versions and paths through both programs on three repositories. Where bgit gave an answer, the last round found one difference in 260, `rev-list --merges --no-merges`. In the rest bgit said it did not know a flag.
+- **Random flags.** A throwaway script put several thousand random combinations of flags, versions and paths through both programs on three repositories. Each difference they turned up was fixed and the script run again. In the last round, 750 commands got 331 answers, all the same as Git's, and 419 refusals of a flag bgit does not know.
+- **Blame.** 190 files of git/git picked at random, through all their renames: the same.
 - **An older Git.** On a Mac with Apple's Git 2.54, 57 of 59 match on Blood. Both differences are `blame`, where older versions of Git print one more digit of each commit id.
 - **The Linux kernel.** 20 commands match, including the whole `log` (30 million lines), `log -p` over 5,000 commits, `diff v6.0 v6.1` and `blame` on `MAINTAINERS`.
 
@@ -112,6 +113,8 @@ The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already
 | `add -A` on the whole kernel source, 98,249 files, in a new repository | 24,204 ms | 3,416 ms | 7.1x |
 | `commit` of all of it | 683 ms | 160 ms | 4.3x |
 | Size of `.git` afterwards | 726 MB | 345 MB | |
+| `gc` on git/git from six packs, 414,729 pieces | 12,692 ms | 8,077 ms | 1.6x |
+| Size of its packs afterwards | 230 MB | 208 MB | |
 
 ## Not proven
 

@@ -46,7 +46,11 @@ Git does most of this work on one core. bgit reads the pack through memory, spli
 
 ## Install
 
-On a Mac with Apple silicon and macOS 15 or later:
+```sh
+brew install wlkr-si/tap/bgit
+```
+
+Or, on a Mac with Apple silicon and macOS 15 or later:
 
 ```sh
 curl -fsSL https://github.com/wlkr-si/bgit/releases/latest/download/bgit-macos-arm64.tar.gz | tar -xz bgit
@@ -58,7 +62,7 @@ On 64-bit Intel or AMD Linux with glibc 2.34 or later:
 curl -fsSL https://github.com/wlkr-si/bgit/releases/latest/download/bgit-linux-x86_64.tar.gz | tar -xz bgit
 ```
 
-Either one leaves a single program, `bgit`. Move it somewhere on your `PATH`.
+Either `curl` line leaves a single program, `bgit`. Move it somewhere on your `PATH`.
 
 To build it yourself you need [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and Clang 16 or later:
 
