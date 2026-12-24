@@ -14,7 +14,11 @@ priv fn few(names: Vec<str>) -> str {
     out
 }
 
-priv fn there(path: str) -> bool needs { std.sys.Fs } { try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false } }
+priv fn there(path: str) -> bool needs { std.sys.Fs } { try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { kind, .. } => !(kind is .NotFound) } }
+
+priv fn absent(path: str, again: bool) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; false } catch { std.sys.IoError { kind, .. } => kind is .NotFound || (again && kind is .NotDir) }
+}
 
 priv fn folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }
 
@@ -96,10 +100,14 @@ priv fn clashing(root: str, x: bgit.index.Index, writes: Vec<bgit.plant.Leaf>, g
     }
 }
 
-priv fn replaced(x: bgit.index.Index, since: Vec<bgit.compare.Change>, coming: Map<Vec<u8>, (u32, bgit.Id)>) fails { bgit.Refusal } {
+priv fn replaced(root: str, x: bgit.index.Index, since: Vec<bgit.compare.Change>, coming: Map<Vec<u8>, (u32, bgit.Id)>) needs { std.sys.Fs } fails { bgit.Refusal } {
     for c in since {
         if c.old_mode == 0 || x.find(c.path).is_some() { continue }
-        if coming.lookup(c.path) is .Some(next) { if next.0 == c.old_mode && next.1 == c.old { continue } }
+        if coming.lookup(c.path) is .Some(next) {
+            if next.0 == c.old_mode && next.1 == c.old { continue }
+        } else if there("${root}/${std.text.from_utf8_lossy(c.path)}") && !bgit.plant.hollow("${root}/${std.text.from_utf8_lossy(c.path)}", 0) {
+            fail bgit.Refusal { code: "conflict", message: "${std.text.from_utf8_lossy(c.path)} is staged as removed, something is there again, and that version removes it too, so nothing was touched; commit or unstage it first" }
+        }
         let path = c.path.view_of()
         for i in 0..path.len() {
             if path[i] == '/' && x.find(path[0..i]).is_some() { fail crossed(path[0..i], path) }
@@ -119,12 +127,6 @@ pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, fo
         if std.sys.Fs.exists("${repo.git_dir}/$name")? { fail bgit.Refusal { code: "refused", message: "a merge, rebase, pick or revert is under way, so nothing was touched; finish it with git first" } }
     }
     if sparse(repo) { fail bgit.Refusal { code: "unsupported", message: "this is a sparse checkout, which bgit does not keep; nothing was touched, use git for this one" } }
-    let tried = bgit.vault.Reader.new()
-    for i in 0..d.index.entries.len() {
-        if !d.index.entries[i].promised() { continue }
-        let name = std.text.from_utf8_lossy(d.index.path(i))
-        if force || bgit.names.inside(v, mut tried, to, name)?.is_some() { fail bgit.Refusal { code: "unsupported", message: "$name is only marked to be added, and this would lose track of it; nothing was touched, add or unstage it first" } }
-    }
     let changes = bgit.state.staged(v, d.index, to)?
     let shared = bgit.state.shared(repo)
     let edited: Set<Vec<u8>> = Set.new()
@@ -150,15 +152,23 @@ pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, fo
         let r = bgit.vault.Reader.new()
         head = bgit.names.peel(v, mut r, id, bgit.vault.TREE)?
     }
+    let tried = bgit.vault.Reader.new()
+    for i in 0..d.index.entries.len() {
+        if !d.index.entries[i].promised() { continue }
+        let name = std.text.from_utf8_lossy(d.index.path(i))
+        if force || bgit.names.inside(v, mut tried, to, name)?.is_some() || (!head.is_none() && bgit.names.inside(v, mut tried, head, name)?.is_some()) { fail bgit.Refusal { code: "unsupported", message: "$name is only marked to be added, and this would lose track of it; nothing was touched, add or unstage it first" } }
+    }
     let staged: Map<Vec<u8>, (u32, bgit.Id)> = Map.new()
     let since: Vec<bgit.compare.Change> = []
     if !force { since = bgit.state.staged(v, d.index, head)? }
     for c in since { staged.insert(c.path.clone(), (c.old_mode, c.old)) }
     let coming: Map<Vec<u8>, (u32, bgit.Id)> = Map.new()
     for c in changes { if c.old_mode != 0 { coming.insert(c.path.clone(), (c.old_mode, c.old)) } }
-    replaced(d.index, since, coming)?
+    if !force { replaced(repo.root, d.index, since, coming)? }
     let attrs = bgit.attrs.Attrs.under(repo.root, shared.habits)
     let read = bgit.vault.Reader.new()
+    let mark = "${repo.git_dir}/bgit-switching"
+    let again = (bgit.disk.text(mark) ?? "").trim() == to.hex()
     let blocked: Vec<str> = []
     let loose: Vec<str> = []
     let gone: Vec<Vec<u8>> = []
@@ -177,15 +187,15 @@ pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, fo
                 continue
             }
             if edited.contains(c.path) {
-                if already(repo.root, c.path, c.old_mode, c.old, v, mut read, mut attrs) {
+                if again && already(repo.root, c.path, c.old_mode, c.old, v, mut read, mut attrs) {
                     writes.push(bgit.plant.Leaf { path: c.path.clone(), mode: c.old_mode, id: c.old })
                     continue
                 }
-                if c.old_mode == 0 && folder("${repo.root}/$name") && halfway(repo.root, name, coming, v, mut read, mut attrs, 0) {
+                if again && c.old_mode == 0 && folder("${repo.root}/$name") && halfway(repo.root, name, coming, v, mut read, mut attrs, 0) {
                     gone.push(c.path.clone())
                     continue
                 }
-                if !there("${repo.root}/$name") {
+                if absent("${repo.root}/$name", again) {
                     if c.old_mode == 0 { gone.push(c.path.clone()) } else { writes.push(bgit.plant.Leaf { path: c.path.clone(), mode: c.old_mode, id: c.old }) }
                     continue
                 }
@@ -195,7 +205,7 @@ pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, fo
             if c.new_mode == 0 && c.old_mode != 0 && (std.sys.Fs.exists("${repo.root}/$name")? || (try std.sys.Fs.lstat("${repo.root}/$name")).is_ok()) {
                 let st = std.sys.Fs.lstat("${repo.root}/$name")?
                 if !(st.kind is .Dir) {
-                    if !already(repo.root, c.path, c.old_mode, c.old, v, mut read, mut attrs) && !(fold && leaving.contains(std.text.ascii_lower_str(name))) {
+                    if !(again && already(repo.root, c.path, c.old_mode, c.old, v, mut read, mut attrs)) && !(fold && leaving.contains(std.text.ascii_lower_str(name))) {
                         loose.push(name)
                         continue
                     }
@@ -218,6 +228,7 @@ pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, fo
     if !force { clashing(repo.root, d.index, writes, gone)? }
     bgit.plant.fit(repo.root, repo.git_dir, writes, gone)?
     bgit.plant.plain(repo.root, v, writes, gone, shared.habits)?
+    std.sys.Fs.write(mark, std.bytes.of_str("${to.hex()}\n"))?
     bgit.plant.clear(repo.root, gone)?
     let crop = bgit.plant.grow(repo.root, v, writes, repo.git_dir, shared.habits)?
     let edits: Vec<bgit.stage.Edit> = []
@@ -226,6 +237,7 @@ pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, fo
     d.index = bgit.stage.apply(d.index, move edits, mut d.cache)
     d.cache = bgit.plant.believed(d.index, list, move cache)
     bgit.cli.add.give(repo, mut d)?
+    std.sys.Fs.remove(mark) ?? ()
 }
 
 priv fn made(repo: git.Repo, held: std.os.Fd, name: str, id: bgit.Id, old: Option<bgit.Id>, about: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -277,7 +289,11 @@ priv fn carried(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id) needs { std.sy
     let r = bgit.vault.Reader.new()
     let tree = bgit.names.peel(v, mut r, id, bgit.vault.TREE)?
     let out: Vec<u8> = []
-    for c in bgit.cli.diff.live(repo, v, bgit.index.read(repo.git_dir)?, .Some(tree))? {
+    let x = bgit.index.read(repo.git_dir)?
+    let marked: Set<Vec<u8>> = Set.new()
+    for i in 0..x.entries.len() { if x.entries[i].promised() { let _ = marked.insert(key(x.path(i))) } }
+    for c in bgit.cli.diff.live(repo, v, x, .Some(tree))? {
+        if c.status() == 'D' && marked.contains(c.path) { continue }
         out.push(c.status())
         out.push('\t')
         bgit.patch.push_path(mut out, "", c.path, true)
