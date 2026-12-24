@@ -196,3 +196,72 @@ pub fn bundle(
     let _ = b.finish()
     b
 }
+
+priv fn listing(data: [u8]) -> Vec<(u32, str, bgit.Id)> {
+    let out: Vec<(u32, str, bgit.Id)> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let mode: u32 = 0
+        while at < data.len() && data[at] != ' ' {
+            mode = (mode << 3) | (data[at] & 7).to_u32()
+            at += 1
+        }
+        at += 1
+        let end = std.bytes.find_byte(data, std.num.min(at, data.len()), data.len(), 0)
+        if end + 21 > data.len() { break }
+        out.push((mode, std.text.from_utf8_lossy(data[at..end]), bgit.Id.at(data, end + 1)))
+        at = end + 21
+    }
+    out
+}
+
+pub fn settle(repo: git.Repo, v: bgit.vault.Vault, items: Vec<bgit.stow.Item>, tree: bgit.Id, base: bgit.Id, parents: Vec<bgit.Id>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+    let mine: Map<bgit.Id, u64> = Map.new()
+    for i in 0..items.len() { mine.insert(items[i].id, i) }
+    let r = bgit.vault.Reader.new()
+    let found: Vec<bgit.Id> = [tree]
+    for p in parents { found.push(p) }
+    let open: Vec<(bgit.Id, bgit.Id)> = [(tree, base)]
+    while (try open.pop()).ok() is .Some(pair) {
+        let (new, old) = pair
+        if new == old { continue }
+        let had: Map<str, (u32, bgit.Id)> = Map.new()
+        if old != bgit.NONE {
+            r.expect(v, old, bgit.vault.TREE)?
+            for e in listing(r.data) { had.insert(e.1.clone(), (e.0, e.2)) }
+        }
+        let now = if mine.lookup(new) is .Some(i) { listing(items[i].data) } else {
+            r.expect(v, new, bgit.vault.TREE)?
+            listing(r.data)
+        }
+        for e in now {
+            let was = had.lookup(e.1) ?? (0u32, bgit.NONE)
+            if was.1 == e.2 || e.0 == bgit.index.LINK { continue }
+            found.push(e.2)
+            if e.0 == 0o040000 { open.push((e.2, if was.0 == 0o040000 { was.1 } else { bgit.NONE })) }
+        }
+    }
+    let objects = repo.objects_dir()
+    let paths: Vec<str> = []
+    let dirs: Set<str> = Set.new()
+    for id in found {
+        let hex = id.hex()
+        let path = "$objects/${hex[0..2]}/${hex[2..40]}"
+        if !std.sys.Fs.exists(path)? { continue }
+        let _ = dirs.insert("$objects/${hex[0..2]}")
+        paths.push(path)
+    }
+    if paths.len() == 0 { return }
+    let flushed = std.tasks.par_map(paths) { path =>
+        try {
+            let fd = std.sys.Fs.open(path, .Read)?
+            let done = try std.sys.Fs.sync(fd, .Ordered)
+            std.sys.Fs.close_quiet(move fd)
+            done?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    for ok in flushed { if !ok { fail std.sys.IoError { kind: .Other { code: 5 }, path: objects.clone() } } }
+    for d in dirs.items_view() { sync_dir(d)? }
+    sync_dir(objects)?
+}
