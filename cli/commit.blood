@@ -83,16 +83,69 @@ priv fn read(args: [str]) -> Ask fails { bgit.Refusal } {
     a
 }
 
-priv fn setting(repo: git.Repo, section: str, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    if bgit.config.get(bgit.config.of(repo), section, key) is .Some(own) { return .Some(own) }
-    bgit.config.get(bgit.config.personal(repo.git_dir), section, key)
+priv fn setting(repo: git.Repo, section: str, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } { bgit.config.get(bgit.config.all(repo), section, key) }
+
+priv fn unusable(message: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: message.clone() } }
+
+priv fn plainly(repo: git.Repo) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let t = bgit.config.all(repo)
+    if std.sys.Env.var("GIT_CONFIG_PARAMETERS").is_some() { fail unusable("settings were given on git's command line, which bgit does not read; use git for this one") }
+    if bgit.config.yes(t, "commit", "gpgsign", false) || (bgit.config.get(t, "commit", "gpgsign").is_some() && bgit.config.yes(t, "commit", "gpgsign", true)) {
+        fail unusable("this repository signs its commits (commit.gpgsign), which bgit does not do; use git for this one")
+    }
+    if bgit.config.get(t, "commit", "cleanup") is .Some(how) { if how != "default" { fail unusable("commit.cleanup is set, which bgit does not follow; use git for this one") } }
+    if bgit.config.get(t, "i18n", "commitencoding") is .Some(e) {
+        let low = std.text.from_utf8_lossy(std.bytes.of_str(e).map({ c => std.text.ascii_lower(c) }))
+        if low != "utf-8" && low != "utf8" { fail unusable("i18n.commitEncoding is set, which bgit does not write; use git for this one") }
+    }
+}
+
+priv fn comment_mark(repo: git.Repo) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    for key in ["commentchar", "commentstring"] {
+        if setting(repo, "core", key) is .Some(mark) { if mark != "#" { fail unusable("core.commentChar is set, which bgit does not follow; give the message with -m, or use git") } }
+    }
+}
+
+priv fn trailer(line: str) -> bool {
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() && (std.text.ascii_lower(b[i]) >= 'a' && std.text.ascii_lower(b[i]) <= 'z' || b[i] >= '0' && b[i] <= '9' || b[i] == '-') { i += 1 }
+    if i == 0 { return false }
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    i < b.len() && b[i] == ':'
+}
+
+pub fn signed(words: str, me: str) -> str {
+    let mine = "Signed-off-by: $me"
+    let body = words.trim()
+    let lines = body.split("\n")
+    let from = lines.len()
+    while from > 0 && !lines[from - 1].trim().is_empty() { from -= 1 }
+    let known: u64 = 0
+    let other: u64 = 0
+    let git_made = false
+    for i in from..lines.len() {
+        let l = lines[i].clone()
+        if l.starts_with("Signed-off-by: ") || l.starts_with("(cherry picked from commit ") {
+            git_made = true
+            known += 1
+        } else if trailer(l) {
+            known += 1
+        } else if !(known > 0 && (l.starts_with(" ") || l.starts_with("\t"))) {
+            other += 1
+        }
+    }
+    let block = from > 0 && known > 0 && (other == 0 || git_made && known * 3 >= other)
+    if block && lines[lines.len() - 1] == mine { return "$body\n" }
+    "$body\n${if block { "" } else { "\n" }}$mine\n"
 }
 
 priv fn scrub(s: str) -> str { s.replace("<", "").replace(">", "").replace("\n", " ").trim().clone() }
 
 pub fn person(repo: git.Repo, role: str) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
-    let name = std.sys.Env.var("GIT_${role}_NAME") ?? setting(repo, "user", "name") ?? ""
-    let mail = std.sys.Env.var("GIT_${role}_EMAIL") ?? setting(repo, "user", "email") ?? std.sys.Env.var("EMAIL") ?? ""
+    let who = if role == "AUTHOR" { "author" } else { "committer" }
+    let name = std.sys.Env.var("GIT_${role}_NAME") ?? setting(repo, who, "name") ?? setting(repo, "user", "name") ?? ""
+    let mail = std.sys.Env.var("GIT_${role}_EMAIL") ?? setting(repo, who, "email") ?? setting(repo, "user", "email") ?? std.sys.Env.var("EMAIL") ?? ""
     if name.trim().is_empty() || mail.trim().is_empty() {
         fail bgit.Refusal { code: "usage", message: "tell Git who you are first: set user.name and user.email" }
     }
@@ -220,6 +273,7 @@ priv fn told_of(path: str, source: str) -> Vec<str> {
 priv fn edited(repo: git.Repo, start: str, source: str, draft: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal, std.sys.IoError } {
     let path = "${repo.git_dir}/COMMIT_EDITMSG"
     let note = "\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n"
+    comment_mark(repo)?
     std.sys.write_text(path, "$start$note")?
     if !bgit.cli.hook.run_on(repo, "prepare-commit-msg", told_of(path, source), draft)? { fail bgit.Refusal { code: "refused", message: "the prepare-commit-msg hook said no; nothing was committed" } }
     if !std.sys.Stdio.is_tty(0) && std.sys.Env.var("GIT_EDITOR").is_none() { fail bad("there is no message; use -m") }
@@ -239,8 +293,8 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
     let repo = at.repo
     if repo.root.is_empty() { fail bad("this repository has no folder of files") }
     let a = read(args)?
-    let sign = setting(repo, "commit", "gpgsign") ?? "false"
-    if sign == "true" || sign == "yes" || sign == "1" { fail bgit.Refusal { code: "unsupported", message: "this repository signs its commits (commit.gpgsign), which bgit does not do; use git for this one" } }
+    plainly(repo)?
+    if std.sys.Fs.exists("${repo.git_dir}/CHERRY_PICK_HEAD")? { fail unusable("a cherry-pick is under way, whose author bgit would not keep; use git commit or git cherry-pick --continue") }
     let held = bgit.refs.hold(repo)?
     defer std.sys.Fs.close_quiet(move held)
     let lock = bgit.stage.claim(repo, held)?
@@ -319,18 +373,17 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
             start = bgit.disk.text("${repo.git_dir}/MERGE_MSG") ?? ""
         }
         source = if a.amend { "commit" } else if others.len() > 0 { "merge" } else { "" }
-        words = if (a.keep_words || (others.len() > 0 && !std.sys.Stdio.is_tty(0))) && start != "" { tidy(start, others.len() > 0) } else {
+        words = if (a.keep_words || (others.len() > 0 && !std.sys.Stdio.is_tty(0))) && start != "" {
+            if others.len() > 0 { comment_mark(repo)? }
+            tidy(start, others.len() > 0)
+        } else {
             ready = true
             edited(repo, start, source, draft)?
         }
     }
     let who = person(repo, "AUTHOR")?
     let me = person(repo, "COMMITTER")?
-    if a.sign_off && !words.contains("Signed-off-by: $me") {
-        let lines = words.trim().split("\n")
-        let last = lines[lines.len() - 1].clone()
-        words = "${words.trim()}\n${if last.contains("-by: ") { "" } else { "\n" }}Signed-off-by: $me\n"
-    }
+    if a.sign_off && !words.trim().is_empty() { words = signed(words, me) }
     if !ready && bgit.cli.hook.path_of(repo, "prepare-commit-msg") is .Some(_) {
         let path = "${repo.git_dir}/COMMIT_EDITMSG"
         std.sys.write_text(path, words)?
