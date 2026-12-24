@@ -63,6 +63,30 @@ These were run on the first version of the server, whose code has not changed si
 
 A second AI model reviewed that version for two things only: who can get in, and what could lose data. It found one serious bug, in which a folder that went back to an earlier state could be copied with files missing. That and the smaller faults it found were fixed, and it confirmed the fixes. Nobody has reviewed the newer Git commands in this way yet.
 
+## The working folder and the list of tracked files
+
+After a second review, on Linux against git 2.56.1. After every step the files, the whole list of tracked files, `status` and the cached trees in that list were checked.
+
+| What was tried | Result |
+| --- | --- |
+| Every mix of committed, other version, staged and folder states of one name that can be a file, a folder or a link: 6,370 changes of branch, and 3,185 each of `restore`, `checkout` of paths, `switch -f` and `add` | The same as Git, or a refusal that touched nothing |
+| Made-up trees with made-up files of ignore patterns, 15,000 of them, about 1.3 million paths | `status` and `add -A` the same |
+| The same for `.gitattributes`, 17,500 of them | The same bytes stored by `add` and written by `restore` |
+
+Where Git itself lets something go, bgit does the same:
+
+- A file staged as new, then deleted from the folder, where the other version has a folder of that name: `switch` and `pull` drop the staged copy.
+- `restore .` empties a file that is only marked with `add -N`.
+
+Where Git carries on and bgit stops instead, touching nothing:
+
+- A staged file that would be dropped or left beside a folder of the same name by a change of branch.
+- Ignored files that would be deleted to put a file where their folder is.
+- Unsaved files that `restore` or `checkout` would delete to put a file or a folder in their place.
+- `status` and `diff` when a submodule has changes inside.
+
+A kill between writing the list of tracked files and moving `HEAD` leaves the new list beside the old `HEAD`, as a killed `git switch` does, and `status` then shows the difference as staged. Running the same command again finishes it.
+
 ## Repositories and servers made by somebody else
 
 Made-up repositories, servers and addresses built to do harm were put in front of bgit. These were found and fixed:

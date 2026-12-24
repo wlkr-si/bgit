@@ -94,7 +94,7 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 
 - Merging, rebasing, stashing, making tags, submodule updates, worktree commands, `log --graph`, `--follow` and word diffs.
 - Git's other ways of comparing text. bgit always uses Git's default, even if your settings ask for `histogram` or `patience`.
-- Hunk headings for languages other than C, Python, Rust, Perl, Go, shell, Markdown and device trees, when `.gitattributes` asks for them. Those get Git's plain headings.
+- Hunk headings for languages other than C, Python, Rust, Perl, Go, shell, Markdown and device trees. When `.gitattributes` asks for one of Git's others, `diff` and `log -p` stop.
 - Commit signing. If `commit.gpgsign` is on, `bgit commit` stops and says so.
 - `textconv`, other diff drivers and external diff programs. Where Git would use one, bgit stops.
 - Settings it cannot carry out. Where Git would stop on a settings file, bgit stops too. A command that writes or sends also stops when a settings file cannot be read, a setting is not UTF-8 text, an `includeIf` condition is one bgit does not know, `core.sharedRepository` is set, or hooks are named with `hook.NAME.event`.
@@ -102,6 +102,9 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 - SHA-256 repositories, partial clones, and split or sparse indexes.
 - In a sparse checkout, `switch`, `pull`, the long `status` and adding a new file.
 - Changing branch during a merge, rebase, cherry-pick or revert.
+- Changing branch when a staged file would have to make way, or when ignored files would have to be deleted to put a file where their folder is. Git carries on in some of these.
+- `status` and `diff` when a submodule holds changes of its own.
+- Folders more than 200 deep.
 - File names that are not UTF-8, and new names spelled with separate accent marks on a Mac.
 - Files over 2 GiB.
 - Git's check for forged SHA-1 collisions. bgit uses plain SHA-1.
