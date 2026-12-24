@@ -170,30 +170,65 @@ class Kills:
         self.keep('confirmed commits', repo, confirmed, self.reachable)
         return f'add and commit: {self.rounds} rounds, {self.killed - before_kills} killed, {len(confirmed)} confirmed versions, 0 lost'
 
+    def two_branches(self):
+        repo = os.path.join(self.box.root, 'switch')
+        os.mkdir(repo)
+        steps = """set -e
+git init -q -b main .
+printf 'edit me\\n' > mine; printf 'staged\\n' > staged
+printf '*.win eol=crlf\\n' > .gitattributes
+mkdir -p a/b c
+for i in $(seq 1 300); do echo "one $i" > a/b/f$i; echo "one $i" > c/g$i; echo "one $i" > w$i.win; done
+ln -s c/g1 link; echo tool > tool; chmod +x tool; echo plain > turns; mkdir was-dir; echo x > was-dir/x
+git add .; git commit -qm one
+git switch -qc other
+for i in $(seq 1 300); do echo "two $i" > a/b/f$i; echo "two $i" > w$i.win; done
+git rm -qr c; mkdir d; for i in $(seq 1 300); do echo "new $i" > d/n$i; done
+ln -sfn a/b/f1 link; chmod -x tool; rm turns; mkdir turns; echo y > turns/y; git rm -qr was-dir; echo file > was-dir
+git add -A; git commit -qm two
+git switch -q main
+echo 'my own edit' >> mine; echo more >> staged; git add staged; echo untracked > keep-me"""
+        self.run(['bash', '-c', steps], repo)
+        return repo
+
+    def tree(self, repo):
+        found = {}
+        for folder, dirs, names in os.walk(repo):
+            if '.git' in dirs:
+                dirs.remove('.git')
+            for name in names + [d for d in dirs if os.path.islink(os.path.join(folder, d))]:
+                path = os.path.join(folder, name)
+                if os.path.islink(path):
+                    found[os.path.relpath(path, repo)] = ('link', os.readlink(path))
+                else:
+                    with open(path, 'rb') as f:
+                        found[os.path.relpath(path, repo)] = (bool(os.stat(path).st_mode & 0o111), f.read())
+        return found
+
     def switch(self):
-        repo = self.repository('switch', 4)
-        self.bulk(repo, 300)
-        self.git(repo, 'add', '-A')
-        self.git(repo, 'commit', '-qm', 'many')
-        self.git(repo, 'branch', 'other', 'HEAD~3')
+        repo = self.two_branches()
         tips = self.git(repo, 'rev-parse', 'main', 'other').split()
-        before_kills, stuck = self.killed, 0
-        for _ in range(self.rounds):
-            want = self.chance.choice(['main', 'other'])
-            self.interrupt(['switch', want], repo, .05)
-            code, said = self.bgit(repo, 'switch', want, ok=(0, 1, 3, 6))
-            if code:
-                stuck += 1
-                self.git(repo, 'reset', '-q', '--hard')
-                self.git(repo, 'clean', '-fdq')
-                self.git(repo, 'checkout', '-q', '-f', want)
-            left = self.git(repo, 'status', '--porcelain') + self.git(repo, 'diff', 'HEAD', '--stat')
-            if left:
-                raise Lost(f'bgit switch {want} after a killed one left {repo} unclean (exit {code}: {said[:200]}): {left[:300]}')
+        wanted = {}
+        for branch in ('other', 'main'):
+            self.git(repo, 'switch', '-q', branch)
+            wanted[branch] = (self.tree(repo), self.git(repo, 'status', '--porcelain'), self.git(repo, 'ls-files', '-s'))
+        before_kills = self.killed
+        for i in range(self.rounds):
+            branch = 'main' if i % 2 else 'other'
+            self.interrupt(['switch', branch], repo, .08)
+            for name, text in (('mine', b'my own edit'), ('staged', b'more'), ('keep-me', b'untracked')):
+                with open(os.path.join(repo, name), 'rb') as f:
+                    if text not in f.read():
+                        raise Lost(f'a killed bgit switch {branch} lost the edit in {repo}/{name}')
+            self.bgit(repo, 'switch', branch)
+            got = (self.tree(repo), self.git(repo, 'status', '--porcelain'), self.git(repo, 'ls-files', '-s'))
+            if got != wanted[branch]:
+                odd = sorted(k for k in set(got[0]) | set(wanted[branch][0]) if got[0].get(k) != wanted[branch][0].get(k))
+                raise Lost(f'bgit switch {branch}, run again after a kill, left {repo} unlike git does: {odd[:5]} {got[1][:200]}')
         self.fsck(repo)
         if self.git(repo, 'rev-parse', 'main', 'other').split() != tips:
             raise Lost(f'bgit switch moved a branch in {repo}')
-        return f'switch: {self.rounds} rounds, {self.killed - before_kills} killed, {stuck} needed a clean-up by git before switching again'
+        return f'switch: {self.rounds} rounds, {self.killed - before_kills} killed, each finished by running it again, edits kept'
 
     def gc(self):
         repo = self.repository('gc', 3)
@@ -218,25 +253,45 @@ class Kills:
         return f'gc: {self.rounds} rounds, {self.killed - before_kills} killed, 0 of {len(everything)} pieces lost'
 
     def serve(self, root, port):
-        p = self.box.spawn([self.box.bgit, 'serve', '--root', root, '--listen', f'127.0.0.1:{port}'], self.box.root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(500):
-            try:
-                socket.create_connection(('127.0.0.1', port), 1).close()
-                return p
-            except OSError:
-                time.sleep(.01)
-        raise Lost(f'bgit serve --root {root} --listen 127.0.0.1:{port} did not start')
+        for _ in range(100):
+            p = self.box.spawn([self.box.bgit, 'serve', '--root', root, '--listen', f'127.0.0.1:{port}'], self.box.root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(500):
+                if p.poll() is not None:
+                    break
+                try:
+                    socket.create_connection(('127.0.0.1', port), 1).close()
+                    time.sleep(.02)
+                    if p.poll() is None:
+                        return p, port
+                except OSError:
+                    time.sleep(.01)
+            self.box.finish(p)
+            port = self.free_port()
+        raise Lost(f'bgit serve --root {root} --listen 127.0.0.1:PORT did not start on any of 100 ports')
 
-    def folder(self, name):
+    def free_port(self):
         with socket.socket() as s:
             s.bind(('127.0.0.1', 0))
-            port = s.getsockname()[1]
+            return s.getsockname()[1]
+
+    def moved(self, old, new, repos):
+        if old == new:
+            return
+        print(f'port {old} was taken; the server is now on {new}', flush=True)
+        for repo in repos:
+            path = os.path.join(repo, '.git', 'config')
+            with open(path) as f:
+                text = f.read()
+            with open(path, 'w') as f:
+                f.write(text.replace(f'127.0.0.1:{old}/', f'127.0.0.1:{new}/'))
+
+    def folder(self, name):
         top = os.path.join(self.box.root, name)
         root, a, b = (os.path.join(top, x) for x in ('served', 'a', 'b'))
         os.makedirs(root)
         os.makedirs(a)
+        process, port = self.serve(root, self.free_port())
         url = f'http://127.0.0.1:{port}/notes'
-        process = self.serve(root, port)
         self.change(a, 20)
         self.bgit(a, 'init', '--server', url)
         self.bgit(a, 'save', '-m', 'one')
@@ -271,7 +326,9 @@ class Kills:
             self.killed += 1
             if code == 0:
                 confirmed.append(head)
-            process = self.serve(root, port)
+            old = port
+            process, port = self.serve(root, port)
+            self.moved(old, port, [work])
             if i % 10 == 0:
                 self.fsck(store)
             self.run(['git', 'push', '-q'], work)
