@@ -147,3 +147,116 @@ pub fn land(repo: git.Repo, path: str) -> (u64, str) needs { std.sys.Fs, std.tas
     bgit.shelf.sync_dir(dir)?
     (n, "pack-${table.sum.hex()}")
 }
+
+priv fn gone(id: bgit.Id) -> bgit.Refusal { bgit.Refusal { code: "damaged", message: "pieces of that history are not here, such as ${id.hex()}, so nothing was moved or written; git fetch brings them" } }
+
+priv fn entries(data: [u8], mut out: Map<Vec<u8>, (u32, bgit.Id)>) {
+    let at: u64 = 0
+    while at < data.len() {
+        let e = bgit.compare.row(data, mut at)
+        if e.end + 21 > data.len() { return }
+        let name: Vec<u8> = []
+        name.push_bytes(data[e.name..e.end])
+        out.insert(move name, (e.mode, bgit.Id.at(data, e.end + 1)))
+    }
+}
+
+priv fn there(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, before: Vec<bgit.Id>, mut seen: Set<bgit.Id>, depth: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if depth > 200 { fail bgit.Refusal { code: "unsupported", message: "folders are nested too deeply" } }
+    if before.contains(tree) || seen.contains(tree) { return }
+    try { r.expect(v, tree, bgit.vault.TREE)? } catch { bgit.Refusal { .. } => fail gone(tree) }
+    let data: Vec<u8> = []
+    data.push_bytes(r.data)
+    let old: Vec<Map<Vec<u8>, (u32, bgit.Id)>> = []
+    for b in before {
+        let read: Option<()> = try r.expect(v, b, bgit.vault.TREE)
+        if read is .None { continue }
+        let one: Map<Vec<u8>, (u32, bgit.Id)> = Map.new()
+        entries(r.data, mut one)
+        old.push(move one)
+    }
+    let at: u64 = 0
+    while at < data.len() {
+        let e = bgit.compare.row(data, mut at)
+        if e.end + 21 > data.len() { fail gone(tree) }
+        if (e.mode >> 12) == 14 { continue }
+        let id = bgit.Id.at(data, e.end + 1)
+        let name: Vec<u8> = []
+        name.push_bytes(data[e.name..e.end])
+        let known = false
+        let under: Vec<bgit.Id> = []
+        for i in 0..old.len() {
+            if old[i].lookup(name) is .Some(was) {
+                if was.1 == id { known = true }
+                if bgit.compare.is_tree(was.0) { under.push(was.1) }
+            }
+        }
+        if known { continue }
+        if bgit.compare.is_tree(e.mode) { there(v, mut r, id, under, mut seen, depth + 1)? } else if !v.has(id) { fail gone(id) }
+    }
+    let _ = seen.insert(tree)
+}
+
+priv struct Commit {
+    tree: bgit.Id
+    before: Vec<bgit.Id>
+}
+
+pub fn whole(v: bgit.vault.Vault, common: str, tips: Vec<bgit.Id>, old: Vec<bgit.Id>) -> Set<bgit.Id> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let fresh: Set<bgit.Id> = Set.new()
+    if tips.len() == 0 { return fresh }
+    let r = bgit.vault.Reader.new()
+    let starts: Vec<bgit.Id> = []
+    let work: Vec<Commit> = []
+    for tip in tips {
+        let at = tip
+        for _ in 0u64..64u64 {
+            let kind = r.load(v, at) catch { bgit.Refusal { .. } => fail gone(at) }
+            let _ = fresh.insert(at)
+            if kind == bgit.vault.TAG {
+                let .Some(t) = bgit.names.target(r.data) else { fail gone(at) }
+                at = t.0
+                continue
+            }
+            if kind == bgit.vault.COMMIT { starts.push(at) }
+            if kind == bgit.vault.TREE { work.push(Commit { tree: at, before: [] }) }
+            break
+        }
+    }
+    let hide: Vec<bgit.Id> = []
+    for id in old {
+        let commit: Option<bgit.Id> = try bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)
+        if commit is .Some(c) { hide.push(c) }
+    }
+    let h = bgit.history.History.new()
+    h.shallow(v, common)
+    let none = bgit.same.Same.new([], false)
+    let found = bgit.choose.between(mut h, v, mut r, starts, hide, false, .None, mut none)?
+    for n in found {
+        let id = h.id(v, n)
+        if !v.has(id) { fail gone(id) }
+        let _ = fresh.insert(id)
+        let before: Vec<bgit.Id> = []
+        for k in 0..h.parents(n) {
+            let up = h.id(v, h.parent(n, k))
+            let tree: Option<bgit.Id> = try bgit.names.peel(v, mut r, up, bgit.vault.TREE)
+            if tree is .Some(t) { before.push(t) }
+        }
+        let tree = bgit.names.peel(v, mut r, id, bgit.vault.TREE) catch { bgit.Refusal { .. } => fail gone(id) }
+        work.push(Commit { tree, before })
+    }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let parts = std.tasks.run_workers(std.num.clamp(work.len() / 8 + 1, 1, std.tasks.Tasks.width())) { _n =>
+        let reader = bgit.vault.Reader.new()
+        let seen: Set<bgit.Id> = Set.new()
+        let trouble: Option<bgit.Refusal> = .None
+        while trouble.is_none() {
+            let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if i >= work.len() { break }
+            try { there(v, mut reader, work[i].tree, work[i].before, mut seen, 0)? } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
+        }
+        trouble
+    }
+    for part in move parts { if part is .Some(t) { fail t } }
+    fresh
+}
