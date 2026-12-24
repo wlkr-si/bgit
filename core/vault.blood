@@ -1,0 +1,781 @@
+namespace bgit.vault
+
+pub const COMMIT: u8 = 1
+pub const TREE: u8 = 2
+pub const BLOB: u8 = 3
+pub const TAG: u8 = 4
+
+priv const SLOTS: u64 = 1024
+priv const SLOT_MOST: u64 = 4_194_304
+priv const HELD_MOST: u64 = 50_331_648
+priv const DEEPEST: u64 = 4096
+
+pub linear struct Pack {
+    priv idx: std.ReadMap
+    priv pack: std.ReadMap
+    priv rev: std.ReadMap
+    pub count: u64
+    pub name: str
+}
+
+priv linear struct Layer {
+    map: std.ReadMap
+    base: u64
+    count: u64
+    fan: u64
+    ids: u64
+    rows: u64
+    edges: u64
+}
+
+pub linear struct Vault {
+    priv packs: Vec<Pack>
+    priv layers: Vec<Layer>
+    priv dirs: Vec<str>
+}
+
+
+@derive(Copy)
+pub struct Spot {
+    pub pack: u64
+    pub offset: u64
+}
+
+@derive(Copy)
+pub struct Head {
+    pub code: u8
+    pub size: u64
+    pub body: u64
+    pub back: u64
+    pub base: bgit.Id
+}
+
+@derive(Copy)
+priv struct Link {
+    offset: u64
+    body: u64
+    size: u64
+}
+
+priv struct Slot {
+    key: u64 = 0
+    kind: u8 = 0
+    data: Vec<u8> = []
+}
+
+pub struct Reader {
+    priv scratch: std.compress.deflate.InflateScratch
+    priv slots: Vec<Slot>
+    priv held: u64
+    priv sweep: u64
+    priv chain: Vec<Link>
+    priv delta: Vec<u8>
+    priv spare: Vec<u8>
+    pub data: Vec<u8>
+}
+
+priv fn damaged(what: str) -> bgit.Refusal { bgit.Refusal { code: "damaged", message: what.clone() } }
+
+pub fn Reader.new() -> Reader {
+    let slots: Vec<Slot> = Vec.with_capacity(SLOTS)
+    for _ in 0..SLOTS { slots.push(Slot {}) }
+    Reader { scratch: std.compress.deflate.InflateScratch.new(), slots, held: 0, sweep: 0, chain: [], delta: [], spare: [], data: [] }
+}
+
+pub fn close(move v: Vault) {
+    let Vault { packs, layers, dirs: _ } = move v
+    layers.drain_with { move x => {
+        let Layer { map, base: _, count: _, fan: _, ids: _, rows: _, edges: _ } = move x
+        let _ = try std.ReadMap.close(move map)
+    } }
+    packs.drain_with { move p => {
+        let Pack { idx, pack, rev, count: _, name: _ } = move p
+        let _ = try std.ReadMap.close(move idx)
+        let _ = try std.ReadMap.close(move pack)
+        let _ = try std.ReadMap.close(move rev)
+    } }
+}
+
+priv fn folders(root: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Vec<str> = [root.clone()]
+    let i: u64 = 0
+    while i < out.len() {
+        if out.len() > 64 { fail damaged("too many linked repositories") }
+        let here = out[i].clone()
+        i += 1
+        let text = try { std.sys.Fs.read_text("$here/info/alternates")? } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        for line in text.lines() {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let to = if line.starts_with("/") { line.clone() } else { std.path.normalize("$here/$line") }
+            if !out.contains(to) { out.push(to) }
+        }
+    }
+    out
+}
+
+priv fn open_pack(dir: str, stem: str) -> Option<Pack> needs { std.sys.Fs } {
+    let idx = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/$stem.idx"))? } catch { std.sys.IoError { .. } => return .None }
+    let pack = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/$stem.pack"))? } catch {
+        std.sys.IoError { .. } => {
+            let _ = try std.ReadMap.close(move idx)
+            return .None
+        }
+    }
+    let count: u64 = 0
+    let good = {
+        let raw = idx.view_of()
+        let body = pack.view_of()
+        if raw.len() < 1072 || body.len() < 32 {
+            false
+        } else {
+            count = std.bytes.load_u32_be(raw, 1028).to_u64()
+            let steady = true
+            for i in 1u64..256u64 { if std.bytes.load_u32_be(raw, 8 + i * 4) < std.bytes.load_u32_be(raw, 4 + i * 4) { steady = false } }
+            steady && std.bytes.load_u32_be(raw, 0) == 0xFF74_4F63 && std.bytes.load_u32_be(raw, 4) == 2
+                && raw.len() >= 1072 + count * 28 && std.bytes.load_u32_be(body, 0) == 0x5041_434B
+        }
+    }
+    if !good {
+        let _ = try std.ReadMap.close(move idx)
+        let _ = try std.ReadMap.close(move pack)
+        return .None
+    }
+    let rev = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/$stem.rev"))? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+    .Some(Pack { idx, pack, rev, count, name: stem.clone() })
+}
+
+pub fn open(objects: str) -> Vault needs { std.sys.Fs } fails { bgit.Refusal } { open_dirs(folders(objects)?)? }
+
+pub fn open_own(objects: str) -> Vault needs { std.sys.Fs } fails { bgit.Refusal } { open_dirs([objects.clone()])? }
+
+priv fn open_dirs(dirs: Vec<str>) -> Vault needs { std.sys.Fs } fails { bgit.Refusal } {
+    let packs: Vec<Pack> = Vec.new_linear()
+    for dir in dirs {
+        let home = "$dir/pack"
+        let names: Vec<str> = []
+        let list = try { std.sys.Fs.list(home)? } catch { std.sys.IoError { .. } => continue }
+        for e in list { if e.name.ends_with(".idx") { names.push(e.name[0..e.name.len() - 4].clone()) } }
+        names.sort()
+        for stem in names {
+            match open_pack(home, stem) {
+                .Some(p) => packs.push_linear(move p),
+                .None => {},
+            }
+        }
+    }
+    Vault { packs, layers: open_layers(dirs[0]), dirs: dirs.clone() }
+}
+
+priv fn open_layer(path: str, base: u64) -> Option<Layer> needs { std.sys.Fs } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => return .None }
+    let fan: u64 = 0
+    let ids: u64 = 0
+    let rows: u64 = 0
+    let edges: u64 = 0
+    let count: u64 = 0
+    {
+        let raw = map.view_of()
+        if raw.len() > 1100 && std.bytes.load_u32_be(raw, 0) == 0x4347_5048 && raw[4] == 1 && raw[5] == 1 {
+            let chunks = raw[6].to_u64()
+            for i in 0..chunks {
+                let at = 8 + i * 12
+                if at + 24 > raw.len() { break }
+                let name = std.bytes.load_u32_be(raw, at)
+                let from = std.bytes.load_u64_be(raw, at + 4)
+                if from >= raw.len() { continue }
+                if name == 0x4F49_4446 { fan = from }
+                if name == 0x4F49_444C { ids = from }
+                if name == 0x4344_4154 { rows = from }
+                if name == 0x4544_4745 { edges = from }
+            }
+            if fan > 0 && fan + 1024 <= raw.len() { count = std.bytes.load_u32_be(raw, fan + 1020).to_u64() }
+            if ids == 0 || rows == 0 || ids + count * 20 > raw.len() || rows + count * 36 > raw.len() { count = 0 }
+        }
+    }
+    if count == 0 {
+        let _ = try std.ReadMap.close(move map)
+        return .None
+    }
+    .Some(Layer { map, base, count, fan, ids, rows, edges })
+}
+
+priv fn open_layers(objects: str) -> Vec<Layer> needs { std.sys.Fs } {
+    let out: Vec<Layer> = Vec.new_linear()
+    match open_layer("$objects/info/commit-graph", 0) {
+        .Some(x) => {
+            out.push_linear(move x)
+            return out
+        },
+        .None => {},
+    }
+    let .Some(list) = bgit.disk.text("$objects/info/commit-graphs/commit-graph-chain") else { return out }
+    let base: u64 = 0
+    for line in list.lines() {
+        if line.len() != 40 { continue }
+        match open_layer("$objects/info/commit-graphs/graph-$line.graph", base) {
+            .Some(x) => {
+                base += x.count
+                out.push_linear(move x)
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+pub fn Vault.known(v: Vault) -> u64 {
+    let n = v.layers.len_linear()
+    if n == 0 { 0 } else { v.layers[n - 1].base + v.layers[n - 1].count }
+}
+
+pub fn Vault.known_find(v: Vault, id: bgit.Id) -> Option<u64> {
+    for k in 0..v.layers.len_linear() {
+        let raw = v.layers[k].map.view_of()
+        let first = id.a >> 56
+        let lo: u64 = if first == 0 { 0 } else { std.bytes.load_u32_be(raw, v.layers[k].fan + first * 4 - 4).to_u64() }
+        let hi: u64 = std.num.min(std.bytes.load_u32_be(raw, v.layers[k].fan + first * 4).to_u64(), v.layers[k].count)
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            match bgit.Id.at(raw, v.layers[k].ids + mid * 20).cmp(id) {
+                .Less => lo = mid + 1,
+                .Greater => hi = mid,
+                .Equal => return .Some(v.layers[k].base + mid),
+            }
+        }
+    }
+    .None
+}
+
+priv fn Vault.layer(v: Vault, at: u64) -> u64 {
+    let k = v.layers.len_linear() - 1
+    while k > 0 && v.layers[k].base > at { k -= 1 }
+    k
+}
+
+pub fn Vault.known_id(v: Vault, at: u64) -> bgit.Id {
+    let k = v.layer(at)
+    bgit.Id.at(v.layers[k].map.view_of(), v.layers[k].ids + (at - v.layers[k].base) * 20)
+}
+
+pub fn Vault.known_row(v: Vault, at: u64, mut parents: Vec<u64>) -> (bgit.Id, i64) {
+    parents.clear()
+    let k = v.layer(at)
+    let raw = v.layers[k].map.view_of()
+    let from = v.layers[k].rows + (at - v.layers[k].base) * 36
+    let a = std.bytes.load_u32_be(raw, from + 20)
+    let b = std.bytes.load_u32_be(raw, from + 24)
+    let high = std.bytes.load_u32_be(raw, from + 28).to_u64() & 3
+    let time = ((high << 32) | std.bytes.load_u32_be(raw, from + 32).to_u64()).to_i64()
+    if a != 0x7000_0000 { parents.push(a.to_u64()) }
+    if b != 0x7000_0000 {
+        if (b & 0x8000_0000) == 0 {
+            parents.push(b.to_u64())
+        } else {
+            let e = v.layers[k].edges + (b & 0x7FFF_FFFF).to_u64() * 4
+            while v.layers[k].edges > 0 && e + 4 <= raw.len() {
+                let x = std.bytes.load_u32_be(raw, e)
+                parents.push((x & 0x7FFF_FFFF).to_u64())
+                e += 4
+                if (x & 0x8000_0000) != 0 { break }
+            }
+        }
+    }
+    (bgit.Id.at(raw, from), time)
+}
+
+pub fn Vault.count(v: Vault) -> u64 { v.packs.len_linear() }
+
+pub fn Vault.objects(v: Vault) -> u64 {
+    let n: u64 = 0
+    for i in 0..v.packs.len_linear() { n += v.packs[i].count }
+    n
+}
+
+pub fn Vault.pack(v: Vault, i: u64) -> view Pack { v.packs[i] }
+
+pub fn Pack.id(p: Pack, n: u64) -> bgit.Id { bgit.Id.at(p.idx.view_of(), 1032 + n * 20) }
+
+pub fn Pack.sorted(p: Pack) -> bool {
+    let raw = p.rev.view_of()
+    raw.len() >= 12 + p.count * 4 && std.bytes.load_u32_be(raw, 0) == 0x5249_4458 && std.bytes.load_u32_be(raw, 4) == 1
+}
+
+pub fn Pack.nth(p: Pack, i: u64) -> u64 {
+    let n = std.bytes.load_u32_be(p.rev.view_of(), 12 + i * 4).to_u64()
+    if n < p.count { n } else { 0 }
+}
+
+pub fn Pack.seat(p: Pack, offset: u64) -> Option<u64> {
+    if !p.sorted() { return .None }
+    let lo: u64 = 0
+    let hi = p.count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if p.offset(p.nth(mid)) < offset { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < p.count && p.offset(p.nth(lo)) == offset { .Some(lo) } else { .None }
+}
+
+pub fn Vault.span(v: Vault, pack: u64, offset: u64) -> u64 {
+    let .Some(i) = v.packs[pack].seat(offset) else { return 0 }
+    let next = if i + 1 < v.packs[pack].count { v.packs[pack].offset(v.packs[pack].nth(i + 1)) } else { v.packs[pack].bytes().len() - 20 }
+    next - offset
+}
+
+pub fn Vault.named(v: Vault, pack: u64, offset: u64) -> Option<bgit.Id> {
+    let .Some(i) = v.packs[pack].seat(offset) else { return .None }
+    .Some(v.packs[pack].id(v.packs[pack].nth(i)))
+}
+
+pub fn Pack.bytes(p: Pack) -> [u8] { p.pack.view_of() }
+
+pub fn Pack.offset(p: Pack, n: u64) -> u64 {
+    let raw = p.idx.view_of()
+    let w = std.bytes.load_u32_be(raw, 1032 + p.count * 24 + n * 4).to_u64()
+    if (w & 0x8000_0000) == 0 { return w }
+    let at = 1032 + p.count * 28 + (w & 0x7FFF_FFFF) * 8
+    if at + 8 > raw.len() { return 0 }
+    std.bytes.load_u64_be(raw, at)
+}
+
+pub fn Pack.find(p: Pack, id: bgit.Id) -> Option<u64> {
+    let raw = p.idx.view_of()
+    let first = id.a >> 56
+    let lo: u64 = if first == 0 { 0 } else { std.bytes.load_u32_be(raw, 4 + first * 4).to_u64() }
+    let hi: u64 = std.bytes.load_u32_be(raw, 8 + first * 4).to_u64()
+    let low_key: u64 = first << 56
+    let high_key: u64 = low_key | 0x00FF_FFFF_FFFF_FFFF
+    let tries: u64 = 0
+    while hi - lo > 12 && tries < 6 {
+        tries += 1
+        let step = (high_key - low_key) / (hi - lo)
+        if step == 0 { break }
+        let guess = std.num.min(lo + (id.a - low_key) / step, hi - 1)
+        let got = std.bytes.load_u64_be(raw, 1032 + guess * 20)
+        if got < id.a {
+            lo = guess + 1
+            low_key = got
+        } else if got > id.a {
+            hi = guess
+            high_key = got
+        } else {
+            lo = guess
+            hi = guess + 1
+            while lo > 0 && std.bytes.load_u64_be(raw, 1032 + (lo - 1) * 20) == id.a { lo -= 1 }
+            while hi < p.count && std.bytes.load_u64_be(raw, 1032 + hi * 20) == id.a { hi += 1 }
+            break
+        }
+    }
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        match bgit.Id.at(raw, 1032 + mid * 20).cmp(id) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => return .Some(mid),
+        }
+    }
+    .None
+}
+
+pub fn Vault.place(v: Vault, id: bgit.Id) -> Option<(u64, u64)> {
+    for i in 0..v.packs.len_linear() { if v.packs[i].find(id) is .Some(n) { return .Some((i, n)) } }
+    .None
+}
+
+pub fn Vault.find(v: Vault, id: bgit.Id) -> Option<Spot> {
+    for i in 0..v.packs.len_linear() {
+        if v.packs[i].find(id) is .Some(n) { return .Some(Spot { pack: i, offset: v.packs[i].offset(n) }) }
+    }
+    .None
+}
+
+pub fn head(body: [u8], offset: u64) -> Head fails { bgit.Refusal } {
+    let limit = body.len() - 20
+    if offset < 12 || offset + 24 > body.len() { fail damaged("a pack entry is outside its pack") }
+    let at = offset
+    let c = body[at]
+    at += 1
+    let code = (c >> 4) & 7
+    let size = (c & 15).to_u64()
+    let shift: u64 = 4
+    while (c & 128) != 0 {
+        if at >= limit || shift > 56 { fail damaged("a pack entry has a bad size") }
+        c = body[at]
+        at += 1
+        size |= (c & 127).to_u64() << shift
+        shift += 7
+    }
+    let back: u64 = 0
+    let base = bgit.NONE
+    if code == 6 {
+        if at >= limit { fail damaged("a pack entry is cut short") }
+        c = body[at]
+        at += 1
+        back = (c & 127).to_u64()
+        while (c & 128) != 0 {
+            if at >= limit || back > (1u64 << 48) { fail damaged("a pack entry has a bad base") }
+            c = body[at]
+            at += 1
+            back = ((back + 1) << 7) | (c & 127).to_u64()
+        }
+        if back == 0 || back + 12 > offset { fail damaged("a pack entry has a bad base") }
+    } else if code == 7 {
+        if at + 20 > limit { fail damaged("a pack entry is cut short") }
+        base = bgit.Id.at(body, at)
+        at += 20
+    } else if code == 0 || code == 5 {
+        fail damaged("a pack entry has an unknown kind")
+    }
+    Head { code, size, body: at, back, base }
+}
+
+pub fn code_at(body: [u8], offset: u64) -> u8 {
+    if offset + 24 > body.len() { return 0 }
+    (body[offset] >> 4) & 7
+}
+
+pub fn kind_at(body: [u8], offset: u64) -> u8 {
+    let at = offset
+    for _ in 0..DEEPEST {
+        let code = code_at(body, at)
+        if code != 6 { return code }
+        let h = head(body, at) catch { bgit.Refusal { .. } => return 0 }
+        at -= h.back
+    }
+    0
+}
+
+priv fn unzip(input: [u8], size: u64, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>) fails { bgit.Refusal } {
+    out.clear()
+    if size > bgit.MAX_READ { fail bgit.Refusal { code: "too-large", message: "a file of $size bytes is over the ${bgit.MAX_READ} byte limit" } }
+    let opts = std.compress.deflate.Options { max_out: size, size_hint: size }
+    let got = try {
+        std.compress.deflate.inflate_zlib_consumed_with_scratch_into(input, opts, mut scratch, mut out)?
+    } catch { _ => fail damaged("a saved piece cannot be unpacked") }
+    if got.written != size { fail damaged("a saved piece has the wrong size") }
+}
+
+priv fn delta_size(delta: [u8], mut at: u64) -> u64 fails { bgit.Refusal } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while true {
+        if at >= delta.len() || shift > 56 { fail damaged("a delta is cut short") }
+        let c = delta[at]
+        at += 1
+        n |= (c & 127).to_u64() << shift
+        if (c & 128) == 0 { return n }
+        shift += 7
+    }
+    n
+}
+
+pub fn patch(base: [u8], delta: [u8], mut out: Vec<u8>) fails { bgit.Refusal } {
+    out.clear()
+    let at: u64 = 0
+    let from = delta_size(delta, mut at)?
+    let size = delta_size(delta, mut at)?
+    if from != base.len() { fail damaged("a delta does not fit its base") }
+    if size > bgit.MAX_READ { fail bgit.Refusal { code: "too-large", message: "a file of $size bytes is over the ${bgit.MAX_READ} byte limit" } }
+    out.reserve_u8(size)
+    let end = delta.len()
+    while at < end {
+        let c = delta[at]
+        at += 1
+        if (c & 128) != 0 {
+            let off: u64 = 0
+            let n: u64 = 0
+            if at + 7 <= end {
+                if (c & 1) != 0 { off = delta[at].to_u64(); at += 1 }
+                if (c & 2) != 0 { off |= delta[at].to_u64() << 8; at += 1 }
+                if (c & 4) != 0 { off |= delta[at].to_u64() << 16; at += 1 }
+                if (c & 8) != 0 { off |= delta[at].to_u64() << 24; at += 1 }
+                if (c & 16) != 0 { n = delta[at].to_u64(); at += 1 }
+                if (c & 32) != 0 { n |= delta[at].to_u64() << 8; at += 1 }
+                if (c & 64) != 0 { n |= delta[at].to_u64() << 16; at += 1 }
+            } else {
+                for bit in 0u64..7u64 {
+                    if ((c >> bit.to_u8()) & 1) == 0 { continue }
+                    if at >= end { fail damaged("a delta is cut short") }
+                    if bit < 4 { off |= delta[at].to_u64() << (bit * 8) } else { n |= delta[at].to_u64() << ((bit - 4) * 8) }
+                    at += 1
+                }
+            }
+            if n == 0 { n = 65536 }
+            if off + n > base.len() || out.len() + n > size { fail damaged("a delta reaches outside its base") }
+            out.push_bytes(base[off..off + n])
+        } else {
+            let n = c.to_u64()
+            if n == 0 || at + n > end || out.len() + n > size { fail damaged("a delta is malformed") }
+            out.push_bytes(delta[at..at + n])
+            at += n
+        }
+    }
+    if out.len() != size { fail damaged("a delta made the wrong size") }
+}
+
+@inline
+priv fn key_of(pack: u64, offset: u64) -> u64 { (offset << 10) | (pack & 1023) }
+
+@inline
+priv fn slot_of(key: u64) -> u64 { key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54 }
+
+priv fn Reader.keep(mut r: Reader, key: u64, kind: u8) {
+    if r.data.len() > SLOT_MOST { return }
+    let s = slot_of(key)
+    r.held = r.held - r.slots[s].data.len() + r.data.len()
+    r.spare = std.mem.replace(mut r.slots[s].data, std.mem.take(mut r.data))
+    r.slots[s].key = key
+    r.slots[s].kind = kind
+    r.data = std.mem.take(mut r.spare)
+    r.data.clear()
+    r.data.push_bytes(r.slots[s].data)
+    let turns: u64 = 0
+    while r.held > HELD_MOST && turns < SLOTS {
+        turns += 1
+        r.sweep = (r.sweep + 1) % SLOTS
+        if r.sweep == s { continue }
+        r.held -= r.slots[r.sweep].data.len()
+        r.slots[r.sweep] = Slot {}
+    }
+}
+
+pub fn Reader.unpack(mut r: Reader, v: Vault, spot: Spot) -> u8 needs { std.sys.Fs } fails { bgit.Refusal } {
+    let body = v.packs[spot.pack].bytes()
+    let end = body.len() - 20
+    let at = spot.offset
+    let kind: u8 = 0
+    let from: u64 = SLOTS
+    r.chain.clear()
+    while true {
+        let key = key_of(spot.pack, at)
+        let s = slot_of(key)
+        if r.slots[s].key == key {
+            kind = r.slots[s].kind
+            from = s
+            break
+        }
+        let h = head(body, at)?
+        if h.code == 6 {
+            if r.chain.len() > DEEPEST { fail damaged("a delta chain is too long") }
+            r.chain.push(Link { offset: at, body: h.body, size: h.size })
+            at -= h.back
+        } else if h.code == 7 {
+            if r.chain.len() > DEEPEST { fail damaged("a delta chain is too long") }
+            r.chain.push(Link { offset: at, body: h.body, size: h.size })
+            if v.packs[spot.pack].find(h.base) is .Some(n) {
+                at = v.packs[spot.pack].offset(n)
+            } else {
+                let chain = std.mem.take(mut r.chain)
+                kind = r.load(v, h.base)?
+                r.chain = move chain
+                break
+            }
+        } else {
+            unzip(body[h.body..end], h.size, mut r.scratch, mut r.data)?
+            kind = h.code
+            if kind != BLOB || r.chain.len() > 0 { r.keep(key, kind) }
+            break
+        }
+    }
+    let left = r.chain.len()
+    if left == 0 {
+        if from < SLOTS {
+            r.data.clear()
+            r.data.push_bytes(r.slots[from].data)
+        }
+        return kind
+    }
+    while left > 0 {
+        left -= 1
+        let link = r.chain[left]
+        unzip(body[link.body..end], link.size, mut r.scratch, mut r.delta)?
+        if from < SLOTS {
+            patch(r.slots[from].data, r.delta, mut r.spare)?
+            from = SLOTS
+        } else {
+            patch(r.data, r.delta, mut r.spare)?
+        }
+        std.mem.swap(mut r.data, mut r.spare)
+        r.keep(key_of(spot.pack, link.offset), kind)
+    }
+    kind
+}
+
+priv const HEADER: u64 = 640
+
+pub fn Reader.header(mut r: Reader, v: Vault, spot: Spot) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let body = v.packs[spot.pack].bytes()
+    let h = head(body, spot.offset)?
+    if h.code == COMMIT && h.size > HEADER {
+        r.data.clear()
+        let opts = std.compress.deflate.Options { max_out: HEADER, size_hint: HEADER }
+        let _ = try {
+            std.compress.deflate.inflate_zlib_prefix_with_scratch_into(body[h.body..body.len() - 20], opts, mut r.scratch, mut r.data)?
+        } catch { _ => fail damaged("a saved piece cannot be unpacked") }
+        if finished(r.data) { return }
+    }
+    if h.code == COMMIT {
+        unzip(body[h.body..body.len() - 20], h.size, mut r.scratch, mut r.data)?
+        return
+    }
+    let _ = r.unpack(v, spot)?
+}
+
+priv fn finished(d: [u8]) -> bool {
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end == d.len() { return false }
+        if d[at..end].starts_with("committer ") { return true }
+        at = end + 1
+    }
+    false
+}
+
+pub fn Reader.size(mut r: Reader, v: Vault, id: bgit.Id) -> u64 needs { std.sys.Fs } fails { bgit.Refusal } {
+    if v.find(id) is .Some(spot) {
+        let body = v.packs[spot.pack].bytes()
+        let h = head(body, spot.offset)?
+        if h.code < 5 { return h.size }
+        r.delta.clear()
+        let opts = std.compress.deflate.Options { max_out: std.num.min(h.size, 24), size_hint: 24 }
+        let _ = try {
+            std.compress.deflate.inflate_zlib_prefix_with_scratch_into(body[h.body..body.len() - 20], opts, mut r.scratch, mut r.delta)?
+        } catch { _ => fail damaged("a saved piece cannot be unpacked") }
+        let at: u64 = 0
+        let _ = delta_size(r.delta, mut at)?
+        return delta_size(r.delta, mut at)?
+    }
+    let _ = r.loose(v, id)?
+    r.data.len()
+}
+
+priv fn loose_kind(raw: [u8], mut at: u64) -> u8 {
+    let kind: u8 = 0
+    if raw.starts_with("commit ") {
+        kind = COMMIT
+        at = 7
+    } else if raw.starts_with("tree ") {
+        kind = TREE
+        at = 5
+    } else if raw.starts_with("blob ") {
+        kind = BLOB
+        at = 5
+    } else if raw.starts_with("tag ") {
+        kind = TAG
+        at = 4
+    }
+    kind
+}
+
+priv fn Reader.loose(mut r: Reader, v: Vault, id: bgit.Id) -> u8 needs { std.sys.Fs } fails { bgit.Refusal } {
+    let hex = id.hex()
+    let a: view str = hex[0..2]
+    let b: view str = hex[2..40]
+    for dir in v.dirs {
+        let raw = try { std.sys.Fs.read("$dir/$a/$b")? } catch { std.sys.IoError { .. } => continue }
+        r.delta.clear()
+        let opts = std.compress.deflate.Options { max_out: bgit.MAX_READ + 64, size_hint: raw.len() * 3 }
+        let _ = try {
+            std.compress.deflate.inflate_zlib_consumed_with_scratch_into(raw, opts, mut r.scratch, mut r.delta)?
+        } catch { _ => fail damaged("a saved piece cannot be unpacked") }
+        let at: u64 = 0
+        let kind = loose_kind(r.delta, mut at)
+        if kind == 0 { fail damaged("a saved piece has an unknown kind") }
+        let size: u64 = 0
+        while at < r.delta.len() && r.delta[at] >= '0' && r.delta[at] <= '9' && size < bgit.MAX_READ {
+            size = size * 10 + (r.delta[at] - '0').to_u64()
+            at += 1
+        }
+        if at >= r.delta.len() || r.delta[at] != 0 || r.delta.len() - at - 1 != size { fail damaged("a saved piece has the wrong size") }
+        r.data.clear()
+        r.data.push_bytes(r.delta.view_range(at + 1, r.delta.len()))
+        return kind
+    }
+    fail bgit.Refusal { code: "missing", message: "a saved piece is missing: $hex" }
+}
+
+pub fn Reader.load(mut r: Reader, v: Vault, id: bgit.Id) -> u8 needs { std.sys.Fs } fails { bgit.Refusal } {
+    if v.find(id) is .Some(spot) { return r.unpack(v, spot)? }
+    r.loose(v, id)?
+}
+
+pub fn Reader.expect(mut r: Reader, v: Vault, id: bgit.Id, kind: u8) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if r.load(v, id)? != kind { fail damaged("a saved piece is the wrong kind") }
+}
+
+priv fn Pack.floor(p: Pack, id: bgit.Id) -> u64 {
+    let raw = p.idx.view_of()
+    let first = id.a >> 56
+    let lo: u64 = if first == 0 { 0 } else { std.bytes.load_u32_be(raw, 4 + first * 4).to_u64() }
+    let hi: u64 = std.bytes.load_u32_be(raw, 8 + first * 4).to_u64()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if p.id(mid).cmp(id) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Vault.starting(v: Vault, text: str) -> Vec<bgit.Id> needs { std.sys.Fs } {
+    let out: Vec<bgit.Id> = []
+    let padded = text.clone()
+    while padded.len() < 40 { padded.push("0") }
+    let .Some(low) = bgit.Id.from_hex(padded) else { return out }
+    let digits = text.len()
+    for i in 0..v.packs.len_linear() {
+        let n = v.packs[i].floor(low)
+        while n < v.packs[i].count {
+            let id = v.packs[i].id(n)
+            if shared(id, low) < digits { break }
+            if !out.contains(id) { out.push(id) }
+            if out.len() > 64 { return out }
+            n += 1
+        }
+    }
+    let head: view str = padded[0..2]
+    for dir in v.dirs {
+        let names = try { std.sys.Fs.list("$dir/$head")? } catch { std.sys.IoError { .. } => continue }
+        for e in names {
+            let whole = "$head${e.name}"
+            if whole.len() != 40 { continue }
+            let .Some(id) = bgit.Id.from_hex(whole) else { continue }
+            if shared(id, low) >= digits && !out.contains(id) { out.push(id) }
+        }
+    }
+    out
+}
+
+@inline
+priv fn shared(x: bgit.Id, y: bgit.Id) -> u64 {
+    if x.a != y.a { return (x.a ^ y.a).leading_zeros() / 4 }
+    if x.b != y.b { return 16 + (x.b ^ y.b).leading_zeros() / 4 }
+    if x.c != y.c { return 32 + ((x.c ^ y.c).to_u64().leading_zeros() - 32) / 4 }
+    40
+}
+
+pub fn Vault.short(v: Vault) -> u64 {
+    let n = v.objects()
+    if n == 0 { return 7 }
+    std.num.max((64 - n.leading_zeros() + 1) / 2, 7)
+}
+
+pub fn Vault.digits(v: Vault, id: bgit.Id, least: u64) -> u64 {
+    let need = least
+    for i in 0..v.packs.len_linear() {
+        let p = v.pack(i)
+        let n = p.floor(id)
+        if n > 0 { need = std.num.max(need, shared(p.id(n - 1), id) + 1) }
+        if n < p.count && p.id(n) == id { n += 1 }
+        if n < p.count { need = std.num.max(need, shared(p.id(n), id) + 1) }
+    }
+    std.num.min(need, 40)
+}
+
+pub fn Vault.has(v: Vault, id: bgit.Id) -> bool needs { std.sys.Fs } {
+    if v.find(id) is .Some(_) { return true }
+    let hex = id.hex()
+    let a: view str = hex[0..2]
+    let b: view str = hex[2..40]
+    for dir in v.dirs { if std.sys.Fs.exists("$dir/$a/$b") ?? false { return true } }
+    false
+}

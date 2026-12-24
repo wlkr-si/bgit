@@ -1,0 +1,190 @@
+namespace bgit.stage
+
+pub struct Fresh {
+    pub path: Vec<u8>
+    pub id: bgit.Id
+    pub mode: u32
+    pub st: std.sys.Stat
+}
+
+pub enum Edit {
+    Put { fresh: Fresh },
+    Cut { path: Vec<u8> },
+}
+
+pub fn path_of(e: Edit) -> Vec<u8> {
+    match e {
+        .Put { fresh } => fresh.path.clone(),
+        .Cut { path } => path.clone(),
+    }
+}
+
+priv struct Haul {
+    fresh: Vec<Fresh>
+    items: Vec<bgit.stow.Item>
+    trouble: Option<bgit.Refusal>
+}
+
+priv fn Haul.new() -> Haul { Haul { fresh: [], items: [], trouble: .None } }
+
+priv fn take_in(
+    root: str, v: bgit.vault.Vault, path: [u8], mut attrs: bgit.attrs.Attrs, mut haul: Haul,
+) -> Option<bgit.stow.Item> needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+    let name = bgit.text_of(path) ?? ""
+    if name.is_empty() { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(path)} has a name that is not UTF-8 text" } }
+    let full = "$root/$name"
+    let st = std.sys.Fs.lstat(full)?
+    let own: Vec<u8> = []
+    own.push_bytes(path)
+    if st.kind is .Dir {
+        let inner = git.open(full) catch { _ => fail bgit.Refusal { code: "failed", message: "$name is a folder, not a file" } }
+        let .Some(id) = bgit.names.read(inner, "HEAD") else { fail bgit.Refusal { code: "failed", message: "$name is a repository with nothing saved in it" } }
+        haul.fresh.push(Fresh { path: own, id, mode: bgit.index.LINK, st })
+        return .None
+    }
+    let kind = attrs.of(path)
+    if kind.filter && !(st.kind is .Symlink) { fail bgit.Refusal { code: "unsupported", message: "$name uses a Git filter, such as large file storage, which bgit does not run" } }
+    if st.len > bgit.MAX_READ { fail bgit.Refusal { code: "too-large", message: "$name is ${st.len} bytes, over the ${bgit.MAX_READ} byte limit" } }
+    let data: Vec<u8> = []
+    bgit.disk.read(mut data, full, st.kind is .Symlink)?
+    if !(st.kind is .Symlink) { bgit.dress.clean(mut data, kind) }
+    let id = bgit.Id.hash_of("blob", data)
+    haul.fresh.push(Fresh { path: own, id, mode: bgit.state.mode_of(st), st })
+    if v.has(id) { return .None }
+    .Some(bgit.stow.Item { kind: bgit.vault.BLOB, id, data })
+}
+
+priv fn attempt(root: str, v: bgit.vault.Vault, path: [u8], mut attrs: bgit.attrs.Attrs, mut haul: Haul) -> Option<bgit.stow.Item> needs { std.sys.Fs } {
+    try { take_in(root, v, path, mut attrs, mut haul)? } catch {
+        bgit.Refusal { code, message } => {
+            haul.trouble = .Some(bgit.Refusal { code, message })
+            .None
+        },
+        std.sys.IoError { kind, path: at } => {
+            haul.trouble = .Some(bgit.Refusal { code: "failed", message: "$at: ${kind.message()}" })
+            .None
+        },
+    }
+}
+
+priv fn merge(move hauls: Vec<Haul>) -> Haul {
+    let all = Haul.new()
+    let seen: Set<bgit.Id> = Set.new()
+    for haul in move hauls {
+        let Haul { fresh, items, trouble } = move haul
+        if trouble is .Some(t) { all.trouble = .Some(t) }
+        for f in move fresh { all.fresh.push(move f) }
+        for one in move items { if seen.insert(one.id) { all.items.push(move one) } }
+    }
+    all
+}
+
+priv fn few(root: str, v: bgit.vault.Vault, paths: Vec<Vec<u8>>) -> Haul needs { std.sys.Fs, std.tasks.Tasks } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let hauls = std.tasks.run_workers(std.num.clamp(paths.len() / 2, 1, std.tasks.Tasks.width())) { _n =>
+        let haul = Haul.new()
+        let attrs = bgit.attrs.Attrs.new(root)
+        while haul.trouble.is_none() {
+            let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if i >= paths.len() { break }
+            if attempt(root, v, paths[i], mut attrs, mut haul) is .Some(one) { haul.items.push(one) }
+        }
+        haul
+    }
+    merge(move hauls)
+}
+
+priv fn put_in(pen: std.sync.Mutex<bgit.stow.Packer>, id: bgit.Id, body: [u8], crc: u32) needs { std.sys.Fs } { pen.with { mut p => p.add(id, body, crc) } }
+
+priv fn many(root: str, v: bgit.vault.Vault, paths: Vec<Vec<u8>>, pen: std.sync.Mutex<bgit.stow.Packer>) -> Haul needs { std.sys.Fs, std.tasks.Tasks } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let size = std.num.clamp(paths.len() / 256, 1, 16)
+    let hauls = std.tasks.run_workers(std.tasks.Tasks.width()) { _n =>
+        let haul = Haul.new()
+        let attrs = bgit.attrs.Attrs.new(root)
+        let s = std.compress.deflate.CompressScratch.new()
+        let body: Vec<u8> = []
+        while haul.trouble.is_none() {
+            let c = next.fetch_add(size, std.sync.Ordering.Relaxed)
+            if c >= paths.len() { break }
+            for i in c..std.num.min(c + size, paths.len()) {
+                let .Some(one) = attempt(root, v, paths[i], mut attrs, mut haul) else { continue }
+                body.clear()
+                bgit.stow.entry(mut body, bgit.vault.BLOB, one.data, 3, mut s)
+                put_in(pen, one.id, body, bgit.crc.of(body))
+            }
+        }
+        haul
+    }
+    merge(move hauls)
+}
+
+pub fn gather(repo: git.Repo, v: bgit.vault.Vault, paths: Vec<Vec<u8>>) -> Vec<Fresh> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+    if paths.len() == 0 { return [] }
+    if paths.len() <= bgit.stow.FEW {
+        let Haul { fresh, items, trouble } = few(repo.root, v, paths)
+        if trouble is .Some(t) { fail t }
+        bgit.stow.loose(repo, items)?
+        return fresh
+    }
+    let pen = std.sync.Mutex.new(bgit.stow.Packer.open(repo)?)
+    let Haul { fresh, items: _, trouble } = many(repo.root, v, paths, pen)
+    let p = std.sync.Mutex.into_inner(move pen)
+    if trouble.is_some() || p.slips.len() == 0 { bgit.stow.Packer.drop(move p) } else { let _ = bgit.stow.Packer.finish(move p)? }
+    if trouble is .Some(t) { fail t }
+    fresh
+}
+
+pub fn row(f: Fresh, uid: u32, gid: u32) -> bgit.index.Entry {
+    bgit.index.Entry {
+        id: f.id, mtime: f.st.modified.ns.to_u64(), ctime: f.st.changed.ns.to_u64(), dev: f.st.dev.to_u32(), ino: f.st.inode.to_u32(), mode: f.mode, uid, gid,
+        size: f.st.len.to_u32(), at: 0, len: 0, flags: 0, extra: 0,
+    }
+}
+
+pub fn apply(x: bgit.index.Index, move edits: Vec<Edit>, mut cache: bgit.tree.Cache) -> bgit.index.Index {
+    edits.sort_by { a, b => std.bytes.cmp(path_of(a), path_of(b)) }
+    let out = bgit.index.Index { entries: Vec.with_capacity(x.entries.len() + edits.len()), paths: Vec.with_capacity(x.paths.len() + 1024), stamp: x.stamp, cache: [], version: x.version }
+    let i: u64 = 0
+    let uid = std.os.current_euid() ?? 0
+    let gid = std.os.current_egid() ?? 0
+    for e in move edits {
+        let path = path_of(e)
+        while i < x.entries.len() && std.bytes.cmp(x.path(i), path) is .Less {
+            let one = x.entries[i]
+            let here = x.path(i)
+            one.at = out.paths.len().to_u32()
+            out.paths.push_bytes(here)
+            out.entries.push(one)
+            i += 1
+        }
+        let same = false
+        while i < x.entries.len() && x.path(i).eq(path) {
+            if x.entries[i].stage() == 0 && !x.entries[i].promised() { if e is .Put { fresh } { if fresh.id == x.entries[i].id && fresh.mode == x.entries[i].mode { same = true } } }
+            i += 1
+        }
+        if !same { cache.spoil(path) }
+        if e is .Put { fresh } {
+            let one = row(fresh, uid, gid)
+            one.at = out.paths.len().to_u32()
+            one.len = path.len().to_u32()
+            out.paths.push_bytes(path)
+            out.entries.push(one)
+        }
+    }
+    while i < x.entries.len() {
+        let one = x.entries[i]
+        let here = x.path(i)
+        one.at = out.paths.len().to_u32()
+        out.paths.push_bytes(here)
+        out.entries.push(one)
+        i += 1
+    }
+    out
+}
+
+pub fn write(repo: git.Repo, held: std.os.Fd, x: bgit.index.Index, cache: bgit.tree.Cache) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+    let path = bgit.join(repo.git_dir, "index")
+    let bytes = x.write(cache.bytes())
+    bgit.refs.seal_light(bgit.refs.lock_light(repo, held, path)?, path, bytes)?
+}

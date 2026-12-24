@@ -1,0 +1,135 @@
+namespace bgit.delta
+
+priv const BLOCK: u64 = 16
+priv const NOPE: u32 = 4_294_967_295
+
+pub struct Index {
+    priv heads: Vec<u32>
+    priv next: Vec<u32>
+    priv mask: u64
+}
+
+@inline
+@overflow(wrap)
+priv fn mix(d: [u8], at: u64) -> u64 {
+    let a = std.bytes.load_u64_le(d, at)
+    let b = std.bytes.load_u64_le(d, at + 8)
+    let h = (a * 0x9E37_79B9_7F4A_7C15) ^ (b * 0xC2B2_AE3D_27D4_EB4F)
+    h ^ (h >> 29)
+}
+
+pub fn Index.new() -> Index { Index { heads: [], next: [], mask: 0 } }
+
+pub fn Index.fill(mut x: Index, base: [u8]) {
+    let blocks = base.len() / BLOCK
+    let size: u64 = 64
+    while size < blocks { size *= 2 }
+    x.heads.clear()
+    x.heads.reserve(size)
+    for _ in 0..size { x.heads.push(NOPE) }
+    x.next.clear()
+    x.next.reserve(blocks)
+    for _ in 0..blocks { x.next.push(NOPE) }
+    x.mask = size - 1
+    let i = blocks
+    while i > 0 {
+        i -= 1
+        let slot = mix(base, i * BLOCK) & x.mask
+        x.next[i] = x.heads[slot]
+        x.heads[slot] = i.to_u32()
+    }
+}
+
+priv fn push_size(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left >= 128 {
+        out.push((left & 127).to_u8() | 128)
+        left = left >> 7
+    }
+    out.push(left.to_u8())
+}
+
+priv fn push_new(mut out: Vec<u8>, d: [u8]) {
+    let at: u64 = 0
+    while at < d.len() {
+        let n = std.num.min(d.len() - at, 127)
+        out.push(n.to_u8())
+        out.push_bytes(d[at..at + n])
+        at += n
+    }
+}
+
+priv fn push_copy(mut out: Vec<u8>, from: u64, count: u64) {
+    let at = from
+    let left = count
+    while left > 0 {
+        let n = std.num.min(left, 65536)
+        let code: u8 = 128
+        let spot = out.len()
+        out.push(0)
+        for i in 0u64..4u64 {
+            let b = ((at >> (i * 8)) & 255).to_u8()
+            if b != 0 {
+                out.push(b)
+                code = code | (1u8 << i.to_u8())
+            }
+        }
+        if n != 65536 {
+            for i in 0u64..2u64 {
+                let b = ((n >> (i * 8)) & 255).to_u8()
+                if b != 0 {
+                    out.push(b)
+                    code = code | (16u8 << i.to_u8())
+                }
+            }
+        }
+        out[spot] = code
+        at += n
+        left -= n
+    }
+}
+
+priv const TRIES: u64 = 32
+
+pub fn make(x: Index, base: [u8], goal: [u8], most: u64, mut out: Vec<u8>) -> bool {
+    out.clear()
+    push_size(mut out, base.len())
+    push_size(mut out, goal.len())
+    let at: u64 = 0
+    let kept: u64 = 0
+    while at + BLOCK <= goal.len() {
+        let k = x.heads[mix(goal, at) & x.mask]
+        let best: u64 = 0
+        let best_from: u64 = 0
+        let tries: u64 = 0
+        while k != NOPE && tries < TRIES {
+            tries += 1
+            let from = k.to_u64() * BLOCK
+            if best == 0 || (from + best < base.len() && at + best < goal.len() && base[from + best] == goal[at + best]) {
+                let n = std.bytes.common_prefix_len(base[from..base.len()], goal[at..goal.len()])
+                if n > best {
+                    best = n
+                    best_from = from
+                    if n >= 4096 { break }
+                }
+            }
+            k = x.next[k.to_u64()]
+        }
+        if best < BLOCK {
+            at += 1
+            continue
+        }
+        while best_from > 0 && at > kept && base[best_from - 1] == goal[at - 1] {
+            best_from -= 1
+            at -= 1
+            best += 1
+        }
+        push_new(mut out, goal[kept..at])
+        push_copy(mut out, best_from, best)
+        if out.len() > most { return false }
+        at += best
+        kept = at
+    }
+    push_new(mut out, goal[kept..goal.len()])
+    out.len() <= most
+}

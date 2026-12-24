@@ -1,0 +1,247 @@
+namespace bgit.choose
+
+pub struct Choice {
+    pub tips: Vec<bgit.Id>
+    pub hide: Vec<bgit.Id>
+    pub sides: Vec<(bgit.Id, bgit.Id)>
+    pub paths: Vec<str>
+    pub first: bool
+    pub merges: Option<bool>
+    pub since: Option<i64>
+    pub until: Option<i64>
+    pub most: Option<u64>
+    pub skip: u64
+    pub reverse: bool
+    pub modest: bool
+}
+
+pub fn Choice.new() -> Choice {
+    Choice {
+        tips: [], hide: [], sides: [], paths: [], first: false, merges: .None, since: .None, until: .None, most: .None, skip: 0, reverse: false, modest: false,
+    }
+}
+
+pub struct Stream {
+    priv walk: bgit.history.Walk
+    priv fixed: Vec<u32>
+    priv at: u64
+    priv ready: bool
+    priv passed: u64
+    priv given: u64
+    priv same: bgit.same.Same
+}
+
+priv const SEEN: u8 = 1
+priv const HIDDEN: u8 = 2
+
+priv struct Paint { flags: Vec<u8> }
+
+priv fn Paint.get(p: Paint, n: u32) -> u8 { if n.to_u64() < p.flags.len() { p.flags[n.to_u64()] } else { 0 } }
+
+priv fn Paint.add(mut p: Paint, n: u32, bit: u8) {
+    let i = n.to_u64()
+    if i >= p.flags.len() { p.flags.resize_u8(std.num.max(i + 1, p.flags.len() * 2), 0) }
+    p.flags[i] = p.flags[i] | bit
+}
+
+priv fn spread(h: bgit.history.History, mut p: Paint, from: u32) {
+    let line: Vec<u32> = [from]
+    while line.try_pop() is .Some(n) {
+        for k in 0..h.parents(n) {
+            let q = h.parent(n, k)
+            if (p.get(q) & HIDDEN) != 0 { continue }
+            p.add(q, HIDDEN)
+            if (p.get(q) & SEEN) != 0 { line.push(q) }
+        }
+    }
+}
+
+pub fn between(
+    mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, tips: [bgit.Id], hide: [bgit.Id], first: bool, since: Option<i64>,
+    mut same: bgit.same.Same,
+) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let w = bgit.history.Walk.new()
+    let paint = Paint { flags: [] }
+    for id in tips {
+        let n = h.number(v, id)
+        if !w.mark(n) { continue }
+        h.load(v, mut r, n)?
+        paint.add(n, SEEN)
+        w.push(h, n)
+    }
+    for id in hide {
+        let n = h.number(v, id)
+        h.load(v, mut r, n)?
+        paint.add(n, SEEN | HIDDEN)
+        if w.mark(n) { w.push(h, n) }
+        spread(h, mut paint, n)
+    }
+    let found: Vec<u32> = []
+    let slop: u64 = 5
+    let last: i64 = std.i64.MAX
+    while w.pop() is .Some(n) {
+        let hidden = (paint.get(n) & HIDDEN) != 0
+        if !hidden && since is .Some(limit) { if h.time(n) < limit { continue } }
+        if !hidden { same.settle(mut h, v, mut r, w, n)? }
+        for k in 0..h.parents(n) {
+            if first && k > 0 && !hidden { break }
+            let q = h.parent(n, k)
+            if !hidden && !same.follows(n, k) { continue }
+            h.load(v, mut r, q)?
+            if hidden && (paint.get(q) & HIDDEN) == 0 {
+                paint.add(q, HIDDEN)
+                if (paint.get(q) & SEEN) != 0 { spread(h, mut paint, q) }
+            }
+            if w.mark(q) {
+                paint.add(q, SEEN)
+                w.push(h, q)
+            }
+        }
+        if !hidden {
+            found.push(n)
+            last = h.time(n)
+            slop = 5
+            continue
+        }
+        let more = w.waiting({ m => (paint.get(m) & HIDDEN) == 0 })
+        if more || w.newest(h) >= last { slop = 5 } else { slop -= 1 }
+        if slop == 0 { break }
+    }
+    found.retain { n => (paint.get(n) & HIDDEN) == 0 }
+    found
+}
+
+pub fn bases(mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, x: bgit.Id, y: bgit.Id) -> Vec<bgit.Id> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if x == y { return [x] }
+    let w = bgit.history.Walk.new()
+    let flags = Paint { flags: [] }
+    let a = h.number(v, x)
+    let b = h.number(v, y)
+    w.start(mut h, v, mut r, a)?
+    w.start(mut h, v, mut r, b)?
+    flags.add(a, 1)
+    flags.add(b, 2)
+    let found: Vec<u32> = []
+    while w.waiting({ m => (flags.get(m) & 4) == 0 }) {
+        let .Some(n) = w.pop() else { break }
+        let f = flags.get(n) & 7
+        if f == 3 {
+            if (flags.get(n) & 8) == 0 {
+                flags.add(n, 8)
+                found.push(n)
+            }
+            f = 7
+        }
+        for k in 0..h.parents(n) {
+            let q = h.parent(n, k)
+            if (flags.get(q) & f) == f { continue }
+            h.load(v, mut r, q)?
+            flags.add(q, f)
+            w.push(h, q)
+        }
+    }
+    let out: Vec<bgit.Id> = []
+    for n in found { if (flags.get(n) & 4) == 0 { out.push(h.id(v, n)) } }
+    if out.len() < 2 { return out }
+    let kept: Vec<bgit.Id> = []
+    for i in 0..out.len() {
+        let under = false
+        for j in 0..out.len() { if i != j && reaches(mut h, v, mut r, out[j], out[i])? { under = true } }
+        if !under { kept.push(out[i]) }
+    }
+    kept
+}
+
+pub fn reaches(mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, from: bgit.Id, to: bgit.Id) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if from == to { return true }
+    let w = bgit.history.Walk.new()
+    let flags = Paint { flags: [] }
+    let a = h.number(v, from)
+    let b = h.number(v, to)
+    w.start(mut h, v, mut r, a)?
+    w.start(mut h, v, mut r, b)?
+    flags.add(a, 1)
+    flags.add(b, 2)
+    let open: u64 = 1
+    while open > 0 {
+        let .Some(n) = w.pop() else { break }
+        let f = flags.get(n) & 3
+        if f == 1 { open -= 1 }
+        for k in 0..h.parents(n) {
+            let q = h.parent(n, k)
+            let had = flags.get(q) & 3
+            if (had | f) == had { continue }
+            h.load(v, mut r, q)?
+            if q == b && (f & 1) != 0 { return true }
+            flags.add(q, f)
+            let queued = w.holds(q)
+            if queued && had == 1 { open -= 1 }
+            if (had | f) == 1 { open += 1 }
+            if !queued { w.push(h, q) }
+        }
+    }
+    false
+}
+
+pub fn Stream.open(c: Choice, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader) -> Stream needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let s = Stream {
+        walk: bgit.history.Walk.new(), fixed: [], at: 0, ready: false, passed: 0, given: 0, same: bgit.same.Same.new(c.paths, c.first),
+    }
+    if c.hide.len() > 0 || c.sides.len() > 0 { s.same.patience = std.u64.MAX } else if c.most.is_none() && !c.modest { s.same.patience = 256 }
+    if c.since is .Some(limit) { s.same.floor = limit }
+    let tips = c.tips.clone()
+    let hide = c.hide.clone()
+    for side in c.sides {
+        tips.push(side.0)
+        tips.push(side.1)
+        for b in bases(mut h, v, mut r, side.0, side.1)? { hide.push(b) }
+    }
+    if hide.len() > 0 {
+        s.fixed = between(mut h, v, mut r, tips, hide, c.first, c.since, mut s.same)?
+        s.ready = true
+    } else {
+        s.walk.first_only = c.first
+        for id in tips {
+            let n = h.number(v, id)
+            s.walk.start(mut h, v, mut r, n)?
+        }
+    }
+    s
+}
+
+priv fn Stream.step(mut s: Stream, c: Choice, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader) -> Option<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if s.ready {
+        if s.at == s.fixed.len() { return .None }
+        s.at += 1
+        return .Some(s.fixed[s.at - 1])
+    }
+    while s.walk.pop() is .Some(n) {
+        if c.since is .Some(limit) { if h.time(n) < limit { continue } }
+        s.same.settle(mut h, v, mut r, s.walk, n)?
+        let many = if c.first { std.num.min(h.parents(n), 1) } else { h.parents(n) }
+        for k in 0..many {
+            if !s.same.follows(n, k) { continue }
+            let q = h.parent(n, k)
+            s.walk.start(mut h, v, mut r, q)?
+        }
+        return .Some(n)
+    }
+    .None
+}
+
+pub fn Stream.next(mut s: Stream, c: Choice, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader) -> Option<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    while true {
+        if c.most is .Some(m) { if s.given >= m { return .None } }
+        let .Some(n) = s.step(c, mut h, v, mut r)? else { return .None }
+        if s.same.dull(n) { continue }
+        if c.until is .Some(limit) { if h.time(n) > limit { continue } }
+        if c.merges is .Some(want) { if (h.parents(n) > 1) != want { continue } }
+        if s.passed < c.skip {
+            s.passed += 1
+            continue
+        }
+        s.given += 1
+        return .Some(n)
+    }
+    .None
+}

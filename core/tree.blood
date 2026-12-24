@@ -1,0 +1,131 @@
+namespace bgit.tree
+
+pub struct Node {
+    pub name: Vec<u8>
+    pub count: i64
+    pub id: bgit.Id
+    pub kids: Vec<u32>
+}
+
+pub struct Cache { pub nodes: Vec<Node> }
+
+priv fn load(raw: [u8], mut at: u64, mut out: Vec<Node>, depth: u64) -> Option<u32> {
+    if depth > 400 { return .None }
+    let .Some(s) = bgit.index.shape(raw, at) else { return .None }
+    at = s.next
+    let me = out.len()
+    out.push(Node { name: s.name.clone(), count: s.count, id: s.id, kids: [] })
+    for _ in 0..s.kids {
+        let .Some(k) = load(raw, mut at, mut out, depth + 1) else { return .None }
+        out[me].kids.push(k)
+    }
+    .Some(me.to_u32())
+}
+
+pub fn Cache.new() -> Cache { Cache { nodes: [Node { name: [], count: -1, id: bgit.NONE, kids: [] }] } }
+
+pub fn Cache.read(raw: [u8]) -> Cache {
+    let nodes: Vec<Node> = []
+    let at: u64 = 0
+    if raw.len() == 0 || load(raw, mut at, mut nodes, 0).is_none() { return Cache.new() }
+    Cache { nodes }
+}
+
+priv fn store(c: Cache, n: u32, mut out: Vec<u8>) {
+    let i = n.to_u64()
+    out.push_bytes(c.nodes[i].name)
+    out.push(0)
+    out.push_i64(c.nodes[i].count)
+    out.push(' ')
+    out.push_u64(c.nodes[i].kids.len())
+    out.push('\n')
+    if c.nodes[i].count >= 0 { c.nodes[i].id.push_raw(mut out) }
+    for k in c.nodes[i].kids { store(c, k, mut out) }
+}
+
+pub fn Cache.bytes(c: Cache) -> Vec<u8> {
+    let out: Vec<u8> = []
+    store(c, 0, mut out)
+    out
+}
+
+pub fn Cache.spoil(mut c: Cache, path: [u8]) {
+    let at: u64 = 0
+    let from: u64 = 0
+    while true {
+        c.nodes[at].count = -1
+        let cut = std.bytes.find_byte(path, from, path.len(), '/')
+        if cut == path.len() { return }
+        let next: Option<u64> = .None
+        for k in c.nodes[at].kids { if c.nodes[k.to_u64()].name.view_of().eq(path[from..cut]) { next = .Some(k.to_u64()) } }
+        let .Some(n) = next else { return }
+        at = n
+        from = cut + 1
+    }
+}
+
+priv fn mode_text(mode: u32) -> str {
+    match mode {
+        0o100755 => "100755 ",
+        0o120000 => "120000 ",
+        0o160000 => "160000 ",
+        0o040000 => "40000 ",
+        _ => "100644 ",
+    }
+}
+
+priv fn grow(mut c: Cache, v: bgit.vault.Vault, x: bgit.index.Index, me: u64, lo: u64, hi: u64, cut: u64, mut out: Vec<bgit.stow.Item>) -> bgit.Id needs { std.sys.Fs } {
+    if c.nodes[me].count >= 0 && c.nodes[me].count.to_u64() == hi - lo { return c.nodes[me].id }
+    let data: Vec<u8> = []
+    let old = std.mem.take(mut c.nodes[me].kids)
+    let kids: Vec<u32> = []
+    let held: u64 = 0
+    let i = lo
+    while i < hi {
+        let path = x.path(i)
+        let e = x.entries[i]
+        let end = std.bytes.find_byte(path, cut, path.len(), '/')
+        if end == path.len() {
+            i += 1
+            if e.promised() { continue }
+            data.push_str(mode_text(e.mode))
+            data.push_bytes(path[cut..end])
+            data.push(0)
+            e.id.push_raw(mut data)
+            held += 1
+            continue
+        }
+        let j = i + 1
+        while j < hi && x.path(j).len() > end && x.path(j)[0..end + 1].eq(path[0..end + 1]) { j += 1 }
+        let kid: Option<u32> = .None
+        for k in old { if c.nodes[k.to_u64()].name.view_of().eq(path[cut..end]) { kid = .Some(k) } }
+        let k = kid ?? {
+            let name: Vec<u8> = []
+            name.push_bytes(path[cut..end])
+            c.nodes.push(Node { name, count: -1, id: bgit.NONE, kids: [] })
+            (c.nodes.len() - 1).to_u32()
+        }
+        kids.push(k)
+        let id = grow(mut c, v, x, k.to_u64(), i, j, end + 1, mut out)
+        held += j - i
+        if !id.is_none() {
+            data.push_str("40000 ")
+            data.push_bytes(path[cut..end])
+            data.push(0)
+            id.push_raw(mut data)
+        }
+        i = j
+    }
+    c.nodes[me].kids = move kids
+    if data.len() == 0 && me != 0 {
+        c.nodes[me].count = -1
+        return bgit.NONE
+    }
+    let id = bgit.Id.hash_of("tree", data)
+    c.nodes[me].id = id
+    c.nodes[me].count = if held == hi - lo { held.to_i64() } else { -1 }
+    if !v.has(id) { out.push(bgit.stow.Item { kind: bgit.vault.TREE, id, data }) }
+    id
+}
+
+pub fn build(mut c: Cache, v: bgit.vault.Vault, x: bgit.index.Index, mut out: Vec<bgit.stow.Item>) -> bgit.Id needs { std.sys.Fs } { grow(mut c, v, x, 0, 0, x.entries.len(), 0, mut out) }

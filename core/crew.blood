@@ -1,0 +1,98 @@
+namespace bgit.crew
+
+priv const AHEAD: u64 = 8192
+priv const HEAPED: u64 = 268_435_456
+priv const SPARES: u64 = 64
+
+priv struct Tray {
+    ready: Map<u64, Vec<u8>>
+    next: u64
+    busy: bool
+    spare: Vec<Vec<u8>>
+}
+
+pub linear struct Belt {
+    priv tray: std.sync.Mutex<Tray>
+    priv next: std.sync.Atomic<u64>
+    priv written: std.sync.Atomic<u64>
+    priv shut: std.sync.Atomic<bool>
+    priv trim: std.sync.Atomic<bool>
+    priv heaped: std.sync.Atomic<u64>
+    pub pieces: u64
+}
+
+pub fn Belt.trimmed(b: Belt) -> bool { !b.trim.load(std.sync.Ordering.Relaxed) }
+
+pub fn Belt.new(pieces: u64, trim: bool) -> Belt {
+    Belt {
+        tray: std.sync.Mutex.new(Tray { ready: Map.new(), next: 0, busy: false, spare: [] }), next: std.sync.Atomic.new(0),
+        written: std.sync.Atomic.new(0), shut: std.sync.Atomic.new(false), trim: std.sync.Atomic.new(trim), heaped: std.sync.Atomic.new(0), pieces,
+    }
+}
+
+pub fn Belt.hands(b: Belt) -> u64 needs { std.tasks.Tasks } { std.num.max(std.num.min(std.tasks.Tasks.width(), b.pieces), 1) }
+
+pub fn Belt.stop(b: Belt) { b.shut.store(true, std.sync.Ordering.Relaxed) }
+
+pub fn Belt.take(b: Belt) -> Option<u64> needs { std.tasks.Tasks } {
+    if b.shut.load(std.sync.Ordering.Relaxed) { return .None }
+    let i = b.next.fetch_add(1, std.sync.Ordering.Relaxed)
+    if i >= b.pieces { return .None }
+    while i > b.written.load(std.sync.Ordering.Acquire) && (i > b.written.load(std.sync.Ordering.Acquire) + AHEAD || b.heaped.load(std.sync.Ordering.Relaxed) > HEAPED) {
+        if b.shut.load(std.sync.Ordering.Relaxed) { return .None }
+        std.tasks.sleep(std.time.nanos(100_000)) catch { std.tasks.Cancelled { .. } => return .None }
+    }
+    .Some(i)
+}
+
+priv fn leave(tray: std.sync.Mutex<Tray>, i: u64, move out: Vec<u8>) -> bool {
+    tray.with { mut t =>
+        t.ready.insert(i, std.mem.take(mut out))
+        if t.busy {
+            false
+        } else {
+            t.busy = true
+            true
+        }
+    }
+}
+
+priv fn pick(tray: std.sync.Mutex<Tray>) -> Option<Vec<u8>> {
+    tray.with { mut t =>
+        let got = t.ready.remove(t.next)
+        if got.is_some() { t.next += 1 } else { t.busy = false }
+        got
+    }
+}
+
+priv fn put_back(tray: std.sync.Mutex<Tray>, move used: Vec<u8>) {
+    tray.with { mut t => if t.spare.len() < SPARES { t.spare.push(std.mem.take(mut used)) } }
+}
+
+pub fn Belt.sheet(b: Belt) -> Vec<u8> {
+    let got: Vec<u8> = b.tray.with { mut t => t.spare.try_pop() ?? [] }
+    got.clear()
+    got
+}
+
+pub fn Belt.give(b: Belt, i: u64, move out: Vec<u8>) needs { std.sys.Stdio } {
+    let _ = b.heaped.fetch_add(out.len(), std.sync.Ordering.Relaxed)
+    let mine = leave(b.tray, i, move out)
+    while mine {
+        let .Some(bytes) = pick(b.tray) else { break }
+        if bytes.len() > 0 && !b.shut.load(std.sync.Ordering.Relaxed) {
+            let from: u64 = if b.trim.swap(false, std.sync.Ordering.Relaxed) { 1 } else { 0 }
+            let sent = try { std.sys.Stdio.write_out(bytes[from..bytes.len()])?; true } catch { std.sys.IoError { .. } => false }
+            if !sent { b.stop() }
+        }
+        let _ = b.heaped.fetch_sub(bytes.len(), std.sync.Ordering.Relaxed)
+        let _ = b.written.fetch_add(1, std.sync.Ordering.Release)
+        if bytes.len() < 4_194_304 { put_back(b.tray, move bytes) }
+    }
+}
+
+pub fn Belt.close(move b: Belt) -> bool {
+    let Belt { tray, next: _, written: _, shut, trim: _, heaped: _, pieces: _ } = move b
+    let _ = std.sync.Mutex.into_inner(move tray)
+    !shut.load(std.sync.Ordering.Relaxed)
+}

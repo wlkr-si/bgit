@@ -1,0 +1,308 @@
+namespace bgit.cli
+
+@derive(cli.Command)
+@cli.Command(name: "bgit", version: "0.2.0", about: "Git on every core, and private syncing")
+pub enum Command {
+    @cli.Command(help: "Keep the folder as it is now")
+    Save {
+        @cli.Command(short: "m", help: "What changed", default: "")
+        message: str,
+        @cli.Command(short: "C", help: "Folder", default: ".")
+        folder: str,
+        @cli.Command(help: "Say what would be saved without saving it")
+        dry_run: bool = false,
+        @cli.Command(help: "Print JSON")
+        json: bool = false,
+    },
+    @cli.Command(help: "Put saved versions on the server")
+    Send {
+        @cli.Command(help: "Put this folder first; the server keeps the version it replaces")
+        force: bool = false,
+        @cli.Command(short: "C", help: "Folder", default: ".")
+        folder: str,
+        @cli.Command(help: "Say what would happen without sending")
+        dry_run: bool = false,
+        @cli.Command(help: "Print JSON")
+        json: bool = false,
+    },
+    @cli.Command(help: "Bring the server's versions here")
+    Receive {
+        @cli.Command(help: "Put the server first; the version it replaces here is kept")
+        force: bool = false,
+        @cli.Command(short: "C", help: "Folder", default: ".")
+        folder: str,
+        @cli.Command(help: "Fetch, and say which files would change without changing them")
+        dry_run: bool = false,
+        @cli.Command(help: "Print JSON")
+        json: bool = false,
+    },
+    @cli.Command(help: "Versions that a forced change or a deleted branch replaced")
+    Kept {
+        @cli.Command(short: "C", help: "Folder", default: ".")
+        folder: str,
+        @cli.Command(help: "Do not ask the server")
+        offline: bool = false,
+        @cli.Command(help: "Print JSON")
+        json: bool = false,
+    },
+    @cli.Command(help: "Bring an old version back as a new one")
+    Recover {
+        @cli.Command(positional: true, help: "An id from bgit log, or a name from bgit kept")
+        version: str,
+        @cli.Command(positional: true, help: "Only these files or folders")
+        paths: Vec<str> = [],
+        @cli.Command(short: "C", help: "Folder", default: ".")
+        folder: str,
+        @cli.Command(help: "Say what would change without changing it")
+        dry_run: bool = false,
+        @cli.Command(help: "Print JSON")
+        json: bool = false,
+    },
+    @cli.Command(help: "Run the server. It has no sign-in, so it only listens on a Tailscale address or 127.0.0.1")
+    Serve {
+        @cli.Command(help: "Folder that holds the repositories")
+        root: str,
+        @cli.Command(help: "Address and port, such as 127.0.0.1:8850")
+        listen: str,
+    },
+    @cli.Command(help: "On the server, make a copy of every repository that is safe to back up")
+    Snapshot {
+        @cli.Command(help: "Folder that holds the repositories")
+        root: str,
+        @cli.Command(help: "Where the copy goes; it replaces the copy made last time and must be on the same disk")
+        to: str,
+        @cli.Command(help: "Print JSON")
+        json: bool = false,
+    },
+    @cli.Command(help: "A short guide for agents")
+    Skill,
+    @cli.Command(help: "Every command and exit code")
+    Describe {
+        @cli.Command(help: "Print JSON")
+        json: bool = false,
+    },
+}
+
+@derive(std.Json)
+priv struct Trouble {
+    code: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct Sorry { error: Trouble }
+
+@derive(std.Json)
+priv struct Row {
+    path: str
+    what: str
+}
+
+@derive(std.Json)
+priv struct Told {
+    changed: bool
+    version: Option<str>
+    changes: Vec<Row>
+    skipped: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Moved {
+    changed: bool
+    version: str
+    ahead: bool
+    kept: Option<str>
+    changes: Vec<Row>
+}
+
+@derive(std.Json, Copy)
+priv struct Copied { repositories: u64 }
+
+@derive(std.Json)
+priv struct Spare {
+    name: str
+    id: str
+    here: bool
+    server: bool
+}
+
+@derive(std.Json)
+priv struct Spares { kept: Vec<Spare> }
+
+priv fn say<T: std.Json>(value: T, json: bool, words: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json { std.sys.Stdio.write_out("${std.json.encode(value)}\n")? } else { std.sys.Stdio.write_out("$words\n")? }
+}
+
+priv fn sorry(code: str, message: str, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json { std.sys.Stdio.write_out("${std.json.encode(Sorry { error: Trouble { code: code.clone(), message: message.clone() } })}\n") ?? () }
+    std.sys.Stdio.eprintln("bgit: $message ($code)")
+    exit_of(code)
+}
+
+priv fn rows(changes: Vec<bgit.folder.Change>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for c in changes { out.push(Row { path: c.path.clone(), what: c.what.clone() }) }
+    out
+}
+
+priv fn listing(changes: Vec<bgit.folder.Change>, skipped: Vec<str>) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in changes {
+        if n == 20 {
+            out.push("\n  and ${changes.len() - 20} more")
+            break
+        }
+        out.push("\n  ${c.what} ${c.path}")
+        n += 1
+    }
+    for s in skipped { out.push("\n  not saved: $s") }
+    out
+}
+
+priv fn files(n: u64) -> str { if n == 1 { "1 file" } else { "$n files" } }
+
+priv fn short(id: git.Oid) -> str { id.short_hex(12) }
+
+priv fn told(s: bgit.work.Saved) -> Told {
+    Told { changed: s.changed, version: if s.version is .Some(v) { .Some(v.to_hex()) } else { .None }, changes: rows(s.changes), skipped: s.skipped.clone() }
+}
+
+priv fn spare(folder: str, offline: bool, json: bool) needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let p = bgit.work.open(folder)?
+    let out: Vec<Spare> = []
+    for r in bgit.upload.refs_of(p.repo)? { if r.name.starts_with(bgit.refs.KEPT) { out.push(Spare { name: r.name.clone(), id: r.oid.to_hex(), here: true, server: false }) } }
+    if !offline && bgit.work.server_of(p.repo) is .Some(url) {
+        for r in refs_at(url, bgit.upload.FETCH)?.refs {
+            if !r.name.starts_with(bgit.refs.KEPT) { continue }
+            let known = false
+            for s in mut out {
+                if s.name == r.name {
+                    s.server = true
+                    known = true
+                }
+            }
+            if !known { out.push(Spare { name: r.name.clone(), id: r.oid.to_hex(), here: false, server: true }) }
+        }
+    }
+    let words = if out.len() == 0 { "Nothing has been replaced by force" } else { "" }
+    for s in out {
+        if words != "" { words.push("\n") }
+        words.push("${s.name}  ${if s.here && s.server { "here and on the server" } else if s.here { "here" } else { "on the server" }}")
+    }
+    say(Spares { kept: out }, json, words)?
+}
+
+priv fn landed(t: Taken, dry: bool, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let words = if !t.changed { if t.ahead { "This folder is ahead of the server; run bgit send" } else { "Already up to date" } }
+        else { "${if dry { "Would move to" } else { "Now at" }} ${short(t.version)}, ${files(t.changes.len())}${listing(t.changes, [])}${if t.kept is .Some(k) { "\nYour earlier version is kept as $k" } else { "" }}" }
+    say(Moved { changed: t.changed, version: t.version.to_hex(), ahead: t.ahead, kept: t.kept.clone(), changes: rows(t.changes) }, json, words)?
+}
+
+priv fn run(c: Command) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.Client } fails { bgit.Refusal, git.Error, std.sys.IoError, http.WorkerLimitExceeded } {
+    match c {
+        .Save { message, folder, dry_run, json } => {
+            let s = bgit.work.save(folder, message, dry_run)?
+            let words = if !s.changed { "Nothing to save${listing([], s.skipped)}" }
+                else if dry_run { "Would save ${files(s.changes.len())}${listing(s.changes, s.skipped)}" }
+                else { "Saved ${if s.version is .Some(v) { short(v) } else { "" }}, ${files(s.changes.len())}${listing(s.changes, s.skipped)}" }
+            say(told(s), json, words)?
+        },
+        .Send { force, folder, dry_run, json } => {
+            let s = send(folder, force, dry_run)?
+            let words = if !s.changed { "The server already has ${short(s.version)}" } else { "${if dry_run { "Would send" } else { "Sent" }} ${short(s.version)}${if s.kept is .Some(k) { "\nThe server's earlier version is kept as $k" } else { "" }}" }
+            say(Moved { changed: s.changed, version: s.version.to_hex(), ahead: false, kept: s.kept.clone(), changes: [] }, json, words)?
+        },
+        .Receive { force, folder, dry_run, json } => landed(receive(folder, force, dry_run)?, dry_run, json)?,
+        .Kept { folder, offline, json } => spare(folder, offline, json)?,
+        .Recover { version, paths, folder, dry_run, json } => {
+            let from = locate(folder, version)?
+            let s = bgit.work.restore(folder, from, paths, dry_run)?
+            let words = if !s.changed { "The folder already matches ${short(from)}" } else { "${if dry_run { "Would bring back" } else { "Brought back" }} ${short(from)}, ${files(s.changes.len())}${listing(s.changes, [])}" }
+            say(told(s), json, words)?
+        },
+        .Serve { root, listen } => serve(root, read_place(listen)?)?,
+        .Snapshot { root, to, json } => {
+            let n = bgit.snapshot.take(root, to)?
+            say(Copied { repositories: n }, json, "Copied $n repositories to $to")?
+        },
+        .Skill => std.sys.Stdio.write_out("$SKILL\n")?,
+        .Describe { json } => {
+            let words = ""
+            for a in abilities() { words.push("${a.command}: ${a.about}\n") }
+            for e in endings() { words.push("\n${e.exit} ${e.code}: ${e.about}") }
+            say(Guide { version: bgit.VERSION.clone(), commands: abilities(), endings: endings() }, json, words)?
+        },
+    }
+    0
+}
+
+priv fn failure(e: bgit.Refusal, json: bool) -> u8 needs { std.sys.Stdio } { sorry(e.code, e.message, json) }
+
+priv const PAGE: str = """
+pager=$$1; shift
+COLUMNS=$${COLUMNS:-$$(stty size </dev/tty 2>/dev/null | cut -d' ' -f2)}
+export COLUMNS BGIT_PAGED=1
+"$$@" | { LESS=$${LESS-FRX}; LV=$${LV--c}; export LESS LV; eval "$$pager"; }
+"""
+
+priv fn paged(words: Vec<str>) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if words.len() == 0 || !["log", "show", "diff", "blame"].any({ w => w == words[0] }) || !std.sys.Stdio.is_tty(1) || std.sys.Env.var("BGIT_PAGED").is_some() { return .None }
+    let own = bgit.config.personal("")
+    let pager = std.sys.Env.var("GIT_PAGER") ?? bgit.config.get(own, "core", "pager") ?? std.sys.Env.var("PAGER") ?? "less"
+    if pager.is_empty() || pager == "cat" { return .None }
+    let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return .None }
+    let args: Vec<str> = ["-c", PAGE.clone(), "sh", pager, me]
+    for w in words { args.push(w.clone()) }
+    let good = bgit.cli.hook.call("/bin/sh", args, "") catch { bgit.Refusal { .. } => return .None }
+    .Some(if good { 0 } else { 1 })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        std.sys.Process.ignore_sigpipe()
+        let words = std.os.args()
+        let dir = "."
+        let page = true
+        while words.len() > 0 {
+            if words[0] == "-C" && words.len() > 1 {
+                dir = if words[1].starts_with("/") || dir == "." { words[1].clone() } else { "$dir/${words[1]}" }
+                words.drop_front(2)
+            } else if words[0] == "--no-pager" || words[0] == "-P" {
+                page = false
+                words.drop_front(1)
+            } else {
+                break
+            }
+        }
+        if words.len() == 0 || words[0] == "help" || words[0] == "--help" || words[0] == "-h" {
+            std.sys.Stdio.write_out("$HELP\n") ?? ()
+            return 0
+        }
+        if words[0] == "version" || words[0] == "--version" || words[0] == "-V" {
+            std.sys.Stdio.write_out("bgit ${bgit.VERSION}\n") ?? ()
+            return 0
+        }
+        let json = words.any({ a => a == "--json" })
+        if page && dir == "." && paged(words) is .Some(code) { return code }
+        let done = try { bgit.cli.look.run(words[0], words[1..words.len()], dir)? } catch {
+            bgit.Refusal { code, message } => .Some(sorry(code, message, json)),
+            std.sys.IoError { kind, path } => .Some(sorry("failed", "$path: ${kind.message()}", json)),
+            e => .Some(failure(bgit.wrong(e), json)),
+        }
+        if done is .Some(code) { return code }
+        if !abilities().any({ a => a.command == words[0] }) {
+            return sorry("usage", if words[0].starts_with("-") { "bgit does not know the option ${words[0]}; see bgit --help" } else { "bgit has no '${words[0]}'; git does, and works in the same folder" }, json)
+        }
+        let asked: Result<Command, cli.Usage> = try cli.parse<Command>(words)
+        match asked {
+            .Err(usage) => if json && usage.code != 0 { sorry("usage", usage.message.trim(), true) } else { cli.report(usage) },
+            .Ok(c) => try { run(c)? } catch {
+                bgit.Refusal { code, message } => sorry(code, message, json),
+                std.sys.IoError { kind, path } => sorry("failed", "$path: ${kind.message()}", json),
+                http.WorkerLimitExceeded { .. } => sorry("failed", "this machine cannot run that many workers", json),
+                e => failure(bgit.wrong(e), json),
+            },
+        }
+    }
+}

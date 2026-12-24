@@ -1,0 +1,196 @@
+namespace bgit.shelf
+
+priv const LOOSE_MOST: u64 = 100
+priv const LOOSE_BYTES: u64 = 8_388_608
+priv const LEVEL: u8 = 4
+
+priv fn scratch_name(dir: str, start: str) -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+    "${dir}/${start}${pid}_${nonce}"
+}
+
+pub fn place(path: str, scratch: str, bytes: [u8], how: std.os.SyncMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(scratch, .CreateNew)?
+    let wrote = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, how)?
+        Option<std.sys.IoError>.None
+    } catch { e => .Some(e) }
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Some(e) {
+        std.sys.Fs.remove(scratch) ?? ()
+        fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
+    }
+    std.sys.Fs.rename(scratch, path)?
+}
+
+pub fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+priv fn rank(kind: git.ObjectKind) -> u8 {
+    match kind {
+        .Blob => 0,
+        .Tree => 1,
+        .Commit => 2,
+        .Tag => 3,
+    }
+}
+
+pub fn keep_loose(repo: git.Repo, store: git.object.Store, fresh: Vec<bgit.look.Fresh>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: Set<str> = Set.new()
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let objects = repo.objects_dir()
+    let raw: Vec<u8> = []
+    let packed: Vec<u8> = []
+    for turn in 0u8..4u8 {
+        for f in fresh {
+            if rank(f.kind) != turn || store.exists(f.oid) { continue }
+            raw.clear()
+            packed.clear()
+            raw.push_bytes(std.bytes.of_str("${f.kind.name()} ${f.data.len()}"))
+            raw.push(0)
+            raw.push_bytes(f.data)
+            let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(raw, LEVEL, mut scratch, mut packed)
+            let hex = f.oid.to_hex()
+            let dir = "${objects}/${hex[0..2]}"
+            if !dirs.contains(dir) {
+                if !std.sys.Fs.exists(dir)? {
+                    std.sys.Fs.make_dir_all(dir)?
+                    let _ = dirs.insert(objects.clone())
+                }
+                let _ = dirs.insert(dir.clone())
+            }
+            place("${dir}/${hex[2..40]}", scratch_name(dir, "tmp_obj_bgit_"), packed, .Ordered)?
+        }
+    }
+    for d in dirs.items_view() { sync_dir(d)? }
+}
+
+pub fn keep_pack(repo: git.Repo, pack: [u8], move entries: Vec<bgit.pack.Entry>, sum: git.Oid) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = repo.packs_dir()
+    let stem = "${dir}/pack-${sum.to_hex()}"
+    if std.sys.Fs.exists("${stem}.idx")? && std.sys.Fs.exists("${stem}.pack")? { return }
+    std.sys.Fs.make_dir_all(dir)?
+    let idx = bgit.pack.index(pack, move entries, sum)
+    place("${stem}.pack", scratch_name(dir, "tmp_pack_bgit_"), pack, .Ordered)?
+    place("${stem}.idx", scratch_name(dir, "tmp_idx_bgit_"), idx, .Ordered)?
+    sync_dir(dir)?
+    sync_dir(repo.objects_dir())?
+}
+
+pub struct Checked {
+    pub count: u64
+    priv entries: Vec<bgit.pack.Entry>
+    priv kept: Vec<bgit.look.Fresh>
+}
+
+pub fn check(repo: git.Repo, pack: [u8]) -> Checked needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let n = bgit.pack.count(pack)?
+    let links = bgit.look.Links.new(if n <= LOOSE_MOST { LOOSE_BYTES } else { 0 })
+    let entries = bgit.pack.scan(pack, mut links)?
+    let store = git.object.Store.open(repo)?
+    for need in links.need.keys_view() {
+        let .Some(want) = links.need.lookup(need) else { continue }
+        let got = if links.have.lookup(need) is .Some(k) { k } else {
+            if !store.exists(need) { fail bgit.Refusal { code: "incomplete", message: "the bundle leaves out ${need.short_hex(12)}, which it needs" } }
+            store.read_header(need)?.kind
+        }
+        if got != want { fail bgit.Refusal { code: "bad-object", message: "${need.short_hex(12)} is not the kind of piece it is used as" } }
+    }
+    let bgit.look.Links { have: _, need: _, kept, room: _ } = move links
+    Checked { count: n, entries, kept }
+}
+
+pub fn keep(repo: git.Repo, pack: [u8], c: Checked) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if c.count == 0 { return }
+    if c.count <= LOOSE_MOST && c.kept.len() == c.count {
+        keep_loose(repo, git.object.Store.open(repo)?, c.kept)?
+        return
+    }
+    let at = pack.len() - 20
+    let .Some(sum) = git.Oid.try_from_bytes(.Sha1, pack[at..at + 20]) else { return }
+    keep_pack(repo, pack, c.entries.clone(), sum)?
+}
+
+pub fn mend(repo: git.Repo) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let objects = repo.objects_dir()
+    for d in std.sys.Fs.list(objects)? {
+        if !(d.kind is .Dir) { continue }
+        let dir = bgit.join(objects, d.name)
+        for f in std.sys.Fs.list(dir)? { if f.name.starts_with("tmp_") && f.name.contains("_bgit_") { std.sys.Fs.remove(bgit.join(dir, f.name))? } }
+        sync_dir(dir)?
+    }
+    sync_dir(objects)?
+}
+
+@derive(Copy)
+priv struct Spot {
+    at: u64
+    oid: git.Oid
+}
+
+priv fn find(spots: Vec<Spot>, at: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = spots.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if spots[mid].at == at { return .Some(mid) }
+        if spots[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn bundle(
+    repo: git.Repo, mut store: git.object.Store, wanted: Vec<git.Oid>, level: u8,
+) -> bgit.pack.Builder needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let b = bgit.pack.Builder.new(level)
+    let going: Set<git.Oid> = Set.with_capacity(wanted.len())
+    for w in wanted { let _ = going.insert(w) }
+    let done: Set<git.Oid> = Set.new()
+    let dir = repo.packs_dir()
+    let names: Vec<std.sys.DirEntry> = if wanted.len() >= 16 { std.sys.Fs.list(dir) ?? [] } else { [] }
+    for f in names {
+        if !f.name.ends_with(".idx") { continue }
+        let stem = "${dir}/${f.name[0..f.name.len() - 4]}"
+        if !std.sys.Fs.exists("${stem}.pack")? { continue }
+        let ix = git.pack.parse_idx_options(.Sha1, std.sys.Fs.read("${stem}.idx")?, false)?
+        let hits: Vec<Spot> = []
+        for w in wanted {
+            if done.contains(w) { continue }
+            if ix.find(w) is .Some(at) { hits.push(Spot { at, oid: w }) }
+        }
+        if hits.len() < 16 { continue }
+        let spots: Vec<Spot> = Vec.with_capacity(ix.len())
+        for i in 0..ix.len() {
+            let .Some(oid) = ix.oid_at(i) else { continue }
+            if ix.find(oid) is .Some(at) { spots.push(Spot { at, oid }) }
+        }
+        spots.sort_by { a, b => a.at.cmp(b.at) }
+        hits.sort_by { a, b => a.at.cmp(b.at) }
+        let raw = std.sys.Fs.read("${stem}.pack")?
+        if raw.len() < 32 { continue }
+        let limit = raw.len() - 20
+        for h in hits {
+            let .Some(i) = find(spots, h.at) else { continue }
+            let end = if i + 1 < spots.len() { spots[i + 1].at } else { limit }
+            let head = bgit.pack.head(raw, h.at, end)?
+            let base: Option<git.Oid> = if head.code == 6 {
+                if find(spots, head.base) is .Some(j) { .Some(spots[j].oid) } else { .None }
+            } else { head.name }
+            if head.code >= 6 {
+                let .Some(from) = base else { continue }
+                if !going.contains(from) { continue }
+            }
+            b.relay(h.oid, head, base, raw.view_of()[head.body..end])
+            let _ = done.insert(h.oid)
+        }
+    }
+    for w in wanted {
+        if !done.insert(w) { continue }
+        let o = store.read(w)?
+        b.add(w, o.kind, o.data)
+    }
+    let _ = b.finish()
+    b
+}

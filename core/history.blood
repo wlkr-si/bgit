@@ -1,0 +1,518 @@
+namespace bgit.history
+
+pub const NOWHERE: u32 = 4_294_967_295
+priv const CHART: u32 = 4_294_967_294
+
+priv const LOADED: u32 = 1
+priv const SHALLOW: u32 = 2
+priv const LAZY: u64 = 1000
+priv const CHUNK: u64 = 1024
+
+@derive(Copy)
+priv struct Node {
+    time: i64
+    offset: u64
+    tree: bgit.Id
+    pack: u32
+    place: u32
+    a: u32
+    b: u32
+    many: u32
+    flags: u32
+}
+
+pub struct History {
+    priv nodes: Vec<Node>
+    priv back: Vec<Vec<std.sync.Atomic<u32>>>
+    priv loose: Map<bgit.Id, u32>
+    priv loose_ids: Vec<bgit.Id>
+    priv more: Map<u32, Vec<u32>>
+    priv misses: u64
+    priv whole: bool
+    priv chart: Vec<std.sync.Atomic<u32>>
+    priv plain: bool
+    pub keep: bool
+    priv held: u64
+    priv texts: Map<u32, Vec<u8>>
+    pub patience: u64
+}
+
+@derive(Copy)
+pub struct Facts {
+    pub tree: bgit.Id
+    pub time: i64
+    pub parents: u64
+}
+
+priv const NEW: Node = Node { time: 0, offset: 0, tree: bgit.NONE, pack: NOWHERE, place: 0, a: NOWHERE, b: NOWHERE, many: 0, flags: 0 }
+
+pub fn History.new() -> History { History { nodes: [], back: [], loose: Map.new(), loose_ids: [], more: Map.new(), misses: 0, whole: false, chart: [], plain: false, keep: false, held: 0, texts: Map.new(), patience: std.u64.MAX } }
+
+pub fn History.len(h: History) -> u64 { h.nodes.len() }
+
+priv fn History.ready(mut h: History, v: bgit.vault.Vault, k: u64) {
+    while h.back.len() < v.count() { h.back.push([]) }
+    if h.back[k].len() == 0 { h.back[k] = std.Vec.zeroed_atomic_u32(v.pack(k).count) }
+}
+
+@inline
+priv fn seen_at(row: [std.sync.Atomic<u32>], i: u64) -> u32 { row[i].load(std.sync.Ordering.Relaxed) }
+
+@inline
+priv fn set_at(row: [std.sync.Atomic<u32>], i: u64, x: u32) { row[i].store(x, std.sync.Ordering.Relaxed) }
+
+priv fn History.charted(mut h: History, v: bgit.vault.Vault, at: u64) -> u32 {
+    if h.chart.len() == 0 { h.chart = std.Vec.zeroed_atomic_u32(v.known()) }
+    let had = seen_at(h.chart, at)
+    if had != 0 { return had - 1 }
+    let n = h.nodes.len().to_u32()
+    set_at(h.chart, at, n + 1)
+    h.nodes.push(Node { pack: CHART, place: at.to_u32(), ..NEW })
+    n
+}
+
+pub fn History.number(mut h: History, v: bgit.vault.Vault, id: bgit.Id) -> u32 {
+    if !h.plain && v.known() > 0 && v.known_find(id) is .Some(at) { return h.charted(v, at) }
+    if v.place(id) is .Some(p) {
+        h.ready(v, p.0)
+        let had = seen_at(h.back[p.0], p.1)
+        if had != 0 { return had - 1 }
+        let n = h.nodes.len().to_u32()
+        set_at(h.back[p.0], p.1, n + 1)
+        h.nodes.push(Node { pack: p.0.to_u32(), place: p.1.to_u32(), offset: v.pack(p.0).offset(p.1), ..NEW })
+        return n
+    }
+    if h.loose.lookup(id) is .Some(n) { return n }
+    let n = h.nodes.len().to_u32()
+    h.nodes.push(Node { place: h.loose_ids.len().to_u32(), ..NEW })
+    h.loose_ids.push(id)
+    h.loose.insert(id, n)
+    n
+}
+
+pub fn History.id(h: History, v: bgit.vault.Vault, n: u32) -> bgit.Id {
+    let x = h.nodes[n.to_u64()]
+    if x.pack == CHART { return v.known_id(x.place.to_u64()) }
+    if x.pack == NOWHERE { h.loose_ids[x.place.to_u64()] } else { v.pack(x.pack.to_u64()).id(x.place.to_u64()) }
+}
+
+pub fn History.spot(h: History, n: u32) -> Option<bgit.vault.Spot> {
+    let x = h.nodes[n.to_u64()]
+    if x.pack == NOWHERE || x.pack == CHART { .None } else { .Some(bgit.vault.Spot { pack: x.pack.to_u64(), offset: x.offset }) }
+}
+
+pub fn History.read(h: History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, n: u32) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if h.keep && h.texts.get_view(n) is .Some(text) {
+        r.data.clear()
+        r.data.push_bytes(text.view_of())
+        return
+    }
+    if h.spot(n) is .Some(s) {
+        if r.unpack(v, s)? != bgit.vault.COMMIT { fail bgit.Refusal { code: "damaged", message: "a version is malformed" } }
+    } else {
+        r.expect(v, h.id(v, n), bgit.vault.COMMIT)?
+    }
+}
+
+pub fn History.shallow(mut h: History, v: bgit.vault.Vault, git_dir: str) needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("$git_dir/shallow")? } catch { std.sys.IoError { .. } => return, std.Malformed { .. } => return }
+    h.plain = true
+    for line in text.lines() {
+        if bgit.Id.from_hex(line) is .Some(id) {
+            let n = h.number(v, id).to_u64()
+            h.nodes[n].flags = h.nodes[n].flags | SHALLOW
+        }
+    }
+}
+
+priv fn seconds(line: [u8]) -> i64 {
+    let at = line.len()
+    while at > 0 && line[at - 1] != '>' { at -= 1 }
+    while at < line.len() && line[at] == ' ' { at += 1 }
+    let below = at < line.len() && line[at] == '-'
+    if below { at += 1 }
+    let n: i64 = 0
+    while at < line.len() && line[at] >= '0' && line[at] <= '9' && n < 1_000_000_000_000_000 {
+        n = n * 10 + (line[at] - '0').to_i64()
+        at += 1
+    }
+    if below { -n } else { n }
+}
+
+pub fn facts(data: [u8], mut parents: Vec<bgit.Id>) -> Facts fails { bgit.Refusal } {
+    if data.len() < 46 || !data.starts_with("tree ") { fail bgit.Refusal { code: "damaged", message: "a version is malformed" } }
+    let .Some(tree) = bgit.Id.from_hex(data[5..45]) else { fail bgit.Refusal { code: "damaged", message: "a version is malformed" } }
+    let at: u64 = 46
+    let n: u64 = 0
+    while at + 48 <= data.len() && data[at..at + 7].starts_with("parent ") {
+        let .Some(p) = bgit.Id.from_hex(data[at + 7..at + 47]) else { fail bgit.Refusal { code: "damaged", message: "a version is malformed" } }
+        parents.push(p)
+        n += 1
+        at += 48
+    }
+    let time: i64 = 0
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        if end == at { break }
+        if data[at..end].starts_with("committer ") {
+            time = seconds(data[at..end])
+            break
+        }
+        at = end + 1
+    }
+    Facts { tree, time, parents: n }
+}
+
+priv fn History.link(mut h: History, v: bgit.vault.Vault, n: u64, parents: [bgit.Id]) {
+    if (h.nodes[n].flags & SHALLOW) != 0 { return }
+    h.nodes[n].many = parents.len().to_u32()
+    let extra: Vec<u32> = []
+    for i in 0..parents.len() {
+        let p = h.number(v, parents[i])
+        if i == 0 { h.nodes[n].a = p } else if i == 1 { h.nodes[n].b = p } else { extra.push(p) }
+    }
+    if extra.len() > 0 { h.more.insert(n.to_u32(), move extra) }
+}
+
+priv fn History.copy_row(mut h: History, v: bgit.vault.Vault, i: u64) needs { std.tasks.Tasks } {
+    h.misses += 1
+    if !h.whole && h.misses > std.num.min(v.known() / 64, h.patience) {
+        h.whole = true
+        h.copy_all(v)
+        if (h.nodes[i].flags & LOADED) != 0 { return }
+    }
+    let up: Vec<u64> = []
+    let (tree, time) = v.known_row(h.nodes[i].place.to_u64(), mut up)
+    h.nodes[i].tree = tree
+    h.nodes[i].time = time
+    h.nodes[i].many = up.len().to_u32()
+    let extra: Vec<u32> = []
+    for k in 0..up.len() {
+        let p = h.charted(v, up[k])
+        if k == 0 { h.nodes[i].a = p } else if k == 1 { h.nodes[i].b = p } else { extra.push(p) }
+    }
+    if extra.len() > 0 { h.more.insert(i.to_u32(), move extra) }
+    h.nodes[i].flags = h.nodes[i].flags | LOADED
+}
+
+priv fn copy_part(v: bgit.vault.Vault, base: u64, at: u64, chart: [std.sync.Atomic<u32>], wide: std.sync.Mutex<Vec<(u64, Vec<u32>)>>, mut out: [Node]) {
+    let up: Vec<u64> = []
+    for j in 0..out.len() {
+        let (tree, time) = v.known_row(at + j, mut up)
+        out[j].pack = CHART
+        out[j].place = (at + j).to_u32()
+        out[j].tree = tree
+        out[j].time = time
+        out[j].many = up.len().to_u32()
+        out[j].flags = LOADED
+        if up.len() > 0 { out[j].a = seen_at(chart, up[0]) - 1 }
+        if up.len() > 1 { out[j].b = seen_at(chart, up[1]) - 1 }
+        if up.len() > 2 {
+            let extra: Vec<u32> = []
+            for k in 2..up.len() { extra.push(seen_at(chart, up[k]) - 1) }
+            wide.with { mut w => w.push((base + at + j, std.mem.take(mut extra))) }
+        }
+    }
+}
+
+priv fn History.copy_all(mut h: History, v: bgit.vault.Vault) needs { std.tasks.Tasks } {
+    let base = h.nodes.len()
+    let total = v.known()
+    let twins: Vec<(u64, u64)> = []
+    for at in 0..total {
+        let had = seen_at(h.chart, at)
+        if had == 0 { set_at(h.chart, at, (base + at + 1).to_u32()) } else { twins.push(((had - 1).to_u64(), base + at)) }
+    }
+    let grown: Vec<Node> = std.Vec.filled(base + total, NEW)
+    for i in 0..base { grown[i] = h.nodes[i] }
+    let wide: std.sync.Mutex<Vec<(u64, Vec<u32>)>> = std.sync.Mutex.new([])
+    let chart = h.chart.view_of()
+    std.tasks.par_for_chunks_mut(mut grown.slice_mut(base, base + total), CHUNK * 4) { c, mut some => copy_part(v, base, c * CHUNK * 4, chart, wide, mut some) }
+    h.nodes = move grown
+    let more = std.sync.Mutex.into_inner(move wide)
+    for one in move more {
+        let (n, extra) = move one
+        for t in twins { if t.1 == n { h.more.insert(t.0.to_u32(), extra.clone()) } }
+        h.more.insert(n.to_u32(), move extra)
+    }
+    for t in twins {
+        let (to, from) = t
+        if (h.nodes[to].flags & LOADED) != 0 { continue }
+        h.nodes[to] = h.nodes[from]
+    }
+}
+
+pub fn History.load(mut h: History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, n: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let i = n.to_u64()
+    if (h.nodes[i].flags & LOADED) != 0 { return }
+    if h.nodes[i].pack == CHART {
+        h.copy_row(v, i)
+        return
+    }
+    h.misses += 1
+    if !h.whole && h.chart.len() == 0 && h.misses > std.num.min(LAZY + v.objects() / 85, h.patience) {
+        h.whole = true
+        h.sweep(v)
+        if (h.nodes[i].flags & LOADED) != 0 { return }
+    }
+    h.read(v, mut r, n)?
+    let parents: Vec<bgit.Id> = []
+    let f = facts(r.data, mut parents)?
+    if h.keep && h.held < 67_108_864 {
+        h.held += r.data.len()
+        h.texts.insert(n, r.data.clone())
+    }
+    h.nodes[i].tree = f.tree
+    h.nodes[i].time = f.time
+    h.link(v, i, parents)
+    h.nodes[i].flags = h.nodes[i].flags | LOADED
+}
+
+pub fn History.parents(h: History, n: u32) -> u64 { h.nodes[n.to_u64()].many.to_u64() }
+
+pub fn History.parent(h: History, n: u32, k: u64) -> u32 {
+    if k == 0 { return h.nodes[n.to_u64()].a }
+    if k == 1 { return h.nodes[n.to_u64()].b }
+    let .Some(extra) = h.more.get_view(n) else { return NOWHERE }
+    extra[k - 2]
+}
+
+pub fn History.time(h: History, n: u32) -> i64 { h.nodes[n.to_u64()].time }
+
+pub fn History.tree(h: History, n: u32) -> bgit.Id { h.nodes[n.to_u64()].tree }
+
+priv struct Order {
+    ready: bool
+    all: Vec<u64>
+    many: u64
+}
+
+priv const STEP: u64 = 32
+
+@inline
+priv fn Order.number(o: Order, p: view bgit.vault.Pack, i: u64) -> u64 { if o.ready { p.nth(i) } else { o.all[i] & 16_777_215 } }
+
+priv fn front(p: view bgit.vault.Pack) -> Order {
+    let out = Order { ready: p.sorted(), all: [], many: 0 }
+    if !out.ready {
+        if p.count >= 16_777_216 { return out }
+        out.all.reserve(p.count)
+        for i in 0..p.count { out.all.push((p.offset(i) << 24) | i) }
+        out.all.sort_unstable()
+    }
+    let body = p.bytes()
+    let last: u64 = 0
+    let quiet = std.num.max(p.count / 50, 4096)
+    let i: u64 = 0
+    while i < p.count && i - last <= quiet {
+        if bgit.vault.kind_at(body, p.offset(out.number(p, i))) == bgit.vault.COMMIT { last = i }
+        i += STEP
+    }
+    out.many = std.num.min(last + STEP, p.count)
+    out
+}
+
+priv fn claim(p: view bgit.vault.Pack, order: Order, row: [std.sync.Atomic<u32>], base: u64, from: u64, to: u64, twins: std.sync.Mutex<Vec<(u64, u64)>>) {
+    for i in from..to {
+        let (had, won) = row[order.number(p, i)].compare_exchange(0, (base + i + 1).to_u32(), std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+        if !won { twins.with { mut t => t.push(((had - 1).to_u64(), base + i)) } }
+    }
+}
+
+priv struct Left {
+    node: u64
+    parents: Vec<bgit.Id>
+}
+
+priv fn note(todo: std.sync.Mutex<Vec<Left>>, node: u64, parents: [bgit.Id]) {
+    todo.with { mut t =>
+        let own: Vec<bgit.Id> = []
+        for p in parents { own.push(p) }
+        t.push(Left { node, parents: move own })
+    }
+}
+
+priv fn known(v: bgit.vault.Vault, back: [Vec<std.sync.Atomic<u32>>], id: bgit.Id) -> u32 {
+    let .Some(p) = v.place(id) else { return NOWHERE }
+    if back[p.0].len() == 0 { return NOWHERE }
+    let had = seen_at(back[p.0], p.1)
+    if had == 0 { NOWHERE } else { had - 1 }
+}
+
+priv fn parse(
+    v: bgit.vault.Vault, k: u64, body: [u8], order: Order, base: u64, at: u64, back: [Vec<std.sync.Atomic<u32>>], todo: std.sync.Mutex<Vec<Left>>, mut out: [Node],
+) needs { std.sys.Fs } {
+    let r = bgit.vault.Reader.new()
+    let parents: Vec<bgit.Id> = []
+    for j in 0..out.len() {
+        let i = at + j
+        let place = order.number(v.pack(k), i)
+        let offset = v.pack(k).offset(place)
+        out[j].pack = k.to_u32()
+        out[j].place = place.to_u32()
+        out[j].offset = offset
+        if bgit.vault.kind_at(body, offset) != bgit.vault.COMMIT { continue }
+        let good = try { r.header(v, bgit.vault.Spot { pack: k, offset })?; true } catch { bgit.Refusal { .. } => false }
+        if !good { continue }
+        parents.clear()
+        let f = try { facts(r.data, mut parents)? } catch { bgit.Refusal { .. } => continue }
+        out[j].tree = f.tree
+        out[j].time = f.time
+        out[j].many = parents.len().to_u32()
+        out[j].flags = LOADED
+        let open = parents.len() > 2
+        if parents.len() > 0 {
+            out[j].a = known(v, back, parents[0])
+            if out[j].a == NOWHERE { open = true }
+        }
+        if parents.len() > 1 {
+            out[j].b = known(v, back, parents[1])
+            if out[j].b == NOWHERE { open = true }
+        }
+        if open { note(todo, base + i, parents) }
+    }
+}
+
+pub fn History.sweep(mut h: History, v: bgit.vault.Vault) needs { std.sys.Fs, std.tasks.Tasks } {
+    let orders: Vec<Order> = []
+    let bases: Vec<u64> = []
+    let shared: std.sync.Mutex<Vec<(u64, u64)>> = std.sync.Mutex.new([])
+    let total = h.nodes.len()
+    for k in 0..v.count() {
+        let order = front(v.pack(k))
+        let base = total
+        bases.push(base)
+        total += order.many
+        if order.many > 0 {
+            h.ready(v, k)
+            let row = h.back[k].view_of()
+            let chunks = (order.many + CHUNK - 1) / CHUNK
+            std.tasks.parallel_for(chunks) { c => claim(v.pack(k), order, row, base, c * CHUNK, std.num.min(c * CHUNK + CHUNK, order.many), shared) }
+        }
+        orders.push(move order)
+    }
+    let twins = std.sync.Mutex.into_inner(move shared)
+    let todo: std.sync.Mutex<Vec<Left>> = std.sync.Mutex.new([])
+    let grown: Vec<Node> = std.Vec.filled(total, NEW)
+    for i in 0..h.nodes.len() { grown[i] = h.nodes[i] }
+    let back = std.mem.take(mut h.back)
+    for k in 0..orders.len() {
+        let many = orders[k].many
+        if many == 0 { continue }
+        let base = bases[k]
+        let body = v.pack(k).bytes()
+        let part = grown.slice_mut(base, base + many)
+        std.tasks.par_for_chunks_mut(mut part, CHUNK) { c, mut some => parse(v, k, body, orders[k], base, c * CHUNK, back, todo, mut some) }
+    }
+    h.back = move back
+    h.nodes = move grown
+    for t in twins {
+        let (to, from) = t
+        if (h.nodes[to].flags & LOADED) != 0 || (h.nodes[from].flags & LOADED) == 0 { continue }
+        let keep = h.nodes[to].flags
+        h.nodes[to] = h.nodes[from]
+        h.nodes[to].flags = keep | LOADED
+        if (keep & SHALLOW) != 0 { h.nodes[to].many = 0 }
+    }
+    for left in std.sync.Mutex.into_inner(move todo) {
+        h.link(v, left.node, left.parents)
+        for t in twins { if t.1 == left.node { h.link(v, t.0, left.parents) } }
+    }
+}
+
+@derive(Copy)
+priv struct Due {
+    time: i64
+    turn: u64
+    n: u32
+}
+
+pub struct Walk {
+    priv heap: Vec<Due>
+    priv turn: u64
+    priv seen: Vec<u8>
+    pub first_only: bool
+}
+
+pub fn Walk.new() -> Walk { Walk { heap: [], turn: 0, seen: [], first_only: false } }
+
+@inline
+priv fn sooner(x: Due, y: Due) -> bool { x.time > y.time || (x.time == y.time && x.turn < y.turn) }
+
+pub fn Walk.mark(mut w: Walk, n: u32) -> bool {
+    let i = n.to_u64()
+    if i >= w.seen.len() { w.seen.resize_u8(std.num.max(i + 1, w.seen.len() * 2), 0) }
+    if w.seen[i] != 0 { return false }
+    w.seen[i] = 1
+    true
+}
+
+pub fn Walk.push(mut w: Walk, h: History, n: u32) {
+    let due = Due { time: h.time(n), turn: w.turn, n }
+    w.turn += 1
+    let i = w.heap.len()
+    w.heap.push(due)
+    while i > 0 {
+        let up = (i - 1) / 2
+        if !sooner(due, w.heap[up]) { break }
+        w.heap[i] = w.heap[up]
+        i = up
+    }
+    w.heap[i] = due
+}
+
+pub fn Walk.pop(mut w: Walk) -> Option<u32> {
+    let size = w.heap.len()
+    if size == 0 { return .None }
+    let top = w.heap[0].n
+    let last = w.heap[size - 1]
+    w.heap.truncate(size - 1)
+    size -= 1
+    if size == 0 { return .Some(top) }
+    let i: u64 = 0
+    while true {
+        let kid = i * 2 + 1
+        if kid >= size { break }
+        if kid + 1 < size && sooner(w.heap[kid + 1], w.heap[kid]) { kid += 1 }
+        if !sooner(w.heap[kid], last) { break }
+        w.heap[i] = w.heap[kid]
+        i = kid
+    }
+    w.heap[i] = last
+    .Some(top)
+}
+
+pub fn Walk.queued(w: Walk) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(w.heap.len())
+    for d in w.heap { out.push(d.n) }
+    out
+}
+
+pub fn Walk.holds(w: Walk, n: u32) -> bool {
+    for d in w.heap { if d.n == n { return true } }
+    false
+}
+
+pub fn Walk.waiting(w: Walk, wanted: |u32| -> bool from { wanted }) -> bool {
+    for d in w.heap { if wanted(d.n) { return true } }
+    false
+}
+
+pub fn Walk.newest(w: Walk, h: History) -> i64 { if w.heap.len() == 0 { std.i64.MIN } else { h.time(w.heap[0].n) } }
+
+pub fn Walk.start(mut w: Walk, mut h: History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, n: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if !w.mark(n) { return }
+    h.load(v, mut r, n)?
+    w.push(h, n)
+}
+
+pub fn Walk.next(mut w: Walk, mut h: History, v: bgit.vault.Vault, mut r: bgit.vault.Reader) -> Option<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let .Some(n) = w.pop() else { return .None }
+    let many = h.parents(n)
+    if w.first_only { many = std.num.min(many, 1) }
+    for k in 0..many {
+        let p = h.parent(n, k)
+        w.start(mut h, v, mut r, p)?
+    }
+    .Some(n)
+}

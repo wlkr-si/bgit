@@ -1,0 +1,753 @@
+namespace bgit.lines
+
+@derive(Copy, Eq)
+pub struct Edit {
+    pub a: u64
+    pub a_end: u64
+    pub b: u64
+    pub b_end: u64
+}
+
+pub struct Work {
+    pub a: Vec<u32>
+    pub b: Vec<u32>
+    pub edits: Vec<Edit>
+    priv kind_a: Vec<u32>
+    priv kind_b: Vec<u32>
+    priv in_a: Vec<u32>
+    priv in_b: Vec<u32>
+    priv sample: Vec<u64>
+    priv hashes: Vec<u64>
+    priv table: Vec<u32>
+    priv left: Vec<u8>
+    priv right: Vec<u8>
+    priv keep: Vec<u8>
+    priv xs: Vec<u32>
+    priv ys: Vec<u32>
+    priv x_at: Vec<u32>
+    priv y_at: Vec<u32>
+    priv ahead: Vec<i64>
+    priv behind: Vec<i64>
+    priv mask: u64
+    pub added: u64
+    pub gone: u64
+    priv patience: u64
+}
+
+pub fn Work.new() -> Work {
+    Work {
+        a: [], b: [], edits: [], kind_a: [], kind_b: [], in_a: [], in_b: [], sample: [], hashes: [], table: [], left: [], right: [], keep: [],
+        xs: [], ys: [], x_at: [], y_at: [], ahead: [], behind: [], mask: 0, added: 0, gone: 0, patience: 256,
+    }
+}
+
+priv const FREE: u32 = 4_294_967_295
+priv const FAR: i64 = 4_611_686_018_427_387_904
+priv const RUN: i64 = 20
+
+pub fn split(d: [u8], mut starts: Vec<u32>) {
+    starts.clear()
+    mark_lines(d, 0, d.len(), mut starts)
+    starts.push(d.len().to_u32())
+}
+
+priv fn mark_lines(d: [u8], from: u64, to: u64, mut starts: Vec<u32>) {
+    if from >= to { return }
+    starts.push(from.to_u32())
+    let at = from
+    let nl = std.simd.u8x32.splat('\n')
+    while at + 32 <= to {
+        let m = (std.simd.u8x32.load_slice(d, at) == nl).bitmask()
+        while m != 0 {
+            let p = at + m.trailing_zeros().to_u64() + 1
+            if p < to { starts.push(p.to_u32()) }
+            m = m & (m - 1)
+        }
+        at += 32
+    }
+    while at < to {
+        if d[at] == '\n' && at + 1 < to { starts.push((at + 1).to_u32()) }
+        at += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn digest(d: [u8], from: u64, to: u64) -> u64 {
+    let h: u64 = (to - from) * 0x9E37_79B9_7F4A_7C15
+    let at = from
+    while at + 8 <= to {
+        h = (h ^ std.bytes.load_u64_le(d, at)) * 0xFF51_AFD7_ED55_8CCD
+        h = h ^ (h >> 32)
+        at += 8
+    }
+    if at < to {
+        if to - from >= 8 {
+            h = (h ^ std.bytes.load_u64_le(d, to - 8)) * 0xFF51_AFD7_ED55_8CCD
+        } else {
+            let last: u64 = 0
+            while at < to {
+                last = (last << 8) | d[at].to_u64()
+                at += 1
+            }
+            h = (h ^ last) * 0xFF51_AFD7_ED55_8CCD
+        }
+        h = h ^ (h >> 32)
+    }
+    h
+}
+
+priv fn Work.sort_lines(mut w: Work, a: [u8], b: [u8], pre: u64, many_a: u64, many_b: u64) {
+    let size: u64 = 64
+    while size < (many_a + many_b) * 2 { size *= 2 }
+    if w.table.len() < size { w.table = std.Vec.filled(size, FREE) } else { for i in 0..size { w.table[i] = FREE } }
+    let mask = size - 1
+    w.mask = mask
+    w.kind_a.clear()
+    w.kind_b.clear()
+    w.in_a.clear()
+    w.in_b.clear()
+    w.sample.clear()
+    w.hashes.clear()
+    for side in 0u64..2u64 {
+        let data = if side == 0 { a } else { b }
+        let count = if side == 0 { many_a } else { many_b }
+        for i in pre..pre + count {
+            let from = (if side == 0 { w.a[i] } else { w.b[i] }).to_u64()
+            let to = (if side == 0 { w.a[i + 1] } else { w.b[i + 1] }).to_u64()
+            let h = digest(data, from, to)
+            let at = h & mask
+            let kind = FREE
+            while true {
+                let k = w.table[at]
+                if k == FREE { break }
+                if w.hashes[k.to_u64()] == h {
+                    let s = w.sample[k.to_u64()]
+                    let old = if (s >> 63) == 0 { a } else { b }
+                    let f = s & 0xFFFF_FFFF
+                    if f + to - from <= old.len() && old[f..f + to - from].eq(data[from..to]) {
+                        kind = k
+                        break
+                    }
+                }
+                at = (at + 1) & mask
+            }
+            if kind == FREE {
+                kind = w.sample.len().to_u32()
+                w.table[at] = kind
+                w.sample.push(from | (side << 63))
+                w.hashes.push(h)
+                w.in_a.push(0)
+                w.in_b.push(0)
+            }
+            if side == 0 {
+                w.in_a[kind.to_u64()] += 1
+                w.kind_a.push(kind)
+            } else {
+                w.in_b[kind.to_u64()] += 1
+                w.kind_b.push(kind)
+            }
+        }
+    }
+}
+
+priv fn Work.count_shared(mut w: Work, a: [u8], b: [u8], from: u64, to: u64) {
+    let at = from
+    while at < to {
+        let end = std.num.min(std.bytes.find_byte(a, at, to, '\n') + 1, to)
+        let h = digest(a, at, end)
+        let slot = h & w.mask
+        while true {
+            let k = w.table[slot]
+            if k == FREE { break }
+            if w.hashes[k.to_u64()] == h {
+                let s = w.sample[k.to_u64()]
+                let old = if (s >> 63) == 0 { a } else { b }
+                let f = s & 0xFFFF_FFFF
+                if f + end - at <= old.len() && old[f..f + end - at].eq(a[at..end]) {
+                    w.in_a[k.to_u64()] += 1
+                    w.in_b[k.to_u64()] += 1
+                    break
+                }
+            }
+            slot = (slot + 1) & w.mask
+        }
+        at = end
+    }
+}
+
+priv fn rough_root(n: u64) -> u64 {
+    let r: u64 = 1
+    let left = n
+    while left > 0 {
+        r *= 2
+        left = left >> 2
+    }
+    r
+}
+
+priv const ALONE: u8 = 0
+priv const FEW: u8 = 1
+priv const MANY: u8 = 2
+
+priv fn drowned(keep: [u8], i: u64, first: u64, last: u64) -> bool {
+    let low = if i - first > 100 { i - 100 } else { first }
+    let high = if last - i > 100 { i + 100 } else { last }
+    let alone: u64 = 0
+    let many: u64 = 1
+    let j = i
+    while j > low {
+        j -= 1
+        if keep[j] == ALONE { alone += 1 } else if keep[j] == MANY { many += 1 } else { break }
+    }
+    if alone == 0 { return false }
+    let before = alone
+    let crowd = many
+    alone = 0
+    many = 1
+    j = i + 1
+    while j <= high {
+        if keep[j] == ALONE { alone += 1 } else if keep[j] == MANY { many += 1 } else { break }
+        j += 1
+    }
+    if alone == 0 { return false }
+    alone += before
+    many += crowd
+    many * 4 < many + alone
+}
+
+priv fn thin(kinds: [u32], other: [u32], total: u64, base: u64, mut keep: Vec<u8>, mut changed: Vec<u8>, mut out: Vec<u32>, mut place: Vec<u32>) {
+    let crowd = std.num.min(rough_root(total), 1024)
+    keep.clear()
+    for i in 0..kinds.len() {
+        let n = other[kinds[i].to_u64()].to_u64()
+        keep.push(if n == 0 { ALONE } else if n >= crowd { MANY } else { FEW })
+    }
+    out.clear()
+    place.clear()
+    for i in 0..kinds.len() {
+        let k = keep[i]
+        if k == FEW || (k == MANY && !drowned(keep, i, 0, kinds.len() - 1)) {
+            out.push(kinds[i])
+            place.push((base + i).to_u32())
+        } else {
+            changed[base + i] = 1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Cut {
+    x: i64
+    y: i64
+    low: bool
+    high: bool
+}
+
+priv fn Work.cut(mut w: Work, x0: i64, x1: i64, y0: i64, y1: i64, least: bool) -> Cut {
+    let zero = w.ys.len().to_i64() + 1
+    let low = x0 - y1
+    let high = x1 - y0
+    let mid = x0 - y0
+    let end = x1 - y1
+    let odd = ((mid - end) & 1) != 0
+    let f0 = mid
+    let f1 = mid
+    let b0 = end
+    let b1 = end
+    w.ahead[(mid + zero).to_u64()] = x0
+    w.behind[(end + zero).to_u64()] = x1
+    let cost: i64 = 0
+    while true {
+        cost += 1
+        let snake = false
+        if f0 > low {
+            f0 -= 1
+            w.ahead[(f0 - 1 + zero).to_u64()] = -1
+        } else {
+            f0 += 1
+        }
+        if f1 < high {
+            f1 += 1
+            w.ahead[(f1 + 1 + zero).to_u64()] = -1
+        } else {
+            f1 -= 1
+        }
+        let d = f1
+        while d >= f0 {
+            let k = (d + zero).to_u64()
+            let below = w.ahead[k - 1]
+            let above = w.ahead[k + 1]
+            let x = if below >= above { below + 1 } else { above }
+            let start = x
+            let y = x - d
+            while x < x1 && y < y1 && w.xs[x.to_u64()] == w.ys[y.to_u64()] {
+                x += 1
+                y += 1
+            }
+            if x - start > RUN { snake = true }
+            w.ahead[k] = x
+            if odd && b0 <= d && d <= b1 && w.behind[k] <= x { return Cut { x, y, low: true, high: true } }
+            d -= 2
+        }
+        if b0 > low {
+            b0 -= 1
+            w.behind[(b0 - 1 + zero).to_u64()] = FAR
+        } else {
+            b0 += 1
+        }
+        if b1 < high {
+            b1 += 1
+            w.behind[(b1 + 1 + zero).to_u64()] = FAR
+        } else {
+            b1 -= 1
+        }
+        d = b1
+        while d >= b0 {
+            let k = (d + zero).to_u64()
+            let below = w.behind[k - 1]
+            let above = w.behind[k + 1]
+            let x = if below < above { below } else { above - 1 }
+            let start = x
+            let y = x - d
+            while x > x0 && y > y0 && w.xs[(x - 1).to_u64()] == w.ys[(y - 1).to_u64()] {
+                x -= 1
+                y -= 1
+            }
+            if start - x > RUN { snake = true }
+            w.behind[k] = x
+            if !odd && f0 <= d && d <= f1 && x <= w.ahead[k] { return Cut { x, y, low: true, high: true } }
+            d -= 2
+        }
+        if least { continue }
+        if snake && cost > 256 {
+            let best: i64 = 0
+            let found = Cut { x: 0, y: 0, low: true, high: false }
+            d = f1
+            while d >= f0 {
+                let x = w.ahead[(d + zero).to_u64()]
+                let y = x - d
+                let score = (x - x0) + (y - y0) - (if d > mid { d - mid } else { mid - d })
+                if score > 4 * cost && score > best && x0 + RUN <= x && x < x1 && y0 + RUN <= y && y < y1 {
+                    let n: i64 = 1
+                    while n <= RUN && w.xs[(x - n).to_u64()] == w.ys[(y - n).to_u64()] { n += 1 }
+                    if n > RUN {
+                        best = score
+                        found.x = x
+                        found.y = y
+                    }
+                }
+                d -= 2
+            }
+            if best > 0 { return found }
+            found = Cut { x: 0, y: 0, low: false, high: true }
+            d = b1
+            while d >= b0 {
+                let x = w.behind[(d + zero).to_u64()]
+                let y = x - d
+                let score = (x1 - x) + (y1 - y) - (if d > end { d - end } else { end - d })
+                if score > 4 * cost && score > best && x0 < x && x <= x1 - RUN && y0 < y && y <= y1 - RUN {
+                    let n: i64 = 0
+                    while n < RUN && w.xs[(x + n).to_u64()] == w.ys[(y + n).to_u64()] { n += 1 }
+                    if n == RUN {
+                        best = score
+                        found.x = x
+                        found.y = y
+                    }
+                }
+                d -= 2
+            }
+            if best > 0 { return found }
+        }
+        if cost >= w.patience.to_i64() {
+            let far: i64 = -1
+            let far_x: i64 = -1
+            d = f1
+            while d >= f0 {
+                let x = std.num.min(w.ahead[(d + zero).to_u64()], x1)
+                let y = x - d
+                if y1 < y {
+                    x = y1 + d
+                    y = y1
+                }
+                if far < x + y {
+                    far = x + y
+                    far_x = x
+                }
+                d -= 2
+            }
+            let near = FAR
+            let near_x = FAR
+            d = b1
+            while d >= b0 {
+                let x = std.num.max(x0, w.behind[(d + zero).to_u64()])
+                let y = x - d
+                if y < y0 {
+                    x = y0 + d
+                    y = y0
+                }
+                if x + y < near {
+                    near = x + y
+                    near_x = x
+                }
+                d -= 2
+            }
+            if (x1 + y1) - near < far - (x0 + y0) { return Cut { x: far_x, y: far - far_x, low: true, high: false } }
+            return Cut { x: near_x, y: near - near_x, low: false, high: true }
+        }
+    }
+    Cut { x: x0, y: y0, low: true, high: true }
+}
+
+@derive(Copy)
+priv struct Box4 {
+    x0: i64
+    x1: i64
+    y0: i64
+    y1: i64
+    least: bool
+}
+
+priv fn Work.solve(mut w: Work) {
+    let size = w.xs.len() + w.ys.len() + 5
+    if w.ahead.len() < size {
+        w.ahead = std.Vec.filled(size * 2, 0)
+        w.behind = std.Vec.filled(size * 2, 0)
+    }
+    w.patience = std.num.max(rough_root(w.xs.len() + w.ys.len() + 3), 256)
+    let line: Vec<Box4> = [Box4 { x0: 0, x1: w.xs.len().to_i64(), y0: 0, y1: w.ys.len().to_i64(), least: false }]
+    while line.try_pop() is .Some(b) {
+        let x0 = b.x0
+        let x1 = b.x1
+        let y0 = b.y0
+        let y1 = b.y1
+        while x0 < x1 && y0 < y1 && w.xs[x0.to_u64()] == w.ys[y0.to_u64()] {
+            x0 += 1
+            y0 += 1
+        }
+        while x0 < x1 && y0 < y1 && w.xs[(x1 - 1).to_u64()] == w.ys[(y1 - 1).to_u64()] {
+            x1 -= 1
+            y1 -= 1
+        }
+        if x0 == x1 {
+            for y in y0..y1 { w.right[w.y_at[y.to_u64()].to_u64()] = 1 }
+        } else if y0 == y1 {
+            for x in x0..x1 { w.left[w.x_at[x.to_u64()].to_u64()] = 1 }
+        } else {
+            let c = w.cut(x0, x1, y0, y1, b.least)
+            line.push(Box4 { x0: c.x, x1, y0: c.y, y1, least: c.high })
+            line.push(Box4 { x0, x1: c.x, y0, y1: c.y, least: c.low })
+        }
+    }
+}
+
+priv fn indent(d: [u8], from: u64, to: u64) -> i64 {
+    let n: i64 = 0
+    for i in from..to {
+        let c = d[i]
+        if !bgit.blank(c) { return n }
+        if c == ' ' { n += 1 } else if c == '\t' { n += 8 - n % 8 }
+        if n >= 200 { return 200 }
+    }
+    -1
+}
+
+priv struct Side {
+    changed: Vec<u8>
+    start: u64
+    end: u64
+    low: u64
+    high: u64
+}
+
+priv fn Side.begin(mut s: Side, at: u64) {
+    s.start = at
+    s.end = at
+    while s.end + 1 < s.changed.len() && s.changed[s.end] != 0 { s.end += 1 }
+}
+
+priv fn Side.next(mut s: Side) -> bool {
+    if s.end + 1 >= s.changed.len() { return false }
+    s.start = s.end + 1
+    s.end = s.start
+    while s.end + 1 < s.changed.len() && s.changed[s.end] != 0 { s.end += 1 }
+    true
+}
+
+priv fn Side.back(mut s: Side) -> bool {
+    if s.start == 0 { return false }
+    s.end = s.start - 1
+    s.start = s.end
+    while s.start > 0 && s.changed[s.start - 1] != 0 { s.start -= 1 }
+    true
+}
+
+@inline
+priv fn same_line(d: [u8], starts: [u32], i: u64, j: u64) -> bool {
+    let p = starts[i].to_u64()
+    let q = starts[j].to_u64()
+    let n = starts[i + 1].to_u64() - p
+    n == starts[j + 1].to_u64() - q && d[p] == d[q] && d[p..p + n].eq(d[q..q + n])
+}
+
+priv fn Side.down(mut s: Side, d: [u8], starts: [u32]) -> bool {
+    if s.end + 1 >= starts.len() || !same_line(d, starts, s.start, s.end) { return false }
+    s.changed[s.start] = 0
+    s.changed[s.end] = 1
+    s.start += 1
+    s.end += 1
+    while s.end + 1 < s.changed.len() && s.changed[s.end] != 0 { s.end += 1 }
+    s.high = std.num.max(s.high, s.end)
+    true
+}
+
+priv fn Side.up(mut s: Side, d: [u8], starts: [u32]) -> bool {
+    if s.start == 0 || !same_line(d, starts, s.start - 1, s.end - 1) { return false }
+    s.start -= 1
+    s.end -= 1
+    s.changed[s.start] = 1
+    s.changed[s.end] = 0
+    while s.start > 0 && s.changed[s.start - 1] != 0 { s.start -= 1 }
+    s.low = std.num.min(s.low, s.start)
+    true
+}
+
+@derive(Copy)
+priv struct Taste {
+    depth: i64
+    bad: i64
+}
+
+priv fn taste(d: [u8], starts: [u32], at: u64, was: Taste) -> Taste {
+    let lines = starts.len() - 1
+    let own: i64 = if at >= lines { -1 } else { indent(d, starts[at].to_u64(), starts[at + 1].to_u64()) }
+    let blank_before: i64 = 0
+    let before: i64 = -1
+    let i = at
+    while i > 0 {
+        i -= 1
+        before = indent(d, starts[i].to_u64(), starts[i + 1].to_u64())
+        if before != -1 { break }
+        blank_before += 1
+        if blank_before == 20 {
+            before = 0
+            break
+        }
+    }
+    let blank_after: i64 = 0
+    let after: i64 = -1
+    i = at + 1
+    while i < lines {
+        after = indent(d, starts[i].to_u64(), starts[i + 1].to_u64())
+        if after != -1 { break }
+        blank_after += 1
+        if blank_after == 20 {
+            after = 0
+            break
+        }
+        i += 1
+    }
+    let bad = was.bad
+    if before == -1 && blank_before == 0 { bad += 1 }
+    if at >= lines { bad += 21 }
+    let below = if own == -1 { 1 + blank_after } else { 0 }
+    let blanks = blank_before + below
+    bad += -30 * blanks + 6 * below
+    let depth = if own != -1 { own } else { after }
+    if depth != -1 && before != -1 && depth != before {
+        if depth > before {
+            bad += if blanks != 0 { 10 } else { -4 }
+        } else if after != -1 && after > depth {
+            bad += if blanks != 0 { 17 } else { 24 }
+        } else {
+            bad += if blanks != 0 { 17 } else { 23 }
+        }
+    }
+    Taste { depth: was.depth + depth, bad }
+}
+
+priv fn weigh(x: Taste, y: Taste) -> i64 { 60 * (if x.depth > y.depth { 1 } else if x.depth < y.depth { -1 } else { 0 }) + x.bad - y.bad }
+
+priv fn settle(d: [u8], starts: [u32], mut s: Side, mut o: Side) {
+    let first = std.num.min(s.low, o.low)
+    s.begin(first)
+    o.begin(first)
+    while true {
+        if s.end > s.start {
+            let highest: u64 = 0
+            let level = false
+            let level_at: u64 = 0
+            let size: u64 = 0
+            while true {
+                size = s.end - s.start
+                level = false
+                while s.up(d, starts) { let _ = o.back() }
+                highest = s.end
+                if o.end > o.start {
+                    level = true
+                    level_at = s.end
+                }
+                while s.down(d, starts) {
+                    let _ = o.next()
+                    if o.end > o.start {
+                        level = true
+                        level_at = s.end
+                    }
+                }
+                if size == s.end - s.start { break }
+            }
+            if s.end == highest {
+                level = false
+            } else if level {
+                while s.end > level_at || o.end == o.start {
+                    if !s.up(d, starts) { break }
+                    let _ = o.back()
+                }
+            } else {
+                let shift = highest
+                if s.end - size - 1 > shift && s.end > size { shift = s.end - size - 1 }
+                if s.end > 100 && s.end - 100 > shift { shift = s.end - 100 }
+                let best = Taste { depth: 0, bad: 0 }
+                let best_at = std.u64.MAX
+                while shift <= s.end {
+                    let t = taste(d, starts, shift, Taste { depth: 0, bad: 0 })
+                    t = taste(d, starts, shift - size, t)
+                    if best_at == std.u64.MAX || weigh(t, best) <= 0 {
+                        best = t
+                        best_at = shift
+                    }
+                    shift += 1
+                }
+                while s.end > best_at {
+                    if !s.up(d, starts) { break }
+                    let _ = o.back()
+                }
+            }
+        }
+        if s.end >= s.high || !s.next() { break }
+        let _ = o.next()
+    }
+}
+
+priv fn common_tail(a: [u8], b: [u8], most: u64) -> u64 {
+    let n: u64 = 0
+    while n + 8 <= most {
+        let x = std.bytes.load_u64_be(a, a.len() - n - 8) ^ std.bytes.load_u64_be(b, b.len() - n - 8)
+        if x != 0 { return n + x.trailing_zeros() / 8 }
+        n += 8
+    }
+    while n < most && a[a.len() - n - 1] == b[b.len() - n - 1] { n += 1 }
+    n
+}
+
+pub fn without_tail(a: [u8], b: [u8]) -> (u64, u64) {
+    let most = std.num.min(a.len(), b.len())
+    let same = common_tail(a, b, most) & 0xFFFF_FFFF_FFFF_FC00
+    if same == 0 { return (a.len(), b.len()) }
+    let x = a.len() - same
+    let keep = std.num.min(std.bytes.find_byte(a, x, a.len(), '\n') + 1, a.len()) - x
+    (x + keep, b.len() - same + keep)
+}
+
+priv fn Work.run(mut w: Work, a: [u8], b: [u8], brief: bool) {
+    w.edits.clear()
+    w.a.clear()
+    w.b.clear()
+    w.added = 0
+    w.gone = 0
+    let p = std.bytes.common_prefix_len(a, b)
+    if p == a.len() && p == b.len() { return }
+    while p > 0 && a[p - 1] != '\n' { p -= 1 }
+    let n = common_tail(a, b, std.num.min(a.len(), b.len()) - p)
+    let x = a.len() - n
+    let y = b.len() - n
+    if !((x == p || a[x - 1] == '\n') && (y == p || b[y - 1] == '\n')) {
+        let q = std.num.min(std.bytes.find_byte(a, x, a.len(), '\n') + 1, a.len())
+        y += q - x
+        x = q
+    }
+    if !brief {
+        mark_lines(a, 0, p, mut w.a)
+        w.b.append_copy(w.a)
+    }
+    let pre = w.a.len()
+    mark_lines(a, p, x, mut w.a)
+    mark_lines(b, p, y, mut w.b)
+    let many_a = w.a.len() - pre
+    let many_b = w.b.len() - pre
+    if brief {
+        w.a.push(x.to_u32())
+        w.b.push(y.to_u32())
+        if many_a == 0 || many_b == 0 {
+            w.gone = many_a
+            w.added = many_b
+            return
+        }
+    } else {
+        let from = w.a.len()
+        mark_lines(a, x, a.len(), mut w.a)
+        for i in from..w.a.len() { w.b.push((w.a[i].to_u64() + y - x).to_u32()) }
+        w.a.push(a.len().to_u32())
+        w.b.push(b.len().to_u32())
+    }
+    w.left.clear()
+    w.left.resize_u8(w.a.len(), 0)
+    w.right.clear()
+    w.right.resize_u8(w.b.len(), 0)
+    let meets = false
+    if many_a > 0 && many_b > 0 {
+        w.sort_lines(a, b, pre, many_a, many_b)
+        let lonely = false
+        for k in 0..w.in_a.len() { if w.in_a[k] > 0 && w.in_b[k] > 0 { meets = true } else { lonely = true } }
+        if meets {
+            let extra: u64 = 0
+            if lonely {
+                w.count_shared(a, b, 0, p)
+                w.count_shared(a, b, x, a.len())
+                if brief {
+                    extra = std.bytes.count_byte(a[0..p], '\n') + std.bytes.count_byte(a[x..a.len()], '\n')
+                    if a.len() > x && a[a.len() - 1] != '\n' { extra += 1 }
+                }
+            }
+            thin(w.kind_a, w.in_b, w.a.len() - 1 + extra, pre, mut w.keep, mut w.left, mut w.xs, mut w.x_at)
+            thin(w.kind_b, w.in_a, w.b.len() - 1 + extra, pre, mut w.keep, mut w.right, mut w.ys, mut w.y_at)
+            w.solve()
+        }
+    }
+    if !meets {
+        for i in pre..pre + many_a { w.left[i] = 1 }
+        for i in pre..pre + many_b { w.right[i] = 1 }
+    }
+    if brief {
+        for i in 0..many_a { w.gone += w.left[i].to_u64() }
+        for i in 0..many_b { w.added += w.right[i].to_u64() }
+        return
+    }
+    let left = Side { changed: std.mem.take(mut w.left), start: 0, end: 0, low: pre, high: pre + many_a }
+    let right = Side { changed: std.mem.take(mut w.right), start: 0, end: 0, low: pre, high: pre + many_b }
+    settle(a, w.a, mut left, mut right)
+    settle(b, w.b, mut right, mut left)
+    let i = std.num.min(left.low, right.low)
+    let j = i
+    while i < left.high || j < right.high {
+        if left.changed[i] != 0 || right.changed[j] != 0 {
+            let e = Edit { a: i, a_end: i, b: j, b_end: j }
+            while left.changed[i] != 0 { i += 1 }
+            while right.changed[j] != 0 { j += 1 }
+            e.a_end = i
+            e.b_end = j
+            w.gone += e.a_end - e.a
+            w.added += e.b_end - e.b
+            w.edits.push(e)
+        } else {
+            i += 1
+            j += 1
+        }
+    }
+    w.left = std.mem.take(mut left.changed)
+    w.right = std.mem.take(mut right.changed)
+}
+
+pub fn compare(mut w: Work, a: [u8], b: [u8]) { w.run(a, b, false) }
+
+pub fn tally(mut w: Work, a: [u8], b: [u8]) { w.run(a, b, true) }

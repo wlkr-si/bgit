@@ -1,0 +1,212 @@
+namespace bgit.cli
+
+priv const SHOW: u32 = 1
+priv const FETCH: u32 = 2
+priv const PUSH: u32 = 3
+priv const HEALTH: u32 = 4
+
+priv shareable service House {
+    fn root() -> str;
+    fn began() -> u64;
+}
+
+priv layer House.At(home: str, start: u64): House {
+    fn root() -> str { home.clone() }
+    fn began() -> u64 { start }
+}
+
+@derive(std.Json)
+priv struct Health {
+    ok: bool
+    version: str
+    seconds: u64
+}
+
+priv fn refusal(status: u16, code: str, message: str) -> http.Response {
+    http.Response.text(status, "$code: $message\n")
+}
+
+priv fn known_host(host: str) -> bool {
+    let cut = host.find(":") ?? host.len()
+    let name = host[0..cut].clone()
+    if name.len() == 0 { return false }
+    if !name.contains(".") || name.ends_with(".ts.net") { return true }
+    for i in 0..name.len() { if name.byte(i) != '.' && (name.byte(i) < '0' || name.byte(i) > '9') { return false } }
+    true
+}
+
+priv fn turned_away(req: http.Request, route: u32) -> Option<http.Response> {
+    for name in ["Origin", "Referer", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Cookie"] {
+        if req.header(name) is .Some(_) { return .Some(refusal(403, "refused", "bgit does not answer web pages")) }
+    }
+    if (req.header("User-Agent") ?? "").starts_with("Mozilla/") { return .Some(refusal(403, "refused", "bgit does not answer web pages")) }
+    if !known_host(req.header("Host") ?? "") { return .Some(refusal(421, "refused", "that is not this server's name")) }
+    let want = if route == FETCH { "application/x-git-upload-pack-request" } else if route == PUSH { "application/x-git-receive-pack-request" } else { "" }
+    if want != "" && (req.header("Content-Type") ?? "") != want { return .Some(refusal(415, "bad-request", "only Git may send this")) }
+    .None
+}
+
+priv fn unpacked(req: http.Request, how: str) -> Vec<u8> fails { bgit.Refusal } {
+    let out: Vec<u8> = []
+    if how != "gzip" && how != "x-gzip" { fail bgit.Refusal { code: "bad-request", message: "unknown packing" } }
+    let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 67_108_864 })
+    try {
+        let _ = d.push_bounded(req.body_bytes(), 0, mut out)?
+        let _ = d.finish(mut out)?
+    } catch { _ => fail bgit.Refusal { code: "bad-request", message: "the message cannot be unpacked" } }
+    out
+}
+
+priv fn note(what: str, name: str, more: str, began: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    let ms = (std.sys.Clock.now() - began) / 1_000_000
+    std.sys.Stdio.eprintln("$what $name $more$ms ms")
+}
+
+priv fn git_reply(move bytes: Vec<u8>, kind: str) -> http.Response {
+    http.Response.bytes(200, move bytes).with_content_type(kind).with_header("Cache-Control", "no-cache")
+}
+
+priv fn reply(req: http.Request, route: u32) -> http.Response needs { House, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let began = std.sys.Clock.now()
+    let root = House.root()
+    let name = req.param(0) ?? ""
+    if route == SHOW {
+        let ask = bgit.text_of(req.query()) ?? ""
+        let service = if ask.starts_with("service=") { ask[8..ask.len()].clone() } else { "" }
+        if service != bgit.upload.FETCH && service != bgit.upload.PUSH {
+            fail bgit.Refusal { code: "unsupported", message: "use a Git that speaks the smart protocol" }
+        }
+        let bytes: Vec<u8> = try { bgit.upload.advertise(bgit.house.open(root, name)?, service)? } catch {
+            git.Error.NotARepo => {
+                if service == bgit.upload.FETCH { fail bgit.Refusal { code: "not-found", message: "there is no $name here yet; send to it first" } }
+                bgit.upload.advertise_none(service)
+            },
+            _ => ?,
+        }
+        return git_reply(move bytes, "application/x-$service-advertisement")
+    }
+    let how = req.header("Content-Encoding") ?? ""
+    if how == "" || how == "identity" { return act(root, name, route, req.body_bytes(), began)? }
+    let body = unpacked(req, how)?
+    act(root, name, route, body, began)?
+}
+
+priv fn act(root: str, name: str, route: u32, body: [u8], began: u64) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if route == FETCH {
+        let bytes = bgit.upload.answer(bgit.house.open(root, name)?, body)?
+        note("sent", bgit.house.stem(name), "${bytes.len()} bytes ", began)
+        return git_reply(move bytes, "application/x-git-upload-pack-result")
+    }
+    let done = bgit.receive.answer(root, name, body)?
+    let refused: u64 = 0
+    let kept: u64 = 0
+    for o in done.outcomes {
+        if o.problem is .Some(_) { refused += 1 }
+        if o.kept is .Some(_) { kept += 1 }
+    }
+    if done.outcomes.len() > 0 { note("received", bgit.house.stem(name), "${body.len()} bytes, ${done.outcomes.len()} changes, $refused refused, $kept kept ", began) }
+    git_reply(done.reply.clone(), "application/x-git-receive-pack-result")
+}
+
+priv layer Work: http.WorkerHandler needs { House, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let answer = try { reply(req, meta.route_id)? } catch {
+            bgit.Refusal { code, message } => refusal(if code == "not-found" { 404 } else { 400 }, code, message),
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("failed: ${kind.message()}")
+                refusal(500, "failed", "the disk refused: ${kind.message()}")
+            },
+            e => {
+                let r = bgit.wrong(e)
+                refusal(if r.code == "not-found" { 404 } else { 500 }, r.code, r.message)
+            },
+        }
+        .Reply(answer)
+    }
+}
+
+priv layer Door: http.Exchange needs { House, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/{name}/info/refs", SHOW, http.BodyPlan.Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Post, "/{name}/git-upload-pack", FETCH, http.BodyPlan.Worker { max_bytes: .Some(16_777_216) })?
+        b.add_with_plan(.Post, "/{name}/git-receive-pack", PUSH, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, "/healthz", HEALTH, http.BodyPlan.Discard)?
+    }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if turned_away(req, meta.route_id) is .Some(answer) { return .Reply(answer) }
+        .Proceed
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == HEALTH {
+            return .Reply(http.Response.json(200, Health { ok: true, version: bgit.VERSION.clone(), seconds: (std.sys.Clock.now() - House.began()) / 1_000_000_000 }))
+        }
+        .Reply(refusal(if meta.match_status == 405 { 405 } else { 404 }, "not-found", "bgit answers Git at /name"))
+    }
+}
+
+@derive(Copy)
+pub struct Place {
+    pub addr: u32
+    pub port: u16
+}
+
+pub fn read_place(text: str) -> Place fails { bgit.Refusal } {
+    let bad = bgit.Refusal { code: "usage", message: "listen on address:port, such as 127.0.0.1:8850" }
+    let halves = text.split(":")
+    if halves.len() != 2 { fail bad }
+    let .Some(.V4 { .. }) = http.parse_ip(halves[0]) else { fail bad }
+    let addr: u32 = 0
+    for part in halves[0].split(".") { addr = (addr << 8) | ((std.num.parse_u64(part) ?? 0).to_u32() & 255) }
+    let port = std.num.parse_u64(halves[1]) ?? 0
+    if port == 0 || port > 65_535 { fail bad }
+    let own = (addr >> 24) == 127 || (addr >> 22) == 401
+    if !own { fail bgit.Refusal { code: "refused", message: "bgit has no sign-in, so it only listens on a Tailscale address or 127.0.0.1" } }
+    Place { addr, port: port.to_u16() }
+}
+
+pub fn serve(root: str, place: Place) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError, http.WorkerLimitExceeded } {
+    std.sys.Fs.make_dir_all(root)?
+    let home = std.path.resolve(root)?
+    let guard = std.sys.Fs.open(bgit.join(home, ".bgit.lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move guard)
+    try { std.sys.Fs.lock(guard, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => fail bgit.Refusal { code: "busy", message: "another bgit already serves this folder" },
+        _ => ?,
+    }
+    let n = bgit.house.sweep(home)?
+    let began = std.sys.Clock.now()
+    provide { House.At(home, began), http.SseHub.None, Work } {
+        let pool = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 16, retry_after_secs: .Some(1) },
+            workers: std.num.min(8, http.WorkerPool.max_workers()),
+            max_response_bytes: 4_294_967_296,
+        })?
+        defer pool.release()
+        scope {
+            let crew = fork { pool.run() }
+            let trouble: Option<bgit.Refusal> = try {
+                provide { http.WorkerLane.FromPool(pool), Door, http.Ticker.None, http.PipeLane.None } { answer_calls(place, n)? }
+                .None
+            } catch {
+                std.sys.IoError { kind, .. } => .Some(bgit.Refusal { code: "failed", message: "cannot listen on port ${place.port}: ${kind.message()}" }),
+                e => .Some(bgit.Refusal { code: "failed", message: "the routes clash: ${std.text.show(e)}" }),
+            }
+            pool.close()
+            crew.join_ok()
+            if trouble is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } }
+        }
+    }
+}
+
+priv fn answer_calls(place: Place, n: u64) needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
+    let limits = http.Config { max_body: bgit.MAX_PACK, idle_ms: 900_000, read_progress_ms: 60_000, write_ms: 900_000 }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: place.addr, port: place.port, config: limits, max_conns: 128, drain_ms: 20_000 })?
+    defer handle.release()
+    std.sys.Stdio.eprintln("bgit ${bgit.VERSION} is ready on port ${place.port} with $n repositories")
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => {
+        server.close()
+        fail e
+    } }
+    defer signals.close() ?? ()
+    server.run_on_signals(signals)?
+}

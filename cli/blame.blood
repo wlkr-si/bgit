@@ -1,0 +1,278 @@
+namespace bgit.cli.blame
+
+priv struct Ask {
+    long: bool
+    bare: bool
+    email: bool
+    names: bool
+    porcelain: bool
+    each: bool
+    root: bool
+    first: bool
+    range: str
+    words: Vec<str>
+}
+
+priv struct Credit {
+    id: bgit.Id
+    name: str
+    mail: str
+    when: bgit.when.Moment
+    committer: str
+    committer_mail: str
+    committed: bgit.when.Moment
+    subject: str
+    edge: bool
+    before: Option<bgit.Id>
+}
+
+priv fn bad(message: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: message.clone() } }
+
+priv fn read(args: [str]) -> Ask fails { bgit.Refusal } {
+    let a = Ask { long: false, bare: false, email: false, names: false, porcelain: false, each: false, root: false, first: false, range: "", words: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let w = args[i].clone()
+        i += 1
+        if !w.starts_with("-") || w == "-" {
+            a.words.push(w)
+            continue
+        }
+        match w {
+            "--" => {},
+            "-l" => a.long = true,
+            "-s" => a.bare = true,
+            "-e" | "--show-email" => a.email = true,
+            "-f" | "--show-name" => a.names = true,
+            "-p" | "--porcelain" => a.porcelain = true,
+            "--line-porcelain" => {
+                a.porcelain = true
+                a.each = true
+            },
+            "--root" => a.root = true,
+            "--first-parent" => a.first = true,
+            "-L" => {
+                if i >= args.len() { fail bad("-L needs a range such as 10,20") }
+                a.range = args[i].clone()
+                i += 1
+            },
+            _ => {
+                if w.starts_with("-L") { a.range = w[2..w.len()].clone() } else { fail bad("bgit does not know the option $w yet; use git for this one") }
+            },
+        }
+    }
+    a
+}
+
+priv fn number(s: str) -> u64 fails { bgit.Refusal } { try { std.num.parse_u64(s)? } catch { _ => fail bad("'$s' is not a line number") } }
+
+priv fn range(text: str, lines: u64) -> (u64, u64) fails { bgit.Refusal } {
+    if text.is_empty() { return (0, lines) }
+    let comma = text.find(",") ?? text.len()
+    let from: u64 = if comma == 0 { 1 } else { number(text[0..comma])? }
+    let to = lines
+    if comma < text.len() && comma + 1 < text.len() {
+        let rest: str = text[comma + 1..text.len()].clone()
+        to = if rest.starts_with("+") { from + number(rest[1..rest.len()])? - 1 } else { number(rest)? }
+    }
+    if from == 0 || from > lines { fail bad("the file has only $lines lines") }
+    (from - 1, std.num.min(to, lines))
+}
+
+priv fn credit(h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, people: bgit.mailmap.Mailmap, n: u32, root: bool) -> Credit needs { std.sys.Fs } fails { bgit.Refusal } {
+    h.read(v, mut r, n)?
+    let raw = r.data.clone()
+    let p = bgit.pretty.parts(raw)?
+    if p.latin != 0 {
+        raw = bgit.pretty.from_latin(raw, p.latin)
+        p = bgit.pretty.parts(raw)?
+    }
+    let name = std.text.from_utf8_lossy(raw.view_range(p.author.name.a, p.author.name.b))
+    let mail = std.text.from_utf8_lossy(raw.view_range(p.author.mail.a, p.author.mail.b))
+    let who = std.text.from_utf8_lossy(raw.view_range(p.committer.name.a, p.committer.name.b))
+    let where_to = std.text.from_utf8_lossy(raw.view_range(p.committer.mail.a, p.committer.mail.b))
+    if people.find(name, mail) is .Some(to) {
+        if !to.0.is_empty() { name = to.0.clone() }
+        if !to.1.is_empty() { mail = to.1.clone() }
+    }
+    if people.find(who, where_to) is .Some(to) {
+        if !to.0.is_empty() { who = to.0.clone() }
+        if !to.1.is_empty() { where_to = to.1.clone() }
+    }
+    let line: Vec<u8> = []
+    bgit.pretty.title(mut line, raw, p.message)
+    Credit {
+        id: h.id(v, n), name, mail, when: p.author.when, committer: who, committer_mail: where_to, committed: p.committer.when, subject: std.text.from_utf8_lossy(line),
+        edge: !root && h.parents(n) == 0, before: .None,
+    }
+}
+
+priv fn wide(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += std.text.char_width(c) }
+    n
+}
+
+priv fn spaces(mut out: Vec<u8>, n: u64) { for _ in 0..n { out.push(' ') } }
+
+priv fn width_of(n: u64) -> u64 {
+    let w: u64 = 1
+    let left = n / 10
+    while left > 0 {
+        w += 1
+        left /= 10
+    }
+    w
+}
+
+pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let a = read(args)?
+    if a.words.len() == 0 { fail bad("say which file: bgit blame FILE") }
+    let v = bgit.vault.open(at.repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let h = bgit.history.History.new()
+    h.shallow(v, at.repo.common_dir)
+    h.patience = 6000
+    let file = a.words[a.words.len() - 1].clone()
+    let rev = ""
+    if a.words.len() == 2 {
+        rev = a.words[0].clone()
+        let there = std.sys.Fs.exists("${at.repo.root}/${bgit.cli.look.clean(at.repo.prefix, a.words[0])}") ?? false
+        let known = try { let _ = bgit.names.parse(at.repo, v, mut r, rev)?; true } catch { bgit.Refusal { .. } => false }
+        if !known && there {
+            rev = file
+            file = a.words[0].clone()
+        }
+    }
+    let path = bgit.cli.look.clean(at.repo.prefix, file)
+    let id = bgit.names.parse(at.repo, v, mut r, if rev.is_empty() { "HEAD" } else { rev })?
+    let n = h.number(v, bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)?)
+    h.load(v, mut r, n)?
+    let saved: Vec<u8> = []
+    if bgit.blame.blob_at(h, v, mut r, n, path)? is .Some(blob) {
+        r.expect(v, blob, bgit.vault.BLOB)?
+        saved.push_bytes(r.data)
+    } else if !rev.is_empty() || at.repo.root.is_empty() {
+        fail bgit.Refusal { code: "not-found", message: "there is no file '$path' in that version" }
+    }
+    let text: Vec<u8> = saved.clone()
+    let fresh = rev.is_empty() && !at.repo.root.is_empty()
+    if fresh {
+        text.clear()
+        let full = "${at.repo.root}/$path"
+        let link = try { std.sys.Fs.lstat(full)?.kind is .Symlink } catch { std.sys.IoError { .. } => fail bgit.Refusal { code: "not-found", message: "there is no file '$path'" } }
+        bgit.disk.read(mut text, full, link)?
+    }
+    let starts: Vec<u32> = []
+    bgit.lines.split(text, mut starts)
+    let total = starts.len() - 1
+    let (lo, hi) = range(a.range, total)?
+    let given: Vec<bgit.blame.Given> = []
+    let hand: Vec<bgit.blame.Seg> = [bgit.blame.Seg { line: lo, count: hi - lo, from: lo }]
+    if fresh && !text.view_of().eq(saved) {
+        let w = bgit.lines.Work.new()
+        let edits = bgit.blame.compare(mut w, saved, text)
+        let up: Vec<bgit.blame.Seg> = []
+        let stay: Vec<bgit.blame.Seg> = []
+        bgit.blame.pass(edits, hand, mut up, mut stay)
+        for one in stay { given.push(bgit.blame.Given { commit: .None, path: path.clone(), seg: one, before: .Some((n, path.clone())) }) }
+        hand = move up
+    }
+    if hand.len() > 0 { for one in move bgit.blame.trace(mut h, v, mut r, n, path, move hand, a.first)? { given.push(move one) } }
+    given.sort_by { x, y => x.seg.line.cmp(y.seg.line) }
+    let people = bgit.mailmap.load(at.repo, v, mut r)
+    let credits: Map<u32, Credit> = Map.new()
+    let digits = at.set.abbrev ?? v.short()
+    let longest: u64 = 0
+    let long_name: u64 = 0
+    let moved = a.names
+    let none = Credit {
+        id: bgit.NONE, name: "Not Committed Yet", mail: "not.committed.yet", when: bgit.when.Moment { time: bgit.cli.look.now(), zone: bgit.cli.look.zone() }, committer: "Not Committed Yet",
+        committer_mail: "not.committed.yet", committed: bgit.when.Moment { time: bgit.cli.look.now(), zone: bgit.cli.look.zone() }, subject: "Version of $file from $file", edge: false, before: .None,
+    }
+    for g in given {
+        if g.path != path { moved = true }
+        long_name = std.num.max(long_name, wide(g.path))
+        if g.commit is .Some(c) {
+            if !credits.contains(c) {
+                let one = credit(h, v, mut r, people, c, a.root)?
+                digits = std.num.max(digits, v.digits(one.id, digits))
+                longest = std.num.max(longest, wide(if a.email { one.mail } else { one.name }) + (if a.email { 2 } else { 0 }))
+                credits.insert(c, move one)
+            }
+        } else {
+            longest = std.num.max(longest, if a.email { 19 } else { 17 })
+        }
+    }
+    let line_width = width_of(hi)
+    let edges = false
+    credits.for_each { _k, c => if c.edge { edges = true } }
+    let shown = if a.long { 40 } else { std.num.min(if edges { digits + 1 } else { digits }, 40) }
+    let out: Vec<u8> = Vec.with_capacity(text.len() * 3)
+    let told: Set<u32> = Set.new()
+    for g in given {
+        let c: Credit = if g.commit is .Some(k) { credits.lookup(k) ?? none.clone() } else { none.clone() }
+        if a.porcelain {
+            for i in 0..g.seg.count {
+                c.id.push_hex(mut out, 40)
+                out.push(' ')
+                out.push_u64(g.seg.from + i + 1)
+                out.push(' ')
+                out.push_u64(g.seg.line + i + 1)
+                if i == 0 {
+                    out.push(' ')
+                    out.push_u64(g.seg.count)
+                }
+                out.push('\n')
+                let key = g.commit ?? 4_294_967_295
+                if told.insert(key) || a.each {
+                    out.push_str("author ${c.name}\nauthor-mail <${c.mail}>\nauthor-time ${c.when.time}\nauthor-tz ")
+                    bgit.when.zone_text(mut out, c.when.zone)
+                    out.push_str("\ncommitter ${c.committer}\ncommitter-mail <${c.committer_mail}>\ncommitter-time ${c.committed.time}\ncommitter-tz ")
+                    bgit.when.zone_text(mut out, c.committed.zone)
+                    out.push_str("\nsummary ${c.subject}\n")
+                    if g.before is .Some(b) { out.push_str("previous ${h.id(v, b.0).hex()} ${b.1}\n") }
+                    if c.edge { out.push_str("boundary\n") }
+                    out.push_str("filename ${g.path}\n")
+                }
+                out.push('\t')
+                let row = text.view_range(starts[g.seg.line + i].to_u64(), starts[g.seg.line + i + 1].to_u64())
+                out.push_bytes(row)
+                if row.len() == 0 || row[row.len() - 1] != '\n' { out.push('\n') }
+            }
+            continue
+        }
+        for i in 0..g.seg.count {
+            if c.edge {
+                out.push('^')
+                c.id.push_hex(mut out, shown - 1)
+            } else {
+                c.id.push_hex(mut out, shown)
+            }
+            if moved {
+                out.push(' ')
+                out.push_str(g.path)
+                spaces(mut out, long_name - wide(g.path))
+            }
+            if !a.bare {
+                let who = if a.email { "<${c.mail}>" } else { c.name.clone() }
+                out.push_str(" (")
+                out.push_str(who)
+                spaces(mut out, longest - wide(who))
+                out.push(' ')
+                bgit.when.push(mut out, c.when, .Iso, 0)
+            }
+            out.push(' ')
+            let k = g.seg.line + i + 1
+            spaces(mut out, line_width - width_of(k))
+            out.push_u64(k)
+            out.push_str(") ")
+            let row = text.view_range(starts[k - 1].to_u64(), starts[k].to_u64())
+            out.push_bytes(row)
+            if row.len() == 0 || row[row.len() - 1] != '\n' { out.push('\n') }
+        }
+    }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

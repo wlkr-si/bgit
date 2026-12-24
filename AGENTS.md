@@ -1,0 +1,24 @@
+# bgit
+
+Git's everyday commands in Blood, on every core, with Git's own flags and output. Read [docs/design.md](docs/design.md) before changing how anything works and [docs/proof.md](docs/proof.md) before claiming anything.
+
+- **The same bytes as Git, or a clear refusal.** Output that is nearly right is a bug. A flag, command or kind of repository bgit does not know exits 2, says so and changes nothing.
+- **Pure Blood.** Never run `git` from the program. Use it beside the program to check the work.
+- **Repositories stay ordinary Git,** on disk and on the wire, so anyone can go back to `git` at any moment.
+- **Never lose a version.** Say a commit is made only when it is safely on the disk. `gc` keeps everything it finds. On the server, a forced change or a deleted branch keeps what it replaced.
+- Write objects and move branches only between `bgit.refs.begin` and `finish`, under `hold`. That is what lets the next run mend after a kill.
+- Every change to what is sent must survive histories where a folder goes back to an earlier state. A copy that skips a piece it wrongly thinks the other side has is the worst bug this can have, and it has happened once.
+- The server has no sign-in, issues, pull requests, website or builds, and gains none. Tailscale is its lock and its encryption. Do not use Blood's TLS.
+- Every command works without a person: no prompts, and a refusal code with its own exit code.
+- No comments in code and no automated test suites. Prove a change with real commands on real repositories.
+- Say only what is measured. A speed claim comes from `tools/bench`, on a quiet machine, next to the numbers for `git`.
+- Try anything that writes on a made-up repository first.
+- Never commit addresses, machine names or anyone's data.
+
+Blood is pinned to 0.0.21. `core/` is the library and `cli/` is the command and the server.
+
+```sh
+tools/check                  # check, lint and build into build/bgit; run before a commit
+tools/compare REPOSITORY     # 59 commands through git and bgit, every byte compared
+tools/bench REPOSITORY       # times both and prints the table in the README
+```

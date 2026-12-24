@@ -1,0 +1,387 @@
+namespace bgit.cli.clone
+
+priv fn bad(message: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: message.clone() } }
+
+pub struct Haul {
+    pub offer: bgit.fetch.Offer
+    pub pieces: u64
+    pub bytes: u64
+    pub shallow: Vec<bgit.Id>
+}
+
+pub struct Pick {
+    pub wants: Vec<bgit.Id>
+    pub haves: Vec<bgit.Id>
+    pub depth: u64
+    pub quiet: bool
+    pub branch: str
+    pub only: bool
+}
+
+priv fn choose(o: bgit.fetch.Offer, p: Pick, v: bgit.vault.Vault) -> Vec<bgit.Id> needs { std.sys.Fs } {
+    let out: Vec<bgit.Id> = []
+    let seen: Set<bgit.Id> = Set.new()
+    for r in o.refs {
+        let head = r.0.starts_with("refs/heads/")
+        let tag = r.0.starts_with("refs/tags/")
+        if !head && !tag { continue }
+        if p.only {
+            let want = if p.branch.is_empty() { o.head.clone() } else { "refs/heads/${p.branch}" }
+            if r.0 != want && r.0 != "refs/tags/${p.branch}" { continue }
+        }
+        if v.has(r.1) || !seen.insert(r.1) { continue }
+        out.push(r.1)
+    }
+    out
+}
+
+priv fn drain(mut c: std.sys.IoChild, mut f: bgit.fetch.Funnel, path: str, loud: bool) needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    let some = std.bytes.Bytes.new()
+    let pack: Vec<u8> = []
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "$path: ${kind.message()}" } }
+    let done: Result<(), bgit.Refusal> = loop {
+        some.clear()
+        let step: Result<u64, bgit.Refusal> = try {
+            let n = bgit.cli.pipe.read_some(mut c, mut some)?
+            f.pour(some.view_of(), mut pack)?
+            if pack.len() > 1_048_576 || n == 0 {
+                std.sys.Fs.write_all(fd, pack)?
+                pack.clear()
+            }
+            .Ok(n)
+        } catch {
+            bgit.Refusal { code, message } => .Err(bgit.Refusal { code, message }),
+            std.sys.IoError { kind, path: at } => .Err(bgit.Refusal { code: "failed", message: "$at: ${kind.message()}" }),
+        }
+        if loud && f.words.len() > 0 { std.sys.Stdio.write_err_bytes(f.words) ?? () }
+        f.words.clear()
+        match step {
+            .Ok(n) => if n == 0 { break .Ok(()) },
+            .Err(e) => break .Err(e),
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(e) { fail e }
+}
+
+priv fn send_and_drain(mut c: std.sys.IoChild, body: [u8], mut f: bgit.fetch.Funnel, path: str, loud: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal } {
+    bgit.cli.pipe.write_all(mut c, body)?
+    c.close_stdin()
+    drain(mut c, mut f, path, loud)?
+}
+
+priv fn over_ssh(mut c: std.sys.IoChild, p: Pick, v: bgit.vault.Vault, path: str, loud: bool) -> (bgit.fetch.Offer, bgit.fetch.Funnel) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal } {
+    let o = bgit.fetch.offer(bgit.cli.pipe.advert(mut c)?)?
+    let wants = choose(o, p, v)
+    let f = bgit.fetch.Funnel.new(o.has("side-band-64k"))
+    if wants.len() == 0 {
+        bgit.cli.pipe.write_all(mut c, "0000")?
+        c.close_stdin()
+        return (o, f)
+    }
+    send_and_drain(mut c, bgit.fetch.ask(o, wants, p.haves, p.depth, !loud), mut f, path, loud)?
+    (o, f)
+}
+
+priv fn slurp(mut c: std.sys.IoChild, body: [u8]) -> Vec<u8> needs { std.sys.Process } fails { bgit.Refusal } {
+    bgit.cli.pipe.write_all(mut c, body)?
+    c.close_stdin()
+    let all: Vec<u8> = []
+    let some = std.bytes.Bytes.new()
+    while bgit.cli.pipe.read_some(mut c, mut some)? > 0 {
+        all.push_bytes(some.view_of())
+        some.clear()
+    }
+    all
+}
+
+pub fn through(args: [str], body: [u8]) -> Vec<u8> needs { std.sys.Process } fails { bgit.Refusal } {
+    let c = bgit.cli.pipe.curl(args)?
+    let got = try slurp(mut c, body)
+    match got {
+        .Ok(all) => {
+            bgit.cli.pipe.finish(move c)?
+            all
+        },
+        .Err(e) => {
+            std.sys.IoChild.abort(move c)
+            fail e
+        },
+    }
+}
+
+pub fn bring(repo: git.Repo, url: str, p: Pick, loud: bool) -> Haul needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let dir = repo.packs_dir()
+    std.sys.Fs.make_dir_all(dir)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+    let path = "$dir/tmp_pack_bgit_${pid}_$nonce"
+    let none = Haul { offer: bgit.fetch.Offer { refs: [], head: "", head_id: .None, can: [] }, pieces: 0, bytes: 0, shallow: [] }
+    match bgit.cli.pipe.way(url)? {
+        .Ssh { host, port, path: far } => {
+            let set = bgit.config.get(bgit.config.of(repo), "core", "sshcommand") ?? ""
+            let c = bgit.cli.pipe.ssh(set, host, port, "git-upload-pack", far)?
+            let talked = try over_ssh(mut c, p, v, path, loud)
+            match talked {
+                .Ok(t) => {
+                    if t.1.bytes == 0 {
+                        let _ = try std.sys.IoChild.close_exit(move c)
+                        return Haul { offer: t.0, ..none }
+                    }
+                    let ended = try bgit.cli.pipe.finish(move c)
+                    if ended is .Err(e) {
+                        std.sys.Fs.remove(path) ?? ()
+                        fail e
+                    }
+                    return Haul { offer: t.0, pieces: bgit.fetch.land(repo, path)?, bytes: t.1.bytes, shallow: t.1.shallow.clone() }
+                },
+                .Err(e) => {
+                    std.sys.IoChild.abort(move c)
+                    std.sys.Fs.remove(path) ?? ()
+                    fail e
+                },
+            }
+        },
+        .Web { url: at } => {
+            let secure = at.starts_with("https://")
+            let first = if secure { through(["$at/info/refs?service=git-upload-pack"], [])? } else { bgit.cli.call(http.ClientRequest.get("$at/info/refs?service=git-upload-pack"))? }
+            let o = bgit.fetch.offer(first)?
+            let wants = choose(o, p, v)
+            if wants.len() == 0 { return Haul { offer: o, ..none } }
+            let body = bgit.fetch.ask(o, wants, p.haves, p.depth, !loud)
+            let f = bgit.fetch.Funnel.new(o.has("side-band-64k"))
+            if secure {
+                let c = bgit.cli.pipe.curl(["-X", "POST", "-H", "Content-Type: application/x-git-upload-pack-request", "-H", "Accept: application/x-git-upload-pack-result", "--data-binary", "@-", "$at/git-upload-pack"])?
+                let sent = try send_and_drain(mut c, body, mut f, path, loud)
+                if sent is .Err(e) {
+                    std.sys.IoChild.abort(move c)
+                    std.sys.Fs.remove(path) ?? ()
+                    fail e
+                }
+                let ended = try bgit.cli.pipe.finish(move c)
+                if ended is .Err(e) {
+                    std.sys.Fs.remove(path) ?? ()
+                    fail e
+                }
+            } else {
+                let pack: Vec<u8> = []
+                f.pour(bgit.cli.post(at, "git-upload-pack", move body)?, mut pack)?
+                std.sys.Fs.write(path, pack)?
+            }
+            return Haul { offer: o, pieces: bgit.fetch.land(repo, path)?, bytes: f.bytes, shallow: f.shallow.clone() }
+        },
+        .Local { path: far } => {
+            let there = git.open(far) catch { _ => fail bgit.Refusal { code: "not-found", message: "there is no repository at $far" } }
+            let o = near(there)?
+            if p.haves.len() == 0 && p.depth == 0 && repo.objects_dir() != there.objects_dir() { return Haul { offer: o, pieces: copy_all(there, repo)?, bytes: 0, shallow: [] } }
+            let wants = choose(o, p, v)
+            if wants.len() > 0 { let _ = copy_all(there, repo)? }
+            return Haul { offer: o, ..none }
+        },
+    }
+    none
+}
+
+priv fn near(there: git.Repo) -> bgit.fetch.Offer needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let o = bgit.fetch.Offer { refs: [], head: "", head_id: bgit.names.read(there, "HEAD"), can: [] }
+    for r in bgit.names.all(there, "refs/") { o.refs.push((r.name.clone(), r.id)) }
+    if git.refs.head_branch(there)? is .Some(b) { o.head = "refs/heads/$b" }
+    o
+}
+
+priv fn link(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(to)? { return }
+    let linked = try { std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?; true } catch { std.sys.IoError { .. } => false }
+    if !linked { let _ = std.sys.Fs.copy_file(from, to)? }
+}
+
+priv fn copy_all(from: git.Repo, to: git.Repo) -> u64 needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+    let a = from.objects_dir()
+    let b = to.objects_dir()
+    if std.sys.Fs.exists("$a/info/alternates")? { fail bgit.Refusal { code: "unsupported", message: "that repository borrows pieces from another one; use git to copy it" } }
+    if std.sys.Fs.exists("${from.common_dir}/shallow")? { fail bgit.Refusal { code: "unsupported", message: "that repository is only part of its history; use git to copy it" } }
+    let n: u64 = 0
+    std.sys.Fs.make_dir_all("$b/pack")?
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list("$a/pack")? { if e.name.starts_with("pack-") && (e.name.ends_with(".pack") || e.name.ends_with(".rev") || e.name.ends_with(".idx")) { names.push(e.name.clone()) } }
+    names.sort_by { x, y => (if x.ends_with(".idx") { 1u64 } else { 0 }).cmp(if y.ends_with(".idx") { 1u64 } else { 0 }) }
+    for name in names {
+        link("$a/pack/$name", "$b/pack/$name")?
+        n += 1
+    }
+    for d in std.sys.Fs.list(a)? {
+        if !(d.kind is .Dir) || d.name.len() != 2 { continue }
+        let list = std.sys.Fs.list("$a/${d.name}")?
+        if list.len() == 0 { continue }
+        std.sys.Fs.make_dir_all("$b/${d.name}")?
+        for e in list {
+            if e.name.len() != 38 { continue }
+            link("$a/${d.name}/${e.name}", "$b/${d.name}/${e.name}")?
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn config_text(old: str, url: str, branch: str, bare: bool, only: bool) -> str {
+    let safe = url.replace("\\", "\\\\").replace("\"", "\\\"")
+    let out = "$old[remote \"origin\"]\n\turl = $safe\n"
+    if bare { return out }
+    let which = if only && !branch.is_empty() { branch.clone() } else { "*" }
+    out.push("\tfetch = +refs/heads/$which:refs/remotes/origin/$which\n")
+    if !branch.is_empty() { out.push("[branch \"$branch\"]\n\tremote = origin\n\tmerge = refs/heads/$branch\n") }
+    out
+}
+
+pub fn plant(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, commit: bgit.Id) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+    let r = bgit.vault.Reader.new()
+    let tree = bgit.names.peel(v, mut r, commit, bgit.vault.TREE)?
+    let (list, cache) = bgit.plant.leaves(v, mut r, tree)?
+    let crop = bgit.plant.grow(repo.root, v, list, "")?
+    if crop.filtered > 0 { std.sys.Stdio.eprintln("warning: ${crop.filtered} files use a Git filter such as large file storage; they were written exactly as stored") }
+    for name in crop.doubled { std.sys.Stdio.eprintln("warning: $name was left out, because this disk cannot keep it apart from another file here") }
+    let x = bgit.plant.index_of(list, crop.fresh, mut cache)
+    bgit.stage.write(repo, held, x, cache)?
+}
+
+priv fn last_part(url: str) -> str {
+    let s = url.clone()
+    while s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    if s.ends_with("/.git") { s = s[0..s.len() - 5].clone() }
+    let cut = s.len()
+    while cut > 0 && s.byte(cut - 1) != '/' && s.byte(cut - 1) != ':' { cut -= 1 }
+    let name: str = s[cut..s.len()].clone()
+    if name.ends_with(".git") { name[0..name.len() - 4].clone() } else { name }
+}
+
+pub fn run(args: [str], loud: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let words: Vec<str> = []
+    let p = Pick { wants: [], haves: [], depth: 0, quiet: false, branch: "", only: false }
+    let bare = false
+    let no_files = false
+    let i: u64 = 0
+    while i < args.len() {
+        let w = args[i].clone()
+        i += 1
+        if !w.starts_with("-") {
+            words.push(w)
+            continue
+        }
+        if (w == "--depth" || w == "-b" || w == "--branch") && i < args.len() {
+            if w == "--depth" { p.depth = std.num.parse_u64(args[i]) catch { _ => fail bad("--depth needs a number") } } else { p.branch = args[i].clone() }
+            i += 1
+            continue
+        }
+        if w.starts_with("--depth=") {
+            p.depth = std.num.parse_u64(w[8..w.len()]) catch { _ => fail bad("--depth needs a number") }
+            continue
+        }
+        if w.starts_with("--branch=") {
+            p.branch = w[9..w.len()].clone()
+            continue
+        }
+        match w {
+            "--bare" => bare = true,
+            "-n" | "--no-checkout" => no_files = true,
+            "-q" | "--quiet" => p.quiet = true,
+            "--single-branch" => p.only = true,
+            "--no-single-branch" | "--progress" | "-v" | "-l" | "--local" => {},
+            _ => fail bad("bgit clone does not know the option $w yet; use git for this one"),
+        }
+    }
+    if words.len() == 0 || words.len() > 2 { fail bad("say what to copy: bgit clone ADDRESS [FOLDER]") }
+    if p.depth > 0 { p.only = true }
+    let url = words[0].clone()
+    let local = bgit.cli.pipe.way(url)? is .Local { .. }
+    if local && !url.starts_with("file://") && !url.starts_with("/") { url = std.path.normalize("${std.sys.Env.var("PWD") ?? "."}/$url") }
+    let dir = if words.len() == 2 { words[1].clone() } else { "${last_part(url)}${if bare { ".git" } else { "" }}" }
+    if dir.is_empty() { fail bad("say which folder to copy into") }
+    let had = std.sys.Fs.exists(dir)?
+    if had && std.sys.Fs.list(dir)?.len() > 0 { fail bgit.Refusal { code: "refused", message: "$dir already has something in it" } }
+    if !p.quiet { std.sys.Stdio.eprintln("Cloning into${if bare { " bare repository" } else { "" }} '$dir'...") }
+    errdefer undo(dir, had)
+    if bare { bgit.house.lay(dir, "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n")? } else { let _ = bgit.work.init(dir, "main")? }
+    let repo = if bare { git.open_bare(dir)? } else { git.open(dir)? }
+    let h = bring(repo, url, p, loud && !p.quiet)?
+    let o = h.offer
+    let branch = if !p.branch.is_empty() { p.branch.clone() } else if o.head.starts_with("refs/heads/") { o.head[11..o.head.len()].clone() } else { "" }
+    let tag = false
+    let start: Option<bgit.Id> = .None
+    for r in o.refs {
+        if r.0 == "refs/heads/$branch" { start = .Some(r.1) }
+        if !p.branch.is_empty() && start.is_none() && r.0 == "refs/tags/${p.branch}" {
+            start = .Some(r.1)
+            tag = true
+        }
+    }
+    if !p.branch.is_empty() && start.is_none() { fail bgit.Refusal { code: "not-found", message: "there is no branch called ${p.branch} there" } }
+    if start.is_none() && o.head_id is .Some(id) {
+        start = .Some(id)
+        tag = true
+    }
+    if branch.contains("\"") || branch.contains("\\") || branch.contains("\n") { fail bad("the branch name there is not one bgit can use") }
+    let held = bgit.refs.hold(repo)?
+    defer std.sys.Fs.close_quiet(move held)
+    bgit.refs.begin(held)?
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    if h.shallow.len() > 0 {
+        let text = ""
+        for s in h.shallow { text.push("${s.hex()}\n") }
+        std.sys.Fs.write_durable("${repo.common_dir}/shallow", text, .Ordered)?
+    }
+    let packed = "# pack-refs with: peeled fully-peeled sorted \n"
+    let lines: Vec<(str, bgit.Id)> = []
+    for f in o.refs {
+        let name: str = if f.0.starts_with("refs/heads/") && !bare { "refs/remotes/origin/${f.0[11..f.0.len()]}" } else if f.0.starts_with("refs/tags/") || f.0.starts_with("refs/heads/") { f.0.clone() } else { continue }
+        if !git.refs.is_safe_ref_name(name) || !v.has(f.1) { continue }
+        lines.push((name, f.1))
+    }
+    lines.sort_by { a, b => a.0.cmp(b.0) }
+    for l in lines {
+        packed.push("${l.1.hex()} ${l.0}\n")
+        if l.0.starts_with("refs/tags/") {
+            let real = bgit.names.peel(v, mut r, l.1, 0) catch { bgit.Refusal { .. } => l.1 }
+            if real != l.1 { packed.push("^${real.hex()}\n") }
+        }
+    }
+    if lines.len() > 0 { std.sys.Fs.write_durable("${repo.common_dir}/packed-refs", packed, .Ordered)? }
+    let config = "${repo.common_dir}/config"
+    std.sys.Fs.write_durable(config, config_text(bgit.config.read(config), url, if tag { "" } else { branch }, bare, p.only), .Ordered)?
+    let who = bgit.cli.commit.person(repo, "COMMITTER") catch { bgit.Refusal { .. } => "bgit <bgit>" }
+    let when = bgit.cli.commit.moment(repo, "COMMITTER")?
+    if start is .Some(id) {
+        let commit = bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)?
+        if tag {
+            std.sys.Fs.write_durable("${repo.git_dir}/HEAD", "${commit.hex()}\n", .Ordered)?
+        } else {
+            std.sys.Fs.write_durable("${repo.git_dir}/HEAD", "ref: refs/heads/$branch\n", .Ordered)?
+            if !bare {
+                bgit.refs.put(repo, held, "refs/heads/$branch", .None, .Some(commit.oid()))?
+                bgit.cli.commit.log_move(repo, "refs/heads/$branch", .None, commit, who, when, "clone: from ${bgit.cli.remote.shown_url(url)}")
+            }
+        }
+        if !bare {
+            if o.head.starts_with("refs/heads/") && lines.any({ l => l.0 == o.head.replace("refs/heads/", "refs/remotes/origin/") }) {
+                std.sys.Fs.make_dir_all("${repo.common_dir}/refs/remotes/origin")?
+                std.sys.Fs.write_durable("${repo.common_dir}/refs/remotes/origin/HEAD", "ref: ${o.head.replace("refs/heads/", "refs/remotes/origin/")}\n", .Ordered)?
+            }
+            bgit.cli.commit.log_move(repo, "HEAD", .None, commit, who, when, "clone: from ${bgit.cli.remote.shown_url(url)}")
+            if !no_files { plant(repo, held, v, commit)? }
+        }
+    } else if !p.quiet {
+        std.sys.Stdio.eprintln("warning: You appear to have cloned an empty repository.")
+    }
+    bgit.refs.finish(held)?
+    0
+}
+
+priv fn undo(dir: str, had: bool) needs { std.sys.Fs } {
+    if had {
+        for e in std.sys.Fs.list(dir) ?? [] { if e.kind is .Dir { std.sys.Fs.remove_tree("$dir/${e.name}") ?? () } else { std.sys.Fs.remove("$dir/${e.name}") ?? () } }
+    } else {
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}

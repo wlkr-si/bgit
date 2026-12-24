@@ -1,0 +1,255 @@
+namespace bgit.names
+
+priv const RULES: [str; 6] = ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/", ""]
+
+pub struct Ref {
+    pub name: str
+    pub id: bgit.Id
+}
+
+priv fn unknown(text: str) -> bgit.Refusal {
+    bgit.Refusal { code: "not-found", message: "nothing here is called '$text'" }
+}
+
+pub fn branch(repo: git.Repo) -> Option<str> needs { std.sys.Fs } {
+    let nowhere: Option<str> = .None
+    git.refs.head_branch(repo) ?? nowhere
+}
+
+pub fn read(repo: git.Repo, name: str) -> Option<bgit.Id> needs { std.sys.Fs } {
+    if !git.refs.is_safe_ref_name(name) && name != "HEAD" && !name.ends_with("_HEAD") { return .None }
+    let at: Option<git.Oid> = try git.refs.resolve_ref_fmt(repo, .Sha1, name)
+    let .Some(oid) = at else { return .None }
+    .Some(bgit.Id.of(oid))
+}
+
+pub fn full(repo: git.Repo, short: str) -> Option<str> needs { std.sys.Fs } {
+    if short == "@" { return .Some("HEAD") }
+    for i in 0u64..5u64 {
+        let name = "${RULES[i]}$short"
+        if i == 0 && !name.starts_with("refs/") && name != "HEAD" && !name.ends_with("_HEAD") { continue }
+        if read(repo, name) is .Some(_) { return .Some(name) }
+    }
+    let name = "refs/remotes/$short/HEAD"
+    if read(repo, name) is .Some(_) { return .Some(name) }
+    .None
+}
+
+pub fn all(repo: git.Repo, prefix: str) -> Vec<Ref> needs { std.sys.Fs } {
+    let out: Vec<Ref> = []
+    let nothing: Vec<git.refs.Ref> = []
+    let list = git.refs.list_refs(repo, prefix) ?? nothing
+    for r in list {
+        let id = match r.target {
+            .Direct(oid) => bgit.Id.of(oid),
+            _ => match read(repo, r.name) {
+                .Some(id) => id,
+                .None => continue,
+            },
+        }
+        out.push(Ref { name: r.name.clone(), id })
+    }
+    out
+}
+
+priv fn all_hex(text: str) -> bool {
+    let b: [u8] = text
+    for c in b { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false } }
+    true
+}
+
+pub fn target(data: [u8]) -> Option<(bgit.Id, u8)> {
+    if data.len() < 53 || !data.starts_with("object ") { return .None }
+    let .Some(id) = bgit.Id.from_hex(data[7..47]) else { return .None }
+    let end = std.bytes.find_byte(data, 48, data.len(), '\n')
+    let kind = data[48..end]
+    if kind.eq("type commit") { return .Some((id, bgit.vault.COMMIT)) }
+    if kind.eq("type tree") { return .Some((id, bgit.vault.TREE)) }
+    if kind.eq("type blob") { return .Some((id, bgit.vault.BLOB)) }
+    if kind.eq("type tag") { return .Some((id, bgit.vault.TAG)) }
+    .None
+}
+
+pub fn peel(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id, want: u8) -> bgit.Id needs { std.sys.Fs } fails { bgit.Refusal } {
+    let at = id
+    for _ in 0u64..64u64 {
+        let kind = r.load(v, at)?
+        if kind == want || (want == 0 && kind != bgit.vault.TAG) { return at }
+        if kind == bgit.vault.TAG {
+            let .Some(t) = target(r.data) else { break }
+            at = t.0
+        } else if kind == bgit.vault.COMMIT && want == bgit.vault.TREE {
+            let none: Vec<bgit.Id> = []
+            return bgit.history.facts(r.data, mut none)?.tree
+        } else {
+            break
+        }
+    }
+    fail bgit.Refusal { code: "usage", message: "${id.hex()} is not the right kind of thing" }
+}
+
+priv fn parent(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id, n: u64, text: str) -> bgit.Id needs { std.sys.Fs } fails { bgit.Refusal } {
+    let at = peel(v, mut r, id, bgit.vault.COMMIT)?
+    if n == 0 { return at }
+    let parents: Vec<bgit.Id> = []
+    r.expect(v, at, bgit.vault.COMMIT)?
+    let _ = bgit.history.facts(r.data, mut parents)?
+    if n > parents.len() { fail unknown(text) }
+    parents[n - 1]
+}
+
+pub fn entry(tree: [u8], name: [u8]) -> Option<(u32, bgit.Id)> {
+    let at: u64 = 0
+    while at < tree.len() {
+        let mode: u32 = 0
+        while at < tree.len() && tree[at] != ' ' {
+            mode = (mode << 3) | (tree[at] & 7).to_u32()
+            at += 1
+        }
+        at += 1
+        let end = std.bytes.find_byte(tree, std.num.min(at, tree.len()), tree.len(), 0)
+        if end + 21 > tree.len() { return .None }
+        if end - at == name.len() && tree[at..end].eq(name) { return .Some((mode, bgit.Id.at(tree, end + 1))) }
+        at = end + 21
+    }
+    .None
+}
+
+pub fn inside(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, path: str) -> Option<(u32, bgit.Id)> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let at = tree
+    let mode: u32 = 0o040000
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if mode != 0o040000 { return .None }
+        r.expect(v, at, bgit.vault.TREE)?
+        let .Some(e) = entry(r.data, part) else { return .None }
+        mode = e.0
+        at = e.1
+    }
+    .Some((mode, at))
+}
+
+priv fn upstream(repo: git.Repo, branch: str) -> Option<str> needs { std.sys.Fs } {
+    let text = bgit.config.of(repo)
+    let .Some(remote) = bgit.config.get(text, "branch.$branch", "remote") else { return .None }
+    let .Some(merge) = bgit.config.get(text, "branch.$branch", "merge") else { return .None }
+    if !merge.starts_with("refs/heads/") { return .None }
+    if remote == "." { return .Some(merge) }
+    .Some("refs/remotes/$remote/${merge[11..merge.len()]}")
+}
+
+pub fn tracked(repo: git.Repo, branch: str) -> Option<str> needs { std.sys.Fs } { upstream(repo, branch) }
+
+priv fn logged(repo: git.Repo, name: str, back: u64) -> Option<bgit.Id> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read("${repo.git_dir}/logs/$name")? } catch {
+        std.sys.IoError { .. } => try { std.sys.Fs.read("${repo.common_dir}/logs/$name")? } catch { std.sys.IoError { .. } => return .None }
+    }
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < text.len() {
+        starts.push(at)
+        at = std.bytes.find_byte(text, at, text.len(), '\n') + 1
+    }
+    if back >= starts.len() { return .None }
+    let s = starts[starts.len() - 1 - back]
+    if s + 81 > text.len() { return .None }
+    bgit.Id.from_hex(text.view_range(s + 41, s + 81))
+}
+
+priv fn base(repo: git.Repo, v: bgit.vault.Vault, text: str) -> bgit.Id needs { std.sys.Fs } fails { bgit.Refusal } {
+    let brace = text.find("@{") ?? text.len()
+    if brace < text.len() && text.ends_with("}") {
+        let inner: str = text[brace + 2..text.len() - 1].clone()
+        let name: str = text[0..brace].clone()
+        if name.is_empty() { name = branch(repo) ?? "HEAD" }
+        let whole = full(repo, name) ?? "refs/heads/$name"
+        if inner == "u" || inner == "upstream" {
+            let short = if whole.starts_with("refs/heads/") { whole[11..whole.len()].clone() } else { name }
+            let .Some(to) = upstream(repo, short) else { fail bgit.Refusal { code: "not-found", message: "'$short' follows no other branch" } }
+            let .Some(id) = read(repo, to) else { fail unknown(text) }
+            return id
+        }
+        let back = std.num.parse_u64(inner) catch { _ => fail unknown(text) }
+        let .Some(id) = logged(repo, whole, back) else { fail unknown(text) }
+        return id
+    }
+    if text.len() == 40 && all_hex(text) && bgit.Id.from_hex(text) is .Some(id) { return id }
+    if full(repo, text) is .Some(name) && read(repo, name) is .Some(id) { return id }
+    if text.len() >= 4 && text.len() < 40 && all_hex(text) {
+        let hits = v.starting(text)
+        if hits.len() == 1 { return hits[0] }
+        if hits.len() > 1 {
+            let r = bgit.vault.Reader.new()
+            let found: Vec<bgit.Id> = []
+            for id in hits {
+                let kind = r.load(v, id) catch { bgit.Refusal { .. } => 0 }
+                if kind == bgit.vault.COMMIT || kind == bgit.vault.TAG { found.push(id) }
+            }
+            if found.len() == 1 { return found[0] }
+            fail bgit.Refusal { code: "usage", message: "'$text' fits more than one thing; use more of it" }
+        }
+    }
+    let cut = text.len()
+    while cut > 0 && text.byte(cut - 1) != '-' { cut -= 1 }
+    if cut >= 2 && cut + 4 < text.len() && text.byte(cut) == 'g' {
+        let tail: str = text[cut + 1..text.len()].clone()
+        if all_hex(tail) {
+            let hits = v.starting(tail)
+            if hits.len() == 1 { return hits[0] }
+        }
+    }
+    fail unknown(text)
+}
+
+pub fn parse(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, text: str) -> bgit.Id needs { std.sys.Fs } fails { bgit.Refusal } {
+    let colon = text.find(":") ?? text.len()
+    if colon < text.len() && colon > 0 {
+        let whole = parse(repo, v, mut r, text[0..colon])?
+        let tree = peel(v, mut r, whole, bgit.vault.TREE)?
+        let path: str = text[colon + 1..text.len()].clone()
+        let .Some(e) = inside(v, mut r, tree, path)? else {
+            fail bgit.Refusal { code: "not-found", message: "'$path' is not in '${text[0..colon]}'" }
+        }
+        return e.1
+    }
+    let stop: u64 = 0
+    while stop < text.len() && text.byte(stop) != '~' && text.byte(stop) != '^' { stop += 1 }
+    let id = base(repo, v, text[0..stop])?
+    let at = stop
+    while at < text.len() {
+        let c = text.byte(at)
+        at += 1
+        if c == '^' && at < text.len() && text.byte(at) == '{' {
+            let end = text.find_from("}", at) catch { std.NotFound { .. } => fail unknown(text) }
+            let what: str = text[at + 1..end].clone()
+            at = end + 1
+            id = match what {
+                "" => peel(v, mut r, id, 0)?,
+                "commit" => peel(v, mut r, id, bgit.vault.COMMIT)?,
+                "tree" => peel(v, mut r, id, bgit.vault.TREE)?,
+                "blob" => peel(v, mut r, id, bgit.vault.BLOB)?,
+                "tag" => peel(v, mut r, id, bgit.vault.TAG)?,
+                "object" => id,
+                _ => fail unknown(text),
+            }
+            continue
+        }
+        let n: u64 = 0
+        let digits: u64 = 0
+        while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' && digits < 9 {
+            n = n * 10 + (text.byte(at) - '0').to_u64()
+            at += 1
+            digits += 1
+        }
+        if digits == 0 { n = 1 }
+        if c == '^' {
+            id = parent(v, mut r, id, n, text)?
+        } else if c == '~' {
+            id = peel(v, mut r, id, bgit.vault.COMMIT)?
+            for _ in 0..n { id = parent(v, mut r, id, 1, text)? }
+        } else {
+            fail unknown(text)
+        }
+    }
+    id
+}

@@ -1,0 +1,184 @@
+namespace bgit.upload
+
+priv const LEVEL: u8 = 2
+
+pub const FETCH: str = "git-upload-pack"
+pub const PUSH: str = "git-receive-pack"
+
+priv const FETCH_CAN: str = "multi_ack_detailed no-done side-band-64k ofs-delta include-tag no-progress allow-tip-sha1-in-want allow-reachable-sha1-in-want object-format=sha1 agent=bgit/0.1"
+priv const PUSH_CAN: str = "report-status delete-refs side-band-64k quiet atomic ofs-delta no-thin object-format=sha1 agent=bgit/0.1"
+
+pub struct Shown {
+    pub oid: git.Oid
+    pub name: str
+}
+
+pub fn refs_of(repo: git.Repo) -> Vec<Shown> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let out: Vec<Shown> = []
+    for r in git.refs.list_refs(repo, "")? {
+        if r.target is .Direct(oid) { out.push(Shown { oid, name: r.name.clone() }) }
+    }
+    out
+}
+
+pub fn head_name(repo: git.Repo) -> Option<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    match git.refs.read_head(repo)?.target {
+        .Symbolic(name) => .Some(name.clone()),
+        .Direct(_) => .None,
+    }
+}
+
+pub fn advertise(repo: git.Repo, service: str) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let out: Vec<u8> = []
+    bgit.wire.push(mut out, "# service=$service\n")
+    bgit.wire.flush(mut out)
+    let refs = refs_of(repo)?
+    let fetch = service == FETCH
+    let can = if fetch { FETCH_CAN.clone() } else { PUSH_CAN.clone() }
+    let lines: Vec<str> = []
+    if fetch {
+        if head_name(repo)? is .Some(name) {
+            for r in refs { if r.name == name { lines.push("${r.oid.to_hex()} HEAD") } }
+            if lines.len() > 0 { can.push(" symref=HEAD:$name") }
+        }
+    }
+    let store = git.object.Store.open(repo)?
+    for r in refs {
+        lines.push("${r.oid.to_hex()} ${r.name}")
+        if fetch && r.name.starts_with("refs/tags/") && store.read_header(r.oid)?.kind is .Tag {
+            let (to, _) = bgit.graph.peel(mut store, r.oid)?
+            lines.push("${to.to_hex()} ${r.name}^{}")
+        }
+    }
+    if lines.len() == 0 { lines.push("${git.Oid.zero(.Sha1).to_hex()} capabilities^{}") }
+    for i in 0..lines.len() {
+        let line: Vec<u8> = std.bytes.of_str(lines[i])
+        if i == 0 {
+            line.push(0)
+            line.push_bytes(can)
+        }
+        line.push('\n')
+        bgit.wire.push(mut out, line)
+    }
+    bgit.wire.flush(mut out)
+    out
+}
+
+pub fn advertise_none(service: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bgit.wire.push(mut out, "# service=$service\n")
+    bgit.wire.flush(mut out)
+    let line: Vec<u8> = std.bytes.of_str("${git.Oid.zero(.Sha1).to_hex()} capabilities^{}")
+    line.push(0)
+    line.push_bytes(std.bytes.of_str(if service == FETCH { FETCH_CAN } else { PUSH_CAN }))
+    line.push('\n')
+    bgit.wire.push(mut out, line)
+    bgit.wire.flush(mut out)
+    out
+}
+
+priv struct Ask {
+    wants: Vec<git.Oid>
+    haves: Vec<git.Oid>
+    done: bool
+    side: bool
+    no_done: bool
+    detailed: bool
+    tags: bool
+}
+
+priv fn read_ask(body: [u8]) -> Ask fails { bgit.Refusal } {
+    let a = Ask { wants: [], haves: [], done: false, side: false, no_done: false, detailed: false, tags: false }
+    let at: u64 = 0
+    loop {
+        match bgit.wire.next(body, mut at)? {
+            .End => break,
+            .Flush | .Other => continue,
+            .Data { from, to } => {
+                let line = bgit.wire.chomp(body[from..to])
+                if std.bytes.eq(line, b"done") {
+                    a.done = true
+                    break
+                }
+                if line.len() >= 45 && std.bytes.eq(line[0..5], b"want ") {
+                    let .Some(oid) = git.Oid.try_from_hex(line[5..45]) else { fail bgit.Refusal { code: "bad-request", message: "a wanted id is not readable" } }
+                    if a.wants.len() == 0 && line.len() > 46 {
+                        for word in (bgit.text_of(line[46..line.len()]) ?? "").split(" ") {
+                            if word == "side-band-64k" { a.side = true }
+                            if word == "no-done" { a.no_done = true }
+                            if word == "multi_ack_detailed" { a.detailed = true }
+                            if word == "include-tag" { a.tags = true }
+                        }
+                    }
+                    a.wants.push(oid)
+                } else if line.len() >= 45 && std.bytes.eq(line[0..5], b"have ") {
+                    let .Some(oid) = git.Oid.try_from_hex(line[5..45]) else { fail bgit.Refusal { code: "bad-request", message: "a known id is not readable" } }
+                    a.haves.push(oid)
+                } else {
+                    fail bgit.Refusal { code: "unsupported", message: "bgit sends whole histories; shallow and partial copies are not supported" }
+                }
+            },
+        }
+    }
+    a
+}
+
+pub fn answer(repo: git.Repo, body: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let out: Vec<u8> = []
+    let a = try { read_ask(body)? } catch {
+        bgit.Refusal { code: _, message } => {
+            bgit.wire.push(mut out, "ERR $message\n")
+            return out
+        },
+    }
+    if a.wants.len() == 0 { return out }
+    let store = git.object.Store.open(repo)?
+    for w in a.wants {
+        if !store.exists(w) {
+            bgit.wire.push(mut out, "ERR ${w.to_hex()} is not here\n")
+            return out
+        }
+    }
+    let common: Vec<git.Oid> = []
+    for h in a.haves {
+        if !store.exists(h) { continue }
+        common.push(h)
+        if a.detailed { bgit.wire.push(mut out, "ACK ${h.to_hex()} common\n") }
+    }
+    if common.len() == 0 {
+        bgit.wire.push(mut out, "NAK\n")
+        if !a.done { return out }
+    } else {
+        let last = common[common.len() - 1].to_hex()
+        if !a.done {
+            if !a.detailed || !a.no_done {
+                if a.detailed { bgit.wire.push(mut out, "ACK $last ready\n") }
+                bgit.wire.push(mut out, "NAK\n")
+                return out
+            }
+            bgit.wire.push(mut out, "ACK $last ready\n")
+            bgit.wire.push(mut out, "NAK\n")
+        }
+        bgit.wire.push(mut out, "ACK $last\n")
+    }
+    let need = bgit.graph.missing(mut store, a.wants, common)?
+    if a.tags { add_tags(repo, mut store, mut need)? }
+    let b = bgit.shelf.bundle(repo, mut store, need, LEVEL)?
+    if a.side {
+        bgit.wire.band(mut out, 1, b.bytes)
+        bgit.wire.flush(mut out)
+    } else {
+        out.push_bytes(b.bytes)
+    }
+    out
+}
+
+priv fn add_tags(repo: git.Repo, mut store: git.object.Store, mut need: Vec<git.Oid>) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let going: Set<git.Oid> = Set.new()
+    for n in need { let _ = going.insert(n) }
+    for r in refs_of(repo)? {
+        if !r.name.starts_with("refs/tags/") || going.contains(r.oid) || !(store.read_header(r.oid)?.kind is .Tag) { continue }
+        let (to, _) = bgit.graph.peel(mut store, r.oid)?
+        if going.contains(to) && going.insert(r.oid) { need.push(r.oid) }
+    }
+}

@@ -1,0 +1,168 @@
+namespace bgit.compare
+
+pub struct Change {
+    pub path: Vec<u8>
+    pub old_path: Vec<u8>
+    pub old_mode: u32
+    pub new_mode: u32
+    pub old: bgit.Id
+    pub new: bgit.Id
+    pub score: u64
+    pub renamed: bool
+}
+
+pub fn Change.status(c: Change) -> u8 {
+    if c.renamed { return 'R' }
+    if c.old_mode == 0 { return 'A' }
+    if c.new_mode == 0 { return 'D' }
+    if (c.old_mode >> 12) != (c.new_mode >> 12) { return 'T' }
+    'M'
+}
+
+@derive(Copy)
+pub struct Row {
+    pub mode: u32
+    pub name: u64
+    pub end: u64
+}
+
+pub fn row(d: [u8], mut at: u64) -> Row {
+    let mode: u32 = 0
+    while at < d.len() && d[at] != ' ' {
+        mode = (mode << 3) | (d[at] & 7).to_u32()
+        at += 1
+    }
+    let name = std.num.min(at + 1, d.len())
+    let end = std.bytes.find_byte(d, name, d.len(), 0)
+    at = end + 21
+    if at > d.len() {
+        at = d.len()
+        return Row { mode: 0, name, end: name }
+    }
+    Row { mode: plain_mode(mode), name, end }
+}
+
+@inline
+priv fn plain_mode(mode: u32) -> u32 {
+    let kind = mode >> 12
+    if kind == 8 { return if (mode & 0o100) != 0 { 0o100755 } else { 0o100644 } }
+    if kind == 4 { return 0o040000 }
+    if kind == 10 { return 0o120000 }
+    0o160000
+}
+
+@inline
+pub fn is_tree(mode: u32) -> bool { (mode >> 12) == 4 }
+
+priv fn order(a: [u8], x: Row, b: [u8], y: Row) -> std.Ordering {
+    let n = std.num.min(x.end - x.name, y.end - y.name)
+    let c = std.bytes.cmp(a[x.name..x.name + n], b[y.name..y.name + n])
+    if !(c is .Equal) { return c }
+    let p: u8 = if x.end - x.name > n { a[x.name + n] } else if is_tree(x.mode) { '/' } else { 0 }
+    let q: u8 = if y.end - y.name > n { b[y.name + n] } else if is_tree(y.mode) { '/' } else { 0 }
+    if p < q { .Less } else if p > q { .Greater } else { .Equal }
+}
+
+@derive(Copy)
+pub enum Fit { No, Under, Whole }
+
+pub fn fit(paths: [str], path: [u8], tree: bool) -> Fit {
+    if paths.len() == 0 { return .Whole }
+    let best: Fit = .No
+    for p in paths {
+        let want: [u8] = p
+        if want.len() <= path.len() {
+            if path.starts_with(want) && (want.len() == path.len() || path[want.len()] == '/') { return .Whole }
+        } else if tree && want.starts_with(path) && want[path.len()] == '/' {
+            best = .Under
+        }
+    }
+    best
+}
+
+pub struct Walker {
+    pub r: bgit.vault.Reader
+    pub paths: Vec<str>
+    priv path: Vec<u8>
+    pub whole_trees: bool
+}
+
+pub fn Walker.new(paths: Vec<str>) -> Walker { Walker { r: bgit.vault.Reader.new(), paths: paths.clone(), path: [], whole_trees: false } }
+
+priv fn Walker.tree(mut w: Walker, v: bgit.vault.Vault, id: bgit.Id) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
+    if id.is_none() { return [] }
+    w.r.expect(v, id, bgit.vault.TREE)?
+    let out: Vec<u8> = Vec.with_capacity(w.r.data.len())
+    out.push_bytes(w.r.data)
+    out
+}
+
+priv fn Walker.one(mut w: Walker, v: bgit.vault.Vault, old_mode: u32, old: bgit.Id, new_mode: u32, new: bgit.Id, mut out: Vec<Change>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let a_tree = is_tree(old_mode)
+    let b_tree = is_tree(new_mode)
+    let f = fit(w.paths, w.path, a_tree || b_tree)
+    if f is .No { return }
+    if a_tree || b_tree {
+        w.path.push('/')
+        w.level(v, if a_tree { old } else { bgit.NONE }, if b_tree { new } else { bgit.NONE }, mut out)?
+        w.path.truncate(w.path.len() - 1)
+        if f is .Whole && !a_tree && old_mode != 0 { out.push(Change { path: w.path.clone(), old_path: [], old_mode, new_mode: 0, old, new: bgit.NONE, score: 0, renamed: false }) }
+        if f is .Whole && !b_tree && new_mode != 0 { out.push(Change { path: w.path.clone(), old_path: [], old_mode: 0, new_mode, old: bgit.NONE, new, score: 0, renamed: false }) }
+        return
+    }
+    if f is .Whole { out.push(Change { path: w.path.clone(), old_path: [], old_mode, new_mode, old, new, score: 0, renamed: false }) }
+}
+
+priv fn Walker.level(mut w: Walker, v: bgit.vault.Vault, old: bgit.Id, new: bgit.Id, mut out: Vec<Change>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let a = w.tree(v, old)?
+    let b = w.tree(v, new)?
+    let i: u64 = 0
+    let j: u64 = 0
+    let keep = w.path.len()
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() {
+            let i2 = i
+            let j2 = j
+            let x = row(a, mut i2)
+            let y = row(b, mut j2)
+            match order(a, x, b, y) {
+                .Equal => {
+                    i = i2
+                    j = j2
+                    let p = bgit.Id.at(a, x.end + 1)
+                    let q = bgit.Id.at(b, y.end + 1)
+                    if p == q && x.mode == y.mode { continue }
+                    w.path.push_bytes(b[y.name..y.end])
+                    w.one(v, x.mode, p, y.mode, q, mut out)?
+                },
+                .Less => {
+                    i = i2
+                    w.path.push_bytes(a[x.name..x.end])
+                    w.one(v, x.mode, bgit.Id.at(a, x.end + 1), 0, bgit.NONE, mut out)?
+                },
+                .Greater => {
+                    j = j2
+                    w.path.push_bytes(b[y.name..y.end])
+                    w.one(v, 0, bgit.NONE, y.mode, bgit.Id.at(b, y.end + 1), mut out)?
+                },
+            }
+        } else if i < a.len() {
+            let x = row(a, mut i)
+            w.path.push_bytes(a[x.name..x.end])
+            w.one(v, x.mode, bgit.Id.at(a, std.num.min(x.end + 1, a.len() - 20)), 0, bgit.NONE, mut out)?
+        } else {
+            let y = row(b, mut j)
+            w.path.push_bytes(b[y.name..y.end])
+            w.one(v, 0, bgit.NONE, y.mode, bgit.Id.at(b, std.num.min(y.end + 1, b.len() - 20)), mut out)?
+        }
+        w.path.truncate(keep)
+    }
+}
+
+pub fn Walker.trees(mut w: Walker, v: bgit.vault.Vault, old: bgit.Id, new: bgit.Id) -> Vec<Change> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Vec<Change> = []
+    w.path.clear()
+    if old == new { return out }
+    w.level(v, old, new, mut out)?
+    out
+}

@@ -1,0 +1,158 @@
+namespace bgit.cli.add
+
+pub struct Desk {
+    pub index: bgit.index.Index
+    pub cache: bgit.tree.Cache
+}
+
+priv fn bad(message: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: message.clone() } }
+
+pub fn desk(repo: git.Repo) -> Desk needs { std.sys.Fs } fails { bgit.Refusal } {
+    let index = bgit.index.read(repo.git_dir)?
+    let cache = bgit.tree.Cache.read(index.cache)
+    Desk { index, cache }
+}
+
+priv fn bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(s)
+    out
+}
+
+pub fn put(repo: git.Repo, v: bgit.vault.Vault, mut d: Desk, paths: Vec<Vec<u8>>, gone: Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+    let edits: Vec<bgit.stage.Edit> = []
+    for path in gone { edits.push(.Cut { path: path.clone() }) }
+    let modes = bgit.config.yes(bgit.config.all(repo), "core", "filemode", true)
+    for fresh in move bgit.stage.gather(repo, v, paths)? {
+        if !modes && (fresh.mode >> 12) == 8 { fresh.mode = if d.index.find(fresh.path) is .Some(i) { d.index.entries[i].mode } else { 0o100644 } }
+        edits.push(.Put { fresh })
+    }
+    d.index = bgit.stage.apply(d.index, move edits, mut d.cache)
+}
+
+priv fn all_under(root: str, path: str, mut out: Vec<Vec<u8>>) needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat("$root/$path")? } catch { std.sys.IoError { .. } => return }
+    if !(st.kind is .Dir) {
+        out.push(bytes(path))
+        return
+    }
+    let list = try { std.sys.Fs.list("$root/$path")? } catch { std.sys.IoError { .. } => return }
+    for e in list { if e.name != ".git" { all_under(root, if path.is_empty() { e.name.clone() } else { "$path/${e.name}" }, mut out) } }
+}
+
+pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    if repo.root.is_empty() { fail bad("this repository has no folder of files") }
+    let everything = false
+    let only_known = false
+    let dry = false
+    let loud = false
+    let force = false
+    let rest = false
+    let specs = bgit.spec.Specs.new()
+    let words: Vec<str> = []
+    for w in args {
+        if rest || !w.starts_with("-") {
+            let one = bgit.cli.look.clean(repo.prefix, w)
+            specs.add(one, repo.root)
+            words.push(one)
+            continue
+        }
+        match w {
+            "--" => rest = true,
+            "-A" | "--all" | "--no-ignore-removal" => everything = true,
+            "-u" | "--update" => only_known = true,
+            "-n" | "--dry-run" => dry = true,
+            "-v" | "--verbose" => loud = true,
+            "-f" | "--force" => force = true,
+            _ => fail bad("bgit add does not know the option $w yet; use git for this one"),
+        }
+    }
+    if specs.none() {
+        if !everything && !only_known {
+            std.sys.Stdio.eprintln("Nothing specified, nothing added.\nhint: Maybe you wanted to say 'bgit add .'?")
+            return 0
+        }
+        specs.every = true
+    }
+    let held = bgit.refs.hold(repo)?
+    defer std.sys.Fs.close_quiet(move held)
+    if !dry { bgit.refs.begin(held)? }
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let d = desk(repo)?
+    let shared = bgit.state.shared(repo)
+    let found = bgit.state.look(repo.root, d.index, if only_known { .None } else { .All }, shared)
+    let paths: Vec<Vec<u8>> = []
+    let gone: Vec<Vec<u8>> = []
+    let had: Set<Vec<u8>> = Set.new()
+    for l in found.local {
+        let path: Vec<u8> = []
+        path.push_bytes(d.index.path(l.entry.to_u64()))
+        if !specs.has(path) || !had.insert(path.clone()) { continue }
+        if l.what == 'D' { gone.push(path) } else { paths.push(path) }
+    }
+    for i in 0..d.index.entries.len() {
+        if d.index.entries[i].stage() == 0 { continue }
+        let path: Vec<u8> = []
+        path.push_bytes(d.index.path(i))
+        if !specs.has(path) || !had.insert(path.clone()) { continue }
+        if std.sys.Fs.exists("${repo.root}/${std.text.from_utf8_lossy(path)}")? { paths.push(path) } else { gone.push(path) }
+    }
+    for path in found.loose {
+        let own = path.clone()
+        if own.len() > 0 && own[own.len() - 1] == '/' {
+            own.truncate(own.len() - 1)
+            if specs.has(own) { std.sys.Stdio.eprintln("warning: adding embedded git repository: ${std.text.from_utf8_lossy(own)}") }
+        }
+        if specs.has(own) && had.insert(own.clone()) { paths.push(own) }
+    }
+    if force {
+        for w in specs.plain {
+            let more: Vec<Vec<u8>> = []
+            all_under(repo.root, w, mut more)
+            for one in more { if d.index.find(one).is_none() && had.insert(one.clone()) { paths.push(one.clone()) } }
+        }
+    }
+    for w in words {
+        if w.is_empty() { continue }
+        let one = bgit.spec.Specs.new()
+        one.add(w, repo.root)
+        if had.items_view().any({ p => one.has(p) }) { continue }
+        let i = d.index.floor(w)
+        if i < d.index.entries.len() && one.has(d.index.path(i)) { continue }
+        let j = d.index.floor("$w/")
+        if j < d.index.entries.len() && one.has(d.index.path(j)) { continue }
+        if one.globs.len() > 0 {
+            let known = false
+            for k in 0..d.index.entries.len() { if one.has(d.index.path(k)) { known = true } }
+            if known { continue }
+        }
+        if !dry { bgit.refs.finish(held)? }
+        if std.sys.Fs.exists("${repo.root}/$w")? {
+            if (std.sys.Fs.lstat("${repo.root}/$w")?.kind is .Dir) { continue }
+            fail bgit.Refusal { code: "refused", message: "$w is ignored by a .gitignore file; use -f to add it anyway" }
+        }
+        fail bgit.Refusal { code: "not-found", message: "nothing here matches '$w'" }
+    }
+    if dry || loud {
+        let lines: Vec<(Vec<u8>, bool)> = []
+        for p in paths { lines.push((p.clone(), true)) }
+        for p in gone { lines.push((p.clone(), false)) }
+        lines.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+        let out: Vec<u8> = []
+        for one in lines {
+            out.push_str(if one.1 { "add '" } else { "remove '" })
+            out.push_bytes(one.0)
+            out.push_str("'\n")
+        }
+        std.sys.Stdio.write_out(out)?
+        if dry { return 0 }
+    }
+    if paths.len() > 0 || gone.len() > 0 {
+        put(repo, v, mut d, paths, gone)?
+        bgit.stage.write(repo, held, d.index, d.cache)?
+    }
+    bgit.refs.finish(held)?
+    0
+}

@@ -1,0 +1,219 @@
+namespace bgit.index
+
+pub const LINK: u32 = 0o160000
+
+@derive(Copy)
+pub struct Entry {
+    pub id: bgit.Id
+    pub mtime: u64
+    pub ctime: u64
+    pub dev: u32
+    pub ino: u32
+    pub mode: u32
+    pub uid: u32
+    pub gid: u32
+    pub size: u32
+    pub at: u32
+    pub len: u32
+    pub flags: u16
+    pub extra: u16
+}
+
+pub struct Index {
+    pub entries: Vec<Entry>
+    pub paths: Vec<u8>
+    pub stamp: u64
+    pub cache: Vec<u8>
+    pub version: u32
+}
+
+@inline
+pub fn Entry.stage(e: Entry) -> u16 { (e.flags >> 12) & 3 }
+
+pub fn Entry.assumed(e: Entry) -> bool { (e.flags & 0x8000) != 0 }
+
+pub fn Entry.skipped(e: Entry) -> bool { (e.extra & 0x4000) != 0 }
+
+pub fn Entry.promised(e: Entry) -> bool { (e.extra & 0x2000) != 0 }
+
+@inline
+pub fn Index.path(x: Index, i: u64) -> [u8] {
+    let from = x.entries[i].at.to_u64()
+    x.paths.view_range(from, from + x.entries[i].len.to_u64())
+}
+
+pub fn Index.new() -> Index { Index { entries: [], paths: [], stamp: 0, cache: [], version: 2 } }
+
+priv fn torn() -> bgit.Refusal { bgit.Refusal { code: "damaged", message: "the index file is not readable" } }
+
+pub fn read(git_dir: str) -> Index needs { std.sys.Fs } fails { bgit.Refusal } {
+    let path = "$git_dir/index"
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return Index.new() }
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail torn() }
+    let x = parse(raw)?
+    x.stamp = st.modified.ns.to_u64()
+    x
+}
+
+pub fn parse(raw: [u8]) -> Index fails { bgit.Refusal } {
+    if raw.len() < 32 || std.bytes.load_u32_be(raw, 0) != 0x4449_5243 { fail torn() }
+    let version = std.bytes.load_u32_be(raw, 4)
+    if version < 2 || version > 4 { fail bgit.Refusal { code: "unsupported", message: "the index is version $version, which bgit cannot read" } }
+    let count = std.bytes.load_u32_be(raw, 8).to_u64()
+    let end = raw.len() - 20
+    if count > end / 62 + 1 { fail torn() }
+    let x = Index { entries: Vec.with_capacity(count), paths: Vec.with_capacity(raw.len()), stamp: 0, cache: [], version }
+    let at: u64 = 12
+    let last_at: u64 = 0
+    let last_len: u64 = 0
+    for _ in 0..count {
+        if at + 62 > end { fail torn() }
+        let flags = std.bytes.load_u16_be(raw, at + 60)
+        let e = Entry {
+            id: bgit.Id.at(raw, at + 40),
+            ctime: std.bytes.load_u32_be(raw, at).to_u64() * 1_000_000_000 + std.bytes.load_u32_be(raw, at + 4).to_u64(),
+            mtime: std.bytes.load_u32_be(raw, at + 8).to_u64() * 1_000_000_000 + std.bytes.load_u32_be(raw, at + 12).to_u64(),
+            dev: std.bytes.load_u32_be(raw, at + 16), ino: std.bytes.load_u32_be(raw, at + 20), mode: std.bytes.load_u32_be(raw, at + 24),
+            uid: std.bytes.load_u32_be(raw, at + 28), gid: std.bytes.load_u32_be(raw, at + 32), size: std.bytes.load_u32_be(raw, at + 36),
+            at: x.paths.len().to_u32(), len: 0, flags, extra: 0,
+        }
+        let from = at + 62
+        if (flags & 0x4000) != 0 {
+            e.extra = std.bytes.load_u16_be(raw, from)
+            from += 2
+        }
+        if version == 4 {
+            let strip: u64 = 0
+            let c = raw[from]
+            from += 1
+            strip = (c & 127).to_u64()
+            while (c & 128) != 0 {
+                if from >= end { fail torn() }
+                c = raw[from]
+                from += 1
+                strip = ((strip + 1) << 7) | (c & 127).to_u64()
+            }
+            let stop = std.bytes.find_byte(raw, from, end, 0)
+            if strip > last_len || stop == end { fail torn() }
+            let keep = last_len - strip
+            for k in 0..keep { x.paths.push(x.paths[last_at + k]) }
+            x.paths.push_bytes(raw[from..stop])
+            at = stop + 1
+        } else {
+            let stop = std.bytes.find_byte(raw, from, end, 0)
+            if stop == end { fail torn() }
+            x.paths.push_bytes(raw[from..stop])
+            at = at + ((stop - at + 8) & 0xFFFF_FFFF_FFFF_FFF8)
+        }
+        last_at = e.at.to_u64()
+        last_len = x.paths.len() - last_at
+        e.len = last_len.to_u32()
+        x.entries.push(e)
+    }
+    while at + 8 <= end {
+        let size = std.bytes.load_u32_be(raw, at + 4).to_u64()
+        if at + 8 + size > end { fail torn() }
+        let name = raw[at..at + 4]
+        if name.eq("TREE") {
+            x.cache.push_bytes(raw[at + 8..at + 8 + size])
+        } else if name.eq("link") || name.eq("sdir") {
+            fail bgit.Refusal { code: "unsupported", message: "this repository uses a split or sparse index, which bgit cannot read" }
+        } else if name[0] < 'A' || name[0] > 'Z' {
+            fail bgit.Refusal { code: "unsupported", message: "the index uses a feature bgit does not know" }
+        }
+        at += 8 + size
+    }
+    x
+}
+
+pub fn Index.find(x: Index, path: [u8]) -> Option<u64> {
+    let i = x.floor(path)
+    if i < x.entries.len() && x.path(i).eq(path) { .Some(i) } else { .None }
+}
+
+pub fn Index.floor(x: Index, path: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = x.entries.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if std.bytes.cmp(x.path(mid), path) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Index.write(x: Index, tree: [u8]) -> Vec<u8> {
+    let wide = false
+    for e in x.entries { if (e.extra & 0x6000) != 0 { wide = true } }
+    let out: Vec<u8> = Vec.with_capacity(x.paths.len() + x.entries.len() * 72 + 64)
+    out.push_str("DIRC")
+    out.push_u32_be(if wide { 3 } else { 2 })
+    out.push_u32_be(x.entries.len().to_u32())
+    for i in 0..x.entries.len() {
+        let e = x.entries[i]
+        let from = out.len()
+        out.push_u32_be((e.ctime / 1_000_000_000).to_u32())
+        out.push_u32_be((e.ctime % 1_000_000_000).to_u32())
+        out.push_u32_be((e.mtime / 1_000_000_000).to_u32())
+        out.push_u32_be((e.mtime % 1_000_000_000).to_u32())
+        out.push_u32_be(e.dev)
+        out.push_u32_be(e.ino)
+        out.push_u32_be(e.mode)
+        out.push_u32_be(e.uid)
+        out.push_u32_be(e.gid)
+        out.push_u32_be(e.size)
+        e.id.push_raw(mut out)
+        let has_extra = (e.extra & 0x6000) != 0
+        out.push_u16_be((e.flags & 0xB000) | (if has_extra { 0x4000 } else { 0 }) | std.num.min(e.len, 0xFFF).to_u16())
+        if has_extra { out.push_u16_be(e.extra) }
+        out.push_bytes(x.path(i))
+        let used = out.len() - from
+        for _ in 0..8 - used % 8 { out.push(0) }
+    }
+    if tree.len() > 0 {
+        out.push_str("TREE")
+        out.push_u32_be(tree.len().to_u32())
+        out.push_bytes(tree)
+    }
+    let sum = std.crypto.sha1(out)
+    out.push_bytes(sum)
+    out
+}
+
+pub struct Shape {
+    pub count: i64
+    pub id: bgit.Id
+    pub kids: u64
+    pub name: Vec<u8>
+    pub next: u64
+}
+
+pub fn shape(cache: [u8], from: u64) -> Option<Shape> {
+    let nul = std.bytes.find_byte(cache, std.num.min(from, cache.len()), cache.len(), 0)
+    if nul == cache.len() { return .None }
+    let at = nul + 1
+    let minus = at < cache.len() && cache[at] == '-'
+    if minus { at += 1 }
+    let count: i64 = 0
+    while at < cache.len() && cache[at] >= '0' && cache[at] <= '9' && count < 1_000_000_000 {
+        count = count * 10 + (cache[at] - '0').to_i64()
+        at += 1
+    }
+    at += 1
+    let kids: u64 = 0
+    while at < cache.len() && cache[at] >= '0' && cache[at] <= '9' && kids < 1_000_000_000 {
+        kids = kids * 10 + (cache[at] - '0').to_u64()
+        at += 1
+    }
+    at += 1
+    let id = bgit.NONE
+    if minus {
+        count = -1
+    } else {
+        if at + 20 > cache.len() { return .None }
+        id = bgit.Id.at(cache, at)
+        at += 20
+    }
+    let name: Vec<u8> = []
+    name.push_bytes(cache[from..nul])
+    .Some(Shape { count, id, kids, name, next: at })
+}

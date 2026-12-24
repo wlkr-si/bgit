@@ -1,0 +1,206 @@
+namespace bgit.stow
+
+pub const FEW: u64 = 100
+
+pub struct Item {
+    pub kind: u8
+    pub id: bgit.Id
+    pub data: Vec<u8>
+}
+
+@derive(Copy)
+pub struct Slip {
+    pub id: bgit.Id
+    pub offset: u64
+    pub crc: u32
+}
+
+pub linear struct Packer {
+    priv fd: std.os.Fd
+    priv path: str
+    priv dir: str
+    priv size: u64
+    pub slips: Vec<Slip>
+    priv have: Set<bgit.Id>
+    priv wrong: Option<std.sys.IoError>
+}
+
+priv fn scratch(dir: str, start: str) -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+    "$dir/$start${pid}_$nonce"
+}
+
+pub fn name_of(kind: u8) -> str {
+    match kind {
+        1 => "commit",
+        2 => "tree",
+        4 => "tag",
+        _ => "blob",
+    }
+}
+
+pub fn head(mut out: Vec<u8>, code: u8, size: u64) {
+    let c: u8 = (code << 4) | (size & 15).to_u8()
+    let rest = size >> 4
+    while rest != 0 {
+        out.push(c | 128)
+        c = (rest & 127).to_u8()
+        rest = rest >> 7
+    }
+    out.push(c)
+}
+
+pub fn entry(mut out: Vec<u8>, kind: u8, data: [u8], level: u8, mut s: std.compress.deflate.CompressScratch) {
+    head(mut out, kind, data.len())
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(data, level, mut s, mut out)
+}
+
+pub fn Packer.open(repo: git.Repo) -> Packer needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = repo.packs_dir()
+    std.sys.Fs.make_dir_all(dir)?
+    let path = scratch(dir, "tmp_pack_bgit_")
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    let start: Vec<u8> = b"PACK"
+    start.push_u32_be(2)
+    start.push_u32_be(0)
+    let wrote = try { std.sys.Fs.write_all(fd, start)?; Option<std.sys.IoError>.None } catch { e => .Some(e) }
+    Packer { fd, path, dir, size: 12, slips: [], have: Set.new(), wrong: wrote }
+}
+
+pub fn Packer.add(mut p: Packer, id: bgit.Id, body: [u8], crc: u32) needs { std.sys.Fs } {
+    if p.wrong is .Some(_) || !p.have.insert(id) { return }
+    try { std.sys.Fs.write_all(p.fd, body)? } catch {
+        e => {
+            p.wrong = .Some(e)
+            return
+        }
+    }
+    p.slips.push(Slip { id, offset: p.size, crc })
+    p.size += body.len()
+}
+
+pub fn index(move slips: Vec<Slip>, sum: [u8]) -> Vec<u8> {
+    slips.sort_unstable_by { a, b => a.id.cmp(b.id) }
+    let out: Vec<u8> = Vec.with_capacity(1072 + slips.len() * 28)
+    out.push_u32_be(0xFF74_4F63)
+    out.push_u32_be(2)
+    let i: u64 = 0
+    for first in 0u64..256u64 {
+        while i < slips.len() && (slips[i].id.a >> 56) == first { i += 1 }
+        out.push_u32_be(i.to_u32())
+    }
+    for s in slips { s.id.push_raw(mut out) }
+    for s in slips { out.push_u32_be(s.crc) }
+    let far: Vec<u64> = []
+    for s in slips {
+        if s.offset < 0x8000_0000 {
+            out.push_u32_be(s.offset.to_u32())
+        } else {
+            out.push_u32_be(0x8000_0000 | far.len().to_u32())
+            far.push(s.offset)
+        }
+    }
+    for f in far { out.push_u64_be(f) }
+    out.push_bytes(sum)
+    let own = std.crypto.sha1(out)
+    out.push_bytes(own)
+    out
+}
+
+pub fn Packer.drop(move p: Packer) needs { std.sys.Fs } {
+    let Packer { fd, path, dir: _, size: _, slips: _, have: _, wrong: _ } = move p
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn hash_file(path: str) -> [u8; 20] needs { std.sys.Fs } fails { std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let sum = std.crypto.sha1(map.view_of())
+    let _ = try std.ReadMap.close(move map)
+    sum
+}
+
+pub fn Packer.finish(move p: Packer) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Packer { fd, path, dir, size: _, slips, have: _, wrong } = move p
+    let count: Vec<u8> = []
+    count.push_u32_be(slips.len().to_u32())
+    let done: Result<[u8; 20], std.sys.IoError> = try {
+        if wrong is .Some(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+        if std.sys.Fs.write_at(fd, 8, count)? != 4 { fail std.sys.IoError { kind: .Other { code: 5 }, path: path.clone() } }
+        let sum = hash_file(path)?
+        std.sys.Fs.write_all(fd, sum)?
+        std.sys.Fs.sync(fd, .Ordered)?
+        .Ok(sum)
+    } catch { e => .Err(e) }
+    std.sys.Fs.close_quiet(move fd)
+    match done {
+        .Err(e) => {
+            std.sys.Fs.remove(path) ?? ()
+            fail e
+        },
+        .Ok(sum) => {
+            let hex = bgit.Id.at(sum, 0).hex()
+            let stem = "$dir/pack-$hex"
+            let idx = index(move slips, sum)
+            std.sys.Fs.rename(path, "$stem.pack")?
+            bgit.shelf.place("$stem.idx", scratch(dir, "tmp_idx_bgit_"), idx, .Ordered)?
+            bgit.shelf.sync_dir(dir)?
+            return hex
+        },
+    }
+}
+
+pub fn loose(repo: git.Repo, items: Vec<Item>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if items.len() == 0 { return }
+    let objects = repo.objects_dir()
+    let dirs: Set<str> = Set.new()
+    let fresh = false
+    for one in items { let _ = dirs.insert("$objects/${one.id.hex()[0..2]}") }
+    for d in dirs.items_view() {
+        if !std.sys.Fs.exists(d)? {
+            std.sys.Fs.make_dir_all(d)?
+            fresh = true
+        }
+    }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let got = std.tasks.run_workers(std.num.clamp(items.len(), 1, std.tasks.Tasks.width() * 2)) { _n =>
+        let s = std.compress.deflate.CompressScratch.new()
+        let raw: Vec<u8> = []
+        let packed: Vec<u8> = []
+        let wrong: Option<std.sys.IoError> = .None
+        while wrong.is_none() {
+            let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if i >= items.len() { break }
+            raw.clear()
+            packed.clear()
+            raw.push_str("${name_of(items[i].kind)} ${items[i].data.len()}")
+            raw.push(0)
+            raw.push_bytes(items[i].data)
+            let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(raw, 1, mut s, mut packed)
+            let hex = items[i].id.hex()
+            let dir = "$objects/${hex[0..2]}"
+            try { bgit.shelf.place("$dir/${hex[2..40]}", scratch(dir, "tmp_obj_bgit_"), packed, .Ordered)? } catch { e => { wrong = .Some(e) } }
+        }
+        wrong
+    }
+    for w in got { if w is .Some(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } } }
+    let all: Vec<str> = []
+    for d in dirs.items_view() { all.push(d.clone()) }
+    if fresh { all.push(objects) }
+    let synced = std.tasks.par_map(all) { d => try { bgit.shelf.sync_dir(d)?; true } catch { std.sys.IoError { .. } => false } }
+    for ok in synced { if !ok { fail std.sys.IoError { kind: .Other { code: 5 }, path: repo.objects_dir() } } }
+}
+
+pub fn keep(repo: git.Repo, items: Vec<Item>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if items.len() <= FEW { return loose(repo, items)? }
+    let p = Packer.open(repo)?
+    let bodies = std.tasks.par_map(items) { one =>
+        let s = std.compress.deflate.CompressScratch.new()
+        let out: Vec<u8> = []
+        entry(mut out, one.kind, one.data, 4, mut s)
+        let crc = bgit.crc.of(out)
+        (out, crc)
+    }
+    for i in 0..items.len() { p.add(items[i].id, bodies[i].0, bodies[i].1) }
+    let _ = p.finish()?
+}

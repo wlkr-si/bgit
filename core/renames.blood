@@ -1,0 +1,249 @@
+namespace bgit.renames
+
+priv const FULL: u64 = 60000
+priv const LEAST: u64 = 30000
+priv const NAMED: u64 = 45000
+priv const BUCKETS: u32 = 107927
+
+pub struct Side {
+    pub data: Vec<u8>
+    pub ready: bool
+    priv size: u64
+    priv sized: bool
+    priv prints: Vec<u64>
+    priv done: bool
+}
+
+pub fn binary(d: [u8]) -> bool {
+    let n = std.num.min(d.len(), 8000)
+    std.bytes.find_byte(d, 0, n, 0) < n
+}
+
+@overflow(wrap)
+priv fn print(d: [u8], mut out: Vec<u64>) {
+    let text = !binary(d)
+    let x: u32 = 0
+    let y: u32 = 0
+    let n: u64 = 0
+    let raw: Vec<u64> = Vec.with_capacity(d.len() / 24 + 8)
+    for i in 0..d.len() {
+        let c = d[i]
+        if text && c == '\r' && i + 1 < d.len() && d[i + 1] == '\n' { continue }
+        let was = x
+        x = (x << 7) ^ (y >> 25)
+        y = (y << 7) ^ (was >> 25)
+        x = x + c.to_u32()
+        n += 1
+        if n < 64 && c != '\n' { continue }
+        raw.push((((x + y * 0x61) % BUCKETS).to_u64() << 32) | n)
+        n = 0
+        x = 0
+        y = 0
+    }
+    if n > 0 { raw.push((((x + y * 0x61) % BUCKETS).to_u64() << 32) | n) }
+    raw.sort_unstable()
+    out.clear()
+    for r in raw {
+        let last = out.len()
+        if last > 0 && (out[last - 1] >> 32) == (r >> 32) { out[last - 1] = out[last - 1] + (r & 0xFFFF_FFFF) } else { out.push(r) }
+    }
+}
+
+priv fn shared(a: [u64], b: [u64]) -> u64 {
+    let i: u64 = 0
+    let j: u64 = 0
+    let n: u64 = 0
+    while i < a.len() && j < b.len() {
+        let x = a[i] >> 32
+        let y = b[j] >> 32
+        if x < y {
+            i += 1
+        } else if x > y {
+            j += 1
+        } else {
+            n += std.num.min(a[i] & 0xFFFF_FFFF, b[j] & 0xFFFF_FFFF)
+            i += 1
+            j += 1
+        }
+    }
+    n
+}
+
+priv fn base(p: [u8]) -> u64 {
+    let at = p.len()
+    while at > 0 && p[at - 1] != '/' { at -= 1 }
+    at
+}
+
+priv fn same_name(a: [u8], b: [u8]) -> bool { a[base(a)..a.len()].eq(b[base(b)..b.len()]) }
+
+priv fn plain(mode: u32) -> bool { (mode >> 12) == 8 }
+
+priv fn ready(mut s: Side, v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if s.ready { return }
+    r.expect(v, id, bgit.vault.BLOB)?
+    s.data.push_bytes(r.data)
+    s.ready = true
+}
+
+priv fn weigh(mut s: Side, v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if s.sized { return }
+    s.size = r.size(v, id)?
+    s.sized = true
+}
+
+priv fn score(
+    v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut a: Side, a_id: bgit.Id, mut b: Side, b_id: bgit.Id, least: u64,
+) -> u64 needs { std.sys.Fs } fails { bgit.Refusal } {
+    weigh(mut a, v, mut r, a_id)?
+    weigh(mut b, v, mut r, b_id)?
+    let most = std.num.max(a.size, b.size)
+    let few = std.num.min(a.size, b.size)
+    if most * (FULL - least) < (most - few) * FULL { return 0 }
+    if b.size == 0 { return 0 }
+    ready(mut a, v, mut r, a_id)?
+    ready(mut b, v, mut r, b_id)?
+    if !a.done {
+        print(a.data, mut a.prints)
+        a.done = true
+    }
+    if !b.done {
+        print(b.data, mut b.prints)
+        b.done = true
+    }
+    shared(a.prints, b.prints) * FULL / most
+}
+
+@derive(Copy)
+priv struct Guess {
+    score: u64
+    named: u64
+    from: u64
+    to: u64
+    used: bool
+}
+
+priv fn better(x: Guess, y: Guess) -> bool {
+    if x.used != y.used { return x.used }
+    if x.score != y.score { return x.score > y.score }
+    x.named > y.named
+}
+
+pub const EMPTY: bgit.Id = bgit.Id { a: 0xe69d_e29b_b2d1_d643, b: 0x4b8b_29ae_775a_d8c2, c: 0xe48c_5391 }
+
+pub fn find(mut list: Vec<bgit.compare.Change>, v: bgit.vault.Vault, mut r: bgit.vault.Reader, limit: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let from: Vec<u64> = []
+    let to: Vec<u64> = []
+    for i in 0..list.len() {
+        if list[i].old_mode == 0 && list[i].new != EMPTY { to.push(i) }
+        if list[i].new_mode == 0 && list[i].old != EMPTY { from.push(i) }
+    }
+    if from.len() == 0 || to.len() == 0 { return }
+    let pair: Vec<u64> = std.Vec.filled(list.len(), std.u64.MAX)
+    let used: Vec<u8> = Vec.zeroed_u8(list.len())
+    let points: Vec<u64> = std.Vec.filled(list.len(), 0)
+    let by_id: Map<bgit.Id, Vec<u64>> = Map.new()
+    for f in from {
+        let got = by_id.remove(list[f].old) ?? []
+        got.push(f)
+        by_id.insert(list[f].old, move got)
+    }
+    for t in to {
+        let .Some(got) = by_id.get_view(list[t].new) else { continue }
+        let best = std.u64.MAX
+        let best_score: u64 = 0
+        for k in 0..got.len() {
+            let f = got[k]
+            if (!plain(list[f].old_mode) || !plain(list[t].new_mode)) && list[f].old_mode != list[t].new_mode { continue }
+            if used[f] != 0 { continue }
+            let s: u64 = 1 + (if same_name(list[f].path, list[t].path) { 1 } else { 0 })
+            if s > best_score {
+                best = f
+                best_score = s
+                if s == 2 { break }
+            }
+        }
+        if best != std.u64.MAX {
+            pair[t] = best
+            points[t] = FULL
+            used[best] = 1
+        }
+    }
+    let sides: Vec<Side> = []
+    for _ in 0..list.len() { sides.push(Side { data: [], ready: false, size: 0, sized: false, prints: [], done: false }) }
+    let left_from: Vec<u64> = []
+    let left_to: Vec<u64> = []
+    for f in from { if used[f] == 0 && plain(list[f].old_mode) { left_from.push(f) } }
+    for t in to { if pair[t] == std.u64.MAX && plain(list[t].new_mode) { left_to.push(t) } }
+    if left_from.len() > 0 && left_to.len() > 0 {
+        let names: Map<Vec<u8>, u64> = Map.new()
+        for f in left_from {
+            let p = list[f].path[base(list[f].path)..list[f].path.len()]
+            let key: Vec<u8> = []
+            key.push_bytes(p)
+            if names.contains(key) { names.insert(key, std.u64.MAX) } else { names.insert(key, f) }
+        }
+        let twice: Map<Vec<u8>, u64> = Map.new()
+        for t in left_to {
+            let p = list[t].path[base(list[t].path)..list[t].path.len()]
+            let key: Vec<u8> = []
+            key.push_bytes(p)
+            if twice.contains(key) { twice.insert(key, std.u64.MAX) } else { twice.insert(key, t) }
+        }
+        for t in left_to {
+            let key: Vec<u8> = []
+            key.push_bytes(list[t].path[base(list[t].path)..list[t].path.len()])
+            let f = names.lookup(key) ?? std.u64.MAX
+            if f == std.u64.MAX || (twice.lookup(key) ?? std.u64.MAX) != t { continue }
+            let a = std.mem.replace(mut sides[f], Side { data: [], ready: false, size: 0, sized: false, prints: [], done: false })
+            let s = score(v, mut r, mut a, list[f].old, mut sides[t], list[t].new, LEAST)?
+            sides[f] = move a
+            if s < NAMED { continue }
+            pair[t] = f
+            points[t] = s
+            used[f] = 1
+        }
+        left_from.retain { f => used[f] == 0 }
+        left_to.retain { t => pair[t] == std.u64.MAX }
+        if left_from.len() > 0 && left_to.len() > 0 && left_from.len() * left_to.len() <= limit * limit {
+            let board: Vec<Guess> = []
+            for t in left_to {
+                let four: Vec<Guess> = std.Vec.filled(4, Guess { score: 0, named: 0, from: 0, to: 0, used: false })
+                for f in left_from {
+                    let a = std.mem.replace(mut sides[f], Side { data: [], ready: false, size: 0, sized: false, prints: [], done: false })
+                    let s = score(v, mut r, mut a, list[f].old, mut sides[t], list[t].new, LEAST)?
+                    sides[f] = move a
+                    let g = Guess { score: s, named: if same_name(list[f].path, list[t].path) { 1 } else { 0 }, from: f, to: t, used: true }
+                    let worst: u64 = 0
+                    for k in 1u64..4u64 { if better(four[worst], four[k]) { worst = k } }
+                    if better(g, four[worst]) { four[worst] = g }
+                }
+                for g in four { board.push(g) }
+            }
+            board.sort_by { x, y => if better(x, y) { .Less } else if better(y, x) { .Greater } else { .Equal } }
+            for g in board {
+                if !g.used || g.score < LEAST { break }
+                if pair[g.to] != std.u64.MAX || used[g.from] != 0 { continue }
+                pair[g.to] = g.from
+                points[g.to] = g.score
+                used[g.from] = 1
+            }
+        }
+    }
+    for t in to {
+        let f = pair[t]
+        if f == std.u64.MAX { continue }
+        list[t].old_path = list[f].path.clone()
+        list[t].old_mode = list[f].old_mode
+        list[t].old = list[f].old
+        list[t].score = points[t]
+        list[t].renamed = true
+    }
+    let i: u64 = 0
+    let kept: Vec<bgit.compare.Change> = Vec.with_capacity(list.len())
+    for c in move std.mem.take(mut list) {
+        if used[i] == 0 { kept.push(move c) }
+        i += 1
+    }
+    list = move kept
+}

@@ -1,0 +1,483 @@
+namespace bgit.state
+
+@derive(Copy)
+pub struct Local {
+    pub entry: u32
+    pub what: u8
+    pub mode: u32
+}
+
+pub struct Found {
+    pub local: Vec<Local>
+    pub loose: Vec<Vec<u8>>
+    pub hidden: Vec<Vec<u8>>
+    pub fresh: Vec<(u32, u64, u64)>
+}
+
+@derive(Copy)
+priv struct Dir {
+    at: u32
+    len: u32
+    up: u32
+    from: u32
+    to: u32
+}
+
+priv struct Plan {
+    dirs: Vec<Dir>
+    files: Vec<u32>
+}
+
+@derive(Copy)
+pub enum Loose { None, Normal, All }
+
+priv const NO: u32 = 4_294_967_295
+
+priv fn plan(x: bgit.index.Index) -> Plan {
+    let dirs: Vec<Dir> = [Dir { at: 0, len: 0, up: NO, from: 0, to: 0 }]
+    let owner: Vec<u32> = Vec.with_capacity(x.entries.len())
+    let line: Vec<u32> = [0]
+    for i in 0..x.entries.len() {
+        let e = x.entries[i]
+        let path = x.path(i)
+        while line.len() > 1 {
+            let d = dirs[line[line.len() - 1].to_u64()]
+            let n = d.len.to_u64()
+            if path.len() > n && path[n] == '/' && path[0..n].eq(x.paths.view_range(d.at.to_u64(), d.at.to_u64() + n)) { break }
+            line.truncate(line.len() - 1)
+        }
+        let top = dirs[line[line.len() - 1].to_u64()].len.to_u64()
+        let k = if line.len() == 1 { 0 } else { top + 1 }
+        while true {
+            let cut = std.bytes.find_byte(path, k, path.len(), '/')
+            if cut == path.len() { break }
+            dirs.push(Dir { at: e.at, len: cut.to_u32(), up: line[line.len() - 1], from: 0, to: 0 })
+            line.push((dirs.len() - 1).to_u32())
+            k = cut + 1
+        }
+        owner.push(line[line.len() - 1])
+    }
+    for o in owner { dirs[o.to_u64()].to += 1 }
+    let sum: u32 = 0
+    for i in 0..dirs.len() {
+        let n = dirs[i].to
+        dirs[i].from = sum
+        dirs[i].to = sum
+        sum += n
+    }
+    let files: Vec<u32> = std.Vec.filled(owner.len(), 0)
+    for i in 0..owner.len() {
+        let d = owner[i].to_u64()
+        files[dirs[d].to.to_u64()] = i.to_u32()
+        dirs[d].to += 1
+    }
+    Plan { dirs, files }
+}
+
+@derive(Copy)
+priv struct Step {
+    dir: u32
+    a: u64
+    b: u64
+    shut: bool
+}
+
+priv struct Rules {
+    ig: walk.Ignore
+    line: Vec<Step>
+}
+
+pub struct Shared {
+    pub personal: Vec<u8>
+    pub exclude: Vec<u8>
+    pub modes: bool = true
+}
+
+pub fn shared(repo: git.Repo) -> Shared needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.home_dir() ?? ""
+    let text = bgit.config.all(repo)
+    let own = bgit.config.get(text, "core", "excludesfile") ?? "$home/.config/git/ignore"
+    if own.starts_with("~/") { own = bgit.join(home, own[2..own.len()]) }
+    let personal = try { std.sys.Fs.read(own)? } catch { std.sys.IoError { .. } => [] }
+    let exclude = try { std.sys.Fs.read(bgit.join(repo.common_dir, "info/exclude"))? } catch { std.sys.IoError { .. } => [] }
+    Shared { personal, exclude, modes: bgit.config.yes(text, "core", "filemode", true) }
+}
+
+priv fn Rules.new(s: Shared) -> Rules {
+    let ig = walk.Ignore.empty()
+    ig.add_bytes_tiered("", walk.BaseKind.UnderRoot, s.personal, walk.Tier.Global)
+    ig.add_bytes_tiered("", walk.BaseKind.UnderRoot, s.exclude, walk.Tier.Exclude)
+    Rules { ig, line: [] }
+}
+
+priv fn add_file(mut ig: walk.Ignore, root: str, path: [u8]) needs { std.sys.Fs } {
+    let name = bgit.text_of(path) ?? ""
+    let file = if name.is_empty() { "$root/.gitignore" } else { "$root/$name/.gitignore" }
+    let text = try { std.sys.Fs.read(file)? } catch { std.sys.IoError { .. } => return }
+    ig.add_bytes_tiered(name, walk.BaseKind.UnderRoot, text, walk.Tier.Gitignore)
+}
+
+priv fn Rules.enter(mut r: Rules, x: bgit.index.Index, p: Plan, root: str, d: u32) -> bool needs { std.sys.Fs } {
+    let chain: Vec<u32> = []
+    let at = d
+    while at != NO {
+        chain.push(at)
+        at = p.dirs[at.to_u64()].up
+    }
+    chain.reverse()
+    let same: u64 = 0
+    while same < chain.len() && same < r.line.len() && r.line[same].dir == chain[same] { same += 1 }
+    if same < r.line.len() {
+        r.ig.rewind((r.line[same].a, r.line[same].b))
+        r.line.truncate(same)
+    }
+    for i in same..chain.len() {
+        let dir = p.dirs[chain[i].to_u64()]
+        let path = x.paths.view_range(dir.at.to_u64(), dir.at.to_u64() + dir.len.to_u64())
+        let shut = i > 0 && (r.line[i - 1].shut || r.ig.ignored_bytes(path, walk.EntryKind.Dir))
+        let (a, b) = r.ig.mark()
+        r.line.push(Step { dir: chain[i], a, b, shut })
+        if !shut { add_file(mut r.ig, root, path) }
+    }
+    !r.line[r.line.len() - 1].shut
+}
+
+priv fn explore(mut ig: walk.Ignore, root: str, path: str, every: bool, mut out: Vec<Vec<u8>>, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > 200 { return false }
+    let list = try { std.sys.Fs.list("$root/$path")? } catch { std.sys.IoError { .. } => return false }
+    if list.any({ e => e.name == ".git" }) {
+        if every {
+            let whole: Vec<u8> = []
+            whole.push_str("$path/")
+            out.push(move whole)
+        }
+        return true
+    }
+    let mark = ig.mark()
+    if list.any({ e => e.name == ".gitignore" }) { add_file(mut ig, root, path) }
+    let any = false
+    for pass in 0u64..2u64 {
+        for e in list {
+            let dir = e.kind is .Dir
+            if dir != (pass == 1) || e.kind is .Other { continue }
+            let rel = "$path/${e.name}"
+            if ig.ignored_bytes(rel, if dir { walk.EntryKind.Dir } else { walk.EntryKind.File }) { continue }
+            if dir {
+                if explore(mut ig, root, rel, every, mut out, depth + 1) { any = true }
+            } else {
+                any = true
+                if every {
+                    let whole: Vec<u8> = []
+                    whole.push_str(rel)
+                    out.push(move whole)
+                }
+            }
+            if any && !every { break }
+        }
+        if any && !every { break }
+    }
+    ig.rewind(mark)
+    any
+}
+
+pub fn mode_of(st: std.sys.Stat) -> u32 {
+    if st.kind is .Symlink { return 0o120000 }
+    if (st.mode & 0o100) != 0 { 0o100755 } else { 0o100644 }
+}
+
+pub fn settled(e: bgit.index.Entry, st: std.sys.Stat, stamp: u64) -> bool {
+    e.mtime == st.modified.ns.to_u64() && e.ctime == st.changed.ns.to_u64() && e.size == st.len.to_u32() && (e.ino == 0 || e.ino == st.inode.to_u32()) && e.mtime < stamp
+}
+
+priv fn head_of(path: str) -> Option<bgit.Id> needs { std.sys.Fs } {
+    let there: Option<git.Repo> = try git.open(path)
+    let .Some(repo) = there else { return .None }
+    if repo.root.is_empty() { return .None }
+    bgit.names.read(repo, "HEAD")
+}
+
+priv fn check(root: str, x: bgit.index.Index, i: u32, full: str, modes: bool, mut attrs: bgit.attrs.Attrs, mut out: Found) needs { std.sys.Fs } {
+    let e = x.entries[i.to_u64()]
+    if e.stage() != 0 || e.assumed() || e.skipped() { return }
+    let st = try { std.sys.Fs.lstat(full)? } catch {
+        std.sys.IoError { .. } => {
+            out.local.push(Local { entry: i, what: 'D', mode: 0 })
+            return
+        }
+    }
+    if e.mode == bgit.index.LINK {
+        if !(st.kind is .Dir) {
+            out.local.push(Local { entry: i, what: 'D', mode: 0 })
+        } else if std.sys.Fs.exists("$full/.git") ?? false {
+            if head_of(full) is .Some(id) { if id != e.id { out.local.push(Local { entry: i, what: 'M', mode: bgit.index.LINK }) } }
+        }
+        return
+    }
+    if st.kind is .Dir | .Other {
+        out.local.push(Local { entry: i, what: 'D', mode: 0 })
+        return
+    }
+    let mode = if modes || st.kind is .Symlink || (e.mode >> 12) != 8 { mode_of(st) } else { e.mode }
+    if e.promised() {
+        out.local.push(Local { entry: i, what: 'A', mode })
+        return
+    }
+    if mode == e.mode && settled(e, st, x.stamp) { return }
+    if (mode >> 12) != (e.mode >> 12) {
+        out.local.push(Local { entry: i, what: 'T', mode })
+        return
+    }
+    if mode != e.mode || (e.size != 0 && e.size != st.len.to_u32()) {
+        out.local.push(Local { entry: i, what: 'M', mode })
+        return
+    }
+    let data: Vec<u8> = []
+    let read = try { bgit.disk.read(mut data, full, st.kind is .Symlink)?; true } catch { bgit.Refusal { .. } => false }
+    if read && bgit.Id.hash_of("blob", data) == e.id {
+        out.fresh.push((i, st.modified.ns.to_u64(), st.changed.ns.to_u64()))
+        return
+    }
+    if read && !(st.kind is .Symlink) {
+        let kind = attrs.of(x.path(i.to_u64()))
+        if kind.ident || !(kind.lines is .Unset | .Never) {
+            bgit.dress.clean(mut data, kind)
+            if bgit.Id.hash_of("blob", data) == e.id {
+                out.fresh.push((i, st.modified.ns.to_u64(), st.changed.ns.to_u64()))
+                return
+            }
+        }
+    }
+    out.local.push(Local { entry: i, what: 'M', mode })
+}
+
+priv fn one_dir(root: str, x: bgit.index.Index, p: Plan, d: u32, loose: Loose, modes: bool, mut attrs: bgit.attrs.Attrs, mut rules: Rules, mut out: Found) needs { std.sys.Fs } {
+    let dir = p.dirs[d.to_u64()]
+    let path = x.paths.view_range(dir.at.to_u64(), dir.at.to_u64() + dir.len.to_u64())
+    let name = std.text.from_utf8_lossy(path)
+    let full = if name.is_empty() { root.clone() } else { "$root/$name" }
+    for k in dir.from..dir.to {
+        let i = p.files[k.to_u64()]
+        let whole = x.path(i.to_u64())
+        let leaf = if dir.len == 0 { whole } else { whole[dir.len.to_u64() + 1..whole.len()] }
+        check(root, x, i, "$full/${std.text.from_utf8_lossy(leaf)}", modes, mut attrs, mut out)
+    }
+    if loose is .None { return }
+    let list = try { std.sys.Fs.list(full)? } catch { std.sys.IoError { .. } => return }
+    let entered = false
+    for e in list {
+        if e.name == ".git" || e.kind is .Other { continue }
+        let rel = if name.is_empty() { e.name.clone() } else { "$name/${e.name}" }
+        let is_dir = e.kind is .Dir
+        let i = x.floor(rel)
+        if i < x.entries.len() && x.path(i).eq(rel) && (!is_dir || x.entries[i].mode == bgit.index.LINK) { continue }
+        if is_dir {
+            rel.push("/")
+            let j = x.floor(rel)
+            if j < x.entries.len() && x.path(j).starts_with(rel) { continue }
+        }
+        if !entered {
+            if !rules.enter(x, p, root, d) { return }
+            entered = true
+        }
+        let bare: view str = if is_dir { rel[0..rel.len() - 1] } else { rel[0..rel.len()] }
+        if rules.ig.ignored_bytes(bare, if is_dir { walk.EntryKind.Dir } else { walk.EntryKind.File }) { continue }
+        if is_dir {
+            let every = loose is .All
+            if explore(mut rules.ig, root, bare, every, mut out.loose, 0) && !every {
+                let whole: Vec<u8> = []
+                whole.push_str(rel)
+                out.loose.push(move whole)
+            }
+        } else {
+            let whole: Vec<u8> = []
+            whole.push_str(rel)
+            out.loose.push(move whole)
+        }
+    }
+}
+
+pub fn look(root: str, x: bgit.index.Index, loose: Loose, s: Shared) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
+    let p = plan(x)
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let size: u64 = 4
+    let workers = std.num.clamp((p.dirs.len() + x.entries.len() / 32) / 8, 1, std.tasks.Tasks.width())
+    let parts = std.tasks.run_workers(workers) { _n =>
+        let out = Found { local: [], loose: [], hidden: [], fresh: [] }
+        let rules = Rules.new(s)
+        let attrs = bgit.attrs.Attrs.new(root)
+        while true {
+            let c = next.fetch_add(size, std.sync.Ordering.Relaxed)
+            if c >= p.dirs.len() { break }
+            for d in c..std.num.min(c + size, p.dirs.len()) { one_dir(root, x, p, d.to_u32(), loose, s.modes, mut attrs, mut rules, mut out) }
+        }
+        out
+    }
+    let all = Found { local: [], loose: [], hidden: [], fresh: [] }
+    for part in move parts {
+        let Found { local, loose, hidden: _, fresh } = move part
+        for l in local { all.local.push(l) }
+        for f in fresh { all.fresh.push(f) }
+        for path in move loose { all.loose.push(move path) }
+    }
+    all.local.sort_unstable_by { a, b => a.entry.cmp(b.entry) }
+    all.loose.sort_by { a, b => std.bytes.cmp(a, b) }
+    all
+}
+
+@derive(Copy)
+priv struct Limb {
+    mode: u32
+    name: u64
+    end: u64
+}
+
+priv struct Staging {
+    r: bgit.vault.Reader
+    path: Vec<u8>
+    out: Vec<bgit.compare.Change>
+}
+
+priv fn change(path: [u8], old_mode: u32, old: bgit.Id, new_mode: u32, new: bgit.Id) -> bgit.compare.Change {
+    let own: Vec<u8> = []
+    own.push_bytes(path)
+    bgit.compare.Change { path: own, old_path: [], old_mode, new_mode, old, new, score: 0, renamed: false }
+}
+
+priv fn limb(d: [u8], mut at: u64) -> Limb {
+    let mode: u32 = 0
+    while at < d.len() && d[at] != ' ' {
+        mode = (mode << 3) | (d[at] & 7).to_u32()
+        at += 1
+    }
+    let name = std.num.min(at + 1, d.len())
+    let end = std.bytes.find_byte(d, name, d.len(), 0)
+    at = std.num.min(end + 21, d.len())
+    Limb { mode, name, end }
+}
+
+priv fn all_gone(v: bgit.vault.Vault, mut s: Staging, id: bgit.Id) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let w = bgit.compare.Walker.new([])
+    for c in w.trees(v, id, bgit.NONE)? {
+        let keep = s.path.len()
+        s.path.push('/')
+        s.path.push_bytes(c.path)
+        s.out.push(change(s.path, c.old_mode, c.old, 0, bgit.NONE))
+        s.path.truncate(keep)
+    }
+}
+
+priv fn skip_shape(cache: [u8], s: bgit.index.Shape) -> u64 {
+    let at = s.next
+    let left = s.kids
+    while left > 0 {
+        let .Some(k) = bgit.index.shape(cache, at) else { return cache.len() }
+        left = left - 1 + k.kids
+        at = k.next
+    }
+    at
+}
+
+priv fn descend(
+    v: bgit.vault.Vault, x: bgit.index.Index, mut s: Staging, tree: bgit.Id, lo: u64, hi: u64, cut: u64, cache_at: Option<u64>,
+) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let shape: Option<bgit.index.Shape> = match cache_at {
+        .Some(at) => bgit.index.shape(x.cache, at),
+        .None => .None,
+    }
+    if shape is .Some(sh) { if sh.count >= 0 && sh.count.to_u64() == hi - lo && sh.id == tree { return } }
+    let data: Vec<u8> = []
+    if !tree.is_none() {
+        s.r.expect(v, tree, bgit.vault.TREE)?
+        data.push_bytes(s.r.data)
+    }
+    let i = lo
+    let at: u64 = 0
+    while i < hi || at < data.len() {
+        let side: u64 = 0
+        let group = hi
+        let is_dir = false
+        let name_end: u64 = 0
+        if i < hi {
+            let path = x.path(i)
+            name_end = std.bytes.find_byte(path, cut, path.len(), '/')
+            is_dir = name_end < path.len()
+        }
+        let next = at
+        let l = if at < data.len() { limb(data, mut next) } else { Limb { mode: 0, name: 0, end: 0 } }
+        if i >= hi {
+            side = 1
+        } else if at >= data.len() {
+            side = 2
+        } else {
+            let path = x.path(i)
+            let mine = path[cut..name_end]
+            let theirs = data.view_range(l.name, l.end)
+            let n = std.num.min(mine.len(), theirs.len())
+            let c = std.bytes.cmp(mine[0..n], theirs[0..n])
+            if c is .Equal {
+                let p: u8 = if mine.len() > n { mine[n] } else if is_dir { '/' } else { 0 }
+                let q: u8 = if theirs.len() > n { theirs[n] } else if bgit.compare.is_tree(l.mode) { '/' } else { 0 }
+                c = if p < q { .Less } else if p > q { .Greater } else { .Equal }
+            }
+            side = match c {
+                .Less => 2,
+                .Greater => 1,
+                .Equal => 3,
+            }
+        }
+        let keep = s.path.len()
+        if side == 1 {
+            if keep > 0 { s.path.push('/') }
+            s.path.push_bytes(data.view_range(l.name, l.end))
+            let id = bgit.Id.at(data, l.end + 1)
+            if bgit.compare.is_tree(l.mode) { all_gone(v, mut s, id)? } else { s.out.push(change(s.path, l.mode, id, 0, bgit.NONE)) }
+            s.path.truncate(keep)
+            at = next
+            continue
+        }
+        if is_dir {
+            group = i + 1
+            let lead = x.path(i)[0..name_end + 1]
+            while group < hi && x.path(group).len() > name_end && x.path(group)[0..name_end + 1].eq(lead) { group += 1 }
+            let under: Option<u64> = .None
+            if shape is .Some(sh) {
+                let k = sh.next
+                for _ in 0..sh.kids {
+                    let .Some(kid) = bgit.index.shape(x.cache, k) else { break }
+                    if kid.name.view_of().eq(x.path(i)[cut..name_end]) {
+                        under = .Some(k)
+                        break
+                    }
+                    k = skip_shape(x.cache, kid)
+                }
+            }
+            let own: Vec<u8> = []
+            own.push_bytes(x.path(i)[0..name_end])
+            s.path = move own
+            descend(v, x, mut s, if side == 3 { bgit.Id.at(data, l.end + 1) } else { bgit.NONE }, i, group, name_end + 1, under)?
+            s.path.truncate(keep)
+            i = group
+        } else {
+            let e = x.entries[i]
+            group = i + 1
+            while group < hi && x.path(group).eq(x.path(i)) { group += 1 }
+            if e.stage() == 0 && !e.promised() {
+                if side == 2 {
+                    s.out.push(change(x.path(i), 0, bgit.NONE, e.mode, e.id))
+                } else {
+                    let id = bgit.Id.at(data, l.end + 1)
+                    let mode = if l.mode == 0o100664 { 0o100644 } else { l.mode }
+                    if id != e.id || mode != e.mode { s.out.push(change(x.path(i), mode, id, e.mode, e.id)) }
+                }
+            }
+            i = group
+        }
+        if side == 3 { at = next }
+    }
+}
+
+pub fn staged(v: bgit.vault.Vault, x: bgit.index.Index, tree: bgit.Id) -> Vec<bgit.compare.Change> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let s = Staging { r: bgit.vault.Reader.new(), path: [], out: [] }
+    descend(v, x, mut s, tree, 0, x.entries.len(), 0, if x.cache.len() > 0 { .Some(0) } else { .None })?
+    s.out
+}

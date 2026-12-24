@@ -1,0 +1,377 @@
+namespace bgit.attrs
+
+@derive(Copy, Eq)
+pub enum Driver { Plain, C, Python, Rust, Perl, Go, Bash, Markdown, Dts }
+
+@derive(Copy)
+pub struct Kind {
+    pub driver: Driver
+    pub binary: bool
+    pub text: bool
+    pub lines: Lines
+    pub filter: bool
+    pub ident: bool
+    pub returns: bool
+}
+
+@derive(Copy, Eq)
+pub enum Lines { Unset, Text, Auto, Never }
+
+@derive(Copy)
+priv struct Word {
+    diff: bool
+    lines: bool
+    filter: bool
+    ident: bool
+}
+
+priv struct Rule {
+    pattern: Vec<u8>
+    rooted: bool
+    kind: Kind
+    says: Word
+}
+
+pub struct Attrs {
+    priv root: str
+    priv rules: Vec<Rule>
+    priv deep: Map<str, Vec<Rule>>
+    priv last: Vec<u8>
+    priv last_kind: Kind
+}
+
+priv const NOTHING: Kind = Kind { driver: .Plain, binary: false, text: false, lines: .Unset, filter: false, ident: false, returns: false }
+
+priv fn parse(text: [u8], mut out: Vec<Rule>) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..end]
+        at = end + 1
+        let i: u64 = 0
+        while i < line.len() && bgit.blank(line[i]) { i += 1 }
+        if i == line.len() || line[i] == '#' || line[i] == '!' || line[i] == '[' { continue }
+        let from = i
+        while i < line.len() && !bgit.blank(line[i]) { i += 1 }
+        let pattern: Vec<u8> = []
+        pattern.push_bytes(line[from..i])
+        let kind = NOTHING
+        let says = Word { diff: false, lines: false, filter: false, ident: false }
+        while i < line.len() {
+            while i < line.len() && bgit.blank(line[i]) { i += 1 }
+            let start = i
+            while i < line.len() && !bgit.blank(line[i]) { i += 1 }
+            let word = line[start..i]
+            if word.eq("diff") {
+                kind.text = true
+                kind.binary = false
+                kind.driver = .Plain
+                says.diff = true
+            } else if word.eq("-diff") {
+                kind.binary = true
+                says.diff = true
+            } else if word.eq("binary") {
+                kind.binary = true
+                kind.lines = .Never
+                says.diff = true
+                says.lines = true
+            } else if word.eq("text") || word.starts_with("eol=") {
+                if word.eq("text") || kind.lines is .Unset { kind.lines = .Text }
+                if word.eq("eol=crlf") { kind.returns = true }
+                says.lines = true
+            } else if word.eq("text=auto") {
+                kind.lines = .Auto
+                says.lines = true
+            } else if word.eq("-text") {
+                kind.lines = .Never
+                says.lines = true
+            } else if word.starts_with("filter=") || word.starts_with("working-tree-encoding=") {
+                kind.filter = true
+                says.filter = true
+            } else if word.eq("ident") {
+                kind.ident = true
+                says.ident = true
+            } else if word.eq("-ident") {
+                says.ident = true
+            } else if word.eq("-filter") || word.eq("!filter") {
+                kind.filter = false
+                says.filter = true
+            } else if word.starts_with("diff=") {
+                let name = word[5..word.len()]
+                says.diff = true
+                kind.driver = if name.eq("cpp") { .C } else if name.eq("python") { .Python } else if name.eq("rust") { .Rust }
+                    else if name.eq("perl") { .Perl } else if name.eq("golang") { .Go } else if name.eq("bash") { .Bash } else if name.eq("markdown") { .Markdown } else if name.eq("dts") { .Dts } else { .Plain }
+            }
+        }
+        if !says.diff && !says.lines && !says.filter && !says.ident { continue }
+        let rooted = std.bytes.find_byte(pattern, 0, pattern.len(), '/') < pattern.len()
+        if pattern.len() > 1 && pattern[0] == '/' { pattern.consume(1) }
+        out.push(Rule { pattern, rooted, kind, says })
+    }
+}
+
+pub fn Attrs.new(root: str) -> Attrs needs { std.sys.Fs } {
+    let a = Attrs { root: root.clone(), rules: [], deep: Map.new(), last: [], last_kind: NOTHING }
+    if root.is_empty() { return a }
+    let text = try { std.sys.Fs.read("$root/.gitattributes")? } catch { std.sys.IoError { .. } => [] }
+    parse(text, mut a.rules)
+    let more = try { std.sys.Fs.read("$root/.git/info/attributes")? } catch { std.sys.IoError { .. } => [] }
+    parse(more, mut a.rules)
+    a
+}
+
+pub fn wild(p: [u8], s: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < p.len() {
+        let c = p[i]
+        if c == '*' {
+            let two = i + 1 < p.len() && p[i + 1] == '*'
+            let k = i
+            while k < p.len() && p[k] == '*' { k += 1 }
+            if two && k < p.len() && p[k] == '/' && wild(p[k + 1..p.len()], s[j..s.len()]) { return true }
+            let rest = p[k..p.len()]
+            let m = j
+            while true {
+                if wild(rest, s[m..s.len()]) { return true }
+                if m == s.len() || (!two && s[m] == '/') { return false }
+                m += 1
+            }
+        }
+        if j == s.len() { return false }
+        if c == '?' {
+            if s[j] == '/' { return false }
+            i += 1
+        } else if c == '[' {
+            let k = i + 1
+            let no = k < p.len() && (p[k] == '!' || p[k] == '^')
+            if no { k += 1 }
+            let hit = false
+            let first = true
+            while k < p.len() && (first || p[k] != ']') {
+                first = false
+                let lo = p[k]
+                if lo == '\\' && k + 1 < p.len() {
+                    k += 1
+                    lo = p[k]
+                }
+                let hi = lo
+                if k + 2 < p.len() && p[k + 1] == '-' && p[k + 2] != ']' {
+                    hi = p[k + 2]
+                    k += 2
+                }
+                if s[j] >= lo && s[j] <= hi { hit = true }
+                k += 1
+            }
+            if hit == no || s[j] == '/' { return false }
+            i = std.num.min(k + 1, p.len())
+        } else {
+            if c == '\\' && i + 1 < p.len() {
+                i += 1
+                c = p[i]
+            }
+            if c != s[j] { return false }
+            i += 1
+        }
+        j += 1
+    }
+    j == s.len()
+}
+
+priv fn apply(rules: [Rule], path: [u8], base: u64, mut kind: Kind) {
+    for r in rules {
+        let hit = if r.rooted { wild(r.pattern, path) } else { wild(r.pattern, path[base..path.len()]) }
+        if !hit { continue }
+        if r.says.diff {
+            kind.driver = r.kind.driver
+            kind.binary = r.kind.binary
+            kind.text = r.kind.text
+        }
+        if r.says.lines {
+            kind.lines = r.kind.lines
+            kind.returns = r.kind.returns
+        }
+        if r.says.ident { kind.ident = r.kind.ident }
+        if r.says.filter { kind.filter = r.kind.filter }
+    }
+}
+
+pub fn Attrs.of(mut a: Attrs, path: [u8]) -> Kind needs { std.sys.Fs } {
+    if a.root.is_empty() { return NOTHING }
+    if path.len() == a.last.len() && path.eq(a.last) { return a.last_kind }
+    let base = path.len()
+    while base > 0 && path[base - 1] != '/' { base -= 1 }
+    let kind = NOTHING
+    apply(a.rules, path, base, mut kind)
+    for i in 0..path.len() {
+        if path[i] != '/' { continue }
+        let dir = bgit.text_of(path[0..i]) ?? ""
+        if !a.deep.contains(dir) {
+            let rules: Vec<Rule> = []
+            let text = try { std.sys.Fs.read("${a.root}/$dir/.gitattributes")? } catch { std.sys.IoError { .. } => [] }
+            parse(text, mut rules)
+            a.deep.insert(dir.clone(), move rules)
+        }
+        if a.deep.get_view(dir) is .Some(rules) {
+            if rules.len() > 0 { apply(rules.view_of(), path[i + 1..path.len()], base - i - 1, mut kind) }
+        }
+    }
+    a.last.clear()
+    a.last.push_bytes(path)
+    a.last_kind = kind
+    kind
+}
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn word(c: u8) -> bool { letter(c) || c == '_' || (c >= '0' && c <= '9') }
+
+priv fn skip(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && (d[i] == ' ' || d[i] == '\t') { i += 1 }
+    i
+}
+
+priv fn starts(d: [u8], at: u64, name: str) -> bool {
+    d[at..d.len()].starts_with(name) && (at + name.len() == d.len() || !word(d[at + name.len()]))
+}
+
+priv fn c_title(d: [u8]) -> bool {
+    let i = skip(d, 0)
+    if i < d.len() && (letter(d[i]) || d[i] == '_') {
+        let j = i
+        while j < d.len() && word(d[j]) { j += 1 }
+        if j < d.len() && d[j] == ':' {
+            let k = j + 1
+            while k < d.len() && bgit.blank(d[k]) { k += 1 }
+            if k == d.len() || (d[k] == '/' && k + 1 < d.len() && (d[k + 1] == '/' || d[k + 1] == '*')) { return false }
+        }
+    }
+    if d.len() == 0 { return false }
+    if letter(d[0]) || d[0] == '_' { return true }
+    if d.starts_with("::") {
+        let k: u64 = 2
+        while k < d.len() && bgit.blank(d[k]) { k += 1 }
+        return k < d.len() && (letter(d[k]) || d[k] == '_')
+    }
+    false
+}
+
+priv fn rust_title(d: [u8]) -> Option<u64> {
+    let from = skip(d, 0)
+    let i = from
+    if starts(d, i, "pub") {
+        i += 3
+        if i < d.len() && d[i] == '(' {
+            i = std.bytes.find_byte(d, i, d.len(), ')')
+            if i == d.len() { return .None }
+            i += 1
+        }
+        i = skip(d, i)
+    }
+    for name in ["async", "const", "unsafe", "extern"] {
+        if starts(d, i, name) {
+            i = skip(d, i + name.len())
+            if name == "extern" && i < d.len() && d[i] == '"' { i = skip(d, std.num.min(std.bytes.find_byte(d, i + 1, d.len(), '"') + 1, d.len())) }
+            break
+        }
+    }
+    for name in ["struct", "enum", "union", "mod", "trait", "fn", "impl", "macro_rules!"] {
+        if !d[i..d.len()].starts_with(name) { continue }
+        let j = i + name.len()
+        if j >= d.len() || !(d[j] == '<' || d[j] == ' ' || d[j] == '\t') { continue }
+        if std.bytes.find_byte(d, j, d.len(), ';') < d.len() { return .None }
+        return .Some(from)
+    }
+    .None
+}
+
+priv fn perl_end(d: [u8], from: u64) -> bool {
+    let i = skip(d, from)
+    if i < d.len() && d[i] == '{' { i = skip(d, i + 1) }
+    i == d.len() || d[i] == '#'
+}
+
+priv fn perl_title(d: [u8]) -> bool {
+    if d.starts_with("package ") { return d[d.len() - 1] == ';' }
+    if d.starts_with("=head") { return d.len() > 6 && d[5] >= '0' && d[5] <= '9' && d[6] == ' ' }
+    if d.starts_with("sub ") {
+        let i: u64 = 4
+        while i < d.len() && (word(d[i]) || d[i] == '\'' || d[i] == ':') { i += 1 }
+        if i == 4 { return false }
+        i = skip(d, i)
+        if i < d.len() && d[i] == '(' { i = skip(d, std.num.min(std.bytes.find_byte(d, i, d.len(), ')') + 1, d.len())) }
+        if i < d.len() && d[i] == ':' { while i < d.len() && d[i] != ';' && d[i] != '#' && d[i] != '{' { i += 1 } }
+        return perl_end(d, i)
+    }
+    for name in ["BEGIN", "END", "INIT", "CHECK", "UNITCHECK", "AUTOLOAD", "DESTROY"] { if d.starts_with(name) { return perl_end(d, name.len()) } }
+    false
+}
+
+pub fn title(driver: Driver, line: [u8], mut out: Vec<u8>) -> bool {
+    let end = line.len()
+    if end > 0 && line[end - 1] == '\n' { end -= 1 }
+    let d = line[0..end]
+    let from: u64 = 0
+    let upto = d.len()
+    let good = match driver {
+        .Plain => d.len() > 0 && (letter(d[0]) || d[0] == '_' || d[0] == '$'),
+        .C => c_title(d),
+        .Python => {
+            from = skip(d, 0)
+            let i = from
+            if starts(d, i, "async") { i = skip(d, i + 5) }
+            let k = if d[i..d.len()].starts_with("class") { i + 5 } else if d[i..d.len()].starts_with("def") { i + 3 } else { d.len() }
+            k < d.len() && (d[k] == ' ' || d[k] == '\t')
+        },
+        .Rust => match rust_title(d) {
+            .Some(i) => {
+                from = i
+                true
+            },
+            .None => false,
+        },
+        .Perl => {
+            for name in ["BEGIN", "END", "INIT", "CHECK", "UNITCHECK", "AUTOLOAD", "DESTROY"] { if starts(d, 0, name) { upto = name.len() } }
+            if d.starts_with("sub ") {
+                let open: u64 = 4
+                while open < d.len() && (word(d[open]) || d[open] == '\'' || d[open] == ':') { open += 1 }
+                open = skip(d, open)
+                if open < d.len() && d[open] == '(' {
+                    from = open
+                    upto = std.num.min(std.bytes.find_byte(d, open, d.len(), ')') + 1, d.len())
+                }
+            }
+            perl_title(d)
+        },
+        .Go => {
+            from = skip(d, 0)
+            d[from..d.len()].starts_with("func") || (d[from..d.len()].starts_with("type ") && (std.bytes.find(d, 0, d.len(), "struct") < d.len() || std.bytes.find(d, 0, d.len(), "interface") < d.len()))
+        },
+        .Bash => {
+            from = skip(d, 0)
+            let open = std.bytes.find(d, from, d.len(), "()")
+            starts(d, from, "function") || open < d.len()
+        },
+        .Dts => {
+            from = skip(d, 0)
+            let open = std.bytes.find_byte(d, 0, d.len(), ';') == d.len() && std.bytes.find_byte(d, 0, d.len(), '=') == d.len() && from < d.len()
+            let k = if open && d[from] == '&' { from + 1 } else { from }
+            let root = open && d[from] == '/'
+            let brace = if open { skip(d, from + 1) } else { 0 }
+            open && k < d.len() && (letter(d[k]) || d[k] == '_' || (root && brace < d.len() && d[brace] == '{'))
+        },
+        .Markdown => {
+            from = skip(d, 0)
+            from < 4 && from < d.len() && d[from] == '#'
+        },
+    }
+    if !good { return false }
+    let stop = std.num.min(upto, from + 80)
+    while stop > from && bgit.blank(d[stop - 1]) { stop -= 1 }
+    if stop < d.len() { while stop > from && (d[stop] & 192) == 128 { stop -= 1 } }
+    out.clear()
+    std.bytes.validate_utf8(d[from..stop]) catch { std.Malformed { at } => stop = from + at }
+    out.push_bytes(d[from..stop])
+    true
+}

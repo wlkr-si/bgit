@@ -1,0 +1,545 @@
+namespace bgit.cli.status
+
+priv struct Ask {
+    quote: bool
+    short: bool
+    porcelain: u64
+    branch: bool
+    nul: bool
+    loose: bgit.state.Loose
+    paths: Vec<str>
+    color: bool
+}
+
+priv const RED: str = "\x1b[31m"
+priv const GREEN: str = "\x1b[32m"
+priv const PLAIN: str = "\x1b[m"
+
+priv fn read(args: [str], tty: bool, prefix: str, set: bgit.settings.Settings) -> Ask fails { bgit.Refusal } {
+    let a = Ask { quote: set.quote, short: set.short, porcelain: 0, branch: set.branch, nul: false, loose: if set.loose == "no" { .None } else if set.loose == "all" { .All } else { .Normal }, paths: [], color: tty }
+    let rest = false
+    let named = false
+    for w in args {
+        if rest || !w.starts_with("-") {
+            let one = bgit.cli.look.clean(prefix, w)
+            if one != "" { a.paths.push(one) }
+            continue
+        }
+        match w {
+            "--" => rest = true,
+            "-s" | "--short" => a.short = true,
+            "--long" => a.short = false,
+            "--porcelain" | "--porcelain=v1" | "--porcelain=1" => a.porcelain = 1,
+            "--porcelain=v2" | "--porcelain=2" => a.porcelain = 2,
+            "-b" | "--branch" => {
+                a.branch = true
+                named = true
+            },
+            "-sb" | "-bs" => {
+                a.short = true
+                a.branch = true
+                named = true
+            },
+            "-z" => {
+                a.nul = true
+                if a.porcelain == 0 { a.porcelain = 1 }
+            },
+            "-u" | "-uall" | "--untracked-files" | "--untracked-files=all" => a.loose = .All,
+            "-uno" | "--untracked-files=no" => a.loose = .None,
+            "-unormal" | "--untracked-files=normal" => a.loose = .Normal,
+            "--no-renames" | "--ahead-behind" | "--renames" => {},
+            _ => fail bgit.Refusal { code: "usage", message: "bgit does not know the option $w yet; use git for this one" },
+        }
+    }
+    if a.porcelain > 0 {
+        a.color = false
+        if !named { a.branch = false }
+    }
+    a
+}
+
+priv struct Place {
+    branch: Option<str>
+    head: Option<bgit.Id>
+    upstream: Option<str>
+    gone: bool
+    ahead: u64
+    behind: u64
+}
+
+priv fn where_at(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader) -> Place needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let p = Place { branch: bgit.names.branch(repo), head: bgit.names.read(repo, "HEAD"), upstream: .None, gone: false, ahead: 0, behind: 0 }
+    let .Some(branch) = p.branch else { return p }
+    let .Some(far) = bgit.names.tracked(repo, branch) else { return p }
+    p.upstream = .Some(far.clone())
+    let .Some(theirs) = bgit.names.read(repo, far) else {
+        p.gone = true
+        return p
+    }
+    let .Some(mine) = p.head else { return p }
+    if mine == theirs { return p }
+    let h = bgit.history.History.new()
+    h.shallow(v, repo.common_dir)
+    let none = bgit.same.Same.new([], false)
+    p.ahead = bgit.choose.between(mut h, v, mut r, [mine], [theirs], false, .None, mut none)?.len()
+    let again = bgit.same.Same.new([], false)
+    p.behind = bgit.choose.between(mut h, v, mut r, [theirs], [mine], false, .None, mut again)?.len()
+    p
+}
+
+priv fn name_of(far: str) -> str {
+    if far.starts_with("refs/remotes/") { far[13..far.len()].clone() } else if far.starts_with("refs/heads/") { far[11..far.len()].clone() } else { far.clone() }
+}
+
+priv fn near(path: [u8], prefix: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if prefix.is_empty() {
+        out.push_bytes(path)
+        return out
+    }
+    let p: [u8] = prefix
+    let same: u64 = 0
+    let i: u64 = 0
+    while i < p.len() && i < path.len() && p[i] == path[i] {
+        i += 1
+        if p[i - 1] == '/' { same = i }
+    }
+    for k in same..p.len() { if p[k] == '/' { out.push_str("../") } }
+    out.push_bytes(path[same..path.len()])
+    if out.len() == 0 { out.push_str("./") }
+    out
+}
+
+priv fn push_name(mut out: Vec<u8>, a: Ask, path: [u8], nul: bool, spaced: bool) {
+    if nul {
+        out.push_bytes(path)
+        return
+    }
+    if spaced && !bgit.patch.quoted(path, a.quote) && std.bytes.find_byte(path, 0, path.len(), ' ') < path.len() {
+        out.push('"')
+        out.push_bytes(path)
+        out.push('"')
+        return
+    }
+    bgit.patch.push_path(mut out, "", path, a.quote)
+}
+
+priv struct Row {
+    path: Vec<u8>
+    from: Vec<u8>
+    x: u8
+    y: u8
+    head_mode: u32
+    index_mode: u32
+    work_mode: u32
+    head: bgit.Id
+    index: bgit.Id
+    score: u64
+    clash: Vec<(u32, bgit.Id)>
+}
+
+priv fn blank_row(path: Vec<u8>) -> Row {
+    Row { path: path.clone(), from: [], x: ' ', y: ' ', head_mode: 0, index_mode: 0, work_mode: 0, head: bgit.NONE, index: bgit.NONE, score: 0, clash: [] }
+}
+
+priv fn rows(repo: git.Repo, x: bgit.index.Index, found: bgit.state.Found, staged: Vec<bgit.compare.Change>) -> Vec<Row> needs { std.sys.Fs } {
+    let out: Vec<Row> = []
+    let at: Map<Vec<u8>, u64> = Map.new()
+    for c in staged {
+        let r = blank_row(c.path)
+        r.x = c.status()
+        r.from = c.old_path.clone()
+        r.head_mode = c.old_mode
+        r.index_mode = c.new_mode
+        r.work_mode = c.new_mode
+        r.head = c.old
+        r.index = c.new
+        r.score = c.score * 100 / 60000
+        at.insert(c.path.clone(), out.len())
+        out.push(move r)
+    }
+    for l in found.local {
+        let i = l.entry.to_u64()
+        let path: Vec<u8> = []
+        path.push_bytes(x.path(i))
+        if at.lookup(path) is .Some(k) {
+            out[k].y = l.what
+            out[k].work_mode = l.mode
+        } else {
+            let r = blank_row(path)
+            r.y = l.what
+            r.head_mode = x.entries[i].mode
+            r.index_mode = r.head_mode
+            r.work_mode = l.mode
+            r.head = x.entries[i].id
+            r.index = r.head
+            if l.what == 'A' {
+                r.head_mode = 0
+                r.index_mode = 0
+                r.head = bgit.NONE
+                r.index = bgit.NONE
+            }
+            at.insert(path, out.len())
+            out.push(move r)
+        }
+    }
+    let i: u64 = 0
+    while i < x.entries.len() {
+        if x.entries[i].stage() == 0 {
+            i += 1
+            continue
+        }
+        let path: Vec<u8> = []
+        path.push_bytes(x.path(i))
+        let r = blank_row(path)
+        r.clash = [(0, bgit.NONE), (0, bgit.NONE), (0, bgit.NONE)]
+        let mask: u64 = 0
+        while i < x.entries.len() && x.path(i).eq(path) {
+            let s = x.entries[i].stage().to_u64()
+            if s > 0 {
+                mask |= 1u64 << (s - 1)
+                r.clash[s - 1] = (x.entries[i].mode, x.entries[i].id)
+            }
+            i += 1
+        }
+        let two = ["  ", "DD", "AU", "UD", "UA", "DU", "AA", "UU"]
+        r.x = two[mask].byte(0)
+        r.y = two[mask].byte(1)
+        let full = "${repo.root}/${std.text.from_utf8_lossy(path)}"
+        r.work_mode = try { bgit.state.mode_of(std.sys.Fs.lstat(full)?) } catch { std.sys.IoError { .. } => 0 }
+        if at.lookup(path) is .Some(k) { out[k] = move r } else { out.push(move r) }
+    }
+    out.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    out
+}
+
+priv fn octal(mut out: Vec<u8>, mode: u32) {
+    let i: u32 = 18
+    while i > 0 {
+        i -= 3
+        out.push('0' + ((mode >> i) & 7).to_u8())
+    }
+}
+
+priv fn second(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<u8>>) {
+    let end: u8 = if a.nul { 0 } else { '\n' }
+    if a.branch {
+        out.push_str("# branch.oid ")
+        if p.head is .Some(id) { id.push_hex(mut out, 40) } else { out.push_str("(initial)") }
+        out.push(end)
+        out.push_str("# branch.head ${p.branch ?? "(detached)"}")
+        out.push(end)
+        if p.upstream is .Some(u) {
+            out.push_str("# branch.upstream ${name_of(u)}")
+            out.push(end)
+            if !p.gone && p.head.is_some() {
+                out.push_str("# branch.ab +${p.ahead} -${p.behind}")
+                out.push(end)
+            }
+        }
+    }
+    for pass in 0u64..2u64 {
+        for r in list {
+            let clash = r.clash.len() > 0
+            if clash != (pass == 1) { continue }
+            out.push_str(if clash { "u " } else if r.x == 'R' { "2 " } else { "1 " })
+            out.push(if r.x == ' ' { '.' } else { r.x })
+            out.push(if r.y == ' ' { '.' } else { r.y })
+            let sub = r.index_mode == bgit.index.LINK || r.head_mode == bgit.index.LINK
+            out.push_str(if sub { if r.y == 'M' { " SC.. " } else { " S... " } } else { " N... " })
+            if clash {
+                for c in r.clash {
+                    octal(mut out, c.0)
+                    out.push(' ')
+                }
+                octal(mut out, r.work_mode)
+                out.push(' ')
+                for c in r.clash {
+                    c.1.push_hex(mut out, 40)
+                    out.push(' ')
+                }
+            } else {
+                octal(mut out, r.head_mode)
+                out.push(' ')
+                octal(mut out, r.index_mode)
+                out.push(' ')
+                octal(mut out, if r.y == 'D' { 0 } else { r.work_mode })
+                out.push(' ')
+                r.head.push_hex(mut out, 40)
+                out.push(' ')
+                r.index.push_hex(mut out, 40)
+                out.push(' ')
+                if r.x == 'R' {
+                    out.push('R')
+                    out.push_u64(r.score)
+                    out.push(' ')
+                }
+            }
+            push_name(mut out, a, r.path, a.nul, false)
+            if r.from.len() > 0 {
+                out.push(if a.nul { 0 } else { '\t' })
+                push_name(mut out, a, r.from, a.nul, false)
+            }
+            out.push(end)
+        }
+    }
+    for path in loose {
+        out.push_str("? ")
+        push_name(mut out, a, path, a.nul, false)
+        out.push(end)
+    }
+}
+
+priv fn brief(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<u8>>, prefix: str) {
+    let end: u8 = if a.nul { 0 } else { '\n' }
+    if a.branch {
+        out.push_str("## ")
+        if p.head.is_none() { out.push_str("No commits yet on ") }
+        if p.branch is .Some(b) {
+            if a.color { out.push_str(GREEN) }
+            out.push_str(b)
+            if a.color { out.push_str(PLAIN) }
+        } else {
+            out.push_str("HEAD (no branch)")
+        }
+        if p.upstream is .Some(u) {
+            out.push_str("...")
+            if a.color { out.push_str(RED) }
+            out.push_str(name_of(u))
+            if a.color { out.push_str(PLAIN) }
+            if p.gone {
+                out.push_str(" [gone]")
+            } else if p.ahead > 0 || p.behind > 0 {
+                out.push_str(" [")
+                if p.ahead > 0 {
+                    out.push_str("ahead ")
+                    if a.color { out.push_str(GREEN) }
+                    out.push_u64(p.ahead)
+                    if a.color { out.push_str(PLAIN) }
+                }
+                if p.ahead > 0 && p.behind > 0 { out.push_str(", ") }
+                if p.behind > 0 {
+                    out.push_str("behind ")
+                    if a.color { out.push_str(RED) }
+                    out.push_u64(p.behind)
+                    if a.color { out.push_str(PLAIN) }
+                }
+                out.push(']')
+            }
+        }
+        out.push(end)
+    }
+    let lead = if a.porcelain > 0 { "" } else { prefix }
+    for r in list {
+        let clash = r.clash.len() > 0
+        if a.color && r.x != ' ' { out.push_str(if clash { RED } else { GREEN }) }
+        out.push(r.x)
+        if a.color && r.x != ' ' { out.push_str(PLAIN) }
+        if a.color && r.y != ' ' { out.push_str(RED) }
+        out.push(r.y)
+        if a.color && r.y != ' ' { out.push_str(PLAIN) }
+        out.push(' ')
+        if r.from.len() > 0 && !a.nul {
+            push_name(mut out, a, near(r.from, lead), false, true)
+            out.push_str(" -> ")
+        }
+        push_name(mut out, a, near(r.path, lead), a.nul, true)
+        out.push(end)
+        if r.from.len() > 0 && a.nul {
+            push_name(mut out, a, r.from, true, true)
+            out.push(end)
+        }
+    }
+    for path in loose {
+        if a.color { out.push_str(RED) }
+        out.push_str("??")
+        if a.color { out.push_str(PLAIN) }
+        out.push(' ')
+        push_name(mut out, a, near(path, lead), a.nul, true)
+        out.push(end)
+    }
+}
+
+priv fn label(c: u8) -> str {
+    match c {
+        'A' => "new file:   ",
+        'D' => "deleted:    ",
+        'R' => "renamed:    ",
+        'T' => "typechange: ",
+        _ => "modified:   ",
+    }
+}
+
+priv fn line(mut out: Vec<u8>, a: Ask, color: str, text: str, r: Row, prefix: str, from: bool) {
+    out.push('\t')
+    if a.color { out.push_str(color) }
+    out.push_str(text)
+    if from {
+        push_name(mut out, a, near(r.from, prefix), false, false)
+        out.push_str(" -> ")
+    }
+    push_name(mut out, a, near(r.path, prefix), false, false)
+    if a.color { out.push_str(PLAIN) }
+    out.push('\n')
+}
+
+priv fn parted(repo: git.Repo, v: bgit.vault.Vault, head: bgit.Id) -> (str, bool) needs { std.sys.Fs } {
+    let shown: Vec<u8> = []
+    head.push_hex(mut shown, v.digits(head, v.short()))
+    let plain = bgit.text_of(shown) ?? ""
+    let .Some(text) = bgit.disk.text("${repo.git_dir}/logs/HEAD") else { return (plain, true) }
+    let lines = text.lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let mark = lines[i].find("\tcheckout: moving from ") ?? lines[i].len()
+        if mark == lines[i].len() || lines[i].len() < 81 { continue }
+        let .Some(id) = bgit.Id.from_hex(lines[i][41..81]) else { continue }
+        let words = lines[i].split(" ")
+        let to = words[words.len() - 1].clone()
+        if bgit.names.full(repo, to) is .Some(name) {
+            if name != "HEAD" && bgit.names.read(repo, name) is .Some(at) {
+                let r = bgit.vault.Reader.new()
+                let real = bgit.names.peel(v, mut r, at, bgit.vault.COMMIT) catch { bgit.Refusal { .. } => at }
+                if real == id {
+                    let short: str = if name.starts_with("refs/tags/") { name[10..name.len()].clone() } else if name.starts_with("refs/remotes/") { name[13..name.len()].clone() } else { name }
+                    return (short, head == id)
+                }
+            }
+        }
+        let other: Vec<u8> = []
+        id.push_hex(mut other, v.digits(id, v.short()))
+        return (bgit.text_of(other) ?? "", head == id)
+    }
+    (plain, true)
+}
+
+priv fn commits(n: u64) -> str { if n == 1 { "$n commit" } else { "$n commits" } }
+
+priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<u8>>, repo: git.Repo, v: bgit.vault.Vault) needs { std.sys.Fs } {
+    if p.branch is .Some(b) {
+        out.push_str("On branch $b\n")
+        if p.upstream is .Some(u) {
+            let far = name_of(u)
+            if p.gone {
+                out.push_str("Your branch is based on '$far', but the upstream is gone.\n  (use \"git branch --unset-upstream\" to fixup)\n\n")
+            } else if p.head.is_some() {
+                if p.ahead == 0 && p.behind == 0 {
+                    out.push_str("Your branch is up to date with '$far'.\n\n")
+                } else if p.behind == 0 {
+                    out.push_str("Your branch is ahead of '$far' by ${commits(p.ahead)}.\n  (use \"git push\" to publish your local commits)\n\n")
+                } else if p.ahead == 0 {
+                    out.push_str("Your branch is behind '$far' by ${commits(p.behind)}, and can be fast-forwarded.\n  (use \"git pull\" to update your local branch)\n\n")
+                } else {
+                    out.push_str("Your branch and '$far' have diverged,\nand have ${p.ahead} and ${p.behind} different commits each, respectively.\n  (use \"git pull\" if you want to integrate the remote branch with yours)\n\n")
+                }
+            }
+        }
+    } else if p.head is .Some(id) {
+        if a.color { out.push_str(RED) }
+        let (from, here) = parted(repo, v, id)
+        out.push_str(if here { "HEAD detached at " } else { "HEAD detached from " })
+        if a.color { out.push_str(PLAIN) }
+        out.push_str(from)
+        out.push('\n')
+    }
+    if p.head.is_none() { out.push_str("\nNo commits yet\n\n") }
+    let merging = std.sys.Fs.exists("${repo.git_dir}/MERGE_HEAD") ?? false
+    let clashes = list.any({ r => r.clash.len() > 0 })
+    if merging {
+        out.push_str(if clashes { "You have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)\n\n" } else { "All conflicts fixed but you are still merging.\n  (use \"git commit\" to conclude merge)\n\n" })
+    }
+    let ready = list.any({ r => r.clash.len() == 0 && r.x != ' ' })
+    if ready {
+        out.push_str("Changes to be committed:\n")
+        if !merging { out.push_str(if p.head.is_none() { "  (use \"git rm --cached <file>...\" to unstage)\n" } else { "  (use \"git restore --staged <file>...\" to unstage)\n" }) }
+        for r in list { if r.clash.len() == 0 && r.x != ' ' { line(mut out, a, GREEN, label(r.x), r, repo.prefix, r.from.len() > 0) } }
+        out.push('\n')
+    }
+    if clashes {
+        out.push_str("Unmerged paths:\n")
+        let gone = list.any({ r => r.clash.len() > 0 && (r.x == 'D' || r.y == 'D') })
+        out.push_str(if gone { "  (use \"git add/rm <file>...\" as appropriate to mark resolution)\n" } else { "  (use \"git add <file>...\" to mark resolution)\n" })
+        for r in list {
+            if r.clash.len() == 0 { continue }
+            let text = if r.x == 'D' && r.y == 'D' { "both deleted:    " } else if r.x == 'A' && r.y == 'U' { "added by us:     " } else if r.x == 'U' && r.y == 'D' { "deleted by them: " }
+                else if r.x == 'U' && r.y == 'A' { "added by them:   " } else if r.x == 'D' && r.y == 'U' { "deleted by us:   " } else if r.x == 'A' { "both added:      " } else { "both modified:   " }
+            line(mut out, a, RED, text, r, repo.prefix, false)
+        }
+        out.push('\n')
+    }
+    let dirty = list.any({ r => r.clash.len() == 0 && r.y != ' ' })
+    if dirty {
+        out.push_str("Changes not staged for commit:\n")
+        out.push_str(if list.any({ r => r.clash.len() == 0 && r.y == 'D' }) { "  (use \"git add/rm <file>...\" to update what will be committed)\n" } else { "  (use \"git add <file>...\" to update what will be committed)\n" })
+        out.push_str("  (use \"git restore <file>...\" to discard changes in working directory)\n")
+        for r in list {
+            if r.clash.len() > 0 || r.y == ' ' { continue }
+            line(mut out, a, RED, label(r.y), r, repo.prefix, false)
+            if r.index_mode == bgit.index.LINK && r.y == 'M' {
+                out.truncate(out.len() - 1)
+                out.push_str(" (new commits)\n")
+            }
+        }
+        out.push('\n')
+    }
+    if loose.len() > 0 {
+        out.push_str("Untracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n")
+        for path in loose {
+            out.push('\t')
+            if a.color { out.push_str(RED) }
+            push_name(mut out, a, near(path, repo.prefix), false, false)
+            if a.color { out.push_str(PLAIN) }
+            out.push('\n')
+        }
+        out.push('\n')
+    } else if a.loose is .None && ready {
+        out.push_str("Untracked files not listed (use -u option to show untracked files)\n")
+    }
+    if ready { return }
+    if dirty || clashes {
+        out.push_str("no changes added to commit (use \"git add\" and/or \"git commit -a\")\n")
+    } else if loose.len() > 0 {
+        out.push_str("nothing added to commit but untracked files present (use \"git add\" to track)\n")
+    } else if p.head.is_none() {
+        out.push_str("nothing to commit (create/copy files and use \"git add\" to track)\n")
+    } else if a.loose is .None {
+        out.push_str("nothing to commit (use -u to show untracked files)\n")
+    } else if !merging {
+        out.push_str("nothing to commit, working tree clean\n")
+    }
+}
+
+pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let repo = at.repo
+    if repo.root.is_empty() { fail bgit.Refusal { code: "usage", message: "this repository has no folder of files" } }
+    let a = read(args, tty, repo.prefix, at.set)?
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let x = bgit.index.read(repo.git_dir)?
+    let plain = a.porcelain == 0 && !a.short
+    let p = if plain || a.branch { where_at(repo, v, mut r)? } else {
+        Place { branch: .None, head: bgit.names.read(repo, "HEAD"), upstream: .None, gone: false, ahead: 0, behind: 0 }
+    }
+    let tree = if p.head is .Some(id) { bgit.names.peel(v, mut r, id, bgit.vault.TREE)? } else { bgit.NONE }
+    let staged = bgit.state.staged(v, x, tree)?
+    if staged.len() > 1 && at.set.renames { bgit.renames.find(mut staged, v, mut r, 1000)? }
+    let found = bgit.state.look(repo.root, x, a.loose, bgit.state.shared(repo))
+    let list = rows(repo, x, found, staged)
+    let loose: Vec<Vec<u8>> = found.loose.clone()
+    if a.paths.len() > 0 {
+        list.retain { one => bgit.compare.fit(a.paths, one.path, false) is .Whole }
+        loose.retain { one => bgit.compare.fit(a.paths, one, false) is .Whole }
+    }
+    let out: Vec<u8> = []
+    if a.porcelain == 2 {
+        second(mut out, a, p, list, loose)
+    } else if a.porcelain == 1 || a.short {
+        brief(mut out, a, p, list, loose, repo.prefix)
+    } else {
+        long(mut out, a, p, list, loose, repo, v)
+    }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

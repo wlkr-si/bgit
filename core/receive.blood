@@ -1,0 +1,185 @@
+namespace bgit.receive
+
+pub struct Command {
+    pub name: str
+    pub old: Option<git.Oid>
+    pub new: Option<git.Oid>
+}
+
+pub struct Outcome {
+    pub name: str
+    pub kept: Option<str>
+    pub problem: Option<str>
+}
+
+pub struct Done {
+    pub reply: Vec<u8>
+    pub outcomes: Vec<Outcome>
+}
+
+pub struct Ask {
+    pub commands: Vec<Command>
+    pub report: bool
+    pub side: bool
+    pub atomic: bool
+    pub rest: u64
+}
+
+priv fn bad(why: str) -> bgit.Refusal { bgit.Refusal { code: "bad-request", message: why.clone() } }
+
+priv fn maybe(oid: git.Oid) -> Option<git.Oid> { if oid.is_zero() { .None } else { .Some(oid) } }
+
+pub fn read(body: [u8]) -> Ask fails { bgit.Refusal } {
+    let a = Ask { commands: [], report: false, side: false, atomic: false, rest: 0 }
+    let at: u64 = 0
+    loop {
+        match bgit.wire.next(body, mut at)? {
+            .Flush | .End => break,
+            .Other => fail bad("the message has an unknown part"),
+            .Data { from, to } => {
+                let line = body[from..to]
+                let cut = std.bytes.find_byte(line, 0, line.len(), 0)
+                if a.commands.len() == 0 && cut < line.len() {
+                    for word in (bgit.text_of(bgit.wire.chomp(line[cut + 1..line.len()])) ?? "").split(" ") {
+                        if word == "report-status" { a.report = true }
+                        if word == "side-band-64k" { a.side = true }
+                        if word == "atomic" { a.atomic = true }
+                    }
+                }
+                let words = bgit.wire.chomp(line[0..cut])
+                if words.len() < 83 || words[40] != ' ' || words[81] != ' ' { fail bad("a branch change is not readable") }
+                let .Some(old) = git.Oid.try_from_hex(words[0..40]) else { fail bad("a branch change is not readable") }
+                let .Some(new) = git.Oid.try_from_hex(words[41..81]) else { fail bad("a branch change is not readable") }
+                let .Some(name) = bgit.text_of(words[82..words.len()]) else { fail bad("a branch name is not readable") }
+                a.commands.push(Command { name, old: maybe(old), new: maybe(new) })
+                if a.commands.len() > 10_000 { fail bad("too many branch changes at once") }
+            },
+        }
+    }
+    if duplicate(a.commands) { fail bad("one branch is changed twice at once") }
+    a.rest = at
+    a
+}
+
+priv fn refuse(c: Command, repo: git.Repo, mut store: git.object.Store) -> Option<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if bgit.refs.is_kept(c.name) { return .Some("kept versions cannot be changed") }
+    if !bgit.refs.valid(c.name) { return .Some("that name is not allowed") }
+    if bgit.refs.read(repo, c.name)? != c.old { return .Some("changed since you last looked; receive first") }
+    if c.new is .Some(to) {
+        if !store.exists(to) { return .Some("its version was not sent") }
+        if c.name.starts_with("refs/heads/") && !(store.read_header(to)?.kind is .Commit) { return .Some("a branch must lead to a version") }
+    }
+    .None
+}
+
+priv fn point_head(repo: git.Repo, held: std.os.Fd, commands: Vec<Command>) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let .Some(name) = bgit.upload.head_name(repo)? else { return }
+    if bgit.refs.read(repo, name)? is .Some(_) { return }
+    for c in commands {
+        if c.new is .None || !c.name.starts_with("refs/heads/") || bgit.refs.read(repo, c.name)? is .None { continue }
+        let path = bgit.join(repo.common_dir, "HEAD")
+        let n = std.sys.Fs.size(held)?
+        bgit.refs.seal(bgit.refs.lock_file(repo, held, path)?, path, "ref: ${c.name}\n")?
+        std.sys.Fs.truncate(held, n)?
+        return
+    }
+}
+
+priv fn crowded(repo: git.Repo, commands: Vec<Command>) -> bool needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let leaving: Set<str> = Set.new()
+    let names: Vec<str> = []
+    for c in commands { if c.new is .None { let _ = leaving.insert(c.name.clone()) } else { names.push(c.name.clone()) } }
+    let made = names.len()
+    for r in git.refs.list_refs(repo, "")? { if !leaving.contains(r.name) { names.push(r.name.clone()) } }
+    for i in 0..made { for j in 0..names.len() { if bgit.refs.over(names[i], names[j]) || bgit.refs.over(names[j], names[i]) { return true } } }
+    false
+}
+
+pub fn move_all(repo: git.Repo, held: std.os.Fd, a: Ask) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let out: Vec<Outcome> = []
+    let store = git.object.Store.open(repo)?
+    let blocked = false
+    if a.atomic {
+        blocked = crowded(repo, a.commands)?
+        for c in a.commands { if refuse(c, repo, mut store)? is .Some(_) { blocked = true } }
+    }
+    for turn in 0u8..2u8 {
+        for c in a.commands {
+            if (c.new is .None) != (turn == 0) { continue }
+            let problem = refuse(c, repo, mut store)?
+            if problem is .None && blocked { problem = .Some("another change in this group was refused") }
+            let kept: Option<str> = .None
+            if problem is .None {
+                try { kept = bgit.refs.change(repo, mut store, held, c.name, c.old, c.new)?.kept } catch {
+                    bgit.Refusal { code: _, message } => problem = .Some(message),
+                    std.sys.IoError { kind, .. } => problem = .Some("the disk refused: ${kind.message()}"),
+                    e => problem = .Some(bgit.wrong(e).message),
+                }
+            }
+            out.push(Outcome { name: c.name.clone(), kept, problem })
+        }
+    }
+    point_head(repo, held, a.commands)?
+    out
+}
+
+pub fn report(a: Ask, unpack: str, outcomes: Vec<Outcome>) -> Vec<u8> {
+    let lines: Vec<u8> = []
+    if a.report {
+        bgit.wire.push(mut lines, "unpack $unpack\n")
+        for o in outcomes {
+            if o.problem is .Some(why) { bgit.wire.push(mut lines, "ng ${o.name} $why\n") } else { bgit.wire.push(mut lines, "ok ${o.name}\n") }
+        }
+        bgit.wire.flush(mut lines)
+    }
+    if !a.side { return lines }
+    let out: Vec<u8> = []
+    for o in outcomes { if o.kept is .Some(name) { bgit.wire.band(mut out, 2, "The earlier version is kept as $name\n") } }
+    bgit.wire.band(mut out, 1, lines)
+    bgit.wire.flush(mut out)
+    out
+}
+
+pub fn answer(root: str, name: str, body: [u8]) -> Done needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let a = read(body)?
+    if a.commands.len() == 0 { return Done { reply: [], outcomes: [] } }
+    let brings = false
+    for c in a.commands { if c.new is .Some(_) { brings = true } }
+    let repo = if brings { bgit.house.create(root, name)? } else { bgit.house.open(root, name)? }
+    let trouble: Option<str> = .None
+    let outcomes: Vec<Outcome> = []
+    try {
+        let pack = body[a.rest..body.len()]
+        let checked: Option<bgit.shelf.Checked> = if brings { .Some(bgit.shelf.check(repo, pack)?) } else { .None }
+        outcomes = settle(root, repo, a, pack, checked)?
+    } catch {
+        bgit.Refusal { code: _, message } => trouble = .Some(message),
+        std.sys.IoError { kind, .. } => trouble = .Some("the disk refused: ${kind.message()}"),
+        e => trouble = .Some(bgit.wrong(e).message),
+    }
+    if trouble is .Some(why) {
+        for c in a.commands { outcomes.push(Outcome { name: c.name.clone(), kept: .None, problem: .Some("nothing was changed") }) }
+        return Done { reply: report(a, why, outcomes), outcomes }
+    }
+    Done { reply: report(a, "ok", outcomes), outcomes }
+}
+
+priv fn settle(root: str, repo: git.Repo, a: Ask, pack: [u8], checked: Option<bgit.shelf.Checked>) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let held = bgit.refs.hold(repo)?
+    defer std.sys.Fs.close_quiet(move held)
+    bgit.refs.begin(held)?
+    if checked is .Some(c) {
+        if git.refs.list_refs(repo, "")?.len() == 0 { bgit.shelf.sync_dir(root)? }
+        bgit.shelf.keep(repo, pack, c)?
+    }
+    let n = std.sys.Fs.size(held)?
+    let outcomes = move_all(repo, held, a)?
+    if std.sys.Fs.size(held)? == n { bgit.refs.finish(held)? }
+    outcomes
+}
+
+pub fn duplicate(commands: Vec<Command>) -> bool {
+    let names: Set<str> = Set.new()
+    for c in commands { if !names.insert(c.name.clone()) { return true } }
+    false
+}

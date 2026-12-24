@@ -1,0 +1,269 @@
+namespace bgit.pack
+
+@derive(Copy)
+pub struct Entry {
+    pub oid: git.Oid
+    pub offset: u64
+    pub end: u64
+}
+
+@derive(Copy)
+pub struct Head {
+    pub code: u8
+    pub size: u64
+    pub body: u64
+    pub base: u64
+    pub name: Option<git.Oid>
+}
+
+pub struct Builder {
+    pub bytes: Vec<u8>
+    pub entries: Vec<Entry>
+    priv level: u8
+    priv scratch: std.compress.deflate.CompressScratch
+}
+
+@derive(Copy)
+priv struct Raw {
+    offset: u64
+    body: u64
+    end: u64
+    size: u64
+}
+
+priv struct Frame {
+    kind: git.ObjectKind
+    data: Vec<u8>
+    kids: Vec<u64>
+    next: u64
+}
+
+priv const MOST_INFLATED: u64 = 17_179_869_184
+priv const MOST_LIVE: u64 = 1_073_741_824
+priv const MOST_ENTRIES: u64 = 4_000_000
+priv const DEEPEST: u64 = 64
+
+priv fn bad(why: str) -> bgit.Refusal { bgit.Refusal { code: "bad-pack", message: why.clone() } }
+
+pub fn code_of(kind: git.ObjectKind) -> u8 {
+    match kind {
+        .Commit => 1,
+        .Tree => 2,
+        .Blob => 3,
+        .Tag => 4,
+    }
+}
+
+priv fn push_u32(mut out: Vec<u8>, n: u32) {
+    out.push((n >> 24).to_u8())
+    out.push((n >> 16).to_u8())
+    out.push((n >> 8).to_u8())
+    out.push(n.to_u8())
+}
+
+priv fn push_oid(mut out: Vec<u8>, oid: git.Oid) {
+    for i in 0u64..20u64 { out.push(oid.byte(i)) }
+}
+
+priv fn push_head(mut out: Vec<u8>, code: u8, size: u64) {
+    let c: u8 = (code << 4) | (size & 15).to_u8()
+    let rest = size >> 4
+    while rest != 0 {
+        out.push(c | 128)
+        c = (rest & 127).to_u8()
+        rest = rest >> 7
+    }
+    out.push(c)
+}
+
+pub fn Builder.new(level: u8) -> Builder {
+    let bytes: Vec<u8> = b"PACK"
+    push_u32(mut bytes, 2)
+    push_u32(mut bytes, 0)
+    Builder { bytes, entries: [], level, scratch: std.compress.deflate.CompressScratch.new() }
+}
+
+pub fn Builder.add(mut b: Builder, oid: git.Oid, kind: git.ObjectKind, data: [u8]) {
+    let offset = b.bytes.len()
+    push_head(mut b.bytes, code_of(kind), data.len())
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(data, b.level, mut b.scratch, mut b.bytes)
+    b.entries.push(Entry { oid, offset, end: b.bytes.len() })
+}
+
+pub fn Builder.relay(mut b: Builder, oid: git.Oid, head: Head, base: Option<git.Oid>, body: [u8]) {
+    let offset = b.bytes.len()
+    if base is .Some(from) {
+        push_head(mut b.bytes, 7, head.size)
+        push_oid(mut b.bytes, from)
+    } else {
+        push_head(mut b.bytes, head.code, head.size)
+    }
+    b.bytes.push_bytes(body)
+    b.entries.push(Entry { oid, offset, end: b.bytes.len() })
+}
+
+pub fn Builder.finish(mut b: Builder) -> git.Oid {
+    let n = b.entries.len().to_u32()
+    b.bytes[8] = (n >> 24).to_u8()
+    b.bytes[9] = (n >> 16).to_u8()
+    b.bytes[10] = (n >> 8).to_u8()
+    b.bytes[11] = n.to_u8()
+    let sum = git.Oid.from_sha1(std.crypto.sha1(b.bytes))
+    push_oid(mut b.bytes, sum)
+    sum
+}
+
+pub fn index(pack: [u8], move entries: Vec<Entry>, sum: git.Oid) -> Vec<u8> {
+    entries.sort_by { a, b => a.oid.cmp(b.oid) }
+    let out: Vec<u8> = Vec.with_capacity(1072 + entries.len() * 28)
+    push_u32(mut out, 0xFF74_4F63)
+    push_u32(mut out, 2)
+    let i: u64 = 0
+    for first in 0u64..256u64 {
+        while i < entries.len() && entries[i].oid.byte(0).to_u64() == first { i += 1 }
+        push_u32(mut out, i.to_u32())
+    }
+    for e in entries { push_oid(mut out, e.oid) }
+    for e in entries { push_u32(mut out, bgit.crc.of(pack[e.offset..e.end])) }
+    for e in entries { push_u32(mut out, e.offset.to_u32()) }
+    push_oid(mut out, sum)
+    let own = git.Oid.from_sha1(std.crypto.sha1(out))
+    push_oid(mut out, own)
+    out
+}
+
+pub fn head(pack: [u8], at: u64, limit: u64) -> Head fails { bgit.Refusal } {
+    let i = at
+    if i >= limit { fail bad("the bundle was cut short") }
+    let c = pack[i]
+    i += 1
+    let code: u8 = (c >> 4) & 7
+    let size = (c & 15).to_u64()
+    let shift: u64 = 4
+    while (c & 128) != 0 {
+        if i >= limit || shift > 53 { fail bad("the bundle has a bad entry") }
+        c = pack[i]
+        i += 1
+        size |= (c & 127).to_u64() << shift
+        shift += 7
+    }
+    if code == 0 || code == 5 { fail bad("the bundle has an unknown entry") }
+    if size > bgit.MAX_OBJECT { fail bgit.Refusal { code: "too-large", message: "a file of $size bytes is over the ${bgit.MAX_OBJECT} byte limit" } }
+    if code == 6 {
+        if i >= limit { fail bad("the bundle was cut short") }
+        c = pack[i]
+        i += 1
+        let back = (c & 127).to_u64()
+        while (c & 128) != 0 {
+            if i >= limit || back > 0xFFFF_FFFF { fail bad("the bundle has a bad entry") }
+            c = pack[i]
+            i += 1
+            back = ((back + 1) << 7) | (c & 127).to_u64()
+        }
+        if back == 0 || back > at || at - back < 12 { fail bad("the bundle points outside itself") }
+        return Head { code, size, body: i, base: at - back, name: .None }
+    }
+    if code == 7 {
+        if limit - i < 20 { fail bad("the bundle was cut short") }
+        return Head { code, size, body: i + 20, base: 0, name: git.Oid.try_from_bytes(.Sha1, pack[i..i + 20]) }
+    }
+    Head { code, size, body: i, base: 0, name: .None }
+}
+
+priv fn inflate(data: [u8], size: u64, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>) -> u64 fails { bgit.Refusal } {
+    out.clear()
+    let opts = std.compress.deflate.Options { max_out: size, size_hint: std.num.min(size, std.num.min(data.len(), 65_536) * 16) }
+    let got = try {
+        std.compress.deflate.inflate_zlib_consumed_with_scratch_into(data, opts, mut scratch, mut out)?
+    } catch {
+        _ => fail bad("the bundle has an entry that cannot be unpacked"),
+    }
+    if got.written != size { fail bad("the bundle has an entry of the wrong size") }
+    got.consumed
+}
+
+priv fn kids(entry: Entry, mut by_place: Map<u64, Vec<u64>>, mut by_name: Map<git.Oid, Vec<u64>>) -> Vec<u64> {
+    let out: Vec<u64> = by_place.remove(entry.offset) ?? []
+    for i in by_name.remove(entry.oid) ?? [] { out.push(i) }
+    out
+}
+
+pub fn count(pack: [u8]) -> u64 fails { bgit.Refusal } {
+    if pack.len() < 32 || !std.bytes.eq(pack[0..4], b"PACK") { fail bad("this is not a Git bundle") }
+    let version = std.bytes.load_u32_be(pack, 4)
+    if version != 2 && version != 3 { fail bad("the bundle has an unknown version") }
+    std.bytes.load_u32_be(pack, 8).to_u64()
+}
+
+pub fn scan(pack: [u8], mut links: bgit.look.Links) -> Vec<Entry> fails { bgit.Refusal } {
+    let n = count(pack)?
+    let limit = pack.len() - 20
+    if n > limit / 9 { fail bad("the bundle claims more than it holds") }
+    let sum = git.Oid.from_sha1(std.crypto.sha1(pack[0..limit]))
+    for i in 0u64..20u64 { if sum.byte(i) != pack[limit + i] { fail bad("the bundle's checksum does not match") } }
+    if n > MOST_ENTRIES { fail bgit.Refusal { code: "too-large", message: "$n pieces are too many to send at once" } }
+    let out: Vec<Entry> = Vec.with_capacity(std.num.min(n, 65_536))
+    let raws: Vec<Raw> = []
+    let by_place: Map<u64, Vec<u64>> = Map.new()
+    let by_name: Map<git.Oid, Vec<u64>> = Map.new()
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let buf: Vec<u8> = []
+    let total: u64 = 0
+    let at: u64 = 12
+    for _ in 0..n {
+        let h = head(pack, at, limit)?
+        total += h.size
+        if total > MOST_INFLATED { fail bad("the bundle unpacks to too much") }
+        let used = inflate(pack[h.body..limit], h.size, mut scratch, mut buf)?
+        let end = h.body + used
+        if git.ObjectKind.from_pack_type(h.code) is .Some(kind) {
+            let oid = git.Oid.hash_object(.Sha1, kind, buf)
+            links.see(oid, kind, buf)?
+            out.push(Entry { oid, offset: at, end })
+        } else {
+            let id = raws.len()
+            raws.push(Raw { offset: at, body: h.body, end, size: h.size })
+            if h.name is .Some(base) { by_name.push_entry(base, id) } else { by_place.push_entry(h.base, id) }
+        }
+        at = end
+    }
+    if at != limit { fail bad("the bundle has something left over") }
+    if raws.len() == 0 { return out }
+    let whole = out.len()
+    let stack: Vec<Frame> = []
+    let live: u64 = 0
+    for i in 0..whole {
+        let root = out[i]
+        let first = kids(root, mut by_place, mut by_name)
+        if first.len() == 0 { continue }
+        let h = head(pack, root.offset, limit)?
+        let .Some(kind) = git.ObjectKind.from_pack_type(h.code) else { continue }
+        let data: Vec<u8> = []
+        let _ = inflate(pack[h.body..limit], h.size, mut scratch, mut data)?
+        live += data.len()
+        stack.push(Frame { kind, data, kids: first, next: 0 })
+        while stack.len() > 0 {
+            let top = stack.len() - 1
+            if stack[top].next >= stack[top].kids.len() {
+                live -= stack[top].data.len()
+                stack.truncate(top)
+                continue
+            }
+            let r = stack[top].kids[stack[top].next]
+            stack[top].next += 1
+            if stack.len() > DEEPEST { fail bad("the bundle stacks its changes too deeply") }
+            let _ = inflate(pack[raws[r].body..limit], raws[r].size, mut scratch, mut buf)?
+            let made = try { git.pack.apply_delta(stack[top].data, buf, bgit.MAX_OBJECT)? } catch { _ => fail bad("the bundle has a change that does not fit") }
+            total += made.len()
+            live += made.len()
+            if total > MOST_INFLATED || live > MOST_LIVE { fail bad("the bundle unpacks to too much") }
+            let oid = git.Oid.hash_object(.Sha1, stack[top].kind, made)
+            links.see(oid, stack[top].kind, made)?
+            let entry = Entry { oid, offset: raws[r].offset, end: raws[r].end }
+            out.push(entry)
+            stack.push(Frame { kind: stack[top].kind, data: made, kids: kids(entry, mut by_place, mut by_name), next: 0 })
+        }
+    }
+    if out.len() != n { fail bad("the bundle leans on something it does not hold") }
+    out
+}

@@ -1,0 +1,104 @@
+namespace bgit.cli.pipe
+
+pub enum Way { Ssh { host: str, port: str, path: str }, Web { url: str }, Local { path: str } }
+
+priv fn bad(message: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: message.clone() } }
+
+pub fn way(url: str) -> Way fails { bgit.Refusal } {
+    let raw: [u8] = url
+    for c in raw { if c < 32 || c == 127 { fail bad("that address has a character that does not belong in one") } }
+    if url.starts_with("https://") || url.starts_with("http://") { return .Web { url: if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() } } }
+    if url.starts_with("file://") { return .Local { path: url[7..url.len()].clone() } }
+    if url.starts_with("ssh://") {
+        let rest: str = url[6..url.len()].clone()
+        let cut = rest.find("/") ?? rest.len()
+        if cut == rest.len() { fail bad("that address has no path") }
+        let host: str = rest[0..cut].clone()
+        let port = ""
+        let colon = host.find(":") ?? host.len()
+        if colon < host.len() {
+            port = host[colon + 1..host.len()].clone()
+            host = host[0..colon].clone()
+        }
+        if host.starts_with("-") || port.starts_with("-") { fail bad("that address is not safe to use") }
+        let path: str = rest[cut..rest.len()].clone()
+        if path.starts_with("/~") { path = path[1..path.len()].clone() }
+        return .Ssh { host, port, path }
+    }
+    if url.contains("://") { fail bgit.Refusal { code: "unsupported", message: "bgit knows http, https, ssh and folders, not ${url[0..(url.find("://") ?? 0)]}" } }
+    let colon = url.find(":") ?? url.len()
+    let slash = url.find("/") ?? url.len()
+    if colon < slash {
+        let host: str = url[0..colon].clone()
+        let path: str = url[colon + 1..url.len()].clone()
+        if host.starts_with("-") || path.starts_with("-") || path.is_empty() { fail bad("that address is not safe to use") }
+        return .Ssh { host, port: "", path }
+    }
+    .Local { path: url.clone() }
+}
+
+priv fn quoted(path: str) -> str { "'${path.replace("'", "'\\''")}'" }
+
+pub fn ssh(repo_ssh: str, host: str, port: str, service: str, path: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
+    let set = std.sys.Env.var("GIT_SSH_COMMAND") ?? repo_ssh
+    let what = "$service ${quoted(path)}"
+    let args: Vec<str> = []
+    if port != "" {
+        args.push("-p")
+        args.push(port.clone())
+    }
+    args.push(host.clone())
+    args.push(what)
+    let cmd = std.sys.command(if set.is_empty() { std.sys.Env.var("GIT_SSH") ?? "ssh" } else { "/bin/sh" })
+    if !set.is_empty() {
+        cmd.args.push("-c")
+        cmd.args.push("$set \"$@\"")
+        cmd.args.push("ssh")
+    }
+    for a in args { cmd.args.push(a.clone()) }
+    try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })? } catch {
+        std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "ssh could not start: ${kind.message()}" }
+    }
+}
+
+pub fn curl(args: [str]) -> std.sys.IoChild needs { std.sys.Process } fails { bgit.Refusal } {
+    let cmd = std.sys.command("curl")
+    for a in ["-sS", "--fail", "--location", "--proto", "=https,http", "--user-agent", "git/bgit-${bgit.VERSION}"] { cmd.args.push(a.clone()) }
+    for a in args { cmd.args.push(a.clone()) }
+    try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })? } catch {
+        std.sys.IoError { .. } => fail bgit.Refusal { code: "failed", message: "https needs curl, and curl could not start here" }
+    }
+}
+
+priv fn broke() -> bgit.Refusal { bgit.Refusal { code: "unreachable", message: "the connection to the server broke; nothing here changed" } }
+
+pub fn read_some(mut c: std.sys.IoChild, mut into: std.bytes.Bytes) -> u64 fails { bgit.Refusal } { try { c.read_stdout_some(mut into)? } catch { std.sys.IoError { .. } => fail broke() } }
+
+pub fn write_all(mut c: std.sys.IoChild, bytes: [u8]) fails { bgit.Refusal } { try { c.write_all(bytes)? } catch { std.sys.IoError { .. } => fail broke() } }
+
+pub fn finish(move c: std.sys.IoChild) needs { std.sys.Process } fails { bgit.Refusal } {
+    let exit = try { std.sys.IoChild.close_exit(move c)? } catch { std.sys.IoError { .. } => fail broke() }
+    if !(exit is .Code { code: 0 }) { fail bgit.Refusal { code: "unreachable", message: "the server did not give what was asked for; its own words are above" } }
+}
+
+pub fn advert(mut c: std.sys.IoChild) -> Vec<u8> fails { bgit.Refusal } {
+    let all: Vec<u8> = []
+    let some = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while true {
+        while at + 4 <= all.len() {
+            let size: u64 = 0
+            for i in 0u64..4u64 {
+                let .Some(d) = std.enc.hex_nibble(all[at + i]) else { fail bgit.Refusal { code: "failed", message: "the server's answer is not Git" } }
+                size = (size << 4) | d.to_u64()
+            }
+            if size == 0 { return all }
+            if at + size > all.len() { break }
+            at += std.num.max(size, 4)
+        }
+        some.clear()
+        if read_some(mut c, mut some)? == 0 { fail bgit.Refusal { code: "unreachable", message: "the server did not answer with a repository" } }
+        all.push_bytes(some.view_of())
+    }
+    all
+}

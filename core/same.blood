@@ -1,0 +1,239 @@
+namespace bgit.same
+
+priv const ASIDE: u8 = 255
+
+pub struct Same {
+    priv paths: Vec<str>
+    priv first: bool
+    priv marks: Vec<Vec<bgit.Id>>
+    priv known: Vec<u8>
+    priv verdict: Vec<u8>
+    priv batch: u64
+    priv spent: u64
+    priv full: bool
+    pub patience: u64
+    pub floor: i64
+    pub reach: u64
+}
+
+pub fn Same.new(paths: Vec<str>, first: bool) -> Same {
+    Same { paths: paths.clone(), first, marks: [], known: [], verdict: [], batch: 16, spent: 0, full: false, patience: 8192, floor: std.i64.MIN, reach: 1024 }
+}
+
+priv const DULL: u8 = 1
+priv const ONLY: u8 = 2
+
+priv fn Same.room(mut s: Same, n: u64) {
+    if n < s.known.len() { return }
+    let size = std.num.max(n + 1, s.known.len() * 2)
+    s.known.resize_u8(size, 0)
+    s.verdict.resize_u8(size, 0)
+    while s.marks.len() < s.paths.len() { s.marks.push([]) }
+    for p in 0..s.paths.len() { while s.marks[p].len() < size { s.marks[p].push(bgit.NONE) } }
+}
+
+priv struct Memo {
+    keys: Vec<bgit.Id>
+    vals: Vec<bgit.Id>
+}
+
+priv fn Memo.new(cells: u64) -> Memo { Memo { keys: std.Vec.filled(cells, bgit.NONE), vals: std.Vec.filled(cells, bgit.NONE) } }
+
+priv fn trail(v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut memo: Vec<Memo>, tree: bgit.Id, parts: [str], cells: u64) -> bgit.Id needs { std.sys.Fs } fails { bgit.Refusal } {
+    let at = tree
+    for i in 0..parts.len() {
+        while memo.len() <= i { memo.push(Memo.new(cells)) }
+        let slot = at.b & (cells - 1)
+        if memo[i].keys[slot] == at {
+            at = memo[i].vals[slot]
+        } else {
+            r.expect(v, at, bgit.vault.TREE)?
+            let next = if bgit.names.entry(r.data, parts[i]) is .Some(e) {
+                if i + 1 < parts.len() && e.0 != 0o040000 { bgit.NONE } else { bgit.Id { a: e.1.a ^ e.0.to_u64(), b: e.1.b, c: e.1.c } }
+            } else {
+                bgit.NONE
+            }
+            if i + 1 < parts.len() && !next.is_none() { next = bgit.Id { a: next.a ^ 0o040000, b: next.b, c: next.c } }
+            memo[i].keys[slot] = at
+            memo[i].vals[slot] = next
+            at = next
+        }
+        if at.is_none() { return at }
+    }
+    at
+}
+
+priv fn Same.compute(mut s: Same, v: bgit.vault.Vault, h: bgit.history.History, list: [u32]) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if list.len() == 0 { return }
+    let chunk = std.num.clamp(list.len() / 128, 16, 128)
+    let cells: u64 = 64
+    while cells < 8192 && cells * 4 < list.len() { cells *= 2 }
+    let chunks = (list.len() + chunk - 1) / chunk
+    let workers = std.num.max(std.num.min(std.tasks.Tasks.width(), chunks), 1)
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let split: Vec<Vec<str>> = []
+    for p in s.paths {
+        let one: Vec<str> = []
+        for part in p.split("/") { if !part.is_empty() && part != "." { one.push(part.clone()) } }
+        split.push(move one)
+    }
+    let got = std.tasks.run_workers(workers) { _w =>
+        let r = bgit.vault.Reader.new()
+        let memos: Vec<Vec<Memo>> = []
+        for _ in 0..split.len() { memos.push([]) }
+        let out: Vec<(u32, u64, bgit.Id)> = []
+        let trouble: Option<bgit.Refusal> = .None
+        while trouble.is_none() {
+            let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if c >= chunks { break }
+            for i in c * chunk..std.num.min(c * chunk + chunk, list.len()) {
+                for p in 0..split.len() {
+                    let id = trail(v, mut r, mut memos[p], h.tree(list[i]), split[p], cells) catch {
+                        bgit.Refusal { code, message } => {
+                            trouble = .Some(bgit.Refusal { code, message })
+                            break
+                        }
+                    }
+                    out.push((list[i], p, id))
+                }
+            }
+        }
+        (out, trouble)
+    }
+    for one in move got {
+        let (rows, trouble) = move one
+        if trouble is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } }
+        for row in rows {
+            s.marks[row.1][row.0.to_u64()] = row.2
+            s.known[row.0.to_u64()] = 1
+        }
+    }
+}
+
+priv fn Same.ahead(mut s: Same, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, n: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let list: Vec<u32> = []
+    let m = n
+    while list.len() < s.batch {
+        h.load(v, mut r, m)?
+        s.room(h.len())
+        if s.known[m.to_u64()] == 0 { list.push(m) } else if m != n { break }
+        if h.parents(m) == 0 { break }
+        m = h.parent(m, 0)
+    }
+    s.spent += list.len()
+    s.batch = std.num.min(s.batch * 2, s.reach)
+    s.compute(v, h, list)?
+}
+
+priv fn Same.everything(mut s: Same, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, walk: bgit.history.Walk, n: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    s.full = true
+    let heads: Vec<u32> = [n]
+    for m in walk.queued() { heads.push(m) }
+    let passed: Vec<u8> = []
+    while heads.len() > 0 {
+        let list: Vec<u32> = []
+        let work: Vec<u32> = []
+        for head in heads {
+            let m = head
+            while true {
+                h.load(v, mut r, m)?
+                let i = m.to_u64()
+                if i >= passed.len() { passed.resize_u8(std.num.max(h.len(), i + 1), 0) }
+                if passed[i] != 0 { break }
+                passed[i] = 1
+                list.push(m)
+                s.room(h.len())
+                if s.known[i] == 0 { work.push(m) }
+                if h.parents(m) == 0 || h.time(m) < s.floor { break }
+                m = h.parent(m, 0)
+            }
+        }
+        s.compute(v, h, work)?
+        heads.clear()
+        if s.first { break }
+        for m in list {
+            if h.parents(m) < 2 || s.equal(m, h.parent(m, 0)) { continue }
+            for k in 1..h.parents(m) { heads.push(h.parent(m, k)) }
+        }
+    }
+}
+
+priv fn Same.equal(s: Same, n: u32, q: u32) -> bool {
+    for p in 0..s.paths.len() { if s.marks[p][n.to_u64()] != s.marks[p][q.to_u64()] { return false } }
+    true
+}
+
+pub fn Same.trace(mut s: Same, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, from: [u32]) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let w = bgit.history.Walk.new()
+    s.room(h.len())
+    for n in from { w.start(mut h, v, mut r, n)? }
+    if from.len() == 0 { return [] }
+    s.everything(mut h, v, mut r, w, from[0])?
+    let out: Vec<u32> = []
+    let line = w.queued()
+    let passed: Vec<u8> = []
+    passed.resize_u8(h.len(), 0)
+    for n in line { passed[n.to_u64()] = 1 }
+    while line.try_pop() is .Some(n) {
+        s.settle(mut h, v, mut r, w, n)?
+        out.push(n)
+        for k in 0..h.parents(n) {
+            if !s.follows(n, k) { continue }
+            let q = h.parent(n, k)
+            if q.to_u64() >= passed.len() { passed.resize_u8(h.len(), 0) }
+            if passed[q.to_u64()] != 0 { continue }
+            passed[q.to_u64()] = 1
+            line.push(q)
+        }
+    }
+    out
+}
+
+pub fn Same.verdict_of(s: Same, n: u32) -> Option<u64> {
+    let x = s.verdict[n.to_u64()]
+    if x >= ONLY { .Some((x - ONLY).to_u64()) } else { .None }
+}
+
+pub fn Same.spent(s: Same) -> u64 { s.spent }
+
+pub fn Same.missing(s: Same, n: u32) -> bool { s.marks[0][n.to_u64()].is_none() }
+
+pub fn Same.twin(s: Same, n: u32, m: u32) -> bool { s.equal(n, m) }
+
+priv fn Same.know(mut s: Same, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, walk: bgit.history.Walk, n: u32, q: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    h.load(v, mut r, q)?
+    s.room(h.len())
+    if s.known[q.to_u64()] != 0 { return }
+    if !s.full && s.spent > s.patience { s.everything(mut h, v, mut r, walk, n)? } else if !s.full { s.ahead(mut h, v, mut r, q)? }
+    s.room(h.len())
+    if s.known[q.to_u64()] == 0 { s.compute(v, h, [q])? }
+}
+
+pub fn Same.settle(mut s: Same, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, walk: bgit.history.Walk, n: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if s.paths.len() == 0 { return }
+    s.know(mut h, v, mut r, walk, n, n)?
+    let verdict: u8 = 0
+    if h.parents(n) == 0 {
+        let empty = true
+        for p in 0..s.paths.len() { if !s.marks[p][n.to_u64()].is_none() { empty = false } }
+        if empty { verdict = DULL }
+    }
+    for k in 0..h.parents(n) {
+        if s.first && k > 0 { break }
+        let q = h.parent(n, k)
+        s.know(mut h, v, mut r, walk, n, q)?
+        if s.equal(n, q) {
+            verdict = ONLY + k.to_u8()
+            break
+        }
+    }
+    s.verdict[n.to_u64()] = verdict
+}
+
+pub fn Same.dull(s: Same, n: u32) -> bool { s.paths.len() > 0 && s.verdict[n.to_u64()] != 0 }
+
+pub fn Same.follows(s: Same, n: u32, k: u64) -> bool {
+    if s.paths.len() == 0 { return true }
+    let x = s.verdict[n.to_u64()]
+    x < ONLY || (x - ONLY).to_u64() == k
+}

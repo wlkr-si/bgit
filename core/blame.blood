@@ -1,0 +1,266 @@
+namespace bgit.blame
+
+@derive(Copy)
+pub struct Seg {
+    pub line: u64
+    pub count: u64
+    pub from: u64
+}
+
+pub struct Given {
+    pub commit: Option<u32>
+    pub path: str
+    pub seg: Seg
+    pub before: Option<(u32, str)>
+}
+
+priv struct Pair {
+    child: u32
+    parent: u32
+    edits: Vec<bgit.lines.Edit>
+}
+
+priv struct Group {
+    path: str
+    at: Map<u32, Vec<Seg>>
+}
+
+pub fn blob_at(h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, n: u32, path: str) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let .Some(e) = bgit.names.inside(v, mut r, h.tree(n), path)? else { return .None }
+    if (e.0 >> 12) != 8 && (e.0 >> 12) != 10 { return .None }
+    .Some(e.1)
+}
+
+priv fn differ(h: bgit.history.History, v: bgit.vault.Vault, path: str, pairs: [(u32, u32)]) -> Vec<Pair> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let size: u64 = std.num.clamp(pairs.len() / 64, 1, 16)
+    let parts = std.tasks.run_workers(std.num.clamp(pairs.len() / 2, 1, std.tasks.Tasks.width())) { _n =>
+        let r = bgit.vault.Reader.new()
+        let w = bgit.lines.Work.new()
+        let out: Vec<Pair> = []
+        let trouble: Option<bgit.Refusal> = .None
+        while trouble.is_none() {
+            let c = next.fetch_add(size, std.sync.Ordering.Relaxed)
+            if c >= pairs.len() { break }
+            for i in c..std.num.min(c + size, pairs.len()) {
+                try {
+                    let (child, parent) = pairs[i]
+                    out.push(Pair { child, parent, edits: between(h, v, mut r, mut w, path, child, parent)? })
+                } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
+            }
+        }
+        (out, trouble)
+    }
+    let all: Vec<Pair> = []
+    for part in move parts {
+        let (rows, trouble) = move part
+        if trouble is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } }
+        for row in move rows { all.push(move row) }
+    }
+    all
+}
+
+pub fn compare(mut w: bgit.lines.Work, a: [u8], b: [u8]) -> Vec<bgit.lines.Edit> {
+    let (x, y) = bgit.lines.without_tail(a, b)
+    bgit.lines.compare(mut w, a[0..x], b[0..y])
+    w.edits.clone()
+}
+
+pub fn pass(edits: [bgit.lines.Edit], segs: [Seg], mut up: Vec<Seg>, mut stay: Vec<Seg>) {
+    let k: u64 = 0
+    for s in segs {
+        while k > 0 && edits[k - 1].b_end > s.from { k -= 1 }
+        while k < edits.len() && edits[k].b_end <= s.from { k += 1 }
+        let at = s.from
+        let end = s.from + s.count
+        let j = k
+        while at < end {
+            if j < edits.len() && edits[j].b <= at && at < edits[j].b_end {
+                let stop = std.num.min(end, edits[j].b_end)
+                stay.push(Seg { line: s.line + (at - s.from), count: stop - at, from: at })
+                at = stop
+                j += 1
+                continue
+            }
+            while j < edits.len() && edits[j].b_end <= at { j += 1 }
+            let stop = if j < edits.len() { std.num.min(end, edits[j].b) } else { end }
+            let base_b: u64 = if j == 0 { 0 } else { edits[j - 1].b_end }
+            let base_a: u64 = if j == 0 { 0 } else { edits[j - 1].a_end }
+            if stop > at {
+                up.push(Seg { line: s.line + (at - s.from), count: stop - at, from: base_a + (at - base_b) })
+                at = stop
+            } else if j < edits.len() && edits[j].b == edits[j].b_end {
+                j += 1
+            }
+        }
+    }
+}
+
+priv fn tidy(mut segs: Vec<Seg>) {
+    segs.sort_unstable_by { a, b => if a.from != b.from { a.from.cmp(b.from) } else { a.line.cmp(b.line) } }
+    let out: Vec<Seg> = []
+    for s in segs {
+        let n = out.len()
+        if n > 0 && out[n - 1].from + out[n - 1].count == s.from && out[n - 1].line + out[n - 1].count == s.line { out[n - 1].count += s.count } else { out.push(s) }
+    }
+    segs = move out
+}
+
+priv fn renamed(h: bgit.history.History, v: bgit.vault.Vault, parent: u32, child: u32, path: str) -> Option<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let w = bgit.compare.Walker.new([])
+    let list = w.trees(v, h.tree(parent), h.tree(child))?
+    bgit.renames.find(mut list, v, mut w.r, 1000)?
+    let want: [u8] = path
+    for c in list { if c.renamed && c.path.view_of().eq(want) { return bgit.text_of(c.old_path) } }
+    .None
+}
+
+priv const ALONE: u64 = 300_000
+priv const NEAR: u64 = 1000
+
+priv fn between(
+    h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut w: bgit.lines.Work, path: str, child: u32, parent: u32,
+) -> Vec<bgit.lines.Edit> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    if blob_at(h, v, mut r, parent, path)? is .Some(id) {
+        r.expect(v, id, bgit.vault.BLOB)?
+        std.mem.swap(mut a, mut r.data)
+    }
+    if blob_at(h, v, mut r, child, path)? is .Some(id) {
+        r.expect(v, id, bgit.vault.BLOB)?
+        std.mem.swap(mut b, mut r.data)
+    }
+    compare(mut w, a, b)
+}
+
+priv fn whole_table(
+    mut s: bgit.same.Same, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, path: str, from: [u32], first_only: bool,
+) -> Map<(u32, u32), Vec<bgit.lines.Edit>> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let pairs: Vec<(u32, u32)> = []
+    for n in s.trace(mut h, v, mut r, from)? {
+        if s.verdict_of(n) is .Some(_) { continue }
+        let many = if first_only { std.num.min(h.parents(n), 1) } else { h.parents(n) }
+        for k in 0..many {
+            let p = h.parent(n, k)
+            if s.missing(p) { continue }
+            let twice = false
+            for j in 0..k { if s.twin(h.parent(n, j), p) { twice = true } }
+            if !twice { pairs.push((n, p)) }
+        }
+    }
+    let table: Map<(u32, u32), Vec<bgit.lines.Edit>> = Map.new()
+    for one in move differ(h, v, path, pairs)? {
+        let Pair { child, parent, edits } = move one
+        table.insert((child, parent), move edits)
+    }
+    table
+}
+
+pub fn trace(
+    mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, start: u32, path: str, move first: Vec<Seg>, first_only: bool,
+) -> Vec<Given> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let done: Vec<Given> = []
+    let near = bgit.lines.Work.new()
+    let groups: Vec<Group> = [Group { path: path.clone(), at: Map.new() }]
+    groups[0].at.insert(start, move first)
+    while groups.try_pop() is .Some(g) {
+        let from: Vec<u32> = []
+        for n in g.at.keys_view() { from.push(n) }
+        let s = bgit.same.Same.new([g.path.clone()], first_only)
+        s.reach = 16
+        let table: Map<(u32, u32), Vec<bgit.lines.Edit>> = Map.new()
+        let wide = false
+        let tried: u64 = 0
+        let w = bgit.history.Walk.new()
+        for n in from { w.start(mut h, v, mut r, n)? }
+        while w.pop() is .Some(n) {
+            if !g.at.contains(n) { continue }
+            if !wide && (tried > ALONE || s.spent() > NEAR) {
+                wide = true
+                let rest = w.queued()
+                rest.push(n)
+                table = whole_table(mut s, mut h, v, mut r, g.path, rest, first_only)?
+            }
+            if !wide { s.settle(mut h, v, mut r, w, n)? }
+            let .Some(segs) = g.at.remove(n) else { continue }
+            tidy(mut segs)
+            let hand = segs
+            let many = if first_only { std.num.min(h.parents(n), 1) } else { h.parents(n) }
+            if s.verdict_of(n) is .Some(k) {
+                let p = h.parent(n, k)
+                let had = g.at.remove(p) ?? []
+                for one in hand { had.push(one) }
+                g.at.insert(p, move had)
+                w.push(h, p)
+                continue
+            }
+            let olds: Vec<Option<str>> = []
+            let before: Option<(u32, str)> = .None
+            let whole: Option<u64> = .None
+            for k in 0..many {
+                let p = h.parent(n, k)
+                h.load(v, mut r, p)?
+                let old: Option<str> = if s.missing(p) { renamed(h, v, p, n, g.path)? } else { .None }
+                if old is .Some(o) {
+                    if whole.is_none() && blob_at(h, v, mut r, p, o)? == blob_at(h, v, mut r, n, g.path)? { whole = .Some(k) }
+                    if before.is_none() { before = .Some((p, o.clone())) }
+                } else if !s.missing(p) && before.is_none() {
+                    before = .Some((p, g.path.clone()))
+                }
+                olds.push(old)
+            }
+            for k in 0..many {
+                if hand.len() == 0 { break }
+                if whole is .Some(only) { if only != k { continue } }
+                let p = h.parent(n, k)
+                let up: Vec<Seg> = []
+                let stay: Vec<Seg> = []
+                let .Some(old) = olds[k].clone() else {
+                    if s.missing(p) { continue }
+                    if wide {
+                        let .Some(edits) = table.get_view((n, p)) else { continue }
+                        pass(edits.view_of(), hand, mut up, mut stay)
+                    } else {
+                        let twice = false
+                        for j in 0..k { if s.twin(h.parent(n, j), p) { twice = true } }
+                        if twice { continue }
+                        let edits = between(h, v, mut r, mut near, g.path, n, p)?
+                        tried += near.a.len() + near.b.len()
+                        pass(edits, hand, mut up, mut stay)
+                    }
+                    hand = move stay
+                    if up.len() == 0 { continue }
+                    let had = g.at.remove(p) ?? []
+                    for one in up { had.push(one) }
+                    g.at.insert(p, move had)
+                    w.push(h, p)
+                    continue
+                }
+                let a: Vec<u8> = []
+                let b: Vec<u8> = []
+                if blob_at(h, v, mut r, p, old)? is .Some(id) {
+                    r.expect(v, id, bgit.vault.BLOB)?
+                    std.mem.swap(mut a, mut r.data)
+                }
+                if blob_at(h, v, mut r, n, g.path)? is .Some(id) {
+                    r.expect(v, id, bgit.vault.BLOB)?
+                    std.mem.swap(mut b, mut r.data)
+                }
+                let work = bgit.lines.Work.new()
+                pass(compare(mut work, a, b), hand, mut up, mut stay)
+                hand = move stay
+                if up.len() == 0 { continue }
+                let slot = groups.find_index { one => one.path == old }
+                let i = slot ?? groups.len()
+                if i == groups.len() { groups.push(Group { path: old.clone(), at: Map.new() }) }
+                let had = groups[i].at.remove(p) ?? []
+                for one in up { had.push(one) }
+                groups[i].at.insert(p, move had)
+            }
+            for one in hand { done.push(Given { commit: .Some(n), path: g.path.clone(), seg: one, before: before.clone() }) }
+        }
+    }
+    done.sort_by { a, b => a.seg.line.cmp(b.seg.line) }
+    done
+}

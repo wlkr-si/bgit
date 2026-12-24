@@ -1,0 +1,148 @@
+namespace bgit.fetch
+
+pub struct Offer {
+    pub refs: Vec<(str, bgit.Id)>
+    pub head: str
+    pub head_id: Option<bgit.Id>
+    pub can: Vec<str>
+}
+
+pub fn offer(body: [u8]) -> Offer fails { bgit.Refusal } {
+    let o = Offer { refs: [], head: "", head_id: .None, can: [] }
+    let at: u64 = 0
+    while true {
+        match bgit.wire.next(body, mut at)? {
+            .End | .Flush => { if at >= body.len() { break } },
+            .Other => fail bgit.Refusal { code: "failed", message: "the server's answer is not Git" },
+            .Data { from, to } => {
+                let line = bgit.wire.chomp(body[from..to])
+                if line.len() > 0 && line[0] == '#' { continue }
+                if line.starts_with("ERR ") { fail bgit.Refusal { code: "failed", message: "the server said: ${std.text.from_utf8_lossy(line[4..line.len()])}" } }
+                if line.starts_with("version ") || line.starts_with("shallow ") { continue }
+                let cut = std.bytes.find_byte(line, 0, line.len(), 0)
+                if cut < line.len() { for word in std.text.from_utf8_lossy(line[cut + 1..line.len()]).split(" ") { if !word.is_empty() { o.can.push(word.clone()) } } }
+                if cut < 42 || line[40] != ' ' { fail bgit.Refusal { code: "failed", message: "the server's answer is not Git" } }
+                let .Some(id) = bgit.Id.from_hex(line[0..40]) else { fail bgit.Refusal { code: "failed", message: "the server's answer is not Git" } }
+                let .Some(name) = bgit.text_of(line[41..cut]) else { continue }
+                if name == "HEAD" {
+                    o.head_id = .Some(id)
+                } else if !name.ends_with("^{}") && name.starts_with("refs/") {
+                    o.refs.push((name, id))
+                }
+            },
+        }
+    }
+    for w in o.can { if w.starts_with("symref=HEAD:") { o.head = w[12..w.len()].clone() } }
+    o
+}
+
+pub fn Offer.has(o: Offer, word: str) -> bool { o.can.any({ w => w == word }) }
+
+pub fn ask(o: Offer, wants: Vec<bgit.Id>, haves: Vec<bgit.Id>, depth: u64, quiet: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let words = " ofs-delta agent=bgit/${bgit.VERSION}"
+    if o.has("side-band-64k") { words = " side-band-64k$words" }
+    if quiet && o.has("no-progress") { words = " no-progress$words" }
+    if o.has("include-tag") { words = " include-tag$words" }
+    let first = true
+    for w in wants {
+        bgit.wire.push(mut out, "want ${w.hex()}${if first { words } else { "" }}\n")
+        first = false
+    }
+    if depth > 0 { bgit.wire.push(mut out, "deepen $depth\n") }
+    bgit.wire.flush(mut out)
+    for h in haves { bgit.wire.push(mut out, "have ${h.hex()}\n") }
+    bgit.wire.push(mut out, "done\n")
+    out
+}
+
+pub struct Funnel {
+    priv left: Vec<u8>
+    priv banded: bool
+    priv raw: bool
+    pub shallow: Vec<bgit.Id>
+    pub words: Vec<u8>
+    pub bytes: u64
+}
+
+pub fn Funnel.new(banded: bool) -> Funnel { Funnel { left: [], banded, raw: false, shallow: [], words: [], bytes: 0 } }
+
+pub fn Funnel.pour(mut f: Funnel, data: [u8], mut pack: Vec<u8>) fails { bgit.Refusal } {
+    if f.raw {
+        pack.push_bytes(data)
+        f.bytes += data.len()
+        return
+    }
+    f.left.push_bytes(data)
+    let at: u64 = 0
+    while at + 4 <= f.left.len() {
+        if !f.banded && f.left.view_range(at, at + 4).eq("PACK") {
+            f.raw = true
+            pack.push_bytes(f.left.view_range(at, f.left.len()))
+            f.bytes += f.left.len() - at
+            f.left.clear()
+            return
+        }
+        let size: u64 = 0
+        for i in 0u64..4u64 {
+            let .Some(d) = std.enc.hex_nibble(f.left[at + i]) else { fail bgit.Refusal { code: "failed", message: "the server's answer is not Git" } }
+            size = (size << 4) | d.to_u64()
+        }
+        if size < 4 {
+            at += 4
+            continue
+        }
+        if at + size > f.left.len() { break }
+        let line = f.left.view_range(at + 4, at + size)
+        at += size
+        if line.len() == 0 { continue }
+        if line.starts_with("NAK") || line.starts_with("ACK ") { continue }
+        if line.starts_with("shallow ") {
+            if bgit.Id.from_hex(line[8..line.len()]) is .Some(id) { f.shallow.push(id) }
+            continue
+        }
+        if line.starts_with("unshallow ") { continue }
+        if line.starts_with("ERR ") { fail bgit.Refusal { code: "failed", message: "the server said: ${std.text.from_utf8_lossy(bgit.wire.chomp(line[4..line.len()]))}" } }
+        match line[0] {
+            1 => {
+                pack.push_bytes(line[1..line.len()])
+                f.bytes += line.len() - 1
+            },
+            2 => f.words.push_bytes(line[1..line.len()]),
+            3 => fail bgit.Refusal { code: "failed", message: "the server said: ${std.text.from_utf8_lossy(bgit.wire.chomp(line[1..line.len()]))}" },
+            _ => {},
+        }
+    }
+    f.left.consume(at)
+}
+
+pub fn land(repo: git.Repo, path: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+    let dir = repo.packs_dir()
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let read: Result<bgit.unpack.Table, bgit.Refusal> = try bgit.unpack.read(map.view_of())
+    let _ = try std.ReadMap.close(move map)
+    let table = match read {
+        .Ok(t) => t,
+        .Err(e) => {
+            std.sys.Fs.remove(path) ?? ()
+            fail e
+        },
+    }
+    let n = table.ids.len()
+    if n == 0 {
+        std.sys.Fs.remove(path) ?? ()
+        return 0
+    }
+    let (idx, rev) = bgit.unpack.index(table)
+    let stem = "$dir/pack-${table.sum.hex()}"
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let synced = try std.sys.Fs.sync(fd, .Ordered)
+    std.sys.Fs.close_quiet(move fd)
+    if synced is .Err(e) { fail e }
+    std.sys.Fs.rename(path, "$stem.pack")?
+    let (pid, nonce) = std.sys.Fs.temp_seed(stem)
+    bgit.shelf.place("$stem.rev", "$dir/tmp_rev_bgit_${pid}_$nonce", rev, .Ordered)?
+    bgit.shelf.place("$stem.idx", "$dir/tmp_idx_bgit_${pid}_$nonce", idx, .Ordered)?
+    bgit.shelf.sync_dir(dir)?
+    n
+}

@@ -1,0 +1,178 @@
+namespace bgit.config
+
+priv const MOST: u64 = 1_048_576
+
+priv fn trim(s: str) -> str { s.trim().clone() }
+
+priv fn low(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() { out.push(std.text.ascii_lower(s.byte(i))) }
+    bgit.text_of(out) ?? ""
+}
+
+priv fn unquote(raw: str) -> str {
+    let out: Vec<u8> = []
+    let quoted = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '"' {
+            quoted = !quoted
+        } else if c == '\\' && i + 1 < raw.len() {
+            i += 1
+            let n = raw.byte(i)
+            out.push(if n == 'n' { '\n' } else if n == 't' { '\t' } else { n })
+        } else if !quoted && (c == '#' || c == ';') {
+            break
+        } else {
+            out.push(c)
+        }
+        i += 1
+    }
+    trim(bgit.text_of(out) ?? "")
+}
+
+priv fn section_of(line: str) -> str {
+    let end = line.find("]") ?? line.len()
+    let inside = trim(line[1..end])
+    let cut = inside.find(" ") ?? inside.len()
+    let head = low(inside[0..cut])
+    if cut == inside.len() { return head }
+    "${head}.${unquote(inside[cut + 1..inside.len()])}"
+}
+
+pub fn get(text: str, section: str, key: str) -> Option<str> {
+    let now = ""
+    let found: Option<str> = .None
+    for raw in text.lines() {
+        let line = trim(raw)
+        if line.len() == 0 || line.byte(0) == '#' || line.byte(0) == ';' { continue }
+        if line.byte(0) == '[' {
+            now = section_of(line)
+            continue
+        }
+        if now != section { continue }
+        let cut = line.find("=") ?? line.len()
+        if low(line[0..cut].trim()) != key { continue }
+        found = .Some(if cut < line.len() { unquote(line[cut + 1..line.len()]) } else { "true" })
+    }
+    found
+}
+
+pub fn read(path: str) -> str needs { std.sys.Fs } {
+    bgit.text_of(std.sys.Fs.read_regular_bounded(path, MOST) ?? std.bytes.Bytes.new()) ?? ""
+}
+
+priv fn placed(path: str, base: str, home: str) -> str {
+    if path.starts_with("~/") { return bgit.join(home, path[2..path.len()]) }
+    if path.starts_with("/") { path.clone() } else { bgit.join(std.path.parent(base) ?? "", path) }
+}
+
+priv fn applies(rule: str, git_dir: str, home: str) -> bool {
+    let fold = rule.starts_with("gitdir/i:")
+    if !fold && !rule.starts_with("gitdir:") { return false }
+    let want: str = rule[(if fold { 9u64 } else { 7 })..rule.len()].clone()
+    if want.starts_with("~/") { want = bgit.join(home, want[2..want.len()]) }
+    if want.ends_with("/") { want.push("**") }
+    if !want.starts_with("/") { want = "**/$want" }
+    let at = "$git_dir/"
+    if fold {
+        want = low(want)
+        at = low(at)
+    }
+    bgit.attrs.wild(want, at) || bgit.attrs.wild(want, git_dir)
+}
+
+priv fn whole(path: str, git_dir: str, home: str, depth: u64) -> str needs { std.sys.Fs } {
+    let text = read(path)
+    if depth > 8 || !low(text).contains("[include") { return text }
+    let out = ""
+    let now = ""
+    for raw in text.lines() {
+        let line = trim(raw)
+        out.push("$raw\n")
+        if line.starts_with("[") {
+            now = section_of(line)
+            continue
+        }
+        let cut = line.find("=") ?? line.len()
+        if cut == line.len() || low(line[0..cut].trim()) != "path" { continue }
+        if now == "include" || (now.starts_with("includeif.") && applies(now[10..now.len()], git_dir, home)) {
+            out.push(whole(placed(unquote(line[cut + 1..line.len()]), path, home), git_dir, home, depth + 1))
+            out.push("\n[${if now == "include" { "include" } else { "includeif \"${now[10..now.len()]}\"" }}]\n")
+        }
+    }
+    out
+}
+
+pub fn personal(git_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.home_dir() ?? ""
+    let out = if std.sys.Env.var("GIT_CONFIG_NOSYSTEM").is_some() { "" } else { read("/etc/gitconfig") }
+    if std.sys.Env.var("GIT_CONFIG_GLOBAL") is .Some(only) { return "$out\n${whole(only, git_dir, home, 0)}" }
+    if home == "" { return out }
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? bgit.join(home, ".config")
+    "$out\n${whole("$base/git/config", git_dir, home, 0)}\n${whole(bgit.join(home, ".gitconfig"), git_dir, home, 0)}"
+}
+
+pub fn of(repo: git.Repo) -> str needs { std.sys.Fs } { read(bgit.join(repo.common_dir, "config")) }
+
+pub fn all(repo: git.Repo) -> str needs { std.sys.Fs, std.sys.Env } { "${personal(repo.git_dir)}\n${whole(bgit.join(repo.common_dir, "config"), repo.git_dir, std.sys.home_dir() ?? "", 0)}" }
+
+pub fn yes(text: str, section: str, key: str, other: bool) -> bool {
+    let .Some(v) = get(text, section, key) else { return other }
+    let w = low(v)
+    if w == "true" || w == "yes" || w == "on" || w == "1" { true } else if w == "false" || w == "no" || w == "off" || w == "0" || w.is_empty() { false } else { other }
+}
+
+priv fn escaped(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"") }
+
+pub fn with_server(text: str, url: str, branch: str) -> str {
+    let out = ""
+    let inside = false
+    let written = false
+    let branched = false
+    for line in text.lines() {
+        let bare = trim(line)
+        if bare.starts_with("[") {
+            let name = section_of(bare)
+            inside = name == "remote.origin"
+            if name == "branch.$branch" { branched = true }
+            out.push("$line\n")
+            if inside && !written {
+                out.push("\turl = $url\n")
+                written = true
+            }
+            continue
+        }
+        let cut = bare.find("=") ?? bare.len()
+        if inside && low(bare[0..cut].trim()) == "url" { continue }
+        out.push("$line\n")
+    }
+    if !written { out.push("[remote \"origin\"]\n\turl = $url\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n") }
+    if !branched { out.push("[branch \"${escaped(branch)}\"]\n\tremote = origin\n\tmerge = refs/heads/$branch\n") }
+    out
+}
+
+pub fn follow(text: str, branch: str, remote: str, merge: str) -> str {
+    let out = ""
+    let inside = false
+    let written = false
+    for line in text.lines() {
+        let bare = trim(line)
+        if bare.starts_with("[") {
+            inside = section_of(bare) == "branch.$branch"
+            out.push("$line\n")
+            if inside && !written {
+                out.push("\tremote = $remote\n\tmerge = $merge\n")
+                written = true
+            }
+            continue
+        }
+        let cut = bare.find("=") ?? bare.len()
+        let key = low(bare[0..cut].trim())
+        if inside && (key == "remote" || key == "merge") { continue }
+        out.push("$line\n")
+    }
+    if !written { out.push("[branch \"${escaped(branch)}\"]\n\tremote = $remote\n\tmerge = $merge\n") }
+    out
+}

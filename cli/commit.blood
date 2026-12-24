@@ -1,0 +1,353 @@
+namespace bgit.cli.commit
+
+priv struct Ask {
+    messages: Vec<str>
+    file: str
+    all: bool
+    amend: bool
+    empty: bool
+    no_words: bool
+    quiet: bool
+    keep_words: bool
+    skip_hooks: bool
+    author: str
+    date: str
+    sign_off: bool
+}
+
+priv fn bad(message: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: message.clone() } }
+
+pub fn apart(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = false
+    for w in args {
+        if rest || w.len() < 3 || !w.starts_with("-") || w.starts_with("--") {
+            if w == "--" { rest = true }
+            out.push(w.clone())
+            continue
+        }
+        let i: u64 = 1
+        while i < w.len() {
+            out.push("-${w[i..i + 1]}")
+            let c = w.byte(i)
+            i += 1
+            if (c == 'm' || c == 'F' || c == 'b' || c == 'B' || c == 'C') && i < w.len() {
+                out.push(w[i..w.len()].clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn read(args: [str]) -> Ask fails { bgit.Refusal } {
+    let a = Ask { messages: [], file: "", all: false, amend: false, empty: false, no_words: false, quiet: false, keep_words: false, skip_hooks: false, author: "", date: "", sign_off: false }
+    let i: u64 = 0
+    let args = apart(args)
+    while i < args.len() {
+        let w = args[i].clone()
+        i += 1
+        let value: Option<str> = .None
+        for name in ["-m", "--message", "-F", "--file", "--author", "--date"] {
+            if w == name {
+                if i >= args.len() { fail bad("$w needs a value") }
+                value = .Some(args[i].clone())
+                i += 1
+            }
+        }
+        for name in ["--message=", "--file=", "--author=", "--date="] { if w.starts_with(name) { value = .Some(w[name.len()..w.len()].clone()) } }
+        if value is .Some(text) {
+            if w == "-m" || w.starts_with("--message") {
+                a.messages.push(text)
+            } else if w == "-F" || w.starts_with("--file") {
+                a.file = text
+            } else if w.starts_with("--author") {
+                a.author = text
+            } else {
+                a.date = text
+            }
+            continue
+        }
+        match w {
+            "-a" | "--all" => a.all = true,
+            "--amend" => a.amend = true,
+            "--allow-empty" => a.empty = true,
+            "--allow-empty-message" => a.no_words = true,
+            "-q" | "--quiet" => a.quiet = true,
+            "--no-edit" => a.keep_words = true,
+            "-n" | "--no-verify" => a.skip_hooks = true,
+            "-s" | "--signoff" => a.sign_off = true,
+            _ => fail bad("bgit commit does not know '$w' yet; use git for this one"),
+        }
+    }
+    a
+}
+
+priv fn setting(repo: git.Repo, section: str, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if bgit.config.get(bgit.config.of(repo), section, key) is .Some(own) { return .Some(own) }
+    bgit.config.get(bgit.config.personal(repo.git_dir), section, key)
+}
+
+priv fn scrub(s: str) -> str { s.replace("<", "").replace(">", "").replace("\n", " ").trim().clone() }
+
+pub fn person(repo: git.Repo, role: str) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let name = std.sys.Env.var("GIT_${role}_NAME") ?? setting(repo, "user", "name") ?? ""
+    let mail = std.sys.Env.var("GIT_${role}_EMAIL") ?? setting(repo, "user", "email") ?? std.sys.Env.var("EMAIL") ?? ""
+    if name.trim().is_empty() || mail.trim().is_empty() {
+        fail bgit.Refusal { code: "usage", message: "tell Git who you are first: set user.name and user.email" }
+    }
+    "${scrub(name)} <${scrub(mail)}>"
+}
+
+pub fn moment(repo: git.Repo, role: str) -> str needs { std.sys.Env, std.sys.Clock } fails { bgit.Refusal } {
+    let _ = repo
+    let zone: Vec<u8> = []
+    bgit.when.zone_text(mut zone, bgit.cli.look.zone())
+    let here = bgit.text_of(zone) ?? "+0000"
+    let .Some(set) = std.sys.Env.var("GIT_${role}_DATE") else { return "${bgit.cli.look.now()} $here" }
+    stamp(set, here)?
+}
+
+pub fn stamp(text: str, here: str) -> str needs { std.sys.Clock } fails { bgit.Refusal } {
+    let t = text.trim()
+    let raw: str = if t.starts_with("@") { t[1..t.len()].clone() } else { t.clone() }
+    let parts = raw.split(" ")
+    if parts.len() == 2 && parts[0].len() >= 1 && parts[0].len() < 19 && !std.bytes.of_str(parts[0]).any({ c => c < '0' || c > '9' }) && parts[1].len() == 5 { return raw }
+    let .Some(n) = bgit.when.parse(raw, bgit.cli.look.now(), bgit.cli.look.offset()) else { fail bad("'$text' is not a date I can read") }
+    let zone = here.clone()
+    let last = parts[parts.len() - 1].clone()
+    if last.len() == 5 && (last.starts_with("+") || last.starts_with("-")) { zone = last }
+    "$n $zone"
+}
+
+pub fn tidy(text: str, comments: bool) -> str {
+    let out: Vec<u8> = []
+    let blank = false
+    for line in text.split("\n") {
+        if comments && line.starts_with("#") { continue }
+        let d: [u8] = line
+        let end = d.len()
+        while end > 0 && bgit.blank(d[end - 1]) { end -= 1 }
+        if end == 0 {
+            blank = out.len() > 0
+            continue
+        }
+        if blank { out.push('\n') }
+        blank = false
+        out.push_bytes(d[0..end])
+        out.push('\n')
+    }
+    bgit.text_of(out) ?? text.clone()
+}
+
+pub fn log_move(repo: git.Repo, name: str, old: Option<bgit.Id>, new: bgit.Id, who: str, when: str, about: str) needs { std.sys.Fs } {
+    let line: Vec<u8> = []
+    (old ?? bgit.NONE).push_hex(mut line, 40)
+    line.push(' ')
+    new.push_hex(mut line, 40)
+    line.push_str(" $who $when\t$about\n")
+    let base = if name == "HEAD" { repo.git_dir.clone() } else { repo.common_dir.clone() }
+    let path = "$base/logs/$name"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? base) ?? ()
+    let fd = std.sys.Fs.open(path, .Append) catch { std.sys.IoError { .. } => return }
+    std.sys.Fs.write_all(fd, line) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn point(repo: git.Repo, held: std.os.Fd, old: Option<bgit.Id>, new: bgit.Id, who: str, when: str, about: str) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let was: Option<git.Oid> = if old is .Some(o) { .Some(o.oid()) } else { .None }
+    if git.refs.head_branch(repo)? is .Some(b) {
+        bgit.refs.put(repo, held, "refs/heads/$b", was, .Some(new.oid()))?
+        log_move(repo, "refs/heads/$b", old, new, who, when, about)
+    } else {
+        let path = "${repo.git_dir}/HEAD"
+        bgit.refs.seal(bgit.refs.lock_file(repo, held, path)?, path, "${new.hex()}\n")?
+    }
+    log_move(repo, "HEAD", old, new, who, when, about)
+}
+
+priv fn heads(path: str) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+    let out: Vec<bgit.Id> = []
+    if !std.sys.Fs.exists(path)? { return out }
+    let .Some(text) = bgit.disk.text(path) else { fail bgit.Refusal { code: "failed", message: "$path cannot be read, so the merge cannot be committed" } }
+    for line in text.lines() { if bgit.Id.from_hex(line) is .Some(id) { out.push(id) } }
+    out
+}
+
+priv fn told_of(path: str, source: str) -> Vec<str> {
+    let out: Vec<str> = [path.clone()]
+    if !source.is_empty() { out.push(source.clone()) }
+    if source == "commit" { out.push("HEAD") }
+    out
+}
+
+priv fn edited(repo: git.Repo, start: str, source: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal, std.sys.IoError } {
+    let path = "${repo.git_dir}/COMMIT_EDITMSG"
+    let note = "\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n"
+    std.sys.write_text(path, "$start$note")?
+    if !bgit.cli.hook.run(repo, "prepare-commit-msg", told_of(path, source))? { fail bgit.Refusal { code: "refused", message: "the prepare-commit-msg hook said no; nothing was committed" } }
+    if !std.sys.Stdio.is_tty(0) && std.sys.Env.var("GIT_EDITOR").is_none() { fail bad("there is no message; use -m") }
+    let editor = std.sys.Env.var("GIT_EDITOR") ?? setting(repo, "core", "editor") ?? std.sys.Env.var("VISUAL") ?? std.sys.Env.var("EDITOR") ?? "vi"
+    if !bgit.cli.hook.call("/bin/sh", ["-c", "$editor \"$@\"", editor, path.clone()], repo.root)? { fail bgit.Refusal { code: "failed", message: "the editor did not finish; nothing was committed" } }
+    tidy(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, true)
+}
+
+pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    if repo.root.is_empty() { fail bad("this repository has no folder of files") }
+    let a = read(args)?
+    let sign = setting(repo, "commit", "gpgsign") ?? "false"
+    if sign == "true" || sign == "yes" || sign == "1" { fail bgit.Refusal { code: "unsupported", message: "this repository signs its commits (commit.gpgsign), which bgit does not do; use git for this one" } }
+    if a.all {
+        let code = bgit.cli.add.run(bgit.cli.look.Where { repo: at.repo.clone(), base: "", set: at.set.clone() }, ["-u"])?
+        if code != 0 { return code }
+    }
+    if !a.skip_hooks && !bgit.cli.hook.run(repo, "pre-commit", [])? { return 1 }
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let held = bgit.refs.hold(repo)?
+    defer std.sys.Fs.close_quiet(move held)
+    let d = bgit.cli.add.desk(repo)?
+    for e in d.index.entries { if e.stage() != 0 { fail bgit.Refusal { code: "conflict", message: "some files still have conflicts; fix them, then bgit add them" } } }
+    let head = bgit.names.read(repo, "HEAD")
+    let others = heads("${repo.git_dir}/MERGE_HEAD")?
+    if a.amend && head.is_none() { fail bad("there is nothing to amend yet") }
+    if a.amend && others.len() > 0 { fail bad("a merge is under way, so there is nothing to amend") }
+    let items: Vec<bgit.stow.Item> = []
+    let was_whole = d.cache.nodes[0].count >= 0
+    let tree = bgit.tree.build(mut d.cache, v, d.index, mut items)
+    let parents: Vec<bgit.Id> = []
+    let old_raw: Vec<u8> = []
+    let old_tree = bgit.NONE
+    let base_tree = bgit.NONE
+    if head is .Some(id) {
+        r.expect(v, id, bgit.vault.COMMIT)?
+        old_raw.push_bytes(r.data)
+        let above: Vec<bgit.Id> = []
+        old_tree = bgit.history.facts(old_raw, mut above)?.tree
+        base_tree = old_tree
+        if a.amend {
+            parents = above.clone()
+            base_tree = if above.len() > 0 { bgit.names.peel(v, mut r, above[0], bgit.vault.TREE)? } else { bgit.NONE }
+        } else {
+            parents.push(id)
+            for o in others { parents.push(o) }
+        }
+    }
+    let nothing = if head.is_none() { d.index.entries.len() == 0 } else { tree == base_tree }
+    if nothing && !a.empty && others.len() == 0 && !a.amend { return if bgit.cli.status.run(at, [], tty)? == 0 { 1 } else { 1 } }
+    let words = ""
+    let source = "message"
+    let ready = false
+    if a.messages.len() > 0 {
+        let joined = ""
+        for m in a.messages {
+            if joined != "" { joined.push("\n\n") }
+            joined.push(m)
+        }
+        words = tidy(joined, false)
+    } else if a.file != "" {
+        let text = if a.file == "-" { std.sys.Stdio.read_all_bytes(16_777_216)?.to_str() catch { _ => fail bad("the message is not UTF-8 text") } } else { std.sys.Fs.read_text(if a.file.starts_with("/") { a.file.clone() } else { "${repo.root}/${repo.prefix}${a.file}" }) catch { _ => fail bad("${a.file} cannot be read") } }
+        words = tidy(text, false)
+    } else {
+        let start = ""
+        if a.amend {
+            let p = bgit.pretty.parts(old_raw)?
+            start = std.text.from_utf8_lossy(old_raw.view_range(p.message, old_raw.len()))
+        } else if others.len() > 0 {
+            start = bgit.disk.text("${repo.git_dir}/MERGE_MSG") ?? ""
+        }
+        source = if a.amend { "commit" } else if others.len() > 0 { "merge" } else { "" }
+        words = if (a.keep_words || (others.len() > 0 && !std.sys.Stdio.is_tty(0))) && start != "" { tidy(start, others.len() > 0) } else {
+            ready = true
+            edited(repo, start, source)?
+        }
+    }
+    let who = person(repo, "AUTHOR")?
+    let me = person(repo, "COMMITTER")?
+    if a.sign_off && !words.contains("Signed-off-by: $me") {
+        let lines = words.trim().split("\n")
+        let last = lines[lines.len() - 1].clone()
+        words = "${words.trim()}\n${if last.contains("-by: ") { "" } else { "\n" }}Signed-off-by: $me\n"
+    }
+    if !ready && bgit.cli.hook.path_of(repo, "prepare-commit-msg") is .Some(_) {
+        let path = "${repo.git_dir}/COMMIT_EDITMSG"
+        std.sys.write_text(path, words)?
+        if !bgit.cli.hook.run(repo, "prepare-commit-msg", told_of(path, source))? { return 1 }
+        words = tidy(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, false)
+    }
+    if !a.skip_hooks && bgit.cli.hook.path_of(repo, "commit-msg") is .Some(_) {
+        let path = "${repo.git_dir}/COMMIT_EDITMSG"
+        std.sys.write_text(path, words)?
+        if !bgit.cli.hook.run(repo, "commit-msg", [path.clone()])? { return 1 }
+        words = tidy(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, false)
+    }
+    if words.trim().is_empty() && !a.no_words {
+        std.sys.Stdio.eprintln("Aborting commit due to empty commit message.")
+        return 1
+    }
+    let when = moment(repo, "AUTHOR")?
+    let now = moment(repo, "COMMITTER")?
+    let author = "$who $when"
+    if a.amend {
+        let line = ""
+        for l in std.text.from_utf8_lossy(old_raw).lines() {
+            if l.is_empty() { break }
+            if l.starts_with("author ") { line = l[7..l.len()].clone() }
+        }
+        author = line
+    }
+    if a.author != "" || a.date != "" {
+        let cut = author.find("> ") ?? author.len()
+        let name = if a.author != "" { a.author.clone() } else { author[0..cut + 1].clone() }
+        if !name.contains(" <") || !name.ends_with(">") { fail bad("--author needs the form 'Name <email>'") }
+        let time = if a.date != "" { stamp(a.date, when[when.len() - 5..when.len()])? } else { author[std.num.min(cut + 2, author.len())..author.len()].clone() }
+        author = "$name $time"
+    }
+    let text: Vec<u8> = []
+    text.push_str("tree ${tree.hex()}\n")
+    for p in parents { text.push_str("parent ${p.hex()}\n") }
+    text.push_str("author $author\ncommitter $me $now\n\n$words")
+    let id = bgit.Id.hash_of("commit", text)
+    let subject: Vec<u8> = []
+    bgit.pretty.title(mut subject, text, text.len() - words.len())
+    let title = std.text.from_utf8_lossy(subject)
+    items.push(bgit.stow.Item { kind: bgit.vault.COMMIT, id, data: text.clone() })
+    bgit.refs.begin(held)?
+    bgit.stow.keep(repo, items)?
+    let kind = if a.amend { "commit (amend)" } else if head.is_none() { "commit (initial)" } else if others.len() > 0 { "commit (merge)" } else { "commit" }
+    point(repo, held, head, id, me, now, "$kind: ${words[0..(words.find("\n") ?? words.len())]}")?
+    if !was_whole { bgit.stage.write(repo, held, d.index, d.cache)? }
+    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "CHERRY_PICK_HEAD", "REVERT_HEAD"] { std.sys.Fs.remove("${repo.git_dir}/$name") ?? () }
+    bgit.refs.finish(held)?
+    let _ = bgit.cli.hook.run(repo, "post-commit", [])?
+    if a.amend { if head is .Some(was) { let _ = bgit.cli.hook.told(repo, "post-rewrite", ["amend"], "${was.hex()} ${id.hex()}\n")? } }
+    if a.quiet { return 0 }
+    let after = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move after)
+    let out: Vec<u8> = []
+    let branch = git.refs.head_branch(repo)?
+    out.push_str("[${branch ?? "detached HEAD"}${if head.is_none() || parents.len() == 0 { " (root-commit)" } else { "" }} ")
+    id.push_hex(mut out, after.digits(id, after.short()))
+    out.push_str("] $title\n")
+    let whose = author[0..(author.find("> ") ?? 0) + 1].clone()
+    if whose != me { out.push_str(" Author: $whose\n") }
+    if a.amend || a.date != "" {
+        let p = bgit.pretty.parts(text)?
+        out.push_str(" Date: ")
+        bgit.when.push(mut out, p.author.when, .Default, 0)
+        out.push('\n')
+    }
+    if parents.len() < 2 {
+        let show = bgit.patch.Show.new()
+        show.short_stat = true
+        show.summary = true
+        let press = bgit.patch.Press.new([], repo.root)
+        let list = press.changes(after, show, base_tree, tree)?
+        press.write(mut out, after, show, list)?
+    }
+    let _ = old_tree
+    std.sys.Stdio.write_out(out)?
+    0
+}

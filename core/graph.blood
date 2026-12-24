@@ -1,0 +1,186 @@
+namespace bgit.graph
+
+@derive(Copy)
+priv struct Spot {
+    time: u64
+    oid: git.Oid
+}
+
+pub fn load(mut store: git.object.Store, oid: git.Oid) -> bgit.look.Commit needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let o = store.read(oid)?
+    if !(o.kind is .Commit) { fail bgit.Refusal { code: "damaged", message: "a branch leads to something that is not a version" } }
+    bgit.look.commit(o.data)?
+}
+
+pub fn reaches(mut store: git.object.Store, from: git.Oid, to: git.Oid) -> bool needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let seen: Set<git.Oid> = Set.new()
+    let line: Vec<git.Oid> = [from]
+    while (try line.pop()).ok() is .Some(at) {
+        if at == to { return true }
+        if !seen.insert(at) { continue }
+        let c = load(mut store, at)?
+        let i = c.parents.len()
+        while i > 0 {
+            i -= 1
+            line.push(c.parents[i])
+        }
+    }
+    false
+}
+
+priv fn parents_first(going: Set<git.Oid>, commits: Map<git.Oid, bgit.look.Commit>) -> Vec<git.Oid> {
+    let out: Vec<git.Oid> = Vec.with_capacity(going.len())
+    let entered: Set<git.Oid> = Set.new()
+    let left: Set<git.Oid> = Set.new()
+    let line: Vec<git.Oid> = []
+    for start in going.items_view() {
+        line.push(start)
+        while line.len() > 0 {
+            let at = line[line.len() - 1]
+            if left.contains(at) || !entered.insert(at) {
+                line.truncate(line.len() - 1)
+                if left.insert(at) { out.push(at) }
+                continue
+            }
+            let .Some(c) = commits.get_view(at) else { continue }
+            for i in 0..c.parents.len() { if going.contains(c.parents[i]) && !entered.contains(c.parents[i]) { line.push(c.parents[i]) } }
+        }
+    }
+    out
+}
+
+pub fn peel(mut store: git.object.Store, from: git.Oid) -> (git.Oid, git.ObjectKind) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let at = from
+    for _ in 0u64..32u64 {
+        let kind = store.read_header(at)?.kind
+        if !(kind is .Tag) { return (at, kind) }
+        let (to, _) = bgit.look.tag_target(store.read(at)?.data)?
+        at = to
+    }
+    fail bgit.Refusal { code: "damaged", message: "a tag leads nowhere" }
+}
+
+priv fn queue(mut line: Vec<Spot>, spot: Spot) {
+    let i = line.len()
+    line.push(spot)
+    while i > 0 && line[i - 1].time > spot.time {
+        line[i] = line[i - 1]
+        i -= 1
+    }
+    line[i] = spot
+}
+
+priv fn open_end(line: Vec<Spot>, mine: Set<git.Oid>) -> bool {
+    for s in line { if !mine.contains(s.oid) { return true } }
+    false
+}
+
+priv fn walk_tree(
+    mut store: git.object.Store, tree: git.Oid, old: Option<git.Oid>, mut seen: Set<git.Oid>, mut out: Vec<git.Oid>, depth: u64,
+) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if depth > 512 { fail bgit.Refusal { code: "unsupported", message: "folders are nested too deeply" } }
+    if old is .Some(o) && o == tree { return }
+    if !seen.insert(tree) { return }
+    out.push(tree)
+    let data = store.read(tree)?.data
+    let before: Vec<u8> = if old is .Some(o) { store.read(o)?.data } else { [] }
+    let at: u64 = 0
+    let back: u64 = 0
+    while at < data.len() {
+        let e = bgit.look.leaf(data, at)?
+        at = e.next
+        if e.is_link() { continue }
+        let name = data.view_of()[e.from..e.to]
+        let same: Option<git.Oid> = .None
+        while back < before.len() {
+            let b = bgit.look.leaf(before, back)?
+            match bgit.look.order(before.view_of()[b.from..b.to], b.is_dir(), name, e.is_dir()) {
+                .Less => back = b.next,
+                .Equal => {
+                    same = .Some(b.oid)
+                    back = b.next
+                    break
+                },
+                .Greater => break,
+            }
+        }
+        if same is .Some(o) && o == e.oid { continue }
+        if e.is_dir() {
+            walk_tree(mut store, e.oid, same, mut seen, mut out, depth + 1)?
+        } else if seen.insert(e.oid) {
+            out.push(e.oid)
+        }
+    }
+}
+
+pub fn missing(
+    mut store: git.object.Store, wants: Vec<git.Oid>, haves: Vec<git.Oid>,
+) -> Vec<git.Oid> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let mine: Set<git.Oid> = Set.new()
+    let queued: Set<git.Oid> = Set.new()
+    let commits: Map<git.Oid, bgit.look.Commit> = Map.new()
+    let line: Vec<Spot> = []
+    let popped: Vec<git.Oid> = []
+    let out: Vec<git.Oid> = []
+    let seen: Set<git.Oid> = Set.new()
+    for h in haves {
+        if !store.exists(h) { continue }
+        let (at, kind) = peel(mut store, h)?
+        if at != h { let _ = seen.insert(h) }
+        if !(kind is .Commit) || !mine.insert(at) { continue }
+        let c = load(mut store, at)?
+        let _ = queued.insert(at)
+        queue(mut line, Spot { time: c.time, oid: at })
+        commits.insert(at, c)
+    }
+    for w in wants {
+        let at = w
+        loop {
+            let kind = store.read_header(at)?.kind
+            if kind is .Tag {
+                if seen.insert(at) { out.push(at) }
+                let (to, _) = bgit.look.tag_target(store.read(at)?.data)?
+                at = to
+                continue
+            }
+            if kind is .Commit {
+                if queued.insert(at) {
+                    let c = load(mut store, at)?
+                    queue(mut line, Spot { time: c.time, oid: at })
+                    commits.insert(at, c)
+                }
+            } else if kind is .Tree {
+                walk_tree(mut store, at, .None, mut seen, mut out, 0)?
+            } else if seen.insert(at) {
+                out.push(at)
+            }
+            break
+        }
+    }
+    while open_end(line, mine) {
+        let .Some(s) = (try line.pop()).ok() else { break }
+        let own = mine.contains(s.oid)
+        if !own { popped.push(s.oid) }
+        let parents: Vec<git.Oid> = if commits.get_view(s.oid) is .Some(c) { c.parents.clone() } else { [] }
+        for p in parents {
+            let news = own && mine.insert(p)
+            let first = queued.insert(p)
+            if !news && !first { continue }
+            if !commits.contains(p) { commits.insert(p, load(mut store, p)?) }
+            if commits.get_view(p) is .Some(c) { queue(mut line, Spot { time: c.time, oid: p }) }
+        }
+    }
+    let going: Set<git.Oid> = Set.new()
+    for p in popped { if !mine.contains(p) && going.insert(p) { out.push(p) } }
+    for p in parents_first(going, commits) {
+        let .Some(c) = commits.get_view(p) else { continue }
+        let tree = c.tree
+        let old: Option<git.Oid> = .None
+        if c.parents.len() > 0 {
+            let first = c.parents[0]
+            if commits.get_view(first) is .Some(f) { old = .Some(f.tree) }
+        }
+        walk_tree(mut store, tree, old, mut seen, mut out, 0)?
+    }
+    out
+}

@@ -1,0 +1,113 @@
+namespace bgit.chart
+
+@derive(Copy)
+priv struct Line {
+    id: bgit.Id
+    n: u32
+}
+
+pub fn write(repo: git.Repo, v: bgit.vault.Vault) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+    if std.sys.Fs.exists("${repo.common_dir}/shallow")? || bgit.names.all(repo, "refs/replace/").len() > 0 { return 0 }
+    let h = bgit.history.History.new()
+    h.patience = 1000
+    let r = bgit.vault.Reader.new()
+    let w = bgit.history.Walk.new()
+    for f in bgit.names.all(repo, "refs/") {
+        let c = bgit.names.peel(v, mut r, f.id, bgit.vault.COMMIT) catch { bgit.Refusal { .. } => continue }
+        let n = h.number(v, c)
+        w.start(mut h, v, mut r, n)?
+    }
+    if bgit.names.read(repo, "HEAD") is .Some(id) {
+        let n = h.number(v, id)
+        w.start(mut h, v, mut r, n)?
+    }
+    let rows: Vec<Line> = []
+    while w.next(mut h, v, mut r)? is .Some(n) { rows.push(Line { id: h.id(v, n), n }) }
+    if rows.len() == 0 { return 0 }
+    rows.sort_unstable_by { a, b => a.id.cmp(b.id) }
+    let place: Vec<u32> = std.Vec.filled(h.len(), 0)
+    for i in 0..rows.len() { place[rows[i].n.to_u64()] = i.to_u32() }
+    let level: Vec<u32> = std.Vec.filled(h.len(), 0)
+    for one in rows {
+        let line: Vec<u32> = [one.n]
+        while line.len() > 0 {
+            let n = line[line.len() - 1]
+            if level[n.to_u64()] != 0 {
+                line.truncate(line.len() - 1)
+                continue
+            }
+            let most: u32 = 0
+            let open = false
+            for k in 0..h.parents(n) {
+                let l = level[h.parent(n, k).to_u64()]
+                if l == 0 {
+                    line.push(h.parent(n, k))
+                    open = true
+                }
+                most = std.num.max(most, l)
+            }
+            if open { continue }
+            level[n.to_u64()] = std.num.min(most + 1, 0x3FFF_FFFF)
+            line.truncate(line.len() - 1)
+        }
+    }
+    let edges: Vec<u8> = []
+    let data: Vec<u8> = Vec.with_capacity(rows.len() * 36)
+    for one in rows {
+        let n = one.n
+        h.tree(n).push_raw(mut data)
+        let many = h.parents(n)
+        data.push_u32_be(if many > 0 { place[h.parent(n, 0).to_u64()] } else { 0x7000_0000 })
+        if many <= 1 {
+            data.push_u32_be(0x7000_0000)
+        } else if many == 2 {
+            data.push_u32_be(place[h.parent(n, 1).to_u64()])
+        } else {
+            data.push_u32_be(0x8000_0000 | (edges.len() / 4).to_u32())
+            for k in 1..many { edges.push_u32_be(place[h.parent(n, k).to_u64()] | (if k + 1 == many { 0x8000_0000 } else { 0 })) }
+        }
+        let time = std.num.max(h.time(n), 0).to_u64()
+        data.push_u32_be((level[n.to_u64()] << 2) | ((time >> 32) & 3).to_u32())
+        data.push_u32_be((time & 0xFFFF_FFFF).to_u32())
+    }
+    let chunks: u64 = if edges.len() > 0 { 4 } else { 3 }
+    let out: Vec<u8> = Vec.with_capacity(rows.len() * 56 + 2048)
+    out.push_str("CGPH")
+    out.push(1)
+    out.push(1)
+    out.push(chunks.to_u8())
+    out.push(0)
+    let at = 8 + (chunks + 1) * 12
+    out.push_u32_be(0x4F49_4446)
+    out.push_u64_be(at)
+    at += 1024
+    out.push_u32_be(0x4F49_444C)
+    out.push_u64_be(at)
+    at += rows.len() * 20
+    out.push_u32_be(0x4344_4154)
+    out.push_u64_be(at)
+    at += data.len()
+    if edges.len() > 0 {
+        out.push_u32_be(0x4544_4745)
+        out.push_u64_be(at)
+        at += edges.len()
+    }
+    out.push_u32_be(0)
+    out.push_u64_be(at)
+    let i: u64 = 0
+    for first in 0u64..256u64 {
+        while i < rows.len() && (rows[i].id.a >> 56) == first { i += 1 }
+        out.push_u32_be(i.to_u32())
+    }
+    for one in rows { one.id.push_raw(mut out) }
+    out.push_bytes(data)
+    out.push_bytes(edges)
+    let sum = std.crypto.sha1(out)
+    out.push_bytes(sum)
+    let dir = "${repo.objects_dir()}/info"
+    std.sys.Fs.make_dir_all(dir)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+    bgit.shelf.place("$dir/commit-graph", "$dir/tmp_graph_bgit_${pid}_$nonce", out, .Ordered)?
+    if std.sys.Fs.exists("$dir/commit-graphs")? { std.sys.Fs.remove_tree("$dir/commit-graphs")? }
+    rows.len()
+}

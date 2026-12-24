@@ -1,0 +1,50 @@
+# How bgit works
+
+bgit is a library in `core/` and a command in `cli/`. Everything is Blood. It never runs `git`. It starts other programs only where Git does too: `ssh`, `curl`, your editor, your pager and your hooks.
+
+## Reading
+
+**The pack is memory.** `vault` maps each pack and its index read-only and never copies them. A lookup guesses where an id sits from its first bytes, since ids are spread evenly, and usually lands in two or three tries instead of twenty. Each worker has its own small cache of unpacked pieces, because the next version of a file is nearly always stored as a change to this one.
+
+**History is one flat table.** A long walk through history is a chain of small dependent reads, which one core does slowly. When a command is going to need most of the history, `history` reads every commit at once instead: Git keeps commits together at the front of a pack, so workers take slices of that stretch, unpack only the first few lines of each commit and fill one table. The walk then happens in memory. The table is a guess about what will be needed, never about what is true: a commit that is not in it is read the ordinary way. If Git's commit-graph file is there, it fills the table instead.
+
+**Work is split, output is not.** Patches, statistics, searches and formatting are done by many workers a few commits at a time. `crew` puts the pieces back in order and writes each one as soon as everything before it is out, so `bgit log -p | head` still answers at once.
+
+**Paths follow only the branches that matter.** `log -- path` works out the file's id at every commit along a whole branch in parallel, then steps into a merged branch only where the merge changed the path. That gives the simplification Git does, in the same order.
+
+**Blame compares ahead of time.** The versions of a file that differ from their parents are known once its path has been followed, so `blame` makes all of those comparisons in parallel and then hands lines back through history in one pass.
+
+**Status visits each folder once.** Folders are shared between workers. Each one lists the folder, checks the files Git tracks there and looks for new ones, and reads ignore files only when it meets a name Git does not know.
+
+## Comparing text
+
+`lines` finds what two files share at each end by comparing memory, and looks closely only at the part between. It is Myers' algorithm with the same shortcuts and the same tidying of moved hunks as Git, written from scratch for Blood, because a different but equally valid patch would still be a different patch.
+
+## Indexing a pack from many places at once
+
+A pack is a run of compressed pieces with no list of where each one starts. You find the next piece by unpacking this one, so Git reads a new pack from front to back on one core before it can use the others.
+
+`unpack` cuts the pack into sections. In each one a worker looks for a place that could be the start of a piece: a sensible header, then a valid zlib stream of exactly the promised size with a matching checksum. From there it carries on into the next section.
+
+The guess is then proved. The first section starts at a known place, so its chain is certain. If it ends exactly where the next section's worker began, that section is certain too, and so on to the end. A section that does not line up is read again from the right place. The index that comes out is identical, byte for byte, to the one `git index-pack` writes.
+
+## Writing
+
+- A commit's pieces are on the disk before the branch moves to it.
+- Every change happens under one lock with a journal, so a command that was killed is tidied up by the next one.
+- More than 100 new files go into one pack instead of 100 small files.
+- `switch`, `restore` and `pull` look at every file first and touch nothing if your changes would be lost.
+- A version that holds a file name such as `../x` or `.git/config`, or two names your disk cannot tell apart, is refused before anything is written.
+
+## Files
+
+| | |
+| --- | --- |
+| `vault` `history` `choose` `same` `names` | Packs, commits, which commits, which paths, what a name means |
+| `compare` `renames` `lines` `patch` `attrs` `blame` `pretty` | Trees, renamed files, text, patches and what they look like |
+| `index` `state` `spec` `dress` | The index, the working folder, path patterns, line endings |
+| `stow` `stage` `tree` `plant` | Writing pieces, staging, trees, checking files out |
+| `fetch` `unpack` `bundle` | The wire, indexing what arrives, packing what leaves |
+| `delta` `tidy` `chart` | Delta compression, `gc`, the commit-graph |
+| `upload` `receive` `refs` `shelf` `house` `snapshot` | The server, branches, the lock and its journal |
+| `folder` `lay` `work` `graph` `ask` | `save`, `send`, `receive` and `recover` |

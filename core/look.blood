@@ -1,0 +1,197 @@
+namespace bgit.look
+
+@derive(Copy)
+pub struct Leaf {
+    pub mode: u32
+    pub from: u64
+    pub to: u64
+    pub oid: git.Oid
+    pub next: u64
+}
+
+pub fn Leaf.is_dir(l: Leaf) -> bool { l.mode == 0x4000 }
+pub fn Leaf.is_link(l: Leaf) -> bool { l.mode == 0xE000 }
+
+pub struct Commit {
+    pub tree: git.Oid
+    pub parents: Vec<git.Oid>
+    pub time: u64
+}
+
+pub struct Fresh {
+    pub oid: git.Oid
+    pub kind: git.ObjectKind
+    pub data: Vec<u8>
+}
+
+pub struct Links {
+    pub have: Map<git.Oid, git.ObjectKind>
+    pub need: Map<git.Oid, git.ObjectKind>
+    pub kept: Vec<Fresh>
+    pub room: u64
+}
+
+priv fn bad(why: str) -> bgit.Refusal { bgit.Refusal { code: "bad-object", message: why.clone() } }
+
+pub fn leaf(data: [u8], at: u64) -> Leaf fails { bgit.Refusal } {
+    let n = data.len()
+    let mode: u32 = 0
+    let i = at
+    while i < n && data[i] != ' ' {
+        let c = data[i]
+        if c < '0' || c > '7' || i - at > 6 { fail bad("a folder entry has a bad mode") }
+        mode = (mode << 3) | (c - '0').to_u32()
+        i += 1
+    }
+    if i == at || i >= n { fail bad("a folder entry is cut short") }
+    let from = i + 1
+    let to = std.bytes.find_byte(data, from, n, 0)
+    if to >= n || n - to - 1 < 20 { fail bad("a folder entry is cut short") }
+    let .Some(oid) = git.Oid.try_from_bytes(.Sha1, data[to + 1..to + 21]) else { fail bad("a folder entry has a bad id") }
+    Leaf { mode, from, to, oid, next: to + 21 }
+}
+
+pub fn order(a: [u8], a_dir: bool, b: [u8], b_dir: bool) -> Ordering {
+    let m = std.num.min(a.len(), b.len())
+    for i in 0..m {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    let ca: u8 = if a.len() > m { a[m] } else if a_dir { '/' } else { 0 }
+    let cb: u8 = if b.len() > m { b[m] } else if b_dir { '/' } else { 0 }
+    if ca < cb { .Less } else if ca > cb { .Greater } else { .Equal }
+}
+
+priv fn hidden_mark(name: [u8], i: u64) -> bool {
+    if i + 2 >= name.len() { return false }
+    let a = name[i]
+    let b = name[i + 1]
+    let c = name[i + 2]
+    if a == 0xEF { return b == 0xBB && c == 0xBF }
+    if a != 0xE2 { return false }
+    (b == 0x80 && ((c >= 0x8C && c <= 0x8F) || (c >= 0xAA && c <= 0xAE))) || (b == 0x81 && c >= 0xAA && c <= 0xAF)
+}
+
+pub fn safe_name(name: [u8]) -> bool {
+    if name.len() == 0 { return false }
+    let seen: Vec<u8> = []
+    let i: u64 = 0
+    while i < name.len() {
+        let c = name[i]
+        if c == '/' || c == 0 { return false }
+        if hidden_mark(name, i) {
+            i += 3
+            continue
+        }
+        if seen.len() < 6 { seen.push(std.text.ascii_lower(c)) }
+        i += 1
+    }
+    let s = seen.view_of()
+    if std.bytes.eq(name, b".") || std.bytes.eq(name, b"..") { return false }
+    if s.len() >= 4 && std.bytes.eq(s[0..4], b".git") {
+        if s.len() == 4 { return false }
+        if s[4] == ' ' || s[4] == ':' || s[4] == '\\' || (s[4] == '.' && s.len() == 5) { return false }
+    }
+    !(s.len() == 5 && std.bytes.eq(s, b"git~1"))
+}
+
+priv fn person(data: [u8], mut at: u64, word: [u8]) -> u64 fails { bgit.Refusal } {
+    let end = std.bytes.find_byte(data, at, data.len(), '\n')
+    let line = data[at..end]
+    let wrong = bad("a version does not say who made it, or when")
+    if end >= data.len() || line.len() < word.len() || !std.bytes.eq(line[0..word.len()], word) { fail wrong }
+    let open = std.bytes.find_byte(line, word.len(), line.len(), '<')
+    if open >= line.len() || open == word.len() || line[open - 1] != ' ' { fail wrong }
+    let i = std.bytes.find_byte(line, open + 1, line.len(), '>')
+    if i + 9 > line.len() || std.bytes.find_byte(line, open + 1, i, '<') < i || line[i + 1] != ' ' { fail wrong }
+    i += 2
+    let first = i
+    let time: u64 = 0
+    while i < line.len() && line[i] >= '0' && line[i] <= '9' {
+        time = time * 10 + (line[i] - '0').to_u64()
+        if time > 1_000_000_000_000 { fail wrong }
+        i += 1
+    }
+    if i == first || (line[first] == '0' && i > first + 1) || line.len() - i != 6 || line[i] != ' ' || (line[i + 1] != '+' && line[i + 1] != '-') { fail wrong }
+    for k in i + 2..line.len() { if line[k] < '0' || line[k] > '9' { fail wrong } }
+    at = end + 1
+    time
+}
+
+pub fn commit(data: [u8]) -> Commit fails { bgit.Refusal } {
+    let n = data.len()
+    if n < 46 || !std.bytes.eq(data[0..5], b"tree ") || data[45] != '\n' { fail bad("a version has no folder") }
+    let .Some(tree) = git.Oid.try_from_hex(data[5..45]) else { fail bad("a version has a bad folder id") }
+    let parents: Vec<git.Oid> = []
+    let at: u64 = 46
+    while n - at >= 48 && std.bytes.eq(data[at..at + 7], b"parent ") {
+        if data[at + 47] != '\n' { fail bad("a version has a bad parent") }
+        let .Some(p) = git.Oid.try_from_hex(data[at + 7..at + 47]) else { fail bad("a version has a bad parent") }
+        parents.push(p)
+        at += 48
+    }
+    let _ = person(data, mut at, b"author ")?
+    let time = person(data, mut at, b"committer ")?
+    Commit { tree, parents, time }
+}
+
+pub fn tag_target(data: [u8]) -> (git.Oid, git.ObjectKind) fails { bgit.Refusal } {
+    let n = data.len()
+    if n < 54 || !std.bytes.eq(data[0..7], b"object ") || !std.bytes.eq(data[47..53], b"\ntype ") { fail bad("a tag names nothing") }
+    let .Some(oid) = git.Oid.try_from_hex(data[7..47]) else { fail bad("a tag has a bad id") }
+    let end = std.bytes.find_byte(data, 53, n, '\n')
+    let .Some(kind) = git.ObjectKind.from_name(data[53..end]) else { fail bad("a tag has a bad kind") }
+    if n - end < 7 || !std.bytes.eq(data[end + 1..end + 5], b"tag ") || data[end + 5] == '\n' { fail bad("a tag has no name") }
+    (oid, kind)
+}
+
+pub fn Links.new(room: u64) -> Links { Links { have: Map.new(), need: Map.new(), kept: [], room } }
+
+priv fn Links.wants(mut l: Links, oid: git.Oid, kind: git.ObjectKind) fails { bgit.Refusal } {
+    if l.need.lookup(oid) is .Some(k) {
+        if k != kind { fail bad("one piece is used as two different kinds") }
+        return
+    }
+    l.need.insert(oid, kind)
+}
+
+pub fn Links.see(mut l: Links, oid: git.Oid, kind: git.ObjectKind, data: [u8]) fails { bgit.Refusal } {
+    match kind {
+        .Blob => (),
+        .Tree => {
+            let at: u64 = 0
+            let before: Option<Leaf> = .None
+            while at < data.len() {
+                let e = leaf(data, at)?
+                let name = data[e.from..e.to]
+                if !safe_name(name) { fail bad("a file name would land outside its folder") }
+                if !(e.is_dir() || e.is_link() || e.mode == 0x81A4 || e.mode == 0x81ED || e.mode == 0x81B4 || e.mode == 0xA000) {
+                    fail bad("a file has a mode that is not supported")
+                }
+                if before is .Some(p) {
+                    if !(order(data[p.from..p.to], p.is_dir(), name, e.is_dir()) is .Less) { fail bad("a folder lists its files out of order") }
+                }
+                if !e.is_link() { l.wants(e.oid, if e.is_dir() { .Tree } else { .Blob })? }
+                before = .Some(e)
+                at = e.next
+            }
+        },
+        .Commit => {
+            let c = commit(data)?
+            l.wants(c.tree, .Tree)?
+            for p in c.parents { l.wants(p, .Commit)? }
+        },
+        .Tag => {
+            let (to, what) = tag_target(data)?
+            l.wants(to, what)?
+        },
+    }
+    if l.have.contains(oid) { fail bad("the bundle repeats an entry") }
+    l.have.insert(oid, kind)
+    if data.len() < l.room {
+        l.room -= data.len()
+        let copy: Vec<u8> = Vec.with_capacity(data.len())
+        copy.push_bytes(data)
+        l.kept.push(Fresh { oid, kind, data: copy })
+    }
+}

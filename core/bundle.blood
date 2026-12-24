@@ -1,0 +1,195 @@
+namespace bgit.bundle
+
+priv struct Tour {
+    r: bgit.vault.Reader
+    out: Vec<(bgit.Id, u8)>
+    seen: Set<bgit.Id>
+}
+
+priv fn everything(v: bgit.vault.Vault, mut t: Tour, tree: bgit.Id) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let line: Vec<bgit.Id> = [tree]
+    while line.try_pop() is .Some(id) {
+        if !t.seen.insert(id) { continue }
+        t.out.push((id, bgit.vault.TREE))
+        t.r.expect(v, id, bgit.vault.TREE)?
+        let at: u64 = 0
+        while at < t.r.data.len() {
+            let e = bgit.compare.row(t.r.data, mut at)
+            if e.mode == 0 || (e.mode >> 12) == 14 { continue }
+            let kid = bgit.Id.at(t.r.data, e.end + 1)
+            if bgit.compare.is_tree(e.mode) { line.push(kid) } else if t.seen.insert(kid) { t.out.push((kid, bgit.vault.BLOB)) }
+        }
+    }
+}
+
+priv fn fresh_in(v: bgit.vault.Vault, mut t: Tour, tree: bgit.Id, olds: Vec<bgit.Id>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    for o in olds { if o == tree { return } }
+    if t.seen.contains(tree) { return }
+    if olds.len() == 0 { return everything(v, mut t, tree)? }
+    let _ = t.seen.insert(tree)
+    t.out.push((tree, bgit.vault.TREE))
+    t.r.expect(v, tree, bgit.vault.TREE)?
+    let mine: Vec<u8> = []
+    mine.push_bytes(t.r.data)
+    let theirs: Vec<Vec<u8>> = []
+    for o in olds {
+        t.r.expect(v, o, bgit.vault.TREE)?
+        let one: Vec<u8> = []
+        one.push_bytes(t.r.data)
+        theirs.push(move one)
+    }
+    let at: u64 = 0
+    while at < mine.len() {
+        let e = bgit.compare.row(mine, mut at)
+        if e.mode == 0 || (e.mode >> 12) == 14 { continue }
+        let kid = bgit.Id.at(mine, e.end + 1)
+        if t.seen.contains(kid) { continue }
+        let known = false
+        let under: Vec<bgit.Id> = []
+        for one in theirs {
+            let .Some(f) = bgit.names.entry(one, mine.view_range(e.name, e.end)) else { continue }
+            if f.1 == kid { known = true } else if bgit.compare.is_tree(f.0) { under.push(f.1) }
+        }
+        if known { continue }
+        if bgit.compare.is_tree(e.mode) { fresh_in(v, mut t, kid, under)? } else if t.seen.insert(kid) { t.out.push((kid, bgit.vault.BLOB)) }
+    }
+}
+
+pub fn lacking(
+    mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, tips: [bgit.Id], haves: [bgit.Id],
+) -> Vec<(bgit.Id, u8)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let out: Vec<(bgit.Id, u8)> = []
+    let seen: Set<bgit.Id> = Set.new()
+    let commits: Vec<bgit.Id> = []
+    for tip in tips {
+        let at = tip
+        while true {
+            if v.has(at) == false { fail bgit.Refusal { code: "missing", message: "a saved piece is missing: ${at.hex()}" } }
+            let kind = r.load(v, at)?
+            if kind != bgit.vault.TAG {
+                if kind == bgit.vault.COMMIT { commits.push(at) } else if seen.insert(at) { out.push((at, kind)) }
+                break
+            }
+            if seen.insert(at) { out.push((at, bgit.vault.TAG)) }
+            let .Some(to) = bgit.names.target(r.data) else { break }
+            at = to.0
+        }
+    }
+    let known: Vec<bgit.Id> = []
+    for one in haves {
+        if !v.has(one) { continue }
+        let c = bgit.names.peel(v, mut r, one, bgit.vault.COMMIT) catch { bgit.Refusal { .. } => continue }
+        known.push(c)
+    }
+    if commits.len() == 0 { return out }
+    let plain = bgit.same.Same.new([], false)
+    let list = bgit.choose.between(mut h, v, mut r, commits, known, false, .None, mut plain)?
+    let chunk = std.num.clamp(list.len() / 64, 1, 64)
+    let chunks = (list.len() + chunk - 1) / chunk
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    for n in list { for k in 0..h.parents(n) { h.load(v, mut r, h.parent(n, k))? } }
+    let hauls = std.tasks.run_workers(std.num.clamp(chunks, 1, std.tasks.Tasks.width())) { _w =>
+        let t = Tour { r: bgit.vault.Reader.new(), out: [], seen: Set.new() }
+        let trouble: Option<bgit.Refusal> = .None
+        while trouble.is_none() {
+            let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if c >= chunks { break }
+            for i in c * chunk..std.num.min(c * chunk + chunk, list.len()) {
+                let olds: Vec<bgit.Id> = []
+                for k in 0..h.parents(list[i]) { olds.push(h.tree(h.parent(list[i], k))) }
+                try { fresh_in(v, mut t, h.tree(list[i]), olds)? } catch {
+                    bgit.Refusal { code, message } => {
+                        trouble = .Some(bgit.Refusal { code, message })
+                        break
+                    }
+                }
+            }
+        }
+        (t.out, trouble)
+    }
+    for n in list {
+        let id = h.id(v, n)
+        if seen.insert(id) { out.push((id, bgit.vault.COMMIT)) }
+    }
+    for haul in move hauls {
+        let (rows, trouble) = move haul
+        if trouble is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } }
+        for row in rows { if seen.insert(row.0) { out.push(row) } }
+    }
+    out
+}
+
+priv fn one_entry(
+    v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id, inside: Set<bgit.Id>, mut s: std.compress.deflate.CompressScratch, mut out: Vec<u8>,
+) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if v.place(id) is .Some(p) {
+        let pack = v.pack(p.0)
+        let offset = pack.offset(p.1)
+        let h = bgit.vault.head(pack.bytes(), offset)?
+        if h.code < 5 {
+            let size = v.span(p.0, offset)
+            if size > 0 {
+                bgit.stow.head(mut out, h.code, h.size)
+                out.push_bytes(pack.bytes()[h.body..offset + size])
+                return
+            }
+        }
+        let base: Option<bgit.Id> = if h.code == 7 { .Some(h.base) } else { v.named(p.0, offset - h.back) }
+        if base is .Some(b) {
+            if inside.contains(b) {
+                let size = v.span(p.0, offset)
+                if size > 0 {
+                    bgit.stow.head(mut out, 7, h.size)
+                    b.push_raw(mut out)
+                    out.push_bytes(pack.bytes()[h.body..offset + size])
+                    return
+                }
+            }
+        }
+    }
+    let kind = r.load(v, id)?
+    bgit.stow.entry(mut out, kind, r.data, 4, mut s)
+}
+
+pub fn pack(v: bgit.vault.Vault, list: Vec<(bgit.Id, u8)>) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let inside: Set<bgit.Id> = Set.new()
+    for one in list { let _ = inside.insert(one.0) }
+    let chunk: u64 = 64
+    let chunks = (list.len() + chunk - 1) / chunk
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let hauls = std.tasks.run_workers(std.num.clamp(chunks, 1, std.tasks.Tasks.width())) { _w =>
+        let r = bgit.vault.Reader.new()
+        let s = std.compress.deflate.CompressScratch.new()
+        let out: Vec<(u64, Vec<u8>)> = []
+        let trouble: Option<bgit.Refusal> = .None
+        while trouble.is_none() {
+            let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if c >= chunks { break }
+            let part: Vec<u8> = []
+            for i in c * chunk..std.num.min(c * chunk + chunk, list.len()) {
+                try { one_entry(v, mut r, list[i].0, inside, mut s, mut part)? } catch {
+                    bgit.Refusal { code, message } => {
+                        trouble = .Some(bgit.Refusal { code, message })
+                        break
+                    }
+                }
+            }
+            out.push((c, move part))
+        }
+        (out, trouble)
+    }
+    let parts: Vec<(u64, Vec<u8>)> = []
+    for haul in move hauls {
+        let (rows, trouble) = move haul
+        if trouble is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } }
+        for row in move rows { parts.push(move row) }
+    }
+    parts.sort_by { a, b => a.0.cmp(b.0) }
+    let whole: Vec<u8> = b"PACK"
+    whole.push_u32_be(2)
+    whole.push_u32_be(list.len().to_u32())
+    for p in parts { whole.push_bytes(p.1) }
+    let sum = std.crypto.sha1(whole)
+    whole.push_bytes(sum)
+    whole
+}

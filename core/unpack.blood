@@ -1,0 +1,369 @@
+namespace bgit.unpack
+
+priv struct Part {
+    from: u64
+    to: u64
+    offsets: Vec<u64>
+    codes: Vec<u8>
+    crcs: Vec<u32>
+    ids: Vec<bgit.Id>
+    backs: Vec<u64>
+    names: Vec<(u64, bgit.Id)>
+    trouble: Option<bgit.Refusal>
+}
+
+pub struct Table {
+    pub offsets: Vec<u64>
+    pub crcs: Vec<u32>
+    pub ids: Vec<bgit.Id>
+    pub sum: bgit.Id
+}
+
+priv fn bad(why: str) -> bgit.Refusal { bgit.Refusal { code: "bad-pack", message: why.clone() } }
+
+priv fn part(from: u64, to: u64) -> Part { Part { from, to, offsets: [], codes: [], crcs: [], ids: [], backs: [], names: [], trouble: .None } }
+
+priv struct Kit {
+    scratch: std.compress.deflate.InflateScratch
+    data: Vec<u8>
+}
+
+priv fn open_up(body: [u8], at: u64, size: u64, mut k: Kit) -> u64 fails { bgit.Refusal } {
+    k.data.clear()
+    if size > bgit.MAX_READ { fail bad("a file in the pack is too large") }
+    let opts = std.compress.deflate.Options { max_out: size, size_hint: std.num.min(size, 16_777_216) }
+    let got = try {
+        std.compress.deflate.inflate_zlib_consumed_with_scratch_into(body[at..body.len() - 20], opts, mut k.scratch, mut k.data)?
+    } catch { _ => fail bad("a piece of the pack cannot be unpacked") }
+    if got.written != size { fail bad("a piece of the pack has the wrong size") }
+    got.consumed
+}
+
+priv fn step(body: [u8], at: u64, mut k: Kit, mut p: Part) -> u64 fails { bgit.Refusal } {
+    let h = bgit.vault.head(body, at)?
+    let used = open_up(body, h.body, h.size, mut k)?
+    let end = h.body + used
+    let i = p.offsets.len()
+    p.offsets.push(at)
+    p.codes.push(h.code)
+    p.crcs.push(bgit.crc.of(body[at..end]))
+    if h.code < 5 {
+        p.ids.push(bgit.Id.hash_of(bgit.stow.name_of(h.code), k.data))
+        p.backs.push(0)
+    } else {
+        p.ids.push(bgit.NONE)
+        p.backs.push(if h.code == 6 { at - h.back } else { 0 })
+        if h.code == 7 { p.names.push((i, h.base)) }
+    }
+    end
+}
+
+priv fn likely(body: [u8], at: u64) -> bool {
+    let limit = body.len() - 24
+    let i = at
+    if i + 40 > limit { return false }
+    let c = body[i]
+    let code = (c >> 4) & 7
+    if code == 0 || code == 5 { return false }
+    i += 1
+    let turns: u64 = 0
+    while (c & 128) != 0 {
+        if turns > 6 { return false }
+        c = body[i]
+        i += 1
+        turns += 1
+    }
+    if code == 6 {
+        turns = 0
+        c = body[i]
+        i += 1
+        while (c & 128) != 0 {
+            if turns > 6 { return false }
+            c = body[i]
+            i += 1
+            turns += 1
+        }
+    } else if code == 7 {
+        i += 20
+        if i + 2 > limit { return false }
+    }
+    body[i] == 0x78 && ((body[i].to_u32() << 8) | body[i + 1].to_u32()) % 31 == 0 && (body[i + 1] & 32) == 0
+}
+
+priv fn guess(body: [u8], from: u64, mut k: Kit) -> u64 {
+    let end = body.len() - 20
+    let at = from
+    while at < end {
+        if likely(body, at) {
+            let good = try {
+                let h = bgit.vault.head(body, at)?
+                let used = open_up(body, h.body, h.size, mut k)?
+                let next = h.body + used
+                next == end || likely(body, next) || next + 64 > end
+            } catch { bgit.Refusal { .. } => false }
+            if good { return at }
+        }
+        at += 1
+    }
+    end
+}
+
+priv fn read_part(body: [u8], from: u64, to: u64, sure: bool, mut k: Kit) -> Part {
+    let end = body.len() - 20
+    let at = if sure { from } else { guess(body, from, mut k) }
+    let p = part(at, at)
+    while at < to && at < end {
+        at = step(body, at, mut k, mut p) catch {
+            bgit.Refusal { code, message } => {
+                p.trouble = .Some(bgit.Refusal { code, message })
+                break
+            }
+        }
+    }
+    p.to = at
+    p
+}
+
+priv struct Frame {
+    node: u32
+    next: u32
+    data: Vec<u8>
+}
+
+priv fn spread(
+    body: [u8], root: u32, offsets: [u64], codes: [u8], starts: [u32], kids: [u32], mut k: Kit, mut spare: Vec<Vec<u8>>, mut out: Vec<(u32, bgit.Id)>,
+) fails { bgit.Refusal } {
+    let h = bgit.vault.head(body, offsets[root.to_u64()])?
+    let _ = open_up(body, h.body, h.size, mut k)?
+    let name = bgit.stow.name_of(codes[root.to_u64()])
+    branch(body, root, name, offsets, starts, kids, mut k, mut spare, mut out)?
+}
+
+priv fn branch(
+    body: [u8], root: u32, name: str, offsets: [u64], starts: [u32], kids: [u32], mut k: Kit, mut spare: Vec<Vec<u8>>, mut out: Vec<(u32, bgit.Id)>,
+) fails { bgit.Refusal } {
+    let line: Vec<Frame> = [Frame { node: root, next: starts[root.to_u64()], data: std.mem.replace(mut k.data, spare.try_pop() ?? []) }]
+    while line.len() > 0 {
+        let top = line.len() - 1
+        let node = line[top].node.to_u64()
+        if line[top].next == starts[node + 1] {
+            if line.try_pop() is .Some(f) {
+                let Frame { node: _, next: _, data } = move f
+                if data.cap() < 4_194_304 { spare.push(move data) }
+            }
+            continue
+        }
+        let kid = kids[line[top].next.to_u64()]
+        line[top].next += 1
+        let h = bgit.vault.head(body, offsets[kid.to_u64()])?
+        let _ = open_up(body, h.body, h.size, mut k)?
+        let made: Vec<u8> = spare.try_pop() ?? []
+        bgit.vault.patch(line[top].data, k.data, mut made)?
+        out.push((kid, bgit.Id.hash_of(name, made)))
+        if starts[kid.to_u64()] < starts[kid.to_u64() + 1] {
+            if line.len() > 4096 { fail bad("a delta chain is too long") }
+            line.push(Frame { node: kid, next: starts[kid.to_u64()], data: made })
+        } else if made.cap() < 4_194_304 {
+            spare.push(move made)
+        }
+    }
+}
+
+priv fn place_of(offsets: [u64], at: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = offsets.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if offsets[mid] < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < offsets.len() && offsets[lo] == at { .Some(lo) } else { .None }
+}
+
+pub fn read(body: [u8]) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal } {
+    let count = check_head(body)?
+    let end = body.len() - 20
+    let size = std.num.max((end - 12) / 512, 1_048_576)
+    let many = (end - 12 + size - 1) / size
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let sums: std.sync.Mutex<[u8; 20]> = std.sync.Mutex.new([0; 20])
+    let hauls = std.tasks.run_workers(std.num.clamp(many + 1, 1, std.tasks.Tasks.width())) { w =>
+        let out: Vec<(u64, Part)> = []
+        let k = Kit { scratch: std.compress.deflate.InflateScratch.new(), data: [] }
+        if w == 0 {
+            let sum = std.crypto.sha1(body[0..end])
+            keep_sum(sums, sum)
+        }
+        while true {
+            let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if i >= many { break }
+            out.push((i, read_part(body, 12 + i * size, std.num.min(12 + i * size + size, end), i == 0, mut k)))
+        }
+        out
+    }
+    let sum = std.sync.Mutex.into_inner(move sums)
+    if !body[end..end + 20].eq(sum) { fail bad("the pack's checksum does not match") }
+    let parts: Vec<(u64, Part)> = []
+    for haul in move hauls { for one in move haul { parts.push(move one) } }
+    parts.sort_by { a, b => a.0.cmp(b.0) }
+    let t = Table { offsets: Vec.with_capacity(count), crcs: Vec.with_capacity(count), ids: Vec.with_capacity(count), sum: bgit.Id.at(sum, 0) }
+    let codes: Vec<u8> = Vec.with_capacity(count)
+    let backs: Vec<u64> = Vec.with_capacity(count)
+    let names: Vec<(u64, bgit.Id)> = []
+    let at: u64 = 12
+    let kit = Kit { scratch: std.compress.deflate.InflateScratch.new(), data: [] }
+    for one in move parts {
+        let (i, p) = move one
+        let limit = std.num.min(12 + i * size + size, end)
+        if at >= limit { continue }
+        if p.from != at { p = read_part(body, at, limit, true, mut kit) }
+        if p.trouble is .Some(r) { fail bgit.Refusal { code: r.code.clone(), message: r.message.clone() } }
+        let base = t.offsets.len()
+        t.offsets.append_copy(p.offsets)
+        t.crcs.append_copy(p.crcs)
+        t.ids.append_copy(p.ids)
+        codes.append_copy(p.codes)
+        backs.append_copy(p.backs)
+        for n in p.names { names.push((base + n.0, n.1)) }
+        at = p.to
+        if t.offsets.len() > count { fail bad("the pack holds more pieces than it says") }
+    }
+    if at != end || t.offsets.len() != count { fail bad("the pack is cut short") }
+    settle(body, mut t, codes, backs, move names)?
+    t
+}
+
+priv fn keep_sum(sums: std.sync.Mutex<[u8; 20]>, sum: [u8; 20]) { sums.with { mut s => s = sum } }
+
+priv fn check_head(body: [u8]) -> u64 fails { bgit.Refusal } {
+    if body.len() < 32 || std.bytes.load_u32_be(body, 0) != 0x5041_434B { fail bad("this is not a pack") }
+    let version = std.bytes.load_u32_be(body, 4)
+    if version != 2 && version != 3 { fail bad("the pack is a version bgit does not know") }
+    std.bytes.load_u32_be(body, 8).to_u64()
+}
+
+priv const NOBODY: u32 = 4_294_967_295
+
+priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move names: Vec<(u64, bgit.Id)>) needs { std.tasks.Tasks } fails { bgit.Refusal } {
+    let n = t.offsets.len()
+    let up: Vec<u32> = std.Vec.filled(n, NOBODY)
+    let wrong: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    std.tasks.par_for_chunks_mut(mut up.slice_mut(0, n), 4096) { c, mut some =>
+        for j in 0..some.len() {
+            let i = c * 4096 + j
+            if codes[i] != 6 { continue }
+            match place_of(t.offsets, backs[i]) {
+                .Some(p) => some[j] = p.to_u32(),
+                .None => wrong.store(true, std.sync.Ordering.Relaxed),
+            }
+        }
+    }
+    if wrong.load(std.sync.Ordering.Relaxed) { fail bad("a piece builds on something that is not in the pack") }
+    let left = names.len()
+    if left > 0 {
+        let known: Map<bgit.Id, u32> = Map.new()
+        let wanted: Set<bgit.Id> = Set.new()
+        for one in names { let _ = wanted.insert(one.1) }
+        for i in 0..n { if codes[i] < 5 && wanted.contains(t.ids[i]) { known.insert(t.ids[i], i.to_u32()) } }
+        for one in names { if known.lookup(one.1) is .Some(p) { up[one.0] = p } }
+    }
+    let starts: Vec<u32> = std.Vec.filled(n + 1, 0)
+    for i in 0..n { if up[i] != NOBODY { starts[up[i].to_u64() + 1] += 1 } }
+    for i in 0..n { starts[i + 1] += starts[i] }
+    let fill = starts.clone()
+    let kids: Vec<u32> = std.Vec.filled(starts[n].to_u64(), 0)
+    for i in 0..n {
+        if up[i] == NOBODY { continue }
+        let u = up[i].to_u64()
+        kids[fill[u].to_u64()] = i.to_u32()
+        fill[u] += 1
+    }
+    let roots: Vec<u32> = []
+    for i in 0..n { if codes[i] < 5 && starts[i] < starts[i + 1] { roots.push(i.to_u32()) } }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let hauls = std.tasks.run_workers(std.num.clamp(roots.len() / 4 + 1, 1, std.tasks.Tasks.width())) { _w =>
+        let k = Kit { scratch: std.compress.deflate.InflateScratch.new(), data: [] }
+        let out: Vec<(u32, bgit.Id)> = []
+        let spare: Vec<Vec<u8>> = []
+        let trouble: Option<bgit.Refusal> = .None
+        while trouble.is_none() {
+            let c = next.fetch_add(16, std.sync.Ordering.Relaxed)
+            if c >= roots.len() { break }
+            for i in c..std.num.min(c + 16, roots.len()) {
+                try { spread(body, roots[i], t.offsets, codes, starts, kids, mut k, mut spare, mut out)? } catch {
+                    bgit.Refusal { code, message } => {
+                        trouble = .Some(bgit.Refusal { code, message })
+                        break
+                    }
+                }
+            }
+        }
+        (out, trouble)
+    }
+    for haul in move hauls {
+        let (rows, trouble) = move haul
+        if trouble is .Some(r) { fail bgit.Refusal { code: r.code.clone(), message: r.message.clone() } }
+        for row in rows { t.ids[row.0.to_u64()] = row.1 }
+    }
+    for i in 0..n { if t.ids[i].is_none() { fail bad("a piece builds on something that is not in the pack") } }
+}
+
+@derive(Copy)
+priv struct Slot {
+    id: bgit.Id
+    n: u32
+}
+
+pub fn index(t: Table) -> (Vec<u8>, Vec<u8>) needs { std.tasks.Tasks } {
+    let n = t.ids.len()
+    let counts: Vec<u64> = std.Vec.filled(257, 0)
+    for id in t.ids { counts[(id.a >> 56) + 1] += 1 }
+    for i in 0u64..256u64 { counts[i + 1] += counts[i] }
+    let fill = counts.clone()
+    let order: Vec<u32> = std.Vec.filled(n, 0)
+    for i in 0..n {
+        let b = t.ids[i].a >> 56
+        order[fill[b]] = i.to_u32()
+        fill[b] += 1
+    }
+    let lots: Vec<u64> = []
+    for b in 0u64..256u64 { lots.push(b) }
+    let sorted = std.tasks.par_map_dynamic(lots, 1) { b =>
+        let mine: Vec<u32> = []
+        for i in counts[b]..counts[b + 1] { mine.push(order[i]) }
+        mine.sort_unstable_by { x, y => t.ids[x.to_u64()].cmp(t.ids[y.to_u64()]) }
+        mine
+    }
+    let flat: Vec<u32> = Vec.with_capacity(n)
+    for s in sorted { flat.append_copy(s) }
+    let out: Vec<u8> = Vec.with_capacity(1072 + n * 28)
+    out.push_u32_be(0xFF74_4F63)
+    out.push_u32_be(2)
+    for b in 0u64..256u64 { out.push_u32_be(counts[b + 1].to_u32()) }
+    for i in flat { t.ids[i.to_u64()].push_raw(mut out) }
+    for i in flat { out.push_u32_be(t.crcs[i.to_u64()]) }
+    let far: Vec<u64> = []
+    for i in flat {
+        let at = t.offsets[i.to_u64()]
+        if at < 0x8000_0000 {
+            out.push_u32_be(at.to_u32())
+        } else {
+            out.push_u32_be(0x8000_0000 | far.len().to_u32())
+            far.push(at)
+        }
+    }
+    for f in far { out.push_u64_be(f) }
+    t.sum.push_raw(mut out)
+    let own = std.crypto.sha1(out)
+    out.push_bytes(own)
+    let rank: Vec<u32> = std.Vec.filled(n, 0)
+    for i in 0..n { rank[flat[i].to_u64()] = i.to_u32() }
+    let rev: Vec<u8> = Vec.with_capacity(n * 4 + 52)
+    rev.push_str("RIDX")
+    rev.push_u32_be(1)
+    rev.push_u32_be(1)
+    for r in rank { rev.push_u32_be(r) }
+    t.sum.push_raw(mut rev)
+    let last = std.crypto.sha1(rev)
+    rev.push_bytes(last)
+    (out, rev)
+}
