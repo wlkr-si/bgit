@@ -127,6 +127,18 @@ Three things are still worse or stricter than Git:
 - `fetch`, `pull` and a `file://` clone from another person's folder are refused unless `safe.directory` names it, though Git allows them. So is any folder with a link among its pieces.
 - Checking that a copy is whole makes a clone over a network slower than it was. It was still faster than `git clone` where tried, on a busy machine, so no figure is given here.
 
+## Hunk headings
+
+The text after `@@` in a patch comes from the diff driver `.gitattributes` names. bgit has all 28 that Git 2.56 has, written from what Git prints and compared with it on Linux, byte for byte:
+
+| What was compared | Result |
+| --- | --- |
+| Made up lines, 100,000 for each driver, once in a UTF-8 locale and once in the C locale | The same |
+| Distinct lines from real projects, between 2,800 and 403,000 for each driver | The same |
+| `log -p` over the history of real projects, three context sizes | The same hunk headings everywhere. From 900 hunks for Fountain, which few projects use, to over 10,000 for most |
+
+A driver you define yourself is refused. Git takes the letters outside English that a C# name may hold from the system's tables, and bgit from its own, so the two can differ on rare characters such as superscript digits.
+
 ## Speed
 
 The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already in memory, git and bgit took turns, and each number is the middle run. `tools/bench` prints these tables.
