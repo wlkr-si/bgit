@@ -19,6 +19,7 @@ ap.add_argument("--file", default="MAINTAINERS")
 ap.add_argument("--only", default="")
 ap.add_argument("--plain", action="store_true", help="time without sampling, output to /dev/null, and write no file")
 ap.add_argument("--beside", default="", help="names of processes that are always running and are measured but not waited for")
+ap.add_argument("--under", default="", help="wait for quiet, run this command line and say what else was using the machine meanwhile")
 ap.add_argument("--any-load", action="store_true", help="do not wait for a quiet machine; only for trying the recorder")
 args = ap.parse_args()
 
@@ -338,7 +339,18 @@ def measure(name, argv, cwd, unit, tracked):
     return one
 
 
+def under():
+    wait_quiet()
+    window = Window()
+    code = subprocess.run(args.under, shell=True, env=env).returncode
+    others, kept, _, worst = window.close()
+    say("while it ran, others used %.2f cores (most: %s %.2f) beside %.2f" % (others, worst[1], worst[0], kept))
+    raise SystemExit(code)
+
+
 def main():
+    if args.under:
+        under()
     os.makedirs(shm)
     tree = os.path.join(work, "tree")
     wanted = [
@@ -354,6 +366,7 @@ def main():
     if only:
         wanted = [w for w in wanted if w[0] in only]
     tracked = set()
+    wait_quiet()
     if any(w[0] == "add -A" for w in wanted):
         shutil.rmtree(tree, ignore_errors=True)
         os.makedirs(tree)
