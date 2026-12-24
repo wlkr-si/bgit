@@ -44,6 +44,26 @@ pub fn spelled(repo: git.Repo, name: str) -> bool needs { std.sys.Fs } fails { s
     true
 }
 
+pub struct Listed {
+    pub dirs: Set<str>
+    pub entries: Set<str>
+}
+
+pub fn spelled_in(repo: git.Repo, name: str, mut seen: Listed) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cur = repo.common_dir.clone()
+    for part in name.split("/") {
+        let next = bgit.join(cur, part)
+        if !std.sys.Fs.exists(next)? { return true }
+        if !seen.dirs.contains(cur) {
+            for e in std.sys.Fs.list(cur)? { let _ = seen.entries.insert(bgit.join(cur, e.name)) }
+            let _ = seen.dirs.insert(cur.clone())
+        }
+        if !seen.entries.contains(next) { return false }
+        cur = next
+    }
+    true
+}
+
 priv fn alias(repo: git.Repo, path: str) -> bool needs { std.sys.Fs } {
     let text = bgit.disk.text(path) ?? ""
     text.starts_with("ref:")
@@ -363,7 +383,7 @@ pub fn clear_empty(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErr
     true
 }
 
-priv fn drop_packed(repo: git.Repo, held: std.os.Fd, name: str) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+priv fn drop_packed(repo: git.Repo, held: std.os.Fd, names: Set<str>) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
     let path = bgit.join(repo.common_dir, "packed-refs")
     if !std.sys.Fs.exists(path)? { return }
     let lock = lock_file(repo, held, path)?
@@ -379,7 +399,7 @@ priv fn drop_packed(repo: git.Repo, held: std.os.Fd, name: str) needs { std.sys.
         if line.len() > 0 && line[0] == '^' {
             if !skipping { out.push_bytes(raw.view_of()[at..end]) }
         } else {
-            skipping = line.len() > 41 && line[0] != '#' && std.bytes.eq(line[41..line.len()], name)
+            skipping = line.len() > 41 && line[0] != '#' && names.contains(std.text.from_utf8_lossy(line[41..line.len()]))
             if skipping { found = true } else { out.push_bytes(raw.view_of()[at..end]) }
         }
         at = end
@@ -388,7 +408,8 @@ priv fn drop_packed(repo: git.Repo, held: std.os.Fd, name: str) needs { std.sys.
 }
 
 pub fn add_packed(repo: git.Repo, held: std.os.Fd, news: Vec<(str, git.Oid)>) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
-    for one in news { if !sound(one.0) || !spelled(repo, one.0)? { fail bgit.Refusal { code: "conflict", message: "${one.0} cannot be kept on this disk" } } }
+    let seen = Listed { dirs: Set.new(), entries: Set.new() }
+    for one in news { if !sound(one.0) || !spelled_in(repo, one.0, mut seen)? { fail bgit.Refusal { code: "conflict", message: "${one.0} cannot be kept on this disk" } } }
     let path = bgit.join(repo.common_dir, "packed-refs")
     let lock = lock_file(repo, held, path)?
     errdefer unlock(held, lock)
@@ -462,7 +483,9 @@ priv fn place_ref(repo: git.Repo, held: std.os.Fd, name: str, old: Option<git.Oi
             }
         }
     } else {
-        drop_packed(repo, held, name)?
+        let names: Set<str> = Set.new()
+        let _ = names.insert(name.clone())
+        drop_packed(repo, held, names)?
         if std.sys.Fs.exists(path)? {
             std.sys.Fs.remove(path)?
             bgit.shelf.sync_dir(dir)?
@@ -473,6 +496,48 @@ priv fn place_ref(repo: git.Repo, held: std.os.Fd, name: str, old: Option<git.Oi
         prune_above(repo, bgit.join(repo.common_dir, "logs"), name)
     }
     cut(held, n)?
+}
+
+priv fn release(repo: git.Repo, held: std.os.Fd, from: u64) needs { std.sys.Fs } {
+    let _ = try {
+        loosen(repo.common_dir, noted(held, from)?, "/bgit-draft-")?
+        cut(held, from)?
+    }
+}
+
+pub fn drop_many(repo: git.Repo, held: std.os.Fd, gone: Vec<(str, git.Oid)>) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let from: u64 = 0
+    while from < gone.len() {
+        let upto = std.num.min(from + 500, gone.len())
+        let n = std.sys.Fs.size(held)?
+        note(held, "moving")?
+        errdefer release(repo, held, n)
+        let names: Set<str> = Set.new()
+        let dirs: Set<str> = Set.new()
+        for k in from..upto {
+            let path = bgit.join(repo.common_dir, gone[k].0)
+            let dir = std.path.parent(path) ?? repo.common_dir.clone()
+            std.sys.Fs.make_dir_all(dir)?
+            let _ = lock_light(repo, held, path)?
+            if read(repo, gone[k].0)? != .Some(gone[k].1) { fail stale(gone[k].0) }
+            let _ = names.insert(gone[k].0.clone())
+            let _ = dirs.insert(dir)
+        }
+        drop_packed(repo, held, names)?
+        for k in from..upto {
+            let path = bgit.join(repo.common_dir, gone[k].0)
+            if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        }
+        for dir in dirs.items_view() { bgit.shelf.sync_dir(dir)? }
+        loosen(repo.common_dir, noted(held, n)?, "/bgit-draft-")?
+        for k in from..upto {
+            std.sys.Fs.remove(bgit.join(repo.common_dir, "logs/${gone[k].0}")) ?? ()
+            prune_above(repo, repo.common_dir, gone[k].0)
+            prune_above(repo, bgit.join(repo.common_dir, "logs"), gone[k].0)
+        }
+        cut(held, n)?
+        from = upto
+    }
 }
 
 pub fn stamp(now: std.time.Timestamp) -> str {

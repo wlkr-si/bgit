@@ -215,6 +215,8 @@ priv fn follow_head(repo: git.Repo, held: std.os.Fd, f: Far, head: str, settings
     bgit.cli.commit.log_move(repo, name, old, id, who, when, "fetch")?
 }
 
+priv const MANY: u64 = 16
+
 priv fn above(name: str) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..name.len() { if name.byte(i) == '/' { out.push(name[0..i].clone()) } }
@@ -276,7 +278,10 @@ pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, a
     let current = if branch_of(repo) is .Some(b) { bgit.config.get(bgit.config.all(repo), "branch.$b", "merge") ?? "" } else { "" }
     let names: Set<str> = Set.new()
     let folders: Set<str> = Set.new()
+    let had: Map<str, bgit.Id> = Map.new()
+    let seen = bgit.refs.Listed { dirs: Set.new(), entries: Set.new() }
     for one in bgit.names.all(repo, "refs/") {
+        had.insert(one.name.clone(), one.id)
         if gone.contains(one.name) { continue }
         let _ = names.insert(one.name.clone())
         for folder in above(one.name) { let _ = folders.insert(folder.clone()) }
@@ -286,11 +291,11 @@ pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, a
     for x in h.offer.refs {
         if x.0.starts_with("refs/heads/") && !f.to.is_empty() && (f.from.ends_with("*") || x.0 == f.from || x.0 == also) { note.push("${x.1.hex()}\t${if x.0 == current { "" } else { "not-for-merge" }}\tbranch '${plain(x.0)}' of ${fetched_from(f.url)}\n") }
         let .Some(to) = mapped(f, x.0) else { continue }
-        if !bgit.refs.sound(to) || !bgit.refs.spelled(repo, to)? || folders.contains(to) || above(to).any({ one => names.contains(one) }) {
+        if !bgit.refs.sound(to) || !bgit.refs.spelled_in(repo, to, mut seen)? || folders.contains(to) || above(to).any({ one => names.contains(one) }) {
             unmade.push(to.clone())
             continue
         }
-        if bgit.names.read(repo, to) == .Some(x.1) { continue }
+        if had.get_cloned(to) == .Some(x.1) { continue }
         if !v.has(x.1) { fail bgit.Refusal { code: "failed", message: "the server left out ${plain(x.0)}" } }
         plan.push((x.0.clone(), to.clone(), x.1))
     }
@@ -306,14 +311,14 @@ pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, a
     for x in h.offer.refs {
         if tags == bgit.cli.clone.NO_TAGS || !x.0.starts_with("refs/tags/") || mapped(f, x.0).is_some() { continue }
         let line = "${x.1.hex()}\tnot-for-merge\ttag '${plain(x.0)}' of ${fetched_from(f.url)}\n"
-        if bgit.names.read(repo, x.0) is .Some(mine) {
+        if had.get_cloned(x.0) is .Some(mine) {
             if tags == bgit.cli.clone.ALL_TAGS { note.push(line) }
             if every_tag && mine != x.1 { moved.push(plain(x.0)) }
             continue
         }
         if !v.has(x.1) { continue }
         if tags == bgit.cli.clone.NEAR_TAGS && !h.had.contains(x.0) && !fresh.contains(h.offer.peeled.lookup(x.0) ?? x.1) { continue }
-        if !bgit.refs.sound(x.0) || !bgit.refs.spelled(repo, x.0)? || folders.contains(x.0) || above(x.0).any({ one => names.contains(one) }) {
+        if !bgit.refs.sound(x.0) || !bgit.refs.spelled_in(repo, x.0, mut seen)? || folders.contains(x.0) || above(x.0).any({ one => names.contains(one) }) {
             unmade.push(x.0.clone())
             continue
         }
@@ -332,22 +337,32 @@ pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, a
         }
         plan.push((one.0.clone(), one.1.clone(), one.2))
     }
+    let dropped: Vec<(str, git.Oid)> = []
     for name in gone.items_view() {
-        let .Some(o) = bgit.names.read(repo, name) else { continue }
-        bgit.refs.put(repo, held, name, .Some(o.oid()), .None)?
-        forget_log(repo, name)
-        moves.push((Move { from: "(none)", to: name.clone(), old: .Some(o), new: .None }, "- [deleted]", ""))
+        let .Some(o) = had.get_cloned(name) else { continue }
+        dropped.push((name.clone(), o.oid()))
     }
+    dropped.sort_by { a, b => a.0.cmp(b.0) }
+    if dropped.len() >= MANY { bgit.refs.drop_many(repo, held, dropped.clone())? }
+    for one in dropped {
+        if dropped.len() < MANY { bgit.refs.put(repo, held, one.0, .Some(one.1), .None)? }
+        forget_log(repo, one.0)
+        moves.push((Move { from: "(none)", to: one.0.clone(), old: .Some(bgit.Id.of(one.1)), new: .None }, "- [deleted]", ""))
+    }
+    let fresh_refs: Vec<(str, git.Oid)> = []
+    let packed: Set<str> = Set.new()
+    for one in plan { if had.get_cloned(one.1).is_none() && packed.insert(one.1.clone()) { fresh_refs.push((one.1.clone(), one.2.oid())) } }
+    if fresh_refs.len() >= MANY { bgit.refs.add_packed(repo, held, fresh_refs)? } else { packed = Set.new() }
     for one in plan {
         let (from, to, id) = (one.0.clone(), one.1.clone(), one.2)
-        let old = bgit.names.read(repo, to)
+        let old = had.get_cloned(to)
         if old == .Some(id) { continue }
         let straight = true
         if old is .Some(o) {
             if to.starts_with("refs/remotes/") { straight = bgit.choose.reaches(mut g, v, mut r, id, o) catch { bgit.Refusal { .. } => false } }
         }
         if to.starts_with("refs/remotes/") { bgit.cli.commit.log_ready(repo, to)? }
-        bgit.refs.put(repo, held, to, if old is .Some(o) { .Some(o.oid()) } else { .None }, .Some(id.oid()))?
+        if !packed.contains(to) { bgit.refs.put(repo, held, to, if old is .Some(o) { .Some(o.oid()) } else { .None }, .Some(id.oid()))? }
         if to.starts_with("refs/remotes/") { bgit.cli.commit.log_move(repo, to, old, id, who, when, "$about: ${if old.is_none() { "storing head" } else if straight { "fast-forward" } else { "forced-update" }}")? }
         let label = if old is .Some(o) { if straight { "  ${short(v, o)}..${short(v, id)}" } else { "+ ${short(v, o)}...${short(v, id)}" } } else if to.starts_with("refs/tags/") { "* [new tag]" } else { "* [new branch]" }
         moves.push((Move { from, to, old, new: .Some(id) }, label, if straight { "" } else { "  (forced update)" }))
