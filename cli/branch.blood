@@ -39,12 +39,60 @@ priv fn lower(s: str) -> str {
 
 priv fn refused(message: str) -> bgit.Refusal { bgit.Refusal { code: "refused", message: message.clone() } }
 
+priv fn headless(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id) -> str needs { std.sys.Fs } {
+    let (from, here) = bgit.cli.status.parted(repo, v, id)
+    for dir in ["rebase-merge", "rebase-apply"] {
+        let .Some(text) = bgit.disk.text("${repo.git_dir}/$dir/head-name") else { continue }
+        let name = text.trim()
+        return if name.starts_with("refs/heads/") { "(no branch, rebasing ${name[11..name.len()]})" } else { "(no branch, rebasing detached HEAD $from)" }
+    }
+    if bgit.disk.text("${repo.git_dir}/BISECT_START") is .Some(text) { return "(no branch, bisect started on ${text.trim()})" }
+    if from.is_empty() { "(no branch)" } else if here { "(HEAD detached at $from)" } else { "(HEAD detached from $from)" }
+}
+
+priv fn worktree_of(repo: git.Repo, name: str) -> Option<str> needs { std.sys.Fs } {
+    let want = "ref: refs/heads/$name"
+    for e in std.sys.Fs.list("${repo.common_dir}/worktrees") ?? [] {
+        let dir = "${repo.common_dir}/worktrees/${e.name}"
+        if (bgit.disk.text("$dir/HEAD") ?? "").trim() != want { continue }
+        let link = (bgit.disk.text("$dir/gitdir") ?? "").trim().clone()
+        if link.ends_with("/.git") { return .Some(link[0..link.len() - 5].clone()) }
+    }
+    if (bgit.disk.text("${repo.common_dir}/HEAD") ?? "").trim() != want { return .None }
+    let at: str = std.path.parent(repo.common_dir) catch { std.NotFound { .. } => return .None }
+    .Some(at)
+}
+
+priv fn standing(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, name: str, mine: bgit.Id, named: bool, tty: bool) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let .Some(far) = bgit.names.tracked(repo, name) else { return "" }
+    let parts: Vec<str> = []
+    if bgit.names.read(repo, far) is .Some(theirs) {
+        if mine != theirs {
+            let h = bgit.history.History.new()
+            h.shallow(v, repo.common_dir)
+            let none = bgit.same.Same.new([], false)
+            let ahead = bgit.choose.between(mut h, v, mut r, [mine], [theirs], false, .None, mut none)?.len()
+            let again = bgit.same.Same.new([], false)
+            let behind = bgit.choose.between(mut h, v, mut r, [theirs], [mine], false, .None, mut again)?.len()
+            if ahead > 0 { parts.push("ahead $ahead") }
+            if behind > 0 { parts.push("behind $behind") }
+        }
+    } else {
+        parts.push("gone")
+    }
+    let how = std.text.join(parts, ", ")
+    if !named { return if how.is_empty() { "" } else { "[$how] " } }
+    let short_name: str = if far.starts_with("refs/remotes/") { far[13..far.len()].clone() } else if far.starts_with("refs/heads/") { far[11..far.len()].clone() } else { far.clone() }
+    let shown: str = if tty { "\x1b[34m$short_name\x1b[m" } else { short_name }
+    if how.is_empty() { "[$shown] " } else { "[$shown: $how] " }
+}
+
 pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
     let words: Vec<str> = []
     let far = false
     let every = false
-    let loud = false
+    let loud: u64 = 0
     let now = false
     let drop = false
     let force = false
@@ -53,7 +101,7 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
         match w {
             "-r" | "--remotes" => far = true,
             "-a" | "--all" => every = true,
-            "-v" | "--verbose" => loud = true,
+            "-v" | "--verbose" => loud += 1,
             "-d" | "--delete" => drop = true,
             "-D" => {
                 drop = true
@@ -76,39 +124,37 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
     let r = bgit.vault.Reader.new()
     if words.len() == 0 && !drop && !rename {
         let out: Vec<u8> = []
-        let list: Vec<(str, bgit.Id, bool)> = []
-        if !far { for f in bgit.names.all(repo, "refs/heads/") { list.push((f.name[11..f.name.len()].clone(), f.id, false)) } }
-        if far || every { for f in bgit.names.all(repo, "refs/remotes/") { list.push((if every && !far { f.name[5..f.name.len()].clone() } else { f.name[13..f.name.len()].clone() }, f.id, true)) } }
+        let list: Vec<(str, bgit.Id, u8)> = []
+        if current.is_none() && !far && bgit.names.read(repo, "HEAD") is .Some(id) { list.push((headless(repo, v, id), id, 2)) }
+        if !far { for f in bgit.names.all(repo, "refs/heads/") { list.push((f.name[11..f.name.len()].clone(), f.id, 0)) } }
+        if far || every { for f in bgit.names.all(repo, "refs/remotes/") { list.push((if every && !far { f.name[5..f.name.len()].clone() } else { f.name[13..f.name.len()].clone() }, f.id, 1)) } }
         let wide: u64 = 0
         for one in list { wide = std.num.max(wide, one.0.len()) }
-        if current.is_none() && !far && bgit.names.read(repo, "HEAD") is .Some(id) {
-            out.push_str("* ")
-            if tty { out.push_str("\x1b[32m") }
-            let (from, here) = bgit.cli.status.parted(repo, v, id)
-            out.push_str(if from.is_empty() { "(no branch)" } else if here { "(HEAD detached at $from)" } else { "(HEAD detached from $from)" })
-            if tty { out.push_str("\x1b[m") }
-            out.push('\n')
-        }
         let out_there = heads_elsewhere(repo)
         for one in list {
-            let here = !one.2 && current == .Some(one.0.clone())
-            let held = !one.2 && !here && out_there.any({ name => name == one.0 })
+            let remote = one.2 == 1
+            let here = one.2 == 2 || one.2 == 0 && current == .Some(one.0.clone())
+            let held = one.2 == 0 && !here && out_there.any({ name => name == one.0 })
             out.push_str(if here { "* " } else if held { "+ " } else { "  " })
-            if tty && (here || held || one.2) { out.push_str(if here { "\x1b[32m" } else if held { "\x1b[36m" } else { "\x1b[31m" }) }
+            if tty && (here || held || remote) { out.push_str(if here { "\x1b[32m" } else if held { "\x1b[36m" } else { "\x1b[31m" }) }
             out.push_str(one.0)
             if tty { out.push_str("\x1b[m") }
-            if one.0.ends_with("/HEAD") && one.2 {
+            if one.0.ends_with("/HEAD") && remote {
                 let to = bgit.disk.text("${repo.common_dir}/refs/${if every && !far { "" } else { "remotes/" }}${one.0}") ?? ""
                 if to.starts_with("ref: refs/remotes/") {
                     out.push_str(" -> ${to[18..to.len()].trim()}\n")
                     continue
                 }
             }
-            if loud {
+            if loud > 0 {
                 for _ in one.0.len()..wide { out.push(' ') }
                 out.push(' ')
                 out.push_str(short(v, one.1))
                 out.push(' ')
+                if loud > 1 && held { if worktree_of(repo, one.0) is .Some(path) {
+                    out.push_str(if tty { "(\x1b[36m$path\x1b[m) " } else { "($path) " })
+                } }
+                if one.2 == 0 { out.push_str(standing(repo, v, mut r, one.0, one.1, loud > 1, tty)?) }
                 let c = bgit.names.peel(v, mut r, one.1, bgit.vault.COMMIT)?
                 r.expect(v, c, bgit.vault.COMMIT)?
                 let p = bgit.pretty.parts(r.data)?
