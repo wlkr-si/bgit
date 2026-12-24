@@ -63,6 +63,27 @@ These were run on the first version of the server, whose code has not changed si
 
 A second AI model reviewed that version for two things only: who can get in, and what could lose data. It found one serious bug, in which a folder that went back to an earlier state could be copied with files missing. That and the smaller faults it found were fixed, and it confirmed the fixes. Nobody has reviewed the newer Git commands in this way yet.
 
+## Repositories and servers made by somebody else
+
+Made-up repositories, servers and addresses built to do harm were put in front of bgit. These were found and fixed:
+
+- `switch` and `pull` wrote the names a branch held before checking them, so a branch could write above the folder or put a hook in `.git` and have it run.
+- On a Mac, a link and a folder whose names differ only as `É` and `é` let files be written through the link, outside the folder.
+- A server could name its branch so that `clone` wrote outside the repository.
+- A config that includes itself, a `.gitattributes` or `.gitignore` linked to `/dev/zero`, and an attributes pattern with many stars used all the memory or never finished.
+- A repository owned by another user was used, hooks and ssh command included. bgit now refuses it unless `safe.directory` allows it.
+- Server messages could control the terminal, 200,000 nested folders crashed it, and `curl` read `[1-40]` in an address as forty addresses.
+
+After the fixes, on Linux:
+
+| What was tried | Result |
+| --- | --- |
+| 4,000 repositories, each with one file under `.git` or one ignore, attributes or mailmap file damaged at random | No crash, no hang, no run on memory |
+| 1,500 damaged messages to the server | It kept answering, peak memory 74 MB, and `git fsck` passed |
+| A 1 MB message that unpacks to 1 GB, sent to the server | Refused, peak memory 74 MB |
+
+Two limits remain. The server holds each push in memory, up to 512 MB for each of 128 connections, with no limit on the total. A server that lists branches without end fills the memory of the machine asking, as it does with `git`.
+
 ## Speed
 
 The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already in memory, git and bgit took turns, and each number is the middle run. `tools/bench` prints these tables.
