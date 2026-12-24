@@ -14,7 +14,7 @@ What was run, and what it showed. Standard `git` 2.56 worked beside bgit to chec
 
 - **Merges.** The combined patches of 3,000 merges in git/git match, in colour and with less context too, and so does `show` on 437 merges one at a time.
 - **Colour.** The whole coloured history of git/git, `log -p --color=always`, is the same: 14.7 million lines, with whitespace mistakes marked by the project's own rules.
-- **Random flags.** A throwaway script put several thousand random combinations of flags, versions and paths through both programs on three repositories. Each difference they turned up was fixed and the script run again. In the last full round, 760 commands got 305 answers, all the same as Git's, and 455 refusals of a flag bgit does not know.
+- **Random flags.** A throwaway script put several thousand random combinations of flags, versions and paths through both programs on three repositories. Each difference they turned up was fixed and the script run again. In the last round, 2,400 commands got 1,055 answers and 1,345 refusals of a flag bgit does not know. Three answers differed, and they are listed under known differences.
 - **Blame.** 190 files of git/git picked at random, through all their renames: the same.
 - **Uncommitted work.** `diff` between a folder with uncommitted changes and 29 older versions, six ways each: 174 of 174 the same.
 - **An older Git.** On a Mac with Apple's Git 2.54, 57 of 59 match on Blood. Both differences are `blame`, where older versions of Git print one more digit of each commit id.
@@ -120,6 +120,9 @@ The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already
 ## Known differences
 
 - With `-U0` and colour together, a blank line added at the end of a file can be marked as a mistake where Git leaves it alone: one line in the last 20,000 commits of git/git.
+- In colour, `log --author`, `--committer` and `--grep` do not highlight the words that matched.
+- `show --pretty=fuller` on a tag does not line up the `Tagger` name.
+- `status -z --long` answers, where Git refuses the pair.
 - Refusals are bgit's own words and exit codes, not Git's.
 - What bgit does not do at all is listed in the [README](../README.md#what-it-leaves-out).
 
