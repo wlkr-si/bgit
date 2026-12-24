@@ -1,5 +1,8 @@
 # bgit
 
+> [!WARNING]
+> **Do not use bgit on work you care about yet.** A review on 2026-12-24 found that versions 0.2.0 to 0.2.3 can lose data: `gc` can delete commits when a repository has a pack marked `.keep`, and `restore`, `switch`, `add` and `commit` can overwrite unsaved work in some situations. The downloads are withdrawn until it is fixed and checked again.
+
 bgit runs Git's everyday commands on every core of your machine. It takes `git`'s own flags, prints `git`'s own output and works in the repositories you already have, so for those commands it can stand in for `git`, on the command line and in tools that call it. It is written in [Blood](https://github.com/anomalyco/blood) and never calls `git`.
 
 ```sh
