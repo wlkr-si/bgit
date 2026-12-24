@@ -32,6 +32,7 @@ pub linear struct Vault {
     priv packs: Vec<Pack>
     priv layers: Vec<Layer>
     priv dirs: Vec<str>
+    priv roughly: u64
 }
 
 
@@ -83,7 +84,7 @@ pub fn Reader.new() -> Reader {
 }
 
 pub fn close(move v: Vault) {
-    let Vault { packs, layers, dirs: _ } = move v
+    let Vault { packs, layers, dirs: _, roughly: _ } = move v
     layers.drain_with { move x => {
         let Layer { map, base: _, count: _, fan: _, ids: _, rows: _, edges: _ } = move x
         let _ = try std.ReadMap.close(move map)
@@ -144,6 +145,33 @@ priv fn open_pack(dir: str, stem: str) -> Option<Pack> needs { std.sys.Fs } {
     .Some(Pack { idx, pack, rev, count, name: stem.clone() })
 }
 
+priv fn covered(path: str, mut listed: Set<str>) -> u64 needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return 0 }
+    if raw.len() < 1036 || std.bytes.load_u32_be(raw, 0) != 0x4D49_4458 { return 0 }
+    let fan: u64 = 0
+    let names: u64 = 0
+    let after: u64 = 0
+    for i in 0..raw[6].to_u64() {
+        let at = 12 + i * 12
+        if at + 24 > raw.len() { return 0 }
+        let from = std.bytes.load_u64_be(raw, at + 4)
+        if std.bytes.load_u32_be(raw, at) == 0x4F49_4446 { fan = from }
+        if std.bytes.load_u32_be(raw, at) == 0x504E_414D {
+            names = from
+            after = std.bytes.load_u64_be(raw, at + 16)
+        }
+    }
+    if fan == 0 || fan + 1024 > raw.len() || names == 0 || after > raw.len() || after < names { return 0 }
+    let from = names
+    for end in names..after {
+        if raw[end] != 0 { continue }
+        let name = std.text.from_utf8_lossy(raw.view_range(from, end))
+        if name.ends_with(".idx") || name.ends_with(".pack") { let _ = listed.insert(name[0..name.len() - (if name.ends_with(".idx") { 4u64 } else { 5 })].clone()) }
+        from = end + 1
+    }
+    std.bytes.load_u32_be(raw, fan + 1020).to_u64()
+}
+
 priv fn first_kind(path: str) -> bool needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return false }
     raw.len() >= 1064 && std.bytes.load_u32_be(raw, 0) != 0xFF74_4F63 && raw.len() == 1064 + std.bytes.load_u32_be(raw, 1020).to_u64() * 24
@@ -169,7 +197,11 @@ priv fn open_dirs(dirs: Vec<str>) -> Vault needs { std.sys.Fs } fails { bgit.Ref
             }
         }
     }
-    let out = Vault { packs, layers: open_layers(dirs[0]), dirs: dirs.clone() }
+    let roughly: u64 = 0
+    let listed: Set<str> = Set.new()
+    for dir in dirs { roughly += covered("$dir/pack/multi-pack-index", mut listed) }
+    for i in 0..packs.len_linear() { if !listed.contains(packs[i].name) { roughly += packs[i].count } }
+    let out = Vault { packs, layers: open_layers(dirs[0]), dirs: dirs.clone(), roughly }
     if !unread.is_empty() {
         close(move out)
         fail bgit.Refusal { code: "unsupported", message: "$unread is a pack index of version 1, which bgit does not read; git index-pack --index-version=2 rewrites it, or use git" }
@@ -835,7 +867,7 @@ priv fn shared(x: bgit.Id, y: bgit.Id) -> u64 {
 }
 
 pub fn Vault.short(v: Vault) -> u64 {
-    let n = v.objects()
+    let n = v.roughly
     if n == 0 { return 7 }
     std.num.max((64 - n.leading_zeros() + 1) / 2, 7)
 }
