@@ -59,6 +59,31 @@ priv fn far(repo: git.Repo, asked: str, pushing: bool) -> Far needs { std.sys.Fs
     Far { name, url, push_url, from: plain[0..cut].clone(), to: plain[cut + 1..plain.len()].clone() }
 }
 
+priv fn modules(repo: git.Repo) -> bool needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("${repo.root}/.gitmodules") ?? true) || (std.sys.Fs.exists("${repo.common_dir}/modules") ?? true) { return true }
+    let x = bgit.index.read(repo.git_dir) catch { bgit.Refusal { .. } => return true }
+    x.entries.any({ e => e.mode == bgit.index.LINK })
+}
+
+priv fn followed(repo: git.Repo, v: bgit.vault.Vault, o: bgit.fetch.Offer, mut orders: Vec<Order>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let h = bgit.history.History.new()
+    h.shallow(v, repo.common_dir)
+    let r = bgit.vault.Reader.new()
+    let tips: Vec<bgit.Id> = []
+    for one in orders { if one.from is .Some(id) { tips.push(bgit.names.peel(v, mut r, id, 0)?) } }
+    for t in bgit.names.all(repo, "refs/tags/") {
+        if o.refs.any({ x => x.0 == t.name }) || orders.any({ one => one.to == t.name }) || r.load(v, t.id)? != bgit.vault.TAG { continue }
+        let end = bgit.names.peel(v, mut r, t.id, 0)?
+        if r.load(v, end)? != bgit.vault.COMMIT { continue }
+        for tip in tips {
+            if r.load(v, tip)? == bgit.vault.COMMIT && (bgit.choose.reaches(mut h, v, mut r, tip, end)?) {
+                orders.push(Order { from: .Some(t.id), to: t.name.clone(), shown: t.name.clone() })
+                break
+            }
+        }
+    }
+}
+
 priv fn pushable(repo: git.Repo, f: Far) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
     let text = bgit.config.all(repo)
     let remote = "remote.${f.name}"
@@ -66,11 +91,10 @@ priv fn pushable(repo: git.Repo, f: Far) needs { std.sys.Fs, std.sys.Env } fails
         (remote.clone(), "mirror", bgit.config.yes(text, remote, "mirror", false)),
         (remote.clone(), "push", bgit.config.get(text, remote, "push").is_some()),
         (remote.clone(), "receivepack", bgit.config.get(text, remote, "receivepack").is_some()),
-        ("push", "followTags", bgit.config.yes(text, "push", "followtags", false)),
         ("push", "gpgSign", bgit.config.yes(text, "push", "gpgsign", false)),
         ("push", "pushOption", bgit.config.get(text, "push", "pushoption").is_some()),
-        ("push", "recurseSubmodules", ["check", "on-demand", "only", "true"].any({ w => bgit.config.get(text, "push", "recursesubmodules") == .Some(w.clone()) })),
-        ("submodule", "recurse", bgit.config.yes(text, "submodule", "recurse", false)),
+        ("push", "recurseSubmodules", ["check", "on-demand", "only", "true"].any({ w => bgit.config.get(text, "push", "recursesubmodules") == .Some(w.clone()) }) && modules(repo)),
+        ("submodule", "recurse", bgit.config.yes(text, "submodule", "recurse", false) && modules(repo)),
     ]
     for one in set { if one.2 { fail unfollowed("${one.0}.${one.1} is set, which bgit does not follow; use git for this one") } }
 }
@@ -610,6 +634,7 @@ pub fn run_push(at: bgit.cli.look.Where, args: [str]) -> u8 needs { http.Client,
     if gone && tags { fail bad("--delete and --tags cannot be used together") }
     let f = far(repo, if words.len() > 0 { words[0] } else { "" }, true)?
     pushable(repo, f)?
+    let tagging = bgit.config.yes(bgit.config.all(repo), "push", "followtags", false)
     let settings = bgit.config.all(repo)
     bgit.cli.guard.reach(settings, f.name, f.push_url, true, false)?
     if lease && bgit.config.yes(settings, "push", "useforceifincludes", false) { fail unfollowed("push.useForceIfIncludes asks for a check bgit does not make before a forced push; use git for this one") }
@@ -671,6 +696,7 @@ pub fn run_push(at: bgit.cli.look.Where, args: [str]) -> u8 needs { http.Client,
             let went: Result<(Vec<str>, Vec<Order>, Vec<u8>), bgit.Refusal> = try {
                 let o = bgit.fetch.offer(bgit.cli.pipe.advert(mut c)?)?
                 aimed(mut orders, o)?
+                if tagging && !gone { followed(repo, v, o, mut orders)? }
                 let l = check(v, repo, o, orders, force, lease, f)?
                 let some: Vec<Order> = []
                 for i in 0..orders.len() { if l[i] != "" { some.push(Order { from: orders[i].from, to: orders[i].to.clone(), shown: orders[i].shown.clone() }) } }
@@ -700,6 +726,7 @@ pub fn run_push(at: bgit.cli.look.Where, args: [str]) -> u8 needs { http.Client,
                 _ => ?,
             }
             aimed(mut orders, o)?
+            if tagging && !gone { followed(repo, v, o, mut orders)? }
             labels = check(v, repo, o, orders, force, lease, f)?
             for i in 0..orders.len() { if labels[i] != "" { active.push(Order { from: orders[i].from, to: orders[i].to.clone(), shown: orders[i].shown.clone() }) } }
             if !unchecked { cleared(repo, f, o, active)? }
@@ -754,11 +781,14 @@ pub fn run_push(at: bgit.cli.look.Where, args: [str]) -> u8 needs { http.Client,
             if !one.to.starts_with("refs/heads/") || !one.shown.starts_with("refs/heads/") || f.name.is_empty() { continue }
             let b = plain(one.shown)
             let path = "${repo.common_dir}/config"
-            let _ = bgit.config.save(repo, held, path, [
+            let rebase = bgit.cli.switch.rebasing(bgit.config.all(repo), f.name)?
+            let edits: Vec<bgit.config.Edit> = [
                 .Put { head: "branch", sub: b.clone(), key: "remote", value: f.name.clone() },
                 .Put { head: "branch", sub: b.clone(), key: "merge", value: one.to.clone() },
-            ])?
-            if !quiet { std.sys.Stdio.write_out("branch '$b' set up to track '${f.name}/${plain(one.to)}'.\n") ?? () }
+            ]
+            if rebase { edits.push(.Put { head: "branch", sub: b.clone(), key: "rebase", value: "true" }) }
+            let _ = bgit.config.save(repo, held, path, edits)?
+            if !quiet { std.sys.Stdio.write_out("branch '$b' set up to track '${f.name}/${plain(one.to)}'${if rebase { " by rebasing" } else { "" }}.\n") ?? () }
         }
     }
     bgit.refs.finish(held)?

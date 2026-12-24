@@ -169,10 +169,8 @@ seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirna
 === check push-auto-setup state 
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.autoSetupRemote true; git switch -qc new; echo n>f; git commit -qam n; $G push -q >/dev/null 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git config branch.new.merge
 
-=== refuse push-follow-tags
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.followTags true; echo n>f; git commit -qam n
---- then
-$G push -q origin main
+=== check push-follow-tags state
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.followTags true; echo n>f; git commit -qam n; git tag -a -m t follow; git tag light; $G push -q origin main >/dev/null 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
 === refuse push-two-addresses
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config --add remote.origin.url "host:/elsewhere.git"
