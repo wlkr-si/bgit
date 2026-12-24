@@ -112,7 +112,14 @@ pub fn read_args(args: [str], tty: bool, set: bgit.settings.Settings) -> Asked n
         q.look.digits = n
         q.counted = true
     }
-    if !set.pretty.is_empty() { shape(mut q.look, set.pretty)? }
+    if !set.pretty.is_empty() {
+        shape(mut q.look, set.pretty)?
+        q.look.noted_line = q.look.kind is .Oneline
+    }
+    let manner = bgit.config.get(set.text, "grep", "patterntype") ?? "default"
+    if manner == "perl" { fail bgit.Refusal { code: "unsupported", message: "grep.patternType is perl, which bgit does not read; use git for this one" } }
+    q.fixed = manner == "fixed"
+    q.wide = manner == "extended" || (manner == "default" && bgit.config.yes(set.text, "grep", "extendedregexp", false))
     if set.short_ids && q.look.kind is .Raw { q.look.short_ids = false }
     q.show.context = set.context
     q.show.renames = set.renames
@@ -172,9 +179,11 @@ pub fn read_args(args: [str], tty: bool, set: bgit.settings.Settings) -> Asked n
             q.choice.until = .Some(when(t)?)
         } else if after(a, "--format=") is .Some(f) {
             asked_form = true
+            q.look.noted_line = false
             shape(mut q.look, f)?
         } else if after(a, "--pretty=") is .Some(f) {
             asked_form = true
+            q.look.noted_line = false
             shape(mut q.look, f)?
         } else if after(a, "--date=") is .Some(d) {
             let .Some(s) = bgit.when.style_of(d) else { fail usage("there is no date style called '$d'") }
@@ -211,6 +220,7 @@ pub fn read_args(args: [str], tty: bool, set: bgit.settings.Settings) -> Asked n
         } else {
             match a {
                 "--oneline" => {
+                    q.look.noted_line = false
                     q.look.kind = .Oneline
                     q.look.short_ids = true
                 },
@@ -272,7 +282,10 @@ pub fn read_args(args: [str], tty: bool, set: bgit.settings.Settings) -> Asked n
                 "-m" => q.each = true,
                 "--cc" => q.joined = true,
                 "-i" | "--regexp-ignore-case" => q.fold = true,
-                "-E" | "--extended-regexp" => q.wide = true,
+                "-E" | "--extended-regexp" => {
+                    q.wide = true
+                    q.fixed = false
+                },
                 "-F" | "--fixed-strings" => q.fixed = true,
                 "--invert-grep" => q.not = true,
                 "--all-match" => q.every_word = true,
@@ -408,6 +421,62 @@ priv fn diffs_of(
         old = bgit.names.peel(v, mut r, parent, bgit.vault.TREE)?
     }
     press.changes(v, q.show, old, h.tree(n))?
+}
+
+priv fn setting(text: str, section: str, key: str) -> str { std.text.ascii_lower_str(bgit.config.get(text, section, key) ?? "") }
+
+priv fn filed(text: str, section: str, key: str) -> bool {
+    let at = bgit.config.get(text, section, key) ?? ""
+    !at.is_empty() && at != "/dev/null"
+}
+
+priv fn unfollowed(verb: str, args: [str], text: str, color: bool) fails { bgit.Refusal } {
+    let flags: Vec<str> = []
+    for a in args {
+        if a == "--" { break }
+        if a.starts_with("-") { flags.push(a.clone()) }
+    }
+    let stat = verb != "blame" && flags.any({ a => a == "--stat" || a == "--patch-with-stat" || a.starts_with("--stat=") || a == "--shortstat" || a == "--numstat" })
+    let changes = verb == "diff" || verb == "show" || verb == "blame" || stat || flags.any({ a =>
+        ["-p", "-u", "--patch", "--cc", "--summary", "--name-only", "--name-status", "--raw"].any({ w => w == a }) || a.starts_with("-U") || a.starts_with("--unified") || a.starts_with("-S") || a.starts_with("-G")
+    })
+    let set: Vec<(str, str, bool)> = []
+    if changes {
+        set.push(("diff", "algorithm", !["", "myers", "default"].any({ w => w == setting(text, "diff", "algorithm") })))
+        set.push(("diff", "indentHeuristic", !bgit.config.yes(text, "diff", "indentheuristic", true)))
+        set.push(("diff", "orderFile", filed(text, "diff", "orderfile")))
+        set.push(("diff", "relative", bgit.config.yes(text, "diff", "relative", false)))
+        set.push(("diff", "renames", setting(text, "diff", "renames") == "copies" || setting(text, "diff", "renames") == "copy"))
+        set.push(("diff", "submodule", setting(text, "diff", "submodule") == "log" || setting(text, "diff", "submodule") == "diff"))
+    }
+    if stat { for key in ["statgraphwidth", "statnamewidth", "statwidth", "statcount"] { set.push(("diff", key.clone(), !setting(text, "diff", key).is_empty())) } }
+    if color && verb != "blame" {
+        set.push(("diff", "colorMoved", !["", "false", "no", "0", "off"].any({ w => w == setting(text, "diff", "colormoved") })))
+        set.push(("diff", "wsErrorHighlight", !setting(text, "diff", "wserrorhighlight").is_empty()))
+        for one in bgit.config.entries(text) {
+            if one.section == "color.diff" || one.section == "color.decorate" { set.push((one.section.clone(), one.key.clone(), true)) }
+        }
+    }
+    if verb == "blame" {
+        set.push(("blame", "coloring", !setting(text, "blame", "coloring").is_empty()))
+        set.push(("blame", "blankBoundary", bgit.config.yes(text, "blame", "blankboundary", false)))
+        set.push(("blame", "ignoreRevsFile", filed(text, "blame", "ignorerevsfile")))
+        set.push(("blame", "markUnblamableLines", bgit.config.yes(text, "blame", "markunblamablelines", false)))
+        set.push(("blame", "markIgnoredLines", bgit.config.yes(text, "blame", "markignoredlines", false)))
+        set.push(("blame", "date", !["", "iso", "iso8601"].any({ w => w == setting(text, "blame", "date") })))
+    } else if verb != "diff" && verb != "rev-list" {
+        set.push(("log", "showSignature", bgit.config.yes(text, "log", "showsignature", false)))
+        set.push(("log", "showRoot", changes && !bgit.config.yes(text, "log", "showroot", true)))
+        set.push(("log", "diffMerges", !setting(text, "log", "diffmerges").is_empty() && flags.any({ a => a == "-m" })))
+        set.push(("log", "follow", verb == "log" && bgit.config.yes(text, "log", "follow", false) && args.any({ a => a == "--" })))
+        set.push(("log", "excludeDecoration", !setting(text, "log", "excludedecoration").is_empty()))
+        set.push(("log", "initialDecorationSet", !setting(text, "log", "initialdecorationset").is_empty()))
+        set.push(("notes", "displayRef", !setting(text, "notes", "displayref").is_empty()))
+        set.push(("core", "notesRef", !setting(text, "core", "notesref").is_empty()))
+        set.push(("log", "date", !setting(text, "log", "date").is_empty() && bgit.when.style_of(bgit.config.get(text, "log", "date") ?? "").is_none() && !flags.any({ a => a.starts_with("--date") })))
+    }
+    if verb != "diff" && verb != "rev-list" { set.push(("i18n", "logOutputEncoding", !["", "utf-8", "utf8"].any({ w => w == setting(text, "i18n", "logoutputencoding") }))) }
+    for one in set { if one.2 { fail bgit.Refusal { code: "unsupported", message: "${one.0}.${one.1} is set, which bgit does not follow; use git for this one" } } }
 }
 
 pub fn spec(base: str, path: str) -> str fails { bgit.Refusal } {
@@ -722,6 +791,7 @@ pub fn run(verb: str, args: [str], dir: str) -> Option<u8> needs { http.Client, 
     let tty = seen && std.sys.Env.var("NO_COLOR").is_none() && at.set.color != .Some(false) || at.set.color == .Some(true)
     let wide = bgit.count(std.sys.Env.var("COLUMNS") ?? "", 80)
     let at = Where { wide: std.num.max(wide, 20), ..at }
+    if ["log", "rev-list", "show", "diff", "blame"].any({ k => k == verb }) { unfollowed(verb, args, at.set.text, tty)? }
     .Some(match verb {
         "rev-list" => log(at, args, true, false)?,
         "diff" => bgit.cli.diff.run(at, args, tty)?,
