@@ -31,25 +31,25 @@ untouched() {
 === hold switch-to-a-tree-named-up
 fresh repo; git -C repo branch evil "$(evil repo up)"; cp repo/.git/config before
 if (cd repo && $G switch evil); then exit 1; fi
-cmp before repo/.git/config
+[ "$(cat before)" = "$(cat repo/.git/config)" ]
 untouched repo
 
 === hold switch-to-a-tree-named-hook
 fresh repo; git -C repo branch evil "$(evil repo hook)"; cp repo/.git/config before
 if (cd repo && $G switch evil); then exit 1; fi
-cmp before repo/.git/config
+[ "$(cat before)" = "$(cat repo/.git/config)" ]
 untouched repo
 
 === hold switch-to-a-tree-named-dotgit
 fresh repo; git -C repo branch evil "$(evil repo dotgit)"; cp repo/.git/config before
 if (cd repo && $G switch evil); then exit 1; fi
-cmp before repo/.git/config
+[ "$(cat before)" = "$(cat repo/.git/config)" ]
 untouched repo
 
 === hold switch-to-a-tree-named-slash
 fresh repo; git -C repo branch evil "$(evil repo slash)"; cp repo/.git/config before
 if (cd repo && $G switch evil); then exit 1; fi
-cmp before repo/.git/config
+[ "$(cat before)" = "$(cat repo/.git/config)" ]
 untouched repo
 
 === hold pull-of-a-tree-named-up
@@ -174,7 +174,7 @@ fresh origin; mkdir -p c/in
 === hold an-honest-server-through-the-same-pipe
 fresh origin
 EVIL_REPO=$PWD/origin GIT_SSH_COMMAND="python3 -I '$PROOF/fake-ssh.py'" $G clone nowhere:repo got
-cmp origin/a.txt got/a.txt
+[ "$(cat origin/a.txt)" = "$(cat got/a.txt)" ]
 
 === hold server-words-do-not-reach-the-terminal
 fresh origin
