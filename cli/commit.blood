@@ -434,12 +434,18 @@ priv fn spare(repo: git.Repo, held: std.os.Fd, seen: Mark, mut d: bgit.cli.add.D
     if now.inode == seen.inode && now.time == seen.time && now.size == seen.size { bgit.stage.publish(repo, lock, mut d.index, d.cache)? } else { bgit.refs.unlock(lock) }
 }
 
-pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn going(watch: std.sys.SignalWatcher) needs { std.sys.Signals } fails { bgit.Refusal, std.sys.IoError } {
+    if std.sys.Signals.try_recv(watch)? is .Some(_) { fail bgit.Refusal { code: "refused", message: "interrupted, so nothing was committed" } }
+}
+
+pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
     if repo.root.is_empty() { fail bad("this repository has no folder of files") }
     let a = read(args)?
     plainly(repo)?
     if std.sys.Fs.exists("${repo.git_dir}/CHERRY_PICK_HEAD")? { fail unusable("a cherry-pick is under way, whose author bgit would not keep; use git commit or git cherry-pick --continue") }
+    let watch = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    defer std.sys.SignalWatcher.close(move watch) ?? ()
     let held = bgit.refs.hold(repo)?
     defer std.sys.Fs.close_quiet(move held)
     let lock = bgit.stage.claim(repo, held)?
@@ -468,6 +474,7 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
     let ordinary = if repo.git_dir == "${repo.root}/.git" { ".git/index" } else { "${repo.git_dir}/index" }
     if draft.is_empty() { draft = ordinary.clone() }
     if !a.skip_hooks && !bgit.cli.hook.run_on(repo, "pre-commit", [], draft)? { return 1 }
+    going(watch)?
     if a.all { bgit.refs.renew(repo, held, lock)? }
     let v = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move v)
@@ -550,7 +557,9 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
             tidy(start, others.len() > 0)
         } else {
             ready = true
-            edited(repo, start, source, draft)?
+            let said = edited(repo, start, source, draft)?
+            while std.sys.Signals.try_recv(watch)? is .Some(_) {}
+            said
         }
     }
     let who = person(repo, "AUTHOR")?
@@ -599,6 +608,7 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
     bgit.pretty.title(mut subject, text, text.len() - words.len())
     let title = std.text.from_utf8_lossy(subject)
     items.push(bgit.stow.Item { kind: bgit.vault.COMMIT, id, data: text.clone() })
+    going(watch)?
     if a.all { bgit.refs.renew(repo, held, lock)? } else { bgit.refs.resume(repo, held)? }
     bgit.refs.begin(held)?
     let top = hold_head(repo, held, branch, head)?
