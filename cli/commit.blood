@@ -420,7 +420,7 @@ priv fn told_of(path: str, source: str) -> Vec<str> {
     out
 }
 
-priv fn edited(repo: git.Repo, start: str, source: str, draft: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal, std.sys.IoError } {
+priv fn edited(repo: git.Repo, start: str, source: str, draft: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal, std.sys.IoError } {
     let path = "${repo.git_dir}/COMMIT_EDITMSG"
     let note = "\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n"
     comment_mark(repo)?
@@ -428,8 +428,8 @@ priv fn edited(repo: git.Repo, start: str, source: str, draft: str) -> str needs
     if !bgit.cli.hook.run_on(repo, "prepare-commit-msg", told_of(path, source), draft)? { fail bgit.Refusal { code: "refused", message: "the prepare-commit-msg hook said no; nothing was committed" } }
     if !std.sys.Stdio.is_tty(0) && std.sys.Env.var("GIT_EDITOR").is_none() { fail bad("there is no message; use -m") }
     let editor = std.sys.Env.var("GIT_EDITOR") ?? setting(repo, "core", "editor") ?? std.sys.Env.var("VISUAL") ?? std.sys.Env.var("EDITOR") ?? "vi"
-    if !bgit.cli.hook.call("/bin/sh", ["-c", "$editor \"$@\"", editor, path.clone()], repo.root)? { fail bgit.Refusal { code: "failed", message: "the editor did not finish; nothing was committed" } }
-    tidy(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, true)
+    if !bgit.cli.hook.call("/bin/sh", ["-c", "$editor \"$@\"", editor, path.clone()], repo.root)? { return .None }
+    .Some(tidy(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, true))
 }
 
 priv fn spare(repo: git.Repo, held: std.os.Fd, seen: Mark, mut d: bgit.cli.add.Desk) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
@@ -439,8 +439,25 @@ priv fn spare(repo: git.Repo, held: std.os.Fd, seen: Mark, mut d: bgit.cli.add.D
     if now.inode == seen.inode && now.time == seen.time && now.size == seen.size { bgit.stage.publish(repo, lock, mut d.index, d.cache)? } else { bgit.refs.unlock(held, lock) }
 }
 
-priv fn going(watch: std.sys.SignalWatcher) needs { std.sys.Signals } fails { bgit.Refusal, std.sys.IoError } {
-    if std.sys.Signals.try_recv(watch)? is .Some(_) { fail bgit.Refusal { code: "refused", message: "interrupted, so nothing was committed" } }
+priv fn stopped(watch: std.sys.SignalWatcher, mut hit: Option<std.sys.Signal>, editing: bool) -> bool needs { std.sys.Signals, std.sys.Process } fails { std.sys.IoError } {
+    while std.sys.Signals.try_recv(watch)? is .Some(sig) {
+        if editing && (sig is .Int || sig is .Quit) { continue }
+        if !bgit.cli.stop.ignored(sig) { hit = .Some(sig) }
+    }
+    hit.is_some()
+}
+
+priv fn going(watch: std.sys.SignalWatcher, mut hit: Option<std.sys.Signal>) needs { std.sys.Signals, std.sys.Process } fails { bgit.Refusal, std.sys.IoError } {
+    if stopped(watch, mut hit, false)? { fail bgit.Refusal { code: "refused", message: "interrupted, so nothing was committed" } }
+}
+
+priv fn back(repo: git.Repo, held: std.os.Fd, watch: std.sys.SignalWatcher, mut hit: Option<std.sys.Signal>) needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Process } fails { bgit.Refusal, std.sys.IoError } {
+    let until = std.sys.Clock.now() + 30_000_000_000
+    while !bgit.refs.try_resume(repo, held)? {
+        going(watch, mut hit)?
+        if std.sys.Clock.now() > until { fail bgit.Refusal { code: "busy", message: "another bgit has been busy here for 30 seconds" } }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
 }
 
 pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } { run_as(at, args, tty, false)? }
@@ -454,11 +471,13 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     if std.sys.Fs.exists("${repo.git_dir}/MERGE_AUTOSTASH")? { fail unusable("git merge --autostash put changes aside for this commit to bring back, which bgit does not do; use git commit") }
     if std.sys.Fs.exists("${repo.git_dir}/sequencer")? && std.sys.Fs.exists("${repo.git_dir}/REVERT_HEAD")? { fail unusable("a revert of several commits is under way, whose list bgit does not tidy; use git commit or git revert --continue") }
     if (std.sys.Fs.read("${repo.git_dir}/MERGE_RR") ?? []).len() > 0 { fail unusable("rerere is waiting to record how a conflict was settled, which bgit does not do; use git commit") }
-    let watch = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
-    defer std.sys.SignalWatcher.close(move watch) ?? ()
+    let hit: Option<std.sys.Signal> = .None
+    defer if hit is .Some(sig) { bgit.cli.stop.raise(sig) }
     let held = bgit.refs.hold(repo)?
     defer std.sys.Fs.close_quiet(move held)
     defer bgit.guard.release(repo.packs_dir())
+    let watch = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    defer std.sys.SignalWatcher.close(move watch) ?? ()
     let lock = bgit.stage.claim(repo, held)?
     defer if !lock.is_empty() { bgit.refs.unlock(held, lock) }
     let draft = ""
@@ -484,13 +503,13 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     }
     let ordinary = if repo.git_dir == "${repo.root}/.git" { ".git/index" } else { "${repo.git_dir}/index" }
     if draft.is_empty() { draft = ordinary.clone() }
-    if !a.skip_hooks {
+    if !a.skip_hooks && bgit.cli.hook.path_of(repo, "pre-commit") is .Some(_) {
         let fine = bgit.cli.hook.run_on(repo, "pre-commit", [], draft)?
         if a.all { bgit.refs.renew(repo, held, lock)? }
+        going(watch, mut hit)?
         if !fine { return 1 }
     }
-    going(watch)?
-    if a.all { bgit.refs.renew(repo, held, lock)? }
+    going(watch, mut hit)?
     let v = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
@@ -578,8 +597,9 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
         } else {
             ready = true
             let said = edited(repo, start, source, draft)?
-            while std.sys.Signals.try_recv(watch)? is .Some(_) {}
-            said
+            if stopped(watch, mut hit, true)? { fail bgit.Refusal { code: "refused", message: "interrupted, so nothing was committed" } }
+            let .Some(text) = said else { fail bgit.Refusal { code: "failed", message: "the editor did not finish; nothing was committed" } }
+            text
         }
     }
     let who = person_or(repo, "AUTHOR", easy)?
@@ -591,6 +611,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
         std.sys.write_text(path, words)?
         let fine = bgit.cli.hook.run_on(repo, "prepare-commit-msg", told_of(path, source), draft)?
         if a.all { bgit.refs.renew(repo, held, lock)? }
+        going(watch, mut hit)?
         if !fine { return 1 }
         words = tidy(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, false)
     }
@@ -599,6 +620,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
         std.sys.write_text(path, words)?
         let fine = bgit.cli.hook.run_on(repo, "commit-msg", [path.clone()], draft)?
         if a.all { bgit.refs.renew(repo, held, lock)? }
+        going(watch, mut hit)?
         if !fine { return 1 }
         words = tidy(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, false)
     }
@@ -633,8 +655,8 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     bgit.pretty.title(mut subject, text, text.len() - words.len())
     let title = std.text.from_utf8_lossy(subject)
     items.push(bgit.stow.Item { kind: bgit.vault.COMMIT, id, data: text.clone() })
-    going(watch)?
-    if a.all { bgit.refs.renew(repo, held, lock)? } else { bgit.refs.resume(repo, held)? }
+    going(watch, mut hit)?
+    if a.all { bgit.refs.renew(repo, held, lock)? } else { back(repo, held, watch, mut hit)? }
     bgit.refs.begin(held)?
     let top = hold_head(repo, held, branch, head)?
     errdefer bgit.refs.unlock(held, top)
@@ -651,8 +673,11 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     }
     for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "REVERT_HEAD", "SQUASH_MSG", "AUTO_MERGE", "MERGE_LABELS"] { std.sys.Fs.remove("${repo.git_dir}/$name") ?? () }
     bgit.refs.pause(held)?
+    if stopped(watch, mut hit, false)? { return 1 }
     let _ = bgit.cli.hook.run_on(repo, "post-commit", [], ordinary)?
+    if stopped(watch, mut hit, false)? { return 1 }
     if a.amend { if head is .Some(was) { let _ = bgit.cli.hook.told(repo, "post-rewrite", ["amend"], "${was.hex()} ${id.hex()}\n")? } }
+    if stopped(watch, mut hit, false)? { return 1 }
     if a.quiet { return 0 }
     let after = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move after)
