@@ -84,6 +84,23 @@ After the fixes, on Linux:
 
 Two limits remain. The server holds each push in memory, up to 512 MB for each of 128 connections, with no limit on the total. A server that lists branches without end fills the memory of the machine asking, as it does with `git`.
 
+## Copies and folders
+
+A later review put made-up servers and folders in front of `clone`, `fetch` and `pull`. These were found and fixed:
+
+- `clone` took a history with a piece missing and said nothing, and no later `fetch` could mend it.
+- A folder owned by somebody else was cloned, sharing pieces its owner could still change, and a link planted among the pieces was copied.
+- A server could redirect the second request and have it sent on to another address.
+- A password in an address was written into `FETCH_HEAD`, and an address holding `#`, `;` or a space at its end read back differently.
+- A server's words reached the terminal without `remote:` in front.
+- The ownership rule refused settings Git accepts, and `safe.bareRepository` was ignored.
+
+Three things are still worse or stricter than Git:
+
+- bgit holds a file in memory while unpacking it, where Git streams large ones. Cloning a pack of 2 MB that holds one 1.9 GB file took 1.9 GB of memory against Git's 11 MB. Files over 2 GiB are refused.
+- `fetch`, `pull` and a `file://` clone from another person's folder are refused unless `safe.directory` names it, though Git allows them. So is any folder with a link among its pieces.
+- Checking that a copy is whole makes a clone over a network slower than it was. It was still faster than `git clone` where tried, on a busy machine, so no figure is given here.
+
 ## Speed
 
 The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already in memory, git and bgit took turns, and each number is the middle run. `tools/bench` prints these tables.
@@ -144,6 +161,7 @@ The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already
 - In colour, `log --author`, `--committer` and `--grep` do not highlight the words that matched.
 - `show --pretty=fuller` on a tag does not line up the `Tagger` name.
 - `status -z --long` answers, where Git refuses the pair.
+- On a terminal, the code that clears the line comes after a server's words, as in Git 2.54. Git 2.56 puts it first.
 - Refusals are bgit's own words and exit codes, not Git's.
 - Against Git 2.98, `tools/twins` finds six differences: `status` during a merge tells you to `git commit` where Git now says `git merge --continue`, and `clone --single-branch` or `--depth` of a folder brings tags that Git no longer does.
 - What bgit does not do at all is listed in the [README](../README.md#what-it-leaves-out).
