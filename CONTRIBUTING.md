@@ -49,7 +49,7 @@ tools/kill                                       # commands killed partway, chec
 - bgit follows Git 2.56. An older `git` can differ in a few places on its own: with Apple's Git 2.54, `blame` shows ids one digit longer. If something differs, check `git --version` before the code.
 - `tools/compare` only reads. Give it any repository with some history. [git/git](https://github.com/git/git) is a good one, with merges, renames and odd files.
 - It compares what is printed to standard output, not exit codes or messages, so check those yourself.
-- `tools/twins` and `tools/kill` make their own throwaway repositories. Run them when your change writes anything: files, the index, objects or branches. If your command is new, add its steps to `tools/twins`.
+- `tools/twins` and `tools/kill` make their own throwaway repositories. Run them when your change writes anything: files, the index, objects or branches. If your command is new, give it steps of its own: a file in `tools/proof/twins/`, where `$G` stands for `git` or `bgit`. `tools/twins FILE` runs just yours.
 - A speed claim comes from `tools/bench REPOSITORY` on a quiet machine, next to the numbers for `git`.
 
 ## Where things are
