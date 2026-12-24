@@ -41,6 +41,19 @@ def git(cwd, *a):
     return subprocess.run(["git", *a], cwd=cwd, env=env, check=True, stdout=subprocess.PIPE).stdout.decode(errors="replace").strip()
 
 
+def mine(folder):
+    at = os.path.dirname(folder)
+    while True:
+        if os.path.exists(os.path.join(at, ".git")) or os.path.exists(os.path.join(at, "HEAD")):
+            raise SystemExit("%s is inside another repository: %s" % (folder, at))
+        if at == os.path.dirname(at):
+            break
+        at = os.path.dirname(at)
+    found = git(folder, "rev-parse", "--absolute-git-dir")
+    if os.path.realpath(found) != os.path.realpath(os.path.join(folder, ".git")):
+        raise SystemExit("in %s the repository found is %s, not the one meant" % (folder, found))
+
+
 def processes():
     out = {}
     for d in os.listdir("/proc"):
@@ -252,6 +265,7 @@ def median(runs):
 def fresh(tree):
     shutil.rmtree(os.path.join(tree, ".git"), ignore_errors=True)
     git(tree, "init", "-q")
+    mine(tree)
     os.sync()
     time.sleep(5)
 
@@ -393,6 +407,7 @@ def kept(result):
 def main():
     if args.under:
         under()
+    mine(repo)
     os.makedirs(shm)
     tree = os.path.join(work, "tree")
     wanted = [
