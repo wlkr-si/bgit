@@ -7,6 +7,7 @@ pub struct Haul {
     pub pieces: u64
     pub bytes: u64
     pub shallow: Vec<bgit.Id>
+    pub had: Set<str>
 }
 
 pub struct Pick {
@@ -16,15 +17,17 @@ pub struct Pick {
     pub quiet: bool
     pub branch: str
     pub only: bool
-    pub cut: Vec<bgit.Id>
     pub known: Vec<bgit.Id>
+    pub cut: Vec<bgit.Id>
+    pub tags: u8
 }
 
-priv fn cut_off(o: bgit.fetch.Offer, p: Pick) fails { bgit.Refusal } {
-    if p.cut.len() > 0 && !o.has("shallow") { fail bgit.Refusal { code: "unsupported", message: "that server cannot be told that history here is cut short; use git for this one" } }
-}
+pub const NO_TAGS: u8 = 0
+pub const NEAR_TAGS: u8 = 1
+pub const ALL_TAGS: u8 = 2
+pub const AS_CLONE: u8 = 3
 
-priv fn choose(o: bgit.fetch.Offer, p: Pick, v: bgit.vault.Vault) -> Vec<bgit.Id> needs { std.sys.Fs } {
+priv fn choose(o: bgit.fetch.Offer, p: Pick, v: bgit.vault.Vault, mut had: Set<str>) -> Vec<bgit.Id> needs { std.sys.Fs } {
     let out: Vec<bgit.Id> = []
     let seen: Set<bgit.Id> = Set.new()
     let held: Set<bgit.Id> = Set.new()
@@ -33,14 +36,23 @@ priv fn choose(o: bgit.fetch.Offer, p: Pick, v: bgit.vault.Vault) -> Vec<bgit.Id
         let head = r.0.starts_with("refs/heads/")
         let tag = r.0.starts_with("refs/tags/")
         if !head && !tag { continue }
-        if p.only {
+        if p.only && (head || p.tags == AS_CLONE) {
             let want = if p.branch.is_empty() { o.head.clone() } else { "refs/heads/${p.branch}" }
             if r.0 != want && r.0 != "refs/tags/${p.branch}" { continue }
+        }
+        if tag && p.tags == NO_TAGS { continue }
+        if tag && p.tags == NEAR_TAGS {
+            if !v.has(o.peeled.lookup(r.0) ?? r.1) { continue }
+            let _ = had.insert(r.0.clone())
         }
         if held.contains(r.1) || !seen.insert(r.1) { continue }
         out.push(r.1)
     }
     out
+}
+
+priv fn cut_off(o: bgit.fetch.Offer, p: Pick) fails { bgit.Refusal } {
+    if p.cut.len() > 0 && !o.has("shallow") { fail bgit.Refusal { code: "unsupported", message: "that server cannot be told that history here is cut short; use git for this one" } }
 }
 
 priv fn drain(mut c: std.sys.IoChild, mut f: bgit.fetch.Funnel, path: str, loud: bool) needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
@@ -78,10 +90,10 @@ priv fn send_and_drain(mut c: std.sys.IoChild, body: [u8], mut f: bgit.fetch.Fun
     drain(mut c, mut f, path, loud)?
 }
 
-priv fn over_ssh(mut c: std.sys.IoChild, p: Pick, v: bgit.vault.Vault, path: str, loud: bool) -> (bgit.fetch.Offer, bgit.fetch.Funnel) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal } {
+priv fn over_ssh(mut c: std.sys.IoChild, p: Pick, v: bgit.vault.Vault, path: str, loud: bool, mut had: Set<str>) -> (bgit.fetch.Offer, bgit.fetch.Funnel) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal } {
     let o = bgit.fetch.offer(bgit.cli.pipe.advert(mut c)?)?
     cut_off(o, p)?
-    let wants = choose(o, p, v)
+    let wants = choose(o, p, v, mut had)
     let f = bgit.fetch.Funnel.new(o.has("side-band-64k"))
     if wants.len() == 0 {
         bgit.cli.pipe.write_all(mut c, "0000")?
@@ -126,24 +138,25 @@ pub fn bring(repo: git.Repo, url: str, p: Pick, loud: bool) -> Haul needs { http
     std.sys.Fs.make_dir_all(dir)?
     let (pid, nonce) = std.sys.Fs.temp_seed(dir)
     let path = "$dir/tmp_pack_bgit_${pid}_$nonce"
-    let none = Haul { offer: bgit.fetch.Offer { refs: [], head: "", head_id: .None, can: [] }, pieces: 0, bytes: 0, shallow: [] }
+    let had: Set<str> = Set.new()
+    let none = Haul { offer: bgit.fetch.Offer { refs: [], head: "", head_id: .None, can: [], peeled: Map.new() }, pieces: 0, bytes: 0, shallow: [], had: Set.new() }
     match bgit.cli.pipe.way(url)? {
         .Ssh { host, port, path: far } => {
             let set = bgit.config.get(bgit.config.all(repo), "core", "sshcommand") ?? ""
             let c = bgit.cli.pipe.ssh(set, host, port, "git-upload-pack", far)?
-            let talked = try over_ssh(mut c, p, v, path, loud)
+            let talked = try over_ssh(mut c, p, v, path, loud, mut had)
             match talked {
                 .Ok(t) => {
                     if t.1.bytes == 0 {
                         let _ = try std.sys.IoChild.close_exit(move c)
-                        return Haul { offer: t.0, ..none }
+                        return Haul { offer: t.0, had, ..none }
                     }
                     let ended = try bgit.cli.pipe.finish(move c)
                     if ended is .Err(e) {
                         std.sys.Fs.remove(path) ?? ()
                         fail e
                     }
-                    return Haul { offer: t.0, pieces: bgit.fetch.land(repo, path)?.0, bytes: t.1.bytes, shallow: t.1.shallow.clone() }
+                    return Haul { offer: t.0, pieces: bgit.fetch.land(repo, path)?.0, bytes: t.1.bytes, shallow: t.1.shallow.clone(), had }
                 },
                 .Err(e) => {
                     std.sys.IoChild.abort(move c)
@@ -157,8 +170,8 @@ pub fn bring(repo: git.Repo, url: str, p: Pick, loud: bool) -> Haul needs { http
             let first = if secure { through(["$at/info/refs?service=git-upload-pack"], [])? } else { bgit.cli.call(http.ClientRequest.get("$at/info/refs?service=git-upload-pack"))? }
             let o = bgit.fetch.offer(first)?
             cut_off(o, p)?
-            let wants = choose(o, p, v)
-            if wants.len() == 0 { return Haul { offer: o, ..none } }
+            let wants = choose(o, p, v, mut had)
+            if wants.len() == 0 { return Haul { offer: o, had, ..none } }
             let body = bgit.fetch.ask(o, wants, p.haves, p.cut, p.depth, !loud)
             let f = bgit.fetch.Funnel.new(o.has("side-band-64k"))
             if secure {
@@ -179,16 +192,16 @@ pub fn bring(repo: git.Repo, url: str, p: Pick, loud: bool) -> Haul needs { http
                 f.pour(bgit.cli.post(at, "git-upload-pack", move body)?, mut pack)?
                 std.sys.Fs.write(path, pack)?
             }
-            return Haul { offer: o, pieces: bgit.fetch.land(repo, path)?.0, bytes: f.bytes, shallow: f.shallow.clone() }
+            return Haul { offer: o, pieces: bgit.fetch.land(repo, path)?.0, bytes: f.bytes, shallow: f.shallow.clone(), had }
         },
         .Local { path: far } => {
             let there = git.open(far) catch { _ => fail bgit.Refusal { code: "not-found", message: "there is no repository at $far" } }
             let o = near(there)?
             if p.depth > 0 { return shallow_copy(there, repo, o, p, path)? }
-            if p.haves.len() == 0 && p.depth == 0 && repo.objects_dir() != there.objects_dir() { return Haul { offer: o, pieces: copy_all(there, repo)?, bytes: 0, shallow: [] } }
-            let wants = choose(o, p, v)
+            if p.haves.len() == 0 && p.depth == 0 && repo.objects_dir() != there.objects_dir() { return Haul { offer: o, pieces: copy_all(there, repo)?, bytes: 0, shallow: [], had } }
+            let wants = choose(o, p, v, mut had)
             if wants.len() > 0 { let _ = copy_all(there, repo)? }
-            return Haul { offer: o, ..none }
+            return Haul { offer: o, had, ..none }
         },
     }
     none
@@ -233,7 +246,7 @@ priv fn shallow_copy(there: git.Repo, to: git.Repo, o: bgit.fetch.Offer, p: Pick
     let edge = ""
     for s in shallow { edge.push("${s.hex()}\n") }
     if shallow.len() > 0 { std.sys.Fs.write_durable("${to.common_dir}/shallow", edge, .Ordered)? }
-    let offered = bgit.fetch.Offer { refs: [], head: o.head.clone(), head_id: o.head_id, can: [] }
+    let offered = bgit.fetch.Offer { refs: [], head: o.head.clone(), head_id: o.head_id, can: [], peeled: Map.new() }
     for f in o.refs {
         if f.0.starts_with("refs/heads/") {
             if !p.only || f.0 == branch { offered.refs.push((f.0.clone(), f.1)) }
@@ -249,12 +262,20 @@ priv fn shallow_copy(there: git.Repo, to: git.Repo, o: bgit.fetch.Offer, p: Pick
     let list = bgit.bundle.lacking(mut cut, v, mut r, tips, [])?
     let bytes = bgit.bundle.pack(v, list)?
     std.sys.Fs.write(path, bytes)?
-    Haul { offer: offered, pieces: bgit.fetch.land(to, path)?.0, bytes: bytes.len(), shallow }
+    Haul { offer: offered, pieces: bgit.fetch.land(to, path)?.0, bytes: bytes.len(), shallow, had: Set.new() }
 }
 
-priv fn near(there: git.Repo) -> bgit.fetch.Offer needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    let o = bgit.fetch.Offer { refs: [], head: "", head_id: bgit.names.read(there, "HEAD"), can: [] }
-    for r in bgit.names.all(there, "refs/") { o.refs.push((r.name.clone(), r.id)) }
+priv fn near(there: git.Repo) -> bgit.fetch.Offer needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let o = bgit.fetch.Offer { refs: [], head: "", head_id: bgit.names.read(there, "HEAD"), can: [], peeled: Map.new() }
+    let v = bgit.vault.open(there.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    for one in bgit.names.all(there, "refs/") {
+        o.refs.push((one.name.clone(), one.id))
+        if !one.name.starts_with("refs/tags/") { continue }
+        let real: Option<bgit.Id> = try bgit.names.peel(v, mut r, one.id, 0)
+        if real is .Some(id) { if id != one.id { o.peeled.insert(one.name.clone(), id) } }
+    }
     if git.refs.head_branch(there)? is .Some(b) { o.head = "refs/heads/$b" }
     o
 }
@@ -333,7 +354,7 @@ priv fn last_part(url: str) -> str {
 
 pub fn run(args: [str], loud: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let words: Vec<str> = []
-    let p = Pick { wants: [], haves: [], depth: 0, quiet: false, branch: "", only: false, cut: [], known: [] }
+    let p = Pick { wants: [], haves: [], depth: 0, quiet: false, branch: "", only: false, known: [], cut: [], tags: AS_CLONE }
     let bare = false
     let no_files = false
     let many = false

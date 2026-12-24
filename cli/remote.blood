@@ -177,24 +177,6 @@ priv fn tell(url: str, moves: Vec<(Move, str, str)>, lead: str) needs { std.sys.
     std.sys.Stdio.eprintln(std.text.from_utf8_lossy(bgit.wire.clean(out[0..out.len() - 1])))
 }
 
-pub fn copy_of(repo: git.Repo, merge: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } { mapped(far(repo, "", false)?, merge) }
-
-priv fn above(name: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for i in 0..name.len() { if name.byte(i) == '/' { out.push(name[0..i].clone()) } }
-    out
-}
-
-priv fn forget_log(repo: git.Repo, name: str) needs { std.sys.Fs } {
-    std.sys.Fs.remove("${repo.common_dir}/logs/$name") ?? ()
-    let up = above(name)
-    while up.len() > 3 {
-        let folder = up.pop() catch { NotFound => break }
-        let gone: Option<()> = try std.sys.Fs.remove("${repo.common_dir}/logs/$folder")
-        if gone is .None { break }
-    }
-}
-
 priv fn follow_head(repo: git.Repo, held: std.os.Fd, f: Far, head: str, settings: str, who: str, when: str) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     if f.name.is_empty() || !head.starts_with("refs/heads/") || mapped(f, head) is .None { return }
     let how = bgit.config.get(settings, "remote.${f.name}", "followremotehead") ?? "create"
@@ -213,7 +195,25 @@ priv fn follow_head(repo: git.Repo, held: std.os.Fd, f: Far, head: str, settings
     bgit.cli.commit.log_move(repo, name, old, id, who, when, "fetch")?
 }
 
-pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, about: str) -> bgit.fetch.Offer needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn above(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..name.len() { if name.byte(i) == '/' { out.push(name[0..i].clone()) } }
+    out
+}
+
+priv fn forget_log(repo: git.Repo, name: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove("${repo.common_dir}/logs/$name") ?? ()
+    let up = above(name)
+    while up.len() > 3 {
+        let folder = up.pop() catch { NotFound => break }
+        let gone: Option<()> = try std.sys.Fs.remove("${repo.common_dir}/logs/$folder")
+        if gone is .None { break }
+    }
+}
+
+pub fn copy_of(repo: git.Repo, merge: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } { mapped(far(repo, "", false)?, merge) }
+
+pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, about: str, every_tag: bool) -> bgit.fetch.Offer needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let f = far(repo, asked, false)?
     let settings = bgit.config.all(repo)
     let pruning = prune || bgit.config.yes(settings, "remote.${f.name}", "prune", bgit.config.yes(settings, "fetch", "prune", false))
@@ -228,12 +228,15 @@ pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, a
         .Err(e) => fail e,
     }
     let single = if f.from.ends_with("*") { "" } else { plain(f.from) }
-    let cut: Vec<bgit.Id> = []
-    for line in (bgit.disk.text("${repo.common_dir}/shallow") ?? "").lines() { if bgit.Id.from_hex(line) is .Some(id) { cut.push(id) } }
     let known: Vec<bgit.Id> = []
     for one in bgit.names.all(repo, "refs/") { known.push(one.id) }
     if bgit.names.read(repo, "HEAD") is .Some(id) { known.push(id) }
-    let h = bgit.cli.clone.bring(repo, f.url, bgit.cli.clone.Pick { wants: [], haves: have, depth: 0, quiet, branch: single.clone(), only: single != "", cut, known: known.clone() }, loud && !quiet)?
+    let cut: Vec<bgit.Id> = []
+    for line in (bgit.disk.text("${repo.common_dir}/shallow") ?? "").lines() { if bgit.Id.from_hex(line) is .Some(id) { cut.push(id) } }
+    let asked_tags = bgit.config.get(settings, "remote.${f.name}", "tagopt") ?? ""
+    let tags = if every_tag || asked_tags == "--tags" { bgit.cli.clone.ALL_TAGS } else if f.name.is_empty() || asked_tags == "--no-tags" { bgit.cli.clone.NO_TAGS } else { bgit.cli.clone.NEAR_TAGS }
+    let pick = bgit.cli.clone.Pick { wants: [], haves: have, depth: 0, quiet, branch: single.clone(), only: single != "", known: known.clone(), cut, tags }
+    let h = bgit.cli.clone.bring(repo, f.url, pick, loud && !quiet)?
     let v = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
@@ -250,54 +253,86 @@ pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, a
     let when = bgit.cli.commit.moment(repo, "COMMITTER")?
     let note = ""
     let current = if branch_of(repo) is .Some(b) { bgit.config.get(bgit.config.of(repo), "branch.$b", "merge") ?? "" } else { "" }
-    let tips: Vec<bgit.Id> = []
-    for x in h.offer.refs {
-        if mapped(f, x.0) is .Some(t) {
-            if v.has(x.1) && bgit.names.read(repo, t) != .Some(x.1) { tips.push(x.1) }
-        } else if x.0.starts_with("refs/tags/") && v.has(x.1) && bgit.names.read(repo, x.0).is_none() {
-            tips.push(x.1)
-        }
+    let names: Set<str> = Set.new()
+    let folders: Set<str> = Set.new()
+    for one in bgit.names.all(repo, "refs/") {
+        if gone.contains(one.name) { continue }
+        let _ = names.insert(one.name.clone())
+        for folder in above(one.name) { let _ = folders.insert(folder.clone()) }
     }
-    let _ = bgit.fetch.whole(v, repo.common_dir, tips, known.clone())?
+    let unmade: Vec<str> = []
+    let plan: Vec<(str, str, bgit.Id)> = []
+    for x in h.offer.refs {
+        if x.0.starts_with("refs/heads/") && !f.name.is_empty() && (f.from.ends_with("*") || x.0 == f.from) { note.push("${x.1.hex()}\t${if x.0 == current { "" } else { "not-for-merge" }}\tbranch '${plain(x.0)}' of ${f.url}\n") }
+        let .Some(to) = mapped(f, x.0) else { continue }
+        if !bgit.refs.sound(to) || !bgit.refs.spelled(repo, to)? || folders.contains(to) || above(to).any({ one => names.contains(one) }) {
+            unmade.push(to.clone())
+            continue
+        }
+        if bgit.names.read(repo, to) == .Some(x.1) { continue }
+        if !v.has(x.1) { fail bgit.Refusal { code: "failed", message: "the server left out ${plain(x.0)}" } }
+        plan.push((x.0.clone(), to.clone(), x.1))
+    }
+    if f.name.is_empty() { if h.offer.head_id is .Some(id) { note = "${id.hex()}\t\t${f.url}\n" } }
+    let tips: Vec<bgit.Id> = []
+    for one in plan { tips.push(one.2) }
+    let fresh = bgit.fetch.whole(v, repo.common_dir, tips.clone(), known.clone())?
+    let checked = known.clone()
+    for id in tips { checked.push(id) }
+    let moved: Vec<str> = []
+    let labels: Vec<(str, str, bgit.Id)> = []
+    let marks: Vec<bgit.Id> = []
+    for x in h.offer.refs {
+        if tags == bgit.cli.clone.NO_TAGS || !x.0.starts_with("refs/tags/") || mapped(f, x.0).is_some() { continue }
+        if bgit.names.read(repo, x.0) is .Some(mine) {
+            if every_tag && mine != x.1 { moved.push(plain(x.0)) }
+            continue
+        }
+        if !v.has(x.1) { continue }
+        if tags == bgit.cli.clone.NEAR_TAGS && !h.had.contains(x.0) && !fresh.contains(h.offer.peeled.lookup(x.0) ?? x.1) { continue }
+        if !bgit.refs.sound(x.0) || !bgit.refs.spelled(repo, x.0)? || folders.contains(x.0) || above(x.0).any({ one => names.contains(one) }) {
+            unmade.push(x.0.clone())
+            continue
+        }
+        labels.push((x.0.clone(), x.0.clone(), x.1))
+        marks.push(x.1)
+    }
+    let sure: Option<Set<bgit.Id>> = try bgit.fetch.whole(v, repo.common_dir, marks, checked.clone())
+    for one in labels {
+        if sure.is_none() {
+            let alone: Option<Set<bgit.Id>> = try bgit.fetch.whole(v, repo.common_dir, [one.2], checked.clone())
+            if alone.is_none() {
+                if tags == bgit.cli.clone.ALL_TAGS { fail bgit.Refusal { code: "failed", message: "pieces behind ${plain(one.0)} are not here, so nothing was moved; git fetch brings them" } }
+                continue
+            }
+        }
+        plan.push((one.0.clone(), one.1.clone(), one.2))
+    }
     for name in gone.items_view() {
         let .Some(o) = bgit.names.read(repo, name) else { continue }
         bgit.refs.put(repo, held, name, .Some(o.oid()), .None)?
         forget_log(repo, name)
         moves.push((Move { from: "(none)", to: name.clone(), old: .Some(o), new: .None }, "- [deleted]", ""))
     }
-    let names: Set<str> = Set.new()
-    let folders: Set<str> = Set.new()
-    for one in bgit.names.all(repo, "refs/") {
-        let _ = names.insert(one.name.clone())
-        for folder in above(one.name) { let _ = folders.insert(folder.clone()) }
-    }
-    let unmade: Vec<str> = []
-    for x in h.offer.refs {
-        if x.0.starts_with("refs/heads/") && (f.from.ends_with("*") || x.0 == f.from) { note.push("${x.1.hex()}\t${if x.0 == current { "" } else { "not-for-merge" }}\tbranch '${plain(x.0)}' of ${f.url}\n") }
-        let to = ""
-        if mapped(f, x.0) is .Some(t) { to = t } else if x.0.starts_with("refs/tags/") && v.has(x.1) && bgit.names.read(repo, x.0).is_none() { to = x.0.clone() }
-        if to.is_empty() { continue }
-        if !bgit.refs.sound(to) || !bgit.refs.spelled(repo, to)? || folders.contains(to) || above(to).any({ one => names.contains(one) }) {
-            unmade.push(to.clone())
-            continue
-        }
+    for one in plan {
+        let (from, to, id) = (one.0.clone(), one.1.clone(), one.2)
         let old = bgit.names.read(repo, to)
-        if old == .Some(x.1) { continue }
-        if !v.has(x.1) { fail bgit.Refusal { code: "failed", message: "the server left out ${plain(x.0)}" } }
+        if old == .Some(id) { continue }
         let straight = true
         if old is .Some(o) {
-            if to.starts_with("refs/remotes/") { straight = bgit.choose.reaches(mut g, v, mut r, x.1, o) catch { bgit.Refusal { .. } => false } }
+            if to.starts_with("refs/remotes/") { straight = bgit.choose.reaches(mut g, v, mut r, id, o) catch { bgit.Refusal { .. } => false } }
         }
         if to.starts_with("refs/remotes/") { bgit.cli.commit.log_ready(repo, to)? }
-        bgit.refs.put(repo, held, to, if old is .Some(o) { .Some(o.oid()) } else { .None }, .Some(x.1.oid()))?
-        if to.starts_with("refs/remotes/") { bgit.cli.commit.log_move(repo, to, old, x.1, who, when, "$about: ${if old.is_none() { "storing head" } else if straight { "fast-forward" } else { "forced-update" }}")? }
-        let label = if old is .Some(o) { if straight { "  ${short(v, o)}..${short(v, x.1)}" } else { "+ ${short(v, o)}...${short(v, x.1)}" } } else if to.starts_with("refs/tags/") { "* [new tag]" } else { "* [new branch]" }
-        moves.push((Move { from: x.0.clone(), to, old, new: .Some(x.1) }, label, if straight { "" } else { "  (forced update)" }))
+        bgit.refs.put(repo, held, to, if old is .Some(o) { .Some(o.oid()) } else { .None }, .Some(id.oid()))?
+        if to.starts_with("refs/remotes/") { bgit.cli.commit.log_move(repo, to, old, id, who, when, "$about: ${if old.is_none() { "storing head" } else if straight { "fast-forward" } else { "forced-update" }}")? }
+        let label = if old is .Some(o) { if straight { "  ${short(v, o)}..${short(v, id)}" } else { "+ ${short(v, o)}...${short(v, id)}" } } else if to.starts_with("refs/tags/") { "* [new tag]" } else { "* [new branch]" }
+        moves.push((Move { from, to, old, new: .Some(id) }, label, if straight { "" } else { "  (forced update)" }))
     }
     std.sys.Fs.write("${repo.git_dir}/FETCH_HEAD", std.bytes.of_str(note)) ?? ()
     follow_head(repo, held, f, h.offer.head, settings, who, when)?
     bgit.refs.finish(held)?
     if !quiet { tell(f.url, moves, "From") }
+    if moved.len() > 0 { fail bgit.Refusal { code: "conflict", message: "the rest was fetched, but these tags differ here and there and were left as they are: ${std.text.join(moved, " ")}" } }
     if unmade.len() > 0 { fail bgit.Refusal { code: "conflict", message: "the rest was fetched, but these names cannot be kept on this disk beside the ones here, so use git for them: ${std.text.join(unmade, " ")}" } }
     h.offer
 }
@@ -306,18 +341,20 @@ pub fn run_fetch(at: bgit.cli.look.Where, args: [str], loud: bool) -> u8 needs {
     let name = ""
     let prune = false
     let quiet = false
+    let tags = false
     for w in args {
         match w {
             "-p" | "--prune" => prune = true,
             "-q" | "--quiet" => quiet = true,
-            "-t" | "--tags" | "-v" | "--progress" => {},
+            "-t" | "--tags" => tags = true,
+            "-v" | "--progress" => {},
             _ => {
                 if w.starts_with("-") || !name.is_empty() { fail bad("bgit fetch does not know '$w' yet; use git for this one") }
                 name = w.clone()
             },
         }
     }
-    let _ = fetch(at.repo, name, prune, quiet, loud, "fetch${if args.len() > 0 { " " } else { "" }}${std.text.join(args.to_vec(), " ")}")?
+    let _ = fetch(at.repo, name, prune, quiet, loud, "fetch${if args.len() > 0 { " " } else { "" }}${std.text.join(args.to_vec(), " ")}", tags)?
     0
 }
 
@@ -586,7 +623,7 @@ pub fn run_push(at: bgit.cli.look.Where, args: [str]) -> u8 needs { http.Client,
         .Web { url } => {
             if url.starts_with("https://") { fail bgit.Refusal { code: "unsupported", message: "pushing over https needs a password or token, which bgit does not handle; use an ssh address such as git@github.com:you/project" } }
             let o = try { bgit.fetch.offer(bgit.cli.call(http.ClientRequest.get("$url/info/refs?service=git-receive-pack"))?)? } catch {
-                bgit.Refusal { code: "not-found", .. } => bgit.fetch.Offer { refs: [], head: "", head_id: .None, can: ["side-band-64k", "report-status"] },
+                bgit.Refusal { code: "not-found", .. } => bgit.fetch.Offer { refs: [], head: "", head_id: .None, can: ["side-band-64k", "report-status"], peeled: Map.new() },
                 _ => ?,
             }
             aimed(mut orders, o)?
