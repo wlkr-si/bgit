@@ -16,14 +16,49 @@ priv fn few(names: Vec<str>) -> str {
 
 priv fn there(path: str) -> bool needs { std.sys.Fs } { try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false } }
 
-priv fn already(path: str, mode: u32, id: bgit.Id) -> bool needs { std.sys.Fs } {
-    if (mode >> 12) != 8 { return false }
+priv fn folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }
+
+priv fn already(root: str, path: [u8], mode: u32, id: bgit.Id, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut attrs: bgit.attrs.Attrs) -> bool needs { std.sys.Fs } {
+    let full = "$root/${std.text.from_utf8_lossy(path)}"
+    let kind = mode >> 12
+    if kind != 8 && kind != 10 { return false }
     let data: Vec<u8> = []
     try {
-        if !(std.sys.Fs.lstat(path)?.kind is .File) { return false }
-        data = std.sys.Fs.read(path)?
-    } catch { std.sys.IoError { .. } => return false }
-    bgit.Id.hash_of("blob", data) == id
+        let st = std.sys.Fs.lstat(full)?
+        if (kind == 8 && !(st.kind is .File)) || (kind == 10 && !(st.kind is .Symlink)) { return false }
+        bgit.disk.read(mut data, full, kind == 10)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+        bgit.Refusal { .. } => return false,
+    }
+    if bgit.Id.hash_of("blob", data) == id { return true }
+    if kind != 8 { return false }
+    let worn = attrs.of(path)
+    if !worn.ident && !worn.returns { return false }
+    try { r.expect(v, id, bgit.vault.BLOB)? } catch { bgit.Refusal { .. } => return false }
+    let as_written: Vec<u8> = []
+    as_written.push_bytes(r.data)
+    bgit.dress.wear(mut as_written, worn, id)
+    as_written.view_of().eq(data)
+}
+
+priv fn halfway(root: str, under: str, coming: Map<Vec<u8>, (u32, bgit.Id)>, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut attrs: bgit.attrs.Attrs, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > 200 { return false }
+    let list = try { std.sys.Fs.list_lossless("$root/$under")? } catch { std.sys.IoError { .. } => return false }
+    if list.invalid.len() > 0 { return false }
+    let std.os.DirListing { entries, invalid: _ } = move list
+    for e in entries {
+        let name = "$under/${e.name}"
+        if e.kind is .Dir {
+            if !halfway(root, name, coming, v, mut r, mut attrs, depth + 1) { return false }
+            continue
+        }
+        let key: Vec<u8> = []
+        key.push_str(name)
+        let .Some(want) = coming.get_cloned(key) else { return false }
+        if !already(root, key, want.0, want.1, v, mut r, mut attrs) { return false }
+    }
+    true
 }
 
 pub fn sparse(repo: git.Repo) -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -71,6 +106,10 @@ pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, fo
     }
     let staged: Map<Vec<u8>, (u32, bgit.Id)> = Map.new()
     if !force { for c in bgit.state.staged(v, d.index, head)? { staged.insert(c.path.clone(), (c.old_mode, c.old)) } }
+    let coming: Map<Vec<u8>, (u32, bgit.Id)> = Map.new()
+    for c in changes { if c.old_mode != 0 { coming.insert(c.path.clone(), (c.old_mode, c.old)) } }
+    let attrs = bgit.attrs.Attrs.under(repo.root, shared.habits)
+    let read = bgit.vault.Reader.new()
     let blocked: Vec<str> = []
     let loose: Vec<str> = []
     let gone: Vec<Vec<u8>> = []
@@ -89,8 +128,12 @@ pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, fo
                 continue
             }
             if edited.contains(c.path) {
-                if already("${repo.root}/$name", c.old_mode, c.old) {
+                if already(repo.root, c.path, c.old_mode, c.old, v, mut read, mut attrs) {
                     writes.push(bgit.plant.Leaf { path: c.path.clone(), mode: c.old_mode, id: c.old })
+                    continue
+                }
+                if c.old_mode == 0 && folder("${repo.root}/$name") && halfway(repo.root, name, coming, v, mut read, mut attrs, 0) {
+                    gone.push(c.path.clone())
                     continue
                 }
                 if !there("${repo.root}/$name") {
@@ -103,9 +146,7 @@ pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, fo
             if c.new_mode == 0 && c.old_mode != 0 && (std.sys.Fs.exists("${repo.root}/$name")? || (try std.sys.Fs.lstat("${repo.root}/$name")).is_ok()) {
                 let st = std.sys.Fs.lstat("${repo.root}/$name")?
                 if !(st.kind is .Dir) {
-                    let data: Vec<u8> = []
-                    let same = try { bgit.disk.read(mut data, "${repo.root}/$name", st.kind is .Symlink)?; bgit.Id.hash_of("blob", data) == c.old } catch { bgit.Refusal { .. } => false }
-                    if !same && !(fold && leaving.contains(std.text.ascii_lower_str(name))) {
+                    if !already(repo.root, c.path, c.old_mode, c.old, v, mut read, mut attrs) && !(fold && leaving.contains(std.text.ascii_lower_str(name))) {
                         loose.push(name)
                         continue
                     }
