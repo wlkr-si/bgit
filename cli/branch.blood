@@ -19,6 +19,26 @@ priv fn heads_elsewhere(repo: git.Repo) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+priv fn without(text: str, name: str) -> str {
+    let head = "[branch \"$name\"]"
+    let out = ""
+    let inside = false
+    for line in text.lines() {
+        let bare = line.trim()
+        if bare.starts_with("[") { inside = bare == head }
+        if !inside { out.push("$line\n") }
+    }
+    out
+}
+
+priv fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { out.push(std.text.ascii_lower(s.byte(i))) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn refused(message: str) -> bgit.Refusal { bgit.Refusal { code: "refused", message: message.clone() } }
+
 pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
     let words: Vec<str> = []
@@ -106,23 +126,46 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
     let when = bgit.cli.commit.moment(repo, "COMMITTER")?
     let busy = bgit.names.in_use(repo)
     if drop {
+        let problem: Option<bgit.Refusal> = .None
         for name in words {
             let whole = if far { "refs/remotes/$name" } else { "refs/heads/$name" }
-            let .Some(id) = bgit.names.read(repo, whole) else { fail bgit.Refusal { code: "not-found", message: "there is no branch called $name" } }
-            if !far && current == .Some(name.clone()) { fail bgit.Refusal { code: "refused", message: "you are on $name; switch to another branch before deleting it" } }
-            if !far && busy.any({ one => one.0 == name }) { fail bgit.Refusal { code: "refused", message: "$name is in use in another worktree or in the middle of a rebase or bisect, so it was left alone" } }
+            let found = bgit.names.read(repo, whole)
+            let why: Option<bgit.Refusal> = if found.is_none() { .Some(bgit.Refusal { code: "not-found", message: "there is no branch called $name" }) }
+                else if !far && current == .Some(name.clone()) { .Some(refused("you are on $name; switch to another branch before deleting it")) }
+                else if !far && busy.any({ one => one.0 == name }) { .Some(refused("$name is in use in another worktree or in the middle of a rebase or bisect, so it was left alone")) }
+                else if !bgit.refs.spelled(repo, whole)? { .Some(refused("$name differs only in spelling from a name that is already here, and this disk cannot tell them apart; use git for this one")) }
+                else { .None }
+            let .Some(id) = found else {
+                if problem.is_none() { problem = why }
+                continue
+            }
+            if why.is_some() {
+                if problem.is_none() { problem = why }
+                continue
+            }
             if !far && !force {
                 let up: Option<bgit.Id> = if bgit.names.tracked(repo, name) is .Some(t) { bgit.names.read(repo, t) } else { .None }
                 if up.is_none() { up = bgit.names.read(repo, "HEAD") }
-                let .Some(base) = up else { fail bgit.Refusal { code: "refused", message: "there is no commit here to compare $name with, so its commits may be nowhere else; use -D to delete it anyway" } }
                 let h = bgit.history.History.new()
-                if !bgit.choose.reaches(mut h, v, mut r, base, id)? { fail bgit.Refusal { code: "refused", message: "$name has commits that are nowhere else; use -D to delete it anyway" } }
+                let merged = if up is .Some(base) { bgit.choose.reaches(mut h, v, mut r, base, id)? } else { false }
+                if !merged {
+                    if problem.is_none() { problem = .Some(refused(if up.is_none() { "there is no commit here to compare $name with, so its commits may be nowhere else; use -D to delete it anyway" } else { "$name has commits that are nowhere else; use -D to delete it anyway" })) }
+                    continue
+                }
             }
+            let text = bgit.disk.text("${repo.common_dir}/$whole") ?? ""
+            let was = if text.starts_with("ref: ") { text[5..text.len()].trim().clone() } else { short(v, id) }
             bgit.refs.put(repo, held, whole, .Some(id.oid()), .None)?
-            std.sys.Fs.remove("${repo.common_dir}/logs/$whole") ?? ()
-            std.sys.Stdio.write_out("Deleted ${if far { "remote-tracking " } else { "" }}branch $name (was ${short(v, id)}).\n")?
+            if !far {
+                let path = "${repo.common_dir}/config"
+                let config = bgit.config.read(path)
+                let new = without(config, name)
+                if config.contains("[branch \"$name\"]") { bgit.refs.seal(bgit.refs.lock_file(repo, held, path)?, path, new)? }
+            }
+            std.sys.Stdio.write_out("Deleted ${if far { "remote-tracking " } else { "" }}branch $name (was $was).\n")?
         }
         bgit.refs.finish(held)?
+        if problem is .Some(p) { fail bgit.Refusal { code: p.code.clone(), message: p.message.clone() } }
         return 0
     }
     if rename {
@@ -130,33 +173,40 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
         let to = if words.len() > 0 { words[words.len() - 1].clone() } else { "" }
         if from.is_empty() || to.is_empty() || words.len() > 2 { fail bad("say the new name: bgit branch -m [OLD] NEW") }
         let .Some(id) = bgit.names.read(repo, "refs/heads/$from") else { fail bgit.Refusal { code: "not-found", message: "there is no branch called $from" } }
-        if !git.refs.is_safe_ref_name("refs/heads/$to") || to.starts_with("-") { fail bad("'$to' is not a name a branch can have") }
-        if bgit.names.read(repo, "refs/heads/$to").is_some() && !force { fail bgit.Refusal { code: "refused", message: "there is already a branch called $to" } }
-        if busy.any({ one => (one.0 == from && one.1 != repo.git_dir) || one.0 == to }) { fail bgit.Refusal { code: "refused", message: "$from or $to is in use in another worktree or in the middle of a rebase or bisect, so nothing was renamed" } }
-        let logs = "${repo.common_dir}/logs/refs/heads"
-        let logged = std.sys.Fs.exists("$logs/$from")?
-        if logged {
-            bgit.cli.commit.log_ready(repo, "refs/heads/$from")?
-            let _ = std.sys.Fs.read("$logs/$from") catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "the history of $from cannot be read (${kind.message()}), so nothing was renamed" } }
+        if !bgit.refs.sound("refs/heads/$to") || to.starts_with("-") || to == "HEAD" { fail bad("'$to' is not a name a branch can have") }
+        let about = "Branch: renamed refs/heads/$from to refs/heads/$to"
+        if from != to {
+            if bgit.config.yes(bgit.config.of(repo), "core", "ignorecase", false) && lower(from) == lower(to) { fail refused("$from and $to differ only by capitals, and this disk cannot tell them apart; use git for this one") }
+            if bgit.names.read(repo, "refs/heads/$to").is_some() && !force { fail refused("there is already a branch called $to") }
+            if busy.any({ one => (one.0 == from && one.1 != repo.git_dir) || one.0 == to }) { fail refused("$from or $to is in use in another worktree or in the middle of a rebase or bisect, so nothing was renamed") }
+            let logs = "${repo.common_dir}/logs/refs/heads"
+            let logged = std.sys.Fs.exists("$logs/$from")?
+            if logged {
+                bgit.cli.commit.log_ready(repo, "refs/heads/$from")?
+                let _ = std.sys.Fs.read("$logs/$from") catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "the history of $from cannot be read (${kind.message()}), so nothing was renamed" } }
+            }
+            let taken = bgit.names.read(repo, "refs/heads/$to")
+            bgit.refs.put(repo, held, "refs/heads/$to", if taken is .Some(o) { .Some(o.oid()) } else { .None }, .Some(id.oid()))?
+            if current == .Some(from.clone()) {
+                let path = "${repo.git_dir}/HEAD"
+                bgit.refs.seal(bgit.refs.lock_file(repo, held, path)?, path, "ref: refs/heads/$to\n")?
+            }
+            if logged {
+                std.sys.Fs.rename("$logs/$from", "$logs/.bgit-moving")?
+                std.sys.Fs.make_dir_all(std.path.parent("$logs/$to") ?? logs)?
+                let _ = bgit.refs.clear_empty("$logs/$to")?
+                std.sys.Fs.rename("$logs/.bgit-moving", "$logs/$to")?
+            }
+            bgit.refs.put(repo, held, "refs/heads/$from", .Some(id.oid()), .None)?
         }
-        let taken = bgit.names.read(repo, "refs/heads/$to")
-        bgit.refs.put(repo, held, "refs/heads/$to", if taken is .Some(o) { .Some(o.oid()) } else { .None }, .Some(id.oid()))?
-        if current == .Some(from.clone()) {
-            let path = "${repo.git_dir}/HEAD"
-            bgit.refs.seal(bgit.refs.lock_file(repo, held, path)?, path, "ref: refs/heads/$to\n")?
+        bgit.cli.commit.log_move(repo, "refs/heads/$to", .Some(id), id, who, when, about)?
+        if current == .Some(from.clone()) { bgit.cli.commit.log_move(repo, "HEAD", .Some(id), id, who, when, about)? }
+        if from != to {
+            let path = "${repo.common_dir}/config"
+            let text = bgit.config.read(path)
+            let new = text.replace("[branch \"$from\"]", "[branch \"$to\"]")
+            if new != text { bgit.refs.seal(bgit.refs.lock_file(repo, held, path)?, path, new)? }
         }
-        bgit.refs.put(repo, held, "refs/heads/$from", .Some(id.oid()), .None)?
-        if logged {
-            std.sys.Fs.rename("$logs/$from", "$logs/.bgit-moving")?
-            std.sys.Fs.make_dir_all(std.path.parent("$logs/$to") ?? logs)?
-            std.sys.Fs.rename("$logs/.bgit-moving", "$logs/$to")?
-        }
-        bgit.cli.commit.log_move(repo, "refs/heads/$to", .Some(id), id, who, when, "Branch: renamed refs/heads/$from to refs/heads/$to")?
-        if current == .Some(from.clone()) { bgit.cli.commit.log_move(repo, "HEAD", .Some(id), id, who, when, "Branch: renamed refs/heads/$from to refs/heads/$to")? }
-        let path = "${repo.common_dir}/config"
-        let text = bgit.config.read(path)
-        let new = text.replace("[branch \"$from\"]", "[branch \"$to\"]")
-        if new != text { bgit.refs.seal(bgit.refs.lock_file(repo, held, path)?, path, new)? }
         bgit.refs.finish(held)?
         return 0
     }
