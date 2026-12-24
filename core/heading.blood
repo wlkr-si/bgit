@@ -1,0 +1,755 @@
+namespace bgit.heading
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn word(c: u8) -> bool { letter(c) || digit(c) || c == '_' }
+
+priv fn sp(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn at(d: [u8], i: u64) -> u8 { if i < d.len() { d[i] } else { 0 } }
+
+priv fn inside(c: u8, set: str) -> bool {
+    for i in 0..set.len() { if set.byte(i) == c { return true } }
+    false
+}
+
+priv fn skip(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && sp(d[i]) { i += 1 }
+    i
+}
+
+priv fn gap(d: [u8], from: u64) -> Option<u64> {
+    let i = skip(d, from)
+    if i == from { .None } else { .Some(i) }
+}
+
+priv fn lit(d: [u8], i: u64, name: str) -> bool { i + name.len() <= d.len() && d[i..i + name.len()].starts_with(name) }
+
+priv fn fold(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn like(d: [u8], i: u64, name: str) -> bool {
+    if i + name.len() > d.len() { return false }
+    for k in 0..name.len() { if fold(d[i + k]) != name.byte(k) { return false } }
+    true
+}
+
+priv fn glyph(d: [u8], i: u64) -> (u32, u64) {
+    let c = d[i]
+    if c < 128 { return (c.to_u32(), 1) }
+    let (long, start, least) = if (c & 224) == 192 { (2u64, (c & 31).to_u32(), 128u32) }
+        else if (c & 240) == 224 { (3u64, (c & 15).to_u32(), 2048u32) }
+        else if (c & 248) == 240 { (4u64, (c & 7).to_u32(), 65536u32) }
+        else { return (0, 0) }
+    if i + long > d.len() { return (0, 0) }
+    let n = start
+    for k in 1..long {
+        let next = d[i + k]
+        if (next & 192) != 128 { return (0, 0) }
+        n = (n << 6) | (next & 63).to_u32()
+    }
+    if n < least || n > 1114111 || (n >= 55296 && n <= 57343) { return (0, 0) }
+    (n, long)
+}
+
+priv fn sound(d: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] < 128 {
+            i += 1
+            continue
+        }
+        let (_, n) = glyph(d, i)
+        if n == 0 { break }
+        i += n
+    }
+    i
+}
+
+priv fn blank(d: [u8], i: u64) -> u64 {
+    if i >= d.len() { return 0 }
+    let c = d[i]
+    if c == ' ' || (c >= 9 && c <= 13) { return 1 }
+    if c < 128 { return 0 }
+    let (n, long) = glyph(d, i)
+    let wide = n == 5760 || (n >= 8192 && n <= 8198) || (n >= 8200 && n <= 8202) || n == 8232 || n == 8233 || n == 8287 || n == 12288
+    if wide { long } else { 0 }
+}
+
+priv fn blanks(d: [u8], from: u64) -> u64 {
+    let i = from
+    while blank(d, i) > 0 { i += blank(d, i) }
+    i
+}
+
+priv fn named(d: [u8], i: u64) -> u64 {
+    if i >= d.len() { return 0 }
+    let c = d[i]
+    if c < 128 { return if letter(c) || digit(c) { 1 } else { 0 } }
+    let (n, long) = glyph(d, i)
+    if long == 0 || n == 178 || n == 179 || n == 185 || (n >= 188 && n <= 190) { return 0 }
+    if std.text.is_alphanumeric(std.text.Char(n)) { long } else { 0 }
+}
+
+priv fn keyword(d: [u8], i: u64, names: [str]) -> u64 {
+    for name in names { if lit(d, i, name) { return name.len() } }
+    0
+}
+
+priv fn one_of(d: [u8], i: u64, names: [str], after: str) -> bool {
+    for name in names { if lit(d, i, name) && i + name.len() < d.len() && inside(d[i + name.len()], after) { return true } }
+    false
+}
+
+priv fn lower_words(d: [u8], from: u64, stops: [str], after: str, extra: str) -> bool {
+    let i = from
+    while true {
+        if one_of(d, i, stops, after) { return true }
+        let k = i
+        while k < d.len() && ((d[k] >= 'a' && d[k] <= 'z') || inside(d[k], extra)) { k += 1 }
+        if k == i { return false }
+        let .Some(next) = gap(d, k) else { return false }
+        i = next
+    }
+    false
+}
+
+priv fn ada(d: [u8]) -> Option<u64> {
+    let i = skip(d, 0)
+    if lit_word(d, i, "with") { return .None }
+    for p in 0..d.len() {
+        if p > 0 && !sp(d[p - 1]) { continue }
+        let end: u64 = 0
+        if like(d, p, "renames") { end = p + 7 }
+        if like(d, p, "is") {
+            if gap(d, p + 2) is .Some(k) {
+                if like(d, k, "new") { end = k + 3 }
+                if like(d, k, "separate") { end = k + 8 }
+            }
+        }
+        if end > 0 && (end == d.len() || sp(d[end])) { return .None }
+    }
+    for name in ["procedure", "function", "package", "protected", "task"] {
+        if like(d, i, name) && gap(d, i + name.len()) is .Some(_) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn lit_word(d: [u8], i: u64, name: str) -> bool { like(d, i, name) && i + name.len() < d.len() && sp(d[i + name.len()]) }
+
+priv fn shell_name(d: [u8], from: u64) -> u64 {
+    if !(letter(at(d, from)) || at(d, from) == '_') { return from }
+    let i = from
+    while i < d.len() && word(d[i]) { i += 1 }
+    i
+}
+
+priv fn pair(d: [u8], from: u64) -> bool {
+    let i = skip(d, from)
+    at(d, i) == '(' && at(d, skip(d, i + 1)) == ')'
+}
+
+priv fn bash(d: [u8]) -> Option<u64> {
+    let i = skip(d, 0)
+    if lit(d, i, "function") {
+        if gap(d, i + 8) is .Some(k) {
+            let end = shell_name(d, k)
+            if end > k && (pair(d, end) || gap(d, end) is .Some(_)) { return .Some(i) }
+        }
+    }
+    let end = shell_name(d, i)
+    if end > i && pair(d, end) { .Some(i) } else { .None }
+}
+
+priv fn bibtex(d: [u8]) -> Option<(u64, u64)> {
+    let low: u64 = 0
+    while sound(d[low..d.len()]) < d.len() - low { low += sound(d[low..d.len()]) + 1 }
+    for p in low..d.len() {
+        if d[p] != '@' || !letter(at(d, p + 1)) { continue }
+        let i = p + 1
+        while i < d.len() && letter(d[i]) { i += 1 }
+        i = skip(d, i)
+        if at(d, i) == '{' { i += 1 }
+        i = skip(d, i)
+        while i < d.len() && !inside(d[i], " \t\"@',\\#}{~%") { i += 1 }
+        return .Some((p, i))
+    }
+    .None
+}
+
+priv fn plain(d: [u8], i: u64) -> u64 {
+    let n = named(d, i)
+    if n > 0 { return n }
+    if i < d.len() && inside(d[i], "[]@._") { 1 } else { 0 }
+}
+
+priv fn within(d: [u8], i: u64) -> u64 {
+    let n = named(d, i)
+    if n > 0 { return n }
+    if i < d.len() && inside(d[i], "[]@_, \t<>") { 1 } else { 0 }
+}
+
+priv const FIRST: u16 = 1
+priv const TYPE: u16 = 2
+priv const ANGLE: u16 = 4
+priv const GAP: u16 = 8
+priv const METHOD: u16 = 16
+priv const HELD: u16 = 32
+priv const PROPERTY: u16 = 64
+priv const WRAPPED: u16 = 128
+priv const OPENED: u16 = 256
+priv const HOLDING: u16 = 512
+priv const WRAPPING: u16 = 1024
+
+priv fn reach(mut states: Vec<u16>, i: u64, bits: u16) { states[i] = states[i] | bits }
+
+priv fn declared(d: [u8], from: u64) -> bool {
+    let states: Vec<u16> = []
+    for _ in 0..d.len() + 1 { states.push(0) }
+    if from >= d.len() { return false }
+    states[from] = FIRST
+    let bad: u64 = 0
+    let colon: u64 = 0
+    for i in 0..d.len() {
+        if inside(d[i], ";=:,()") { bad = i + 1 }
+        if d[i] == ';' { colon = i + 1 }
+    }
+    for i in from..d.len() {
+        let now = states[i]
+        if now == 0 { continue }
+        let c = d[i]
+        let long = plain(d, i)
+        let deep = within(d, i)
+        let after = i + std.num.max(long, 1)
+        if (now & FIRST) != 0 && long > 0 { reach(mut states, after, TYPE) }
+        if (now & OPENED) != 0 && deep > 0 { reach(mut states, i + deep, ANGLE) }
+        if (now & HOLDING) != 0 && deep > 0 { reach(mut states, i + deep, HELD) }
+        if (now & WRAPPING) != 0 && deep > 0 { reach(mut states, i + deep, WRAPPED) }
+        if (now & TYPE) != 0 {
+            if long > 0 { reach(mut states, after, TYPE) }
+            if c == '<' { reach(mut states, i + 1, OPENED) }
+            if sp(c) { reach(mut states, i + 1, GAP) }
+        }
+        if (now & ANGLE) != 0 && deep > 0 {
+            reach(mut states, i + deep, ANGLE)
+            if c == '>' { reach(mut states, i + 1, TYPE) }
+        }
+        if (now & GAP) != 0 {
+            if sp(c) { reach(mut states, i + 1, GAP) }
+            if long > 0 { reach(mut states, after, TYPE | METHOD | PROPERTY) }
+        }
+        if (now & METHOD) != 0 {
+            if long > 0 { reach(mut states, after, METHOD) }
+            if c == '<' { reach(mut states, i + 1, HOLDING) }
+        }
+        if (now & HELD) != 0 && deep > 0 {
+            reach(mut states, i + deep, HELD)
+            if c == '>' { reach(mut states, i + 1, METHOD) }
+        }
+        if (now & PROPERTY) != 0 {
+            if long > 0 { reach(mut states, after, PROPERTY) }
+            if c == '<' { reach(mut states, i + 1, WRAPPING) }
+        }
+        if (now & WRAPPED) != 0 && deep > 0 {
+            reach(mut states, i + deep, WRAPPED)
+            if c == '>' { reach(mut states, i + 1, PROPERTY) }
+        }
+    }
+    for i in from..d.len() + 1 {
+        if (states[i] & PROPERTY) != 0 && i >= bad { return true }
+        if (states[i] & METHOD) != 0 {
+            let open = skip(d, i)
+            if at(d, open) == '(' && open >= colon { return true }
+        }
+    }
+    false
+}
+
+priv fn csharp(d: [u8]) -> Option<u64> {
+    let from = skip(d, 0)
+    for p in 0..d.len() {
+        if p > 0 && !sp(d[p - 1]) { continue }
+        for name in ["if", "else", "for", "foreach", "while", "do", "switch", "case", "default", "return", "new", "using", "lock", "catch", "throw", "fixed"] {
+            let end = p + name.len()
+            if lit(d, p, name) && (end == d.len() || inside(d[end], " \t(")) { return .None }
+        }
+    }
+    if lit(d, from, "namespace") && gap(d, from + 9) is .Some(_) { return .Some(from) }
+    let i = from
+    while true {
+        for name in ["class", "struct", "interface", "enum", "record"] { if lit(d, i, name) && gap(d, i + name.len()) is .Some(_) { return .Some(from) } }
+        let n = keyword(d, i, ["static", "public", "private", "protected", "internal", "sealed", "abstract", "partial", "unsafe", "record"])
+        if n == 0 { break }
+        let .Some(next) = gap(d, i + n) else { break }
+        i = next
+    }
+    if declared(d, from) { .Some(from) } else { .None }
+}
+
+priv fn css(d: [u8]) -> Option<u64> {
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let n = blank(d, i)
+        if n > 0 {
+            i += n
+            continue
+        }
+        last = i + 1
+        i += 1
+    }
+    if last > 0 && (d[last - 1] == ':' || d[last - 1] == ';') { return .None }
+    let c = at(d, 0)
+    if word(c) || (inside(c, ":#.@[") && word(at(d, 1))) { .Some(0) } else { .None }
+}
+
+priv fn elixir(d: [u8]) -> Option<u64> {
+    let i = skip(d, 0)
+    for name in ["defmacro", "defmodule", "defimpl", "defprotocol", "defp", "def", "test"] {
+        if lit(d, i, name) && gap(d, i + name.len()) is .Some(_) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn fortran(d: [u8]) -> Option<u64> {
+    let i = skip(d, 0)
+    if inside(at(d, 0), "cC*") || at(d, i) == '!' { return .None }
+    if like(d, i, "module") {
+        if gap(d, i + 6) is .Some(k) { if like(d, k, "procedure") && sp(at(d, k + 9)) { return .None } }
+    }
+    let k = i
+    if like(d, k, "end") { if gap(d, k + 3) is .Some(next) { k = next } }
+    let past: u64 = 0
+    if like(d, k, "program") { past = k + 7 }
+    if like(d, k, "module") { past = k + 6 }
+    if like(d, k, "block") { if gap(d, k + 5) is .Some(next) { if like(d, next, "data") { past = next + 4 } } }
+    if past > 0 && gap(d, past) is .Some(name) && letter(at(d, name)) { return .Some(i) }
+    for p in i..d.len() {
+        let c = d[p]
+        if c == '!' || c == '\'' || c == '"' { break }
+        if p > i && !sp(d[p - 1]) { continue }
+        let n: u64 = if like(d, p, "subroutine") { 10 } else if like(d, p, "function") { 8 } else { 0 }
+        if n > 0 && gap(d, p + n) is .Some(name) && letter(at(d, name)) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn fountain(d: [u8]) -> Option<u64> {
+    if at(d, 0) == '.' && d.len() > 1 && d[1] != '.' { return .Some(0) }
+    let ends: Vec<u64> = []
+    if like(d, 0, "int") {
+        ends.push(3)
+        let k: u64 = if at(d, 3) == '.' { 4 } else { 3 }
+        if like(d, k, "/ext") { ends.push(k + 4) }
+    }
+    if like(d, 0, "ext") || like(d, 0, "est") || like(d, 0, "i/e") { ends.push(3) }
+    for end in ends { if at(d, end) == '.' || at(d, end) == ' ' { return .Some(0) } }
+    .None
+}
+
+priv fn html(d: [u8]) -> Option<u64> {
+    let i = skip(d, 0)
+    if at(d, i) != '<' || (at(d, i + 1) != 'h' && at(d, i + 1) != 'H') || at(d, i + 2) < '1' || at(d, i + 2) > '6' { return .None }
+    let k = i + 3
+    if at(d, k) == '>' { return .Some(i) }
+    if sp(at(d, k)) && std.bytes.find_byte(d, k, d.len(), '>') < d.len() { .Some(i) } else { .None }
+}
+
+priv fn ini(d: [u8]) -> Option<(u64, u64)> {
+    let i = skip(d, 0)
+    if at(d, i) != '[' { return .None }
+    let end = std.bytes.find_byte(d, i + 1, d.len(), ']')
+    if end == d.len() || end == i + 1 { return .None }
+    .Some((0, end + 1))
+}
+
+priv fn java(d: [u8]) -> Option<u64> {
+    let i = skip(d, 0)
+    if keyword(d, i, ["catch", "do", "for", "if", "instanceof", "new", "return", "switch", "throw", "while"]) > 0 { return .None }
+    let k = i
+    while true {
+        for name in ["class", "enum", "interface", "record"] { if lit(d, k, name) && gap(d, k + name.len()) is .Some(_) { return .Some(i) } }
+        let end = k
+        while end < d.len() && ((d[end] >= 'a' && d[end] <= 'z') || d[end] == '-') { end += 1 }
+        if end == k { break }
+        let .Some(next) = gap(d, end) else { break }
+        k = next
+    }
+    let p = i
+    let types: u64 = 0
+    while p < d.len() {
+        if types > 0 && (letter(d[p]) || d[p] == '_') {
+            let end = p
+            while end < d.len() && word(d[end]) { end += 1 }
+            let open = skip(d, end)
+            if at(d, open) == '(' && std.bytes.find_byte(d, open, d.len(), ';') == d.len() { return .Some(i) }
+        }
+        if !(letter(d[p]) || inside(d[p], "_<>&")) { break }
+        let end = p + 1
+        while end < d.len() && (word(d[end]) || inside(d[end], "?&<>.,[]")) { end += 1 }
+        let .Some(next) = gap(d, end) else { break }
+        p = next
+        types += 1
+    }
+    .None
+}
+
+priv fn kotlin(d: [u8]) -> Option<u64> {
+    let i = skip(d, 0)
+    if lower_words(d, i, ["fun", "class", "interface"], " \t", "") { .Some(i) } else { .None }
+}
+
+priv fn matlab(d: [u8]) -> Option<u64> {
+    let marks: u64 = if lit(d, 0, "%%%") { 3 } else if lit(d, 0, "%%") || lit(d, 0, "##") { 2 } else { 0 }
+    if marks > 0 && blank(d, marks) > 0 { return .Some(0) }
+    let i = blanks(d, 0)
+    for name in ["classdef", "function"] { if lit(d, i, name) && blank(d, i + name.len()) > 0 { return .Some(i) } }
+    .None
+}
+
+priv fn method(d: [u8], from: u64) -> bool {
+    if at(d, from) != '-' && at(d, from) != '+' { return false }
+    let i = skip(d, from + 1)
+    if at(d, i) != '(' { return false }
+    i = skip(d, i + 1)
+    if !(letter(at(d, i)) || at(d, i) == '_') { return false }
+    while i < d.len() && (word(d[i]) || sp(d[i]) || d[i] == '*') { i += 1 }
+    if at(d, i) != ')' { return false }
+    i = skip(d, i + 1)
+    letter(at(d, i)) || at(d, i) == '_'
+}
+
+priv fn objc(d: [u8]) -> Option<u64> {
+    for name in ["@implementation", "@interface", "@protocol"] { if lit(d, 0, name) && gap(d, name.len()) is .Some(_) { return .Some(0) } }
+    let i = skip(d, 0)
+    if keyword(d, i, ["do", "for", "if", "else", "return", "switch", "while"]) > 0 { return .None }
+    if method(d, i) { return .Some(i) }
+    let p = i
+    let types: u64 = 0
+    while p < d.len() {
+        let end = shell_name(d, p)
+        if end == p { break }
+        let open = skip(d, end)
+        if types > 0 && at(d, open) == '(' && std.bytes.find_byte(d, open, d.len(), ';') == d.len() { return .Some(i) }
+        if open == end { break }
+        p = open
+        types += 1
+    }
+    .None
+}
+
+priv fn pascal(d: [u8]) -> Option<u64> {
+    let k: u64 = 0
+    if lit(d, 0, "class") { if gap(d, 5) is .Some(next) { k = next } }
+    if lit(d, k, "procedure") || lit(d, k, "function") { return .Some(0) }
+    if keyword(d, 0, ["constructor", "destructor", "interface", "implementation", "initialization", "finalization"]) > 0 { return .Some(0) }
+    for p in 0..d.len() {
+        if d[p] != '=' { continue }
+        let after = skip(d, p + 1)
+        if lit(d, after, "class") || lit(d, after, "record") { return .Some(0) }
+    }
+    .None
+}
+
+priv fn php(d: [u8]) -> Option<u64> {
+    let i = skip(d, 0)
+    let k = i
+    while true {
+        if lit(d, k, "function") { return .Some(i) }
+        let n = keyword(d, k, ["public", "private", "protected", "static", "abstract", "final"])
+        if n == 0 { break }
+        let .Some(next) = gap(d, k + n) else { break }
+        k = next
+    }
+    if keyword(d, i, ["class", "enum", "interface", "trait"]) > 0 { return .Some(i) }
+    let n = keyword(d, i, ["final", "abstract"])
+    if n > 0 { if gap(d, i + n) is .Some(next) { if lit(d, next, "class") { return .Some(i) } } }
+    .None
+}
+
+priv fn r(d: [u8]) -> Option<u64> {
+    let i = skip(d, 0)
+    if at(d, i) < 'A' || at(d, i) > 'z' { return .None }
+    let k = i + 1
+    while k < d.len() && (word(d[k]) || d[k] == '.') { k += 1 }
+    k = skip(d, k)
+    if lit(d, k, "<-") { k += 2 } else if at(d, k) == '=' { k += 1 } else { return .None }
+    if lit(d, skip(d, k), "function") { .Some(i) } else { .None }
+}
+
+priv fn ruby(d: [u8]) -> Option<u64> {
+    let i = skip(d, 0)
+    for name in ["class", "module", "def"] { if lit(d, i, name) && gap(d, i + name.len()) is .Some(_) { return .Some(i) } }
+    .None
+}
+
+priv fn defines(d: [u8], i: u64) -> bool {
+    if lit(d, i, "def") {
+        let after = i + 3
+        if inside(at(d, after), "-*/ \t") && after < d.len() { return true }
+        for name in ["ine", "struct", "syntax", "class", "method", "rules", "record", "proto", "alias"] {
+            let end = after + name.len()
+            if lit(d, after, name) && end < d.len() && inside(d[end], "-*/ \t") { return true }
+        }
+    }
+    for name in ["library", "module", "struct", "class"] {
+        let end = i + name.len()
+        if lit(d, i, name) && end < d.len() && inside(d[end], "*+ \t") { return true }
+    }
+    false
+}
+
+priv fn scheme(d: [u8]) -> Option<u64> {
+    if at(d, 0) == '(' { return .Some(0) }
+    let i = skip(d, 0)
+    if at(d, i) != '(' { return .None }
+    if defines(d, i + 1) { return .Some(i) }
+    if i <= 2 && at(d, 0) == ' ' && at(d, i - 1) == ' ' && like(d, i + 1, "def") { .Some(i) } else { .None }
+}
+
+priv fn attribute(d: [u8], from: u64) -> Option<u64> {
+    if at(d, from) != '@' || !(letter(at(d, from + 1)) || at(d, from + 1) == '_') { return .None }
+    let i = from + 1
+    while i < d.len() && word(d[i]) { i += 1 }
+    if at(d, i) == '(' {
+        i += 1
+        while i < d.len() && d[i] != '(' && d[i] != ')' { i += 1 }
+        if at(d, i) != ')' { return .None }
+        i += 1
+    }
+    gap(d, i)
+}
+
+priv fn swift(d: [u8]) -> Option<u64> {
+    let from = skip(d, 0)
+    let i = from
+    while attribute(d, i) is .Some(next) { i = next }
+    let names = ["func", "class", "struct", "enum", "protocol", "extension", "actor", "init", "deinit", "subscript"]
+    if lower_words(d, i, names, " \t(<?!", "") { .Some(from) } else { .None }
+}
+
+priv fn tex(d: [u8]) -> Option<u64> {
+    if at(d, 0) != '\\' { return .None }
+    let i: u64 = 1
+    while lit(d, i, "sub") { i += 3 }
+    let k = if lit(d, i, "section") { i + 7 } else if lit(d, 1, "chapter") { 8 } else if lit(d, 1, "part") { 5 } else { return .None }
+    if at(d, k) == '*' { k += 1 }
+    if at(d, k) == '{' { .Some(0) } else { .None }
+}
+
+priv fn c_title(d: [u8]) -> bool {
+    let i = skip(d, 0)
+    if letter(at(d, i)) || at(d, i) == '_' {
+        let j = i
+        while j < d.len() && word(d[j]) { j += 1 }
+        if at(d, j) == ':' {
+            let k = blanks(d, j + 1)
+            if k == d.len() || (d[k] == '/' && (at(d, k + 1) == '/' || at(d, k + 1) == '*')) { return false }
+        }
+    }
+    if letter(at(d, 0)) || at(d, 0) == '_' { return d.len() > 0 }
+    if lit(d, 0, "::") {
+        let k = blanks(d, 2)
+        return letter(at(d, k)) || at(d, k) == '_'
+    }
+    false
+}
+
+priv fn starts(d: [u8], i: u64, name: str) -> bool { lit(d, i, name) && !word(at(d, i + name.len())) }
+
+priv fn quote_end(d: [u8], from: u64, mark: u8) -> Option<u64> {
+    let end = std.bytes.find_byte(d, from, d.len(), mark)
+    if end == d.len() || end == from { .None } else { .Some(end + 1) }
+}
+
+priv fn rust_title(d: [u8]) -> Option<u64> {
+    let from = skip(d, 0)
+    let i = from
+    if lit(d, i, "pub") {
+        let k = i + 3
+        if at(d, k) == '(' { if quote_end(d, k + 1, ')') is .Some(end) { k = end } }
+        if gap(d, k) is .Some(next) { i = next }
+    }
+    let n = keyword(d, i, ["async", "const", "unsafe"])
+    if n > 0 {
+        if gap(d, i + n) is .Some(next) { i = next }
+    } else if lit(d, i, "extern") {
+        if gap(d, i + 6) is .Some(open) {
+            if at(d, open) == '"' { if quote_end(d, open + 1, '"') is .Some(end) { if gap(d, end) is .Some(next) { i = next } } }
+        }
+    }
+    for name in ["struct", "enum", "union", "mod", "trait", "fn", "impl", "macro_rules!"] {
+        if !lit(d, i, name) { continue }
+        let j = i + name.len()
+        if !(at(d, j) == '<' || sp(at(d, j))) { continue }
+        if std.bytes.find_byte(d, j, d.len(), ';') < d.len() { return .None }
+        return .Some(from)
+    }
+    .None
+}
+
+priv fn golang(d: [u8]) -> Option<(u64, u64)> {
+    let from = skip(d, 0)
+    if lit(d, from, "func") { return .Some((from, d.len())) }
+    if !lit(d, from, "type") || !sp(at(d, from + 4)) { return .None }
+    let upto: u64 = 0
+    for i in from + 5..d.len() {
+        let n = keyword(d, i, ["struct", "interface"])
+        if n > 0 {
+            let end = skip(d, i + n)
+            if at(d, end) == '{' { end = skip(d, end + 1) }
+            upto = end
+        }
+    }
+    if upto == 0 { .None } else { .Some((from, upto)) }
+}
+
+priv fn sub_name(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() {
+        let n = named(d, i)
+        if n > 0 {
+            i += n
+        } else if d[i] == '_' || d[i] == '\'' || d[i] == ':' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn perl_end(d: [u8], from: u64) -> bool {
+    let i = skip(d, from)
+    if at(d, i) == '{' { i = skip(d, i + 1) }
+    i == d.len() || d[i] == '#'
+}
+
+priv fn attributed(d: [u8], from: u64) -> bool {
+    let i = from + 1
+    while i < d.len() && d[i] != ';' && d[i] != '#' { i += 1 }
+    i == d.len() || d[i] == '#'
+}
+
+priv fn closing(d: [u8], from: u64) -> bool {
+    let i = skip(d, from)
+    if at(d, i) == ':' { attributed(d, i) } else { perl_end(d, i) }
+}
+
+priv fn perl_title(d: [u8]) -> bool {
+    if lit(d, 0, "package ") { return true }
+    if lit(d, 0, "=head") { return d.len() > 6 && digit(d[5]) && d[6] == ' ' }
+    if lit(d, 0, "sub ") {
+        let i = sub_name(d, 4)
+        if i == 4 { return false }
+        for k in 5..i { if d[k] == ':' { return attributed(d, k) } }
+        i = skip(d, i)
+        if at(d, i) == '(' {
+            let shut = std.bytes.find_byte(d, i, d.len(), ')')
+            return shut < d.len() && closing(d, shut + 1)
+        }
+        return closing(d, i)
+    }
+    for name in ["BEGIN", "END", "INIT", "CHECK", "UNITCHECK", "AUTOLOAD", "DESTROY"] { if lit(d, 0, name) { return perl_end(d, name.len()) } }
+    false
+}
+
+priv fn whole(from: Option<u64>, end: u64) -> Option<(u64, u64)> {
+    if from is .Some(i) { .Some((i, end)) } else { .None }
+}
+
+priv fn found(driver: bgit.attrs.Driver, d: [u8]) -> Option<(u64, u64)> {
+    let end = d.len()
+    match driver {
+        .Plain => if end > 0 && (letter(d[0]) || d[0] == '_' || d[0] == '$') { .Some((0, end)) } else { .None },
+        .C => if c_title(d) { .Some((0, end)) } else { .None },
+        .Python => {
+            let from = skip(d, 0)
+            let i = from
+            if lit(d, i, "async") { if gap(d, i + 5) is .Some(next) { i = next } }
+            let k = if lit(d, i, "def") { i + 3 } else if lit(d, from, "class") { from + 5 } else { end }
+            if k < end && sp(d[k]) { .Some((from, end)) } else { .None }
+        },
+        .Rust => whole(rust_title(d), end),
+        .Perl => {
+            let from: u64 = 0
+            let upto = end
+            for name in ["BEGIN", "END", "INIT", "CHECK", "UNITCHECK", "AUTOLOAD", "DESTROY"] { if starts(d, 0, name) { upto = name.len() } }
+            if lit(d, 0, "sub ") {
+                let open = skip(d, sub_name(d, 4))
+                let shut = if at(d, open) == '(' { std.bytes.find_byte(d, open, end, ')') } else { end }
+                if shut < end && closing(d, shut + 1) {
+                    from = open
+                    upto = shut + 1
+                }
+            }
+            if end > 0 && perl_title(d) { .Some((from, upto)) } else { .None }
+        },
+        .Go => golang(d),
+        .Bash => whole(bash(d), end),
+        .Dts => {
+            let from = skip(d, 0)
+            let open = std.bytes.find_byte(d, 0, end, ';') == end && std.bytes.find_byte(d, 0, end, '=') == end && from < end
+            let k = if open && d[from] == '&' { from + 1 } else { from }
+            let root = open && d[from] == '/'
+            let brace = if open { skip(d, from + 1) } else { 0 }
+            if open && k < end && (letter(d[k]) || d[k] == '_' || (root && at(d, brace) == '{')) { .Some((from, end)) } else { .None }
+        },
+        .Markdown => {
+            let i: u64 = 0
+            while i < 3 && at(d, i) == ' ' { i += 1 }
+            let marks: u64 = 0
+            while at(d, i + marks) == '#' { marks += 1 }
+            if marks > 0 && marks <= 6 && sp(at(d, i + marks)) { .Some((0, end)) } else { .None }
+        },
+        .Ada => whole(ada(d), end),
+        .Bibtex => bibtex(d),
+        .Csharp => whole(csharp(d), end),
+        .Css => whole(css(d), end),
+        .Elixir => whole(elixir(d), end),
+        .Fortran => whole(fortran(d), end),
+        .Fountain => whole(fountain(d), end),
+        .Html => whole(html(d), end),
+        .Ini => ini(d),
+        .Java => whole(java(d), end),
+        .Kotlin => whole(kotlin(d), end),
+        .Matlab => whole(matlab(d), end),
+        .Objc => whole(objc(d), end),
+        .Pascal => whole(pascal(d), end),
+        .Php => whole(php(d), end),
+        .R => whole(r(d), end),
+        .Ruby => whole(ruby(d), end),
+        .Scheme => whole(scheme(d), end),
+        .Swift => whole(swift(d), end),
+        .Tex => whole(tex(d), end),
+    }
+}
+
+pub fn title(driver: bgit.attrs.Driver, line: [u8], wide: bool, mut out: Vec<u8>) -> bool {
+    let end = line.len()
+    if end > 0 && line[end - 1] == '\n' {
+        end -= 1
+        if end > 0 && line[end - 1] == '\r' { end -= 1 }
+    }
+    let d = line[0..end]
+    let flat: Vec<u8> = []
+    if !wide { for c in d { flat.push(if c < 128 { c } else { 1 }) } }
+    let seen: [u8] = if wide { d } else { flat }
+    let good = sound(seen)
+    let part = match driver {
+        .Plain | .Bibtex => end,
+        .Perl => if lit(seen, 0, "package ") || lit(seen, 0, "=head") { good } else if good < end { return false } else { end },
+        .Dts | .Go | .Markdown | .Ini => good,
+        _ => if good < end { return false } else { end },
+    }
+    if driver is .Dts && (std.bytes.find_byte(seen, 0, end, ';') < end || std.bytes.find_byte(seen, 0, end, '=') < end) { return false }
+    let .Some((from, upto)) = found(driver, seen[0..part]) else { return false }
+    let stop = std.num.min(upto, from + 80)
+    while stop > from && bgit.blank(d[stop - 1]) { stop -= 1 }
+    stop = from + sound(d[from..stop])
+    out.clear()
+    out.push_bytes(d[from..stop])
+    true
+}
