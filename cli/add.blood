@@ -150,6 +150,32 @@ pub fn folder_only(root: str, x: bgit.index.Index, words: Vec<str>) needs { std.
     }
 }
 
+priv fn advised(repo: git.Repo, key: str) -> bool needs { std.sys.Fs, std.sys.Env } { bgit.config.yes(bgit.config.all(repo), "advice", key, true) }
+
+priv fn embedded(repo: git.Repo, list: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let hint = list.len() > 0 && advised(repo, "addembeddedrepo")
+    for name in list {
+        std.sys.Stdio.eprintln("warning: adding embedded git repository: $name")
+        if !hint { continue }
+        hint = false
+        for line in ["You've added another git repository inside your current repository.", "Clones of the outer repository will not contain the contents of", "the embedded repository and will not know how to obtain it.", "If you meant to add a submodule, use:", "", "\tgit submodule add <url> $name", "", "If you added this path by mistake, you can remove it from the", "index with:", "", "\tgit rm --cached $name", "", "See \"git help submodule\" for more information.", "Disable this message with \"git config set advice.addEmbeddedRepo false\""] {
+            std.sys.Stdio.eprintln(if line.is_empty() { "hint:" } else { "hint: $line" })
+        }
+    }
+}
+
+priv fn refused(repo: git.Repo, mut list: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    list.sort_by { a, b => a.cmp(b) }
+    let text = "The following paths are ignored by one of your .gitignore files:"
+    let last = ""
+    for name in list {
+        if name != last { text.push("\n$name") }
+        last = name.clone()
+    }
+    if advised(repo, "addignoredfile") { text.push("\nhint: Use -f if you really want to add them.\nhint: Disable this message with \"git config set advice.addIgnoredFile false\"") }
+    std.sys.Stdio.eprintln(text)
+}
+
 pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
     if repo.root.is_empty() { fail bad("this repository has no folder of files") }
@@ -183,7 +209,8 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
     }
     if specs.none() {
         if !everything && !only_known {
-            std.sys.Stdio.eprintln("Nothing specified, nothing added.\nhint: Maybe you wanted to say 'bgit add .'?")
+            std.sys.Stdio.eprintln("Nothing specified, nothing added.")
+            if advised(repo, "addemptypathspec") { std.sys.Stdio.eprintln("hint: Maybe you wanted to say 'git add .'?\nhint: Disable this message with \"git config set advice.addEmptyPathspec false\"") }
             return 0
         }
         specs.every = true
@@ -217,17 +244,23 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
         if !specs.has(path) || !had.insert(path.clone()) { continue }
         if std.sys.Fs.exists("${repo.root}/${std.text.from_utf8_lossy(path)}")? { paths.push(path) } else { gone.push(path) }
     }
+    let inner: Vec<str> = []
+    let nested: Set<Vec<u8>> = Set.new()
     for path in found.loose {
         let own = path.clone()
         if own.len() > 0 && own[own.len() - 1] == '/' {
             own.truncate(own.len() - 1)
-            if specs.has(own) { std.sys.Stdio.eprintln("warning: adding embedded git repository: ${std.text.from_utf8_lossy(own)}") }
+            if specs.has(own) {
+                inner.push(std.text.from_utf8_lossy(own))
+                let _ = nested.insert(own.clone())
+            }
         }
         if specs.has(own) && had.insert(own.clone()) { paths.push(own) }
     }
     if force { for one in forced(repo.root, d.index, specs, words)? { if had.insert(one.clone()) { paths.push(one.clone()) } } }
     if shared.compose && paths.any({ p => bgit.state.apart(p) && d.index.find(p).is_none() }) { fail bgit.Refusal { code: "unsupported", message: "a new file name is spelled with separate accent marks, which Git joins into one letter; nothing was staged, use git for this one" } }
     if bgit.cli.switch.sparse(repo) && paths.any({ p => d.index.find(p).is_none() }) { fail bgit.Refusal { code: "unsupported", message: "this is a sparse checkout, where bgit cannot tell which new files belong; nothing was staged, use git for this one" } }
+    let ignored: Vec<str> = []
     for w in words {
         if w.is_empty() { continue }
         let one = bgit.spec.Specs.new()
@@ -242,40 +275,52 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
             for k in 0..d.index.entries.len() { if one.has(d.index.path(k)) { known = true } }
             if known { continue }
         }
-        if !dry { bgit.refs.finish(held)? }
         if std.sys.Fs.exists("${repo.root}/$w")? {
-            if (std.sys.Fs.lstat("${repo.root}/$w")?.kind is .Dir) {
-                if !only_known { continue }
-                fail bgit.Refusal { code: "not-found", message: "nothing Git knows matches '$w'" }
-            }
-            if bgit.plant.folds(repo.root) {
+            let folder = std.sys.Fs.lstat("${repo.root}/$w")?.kind is .Dir
+            if !folder && bgit.plant.folds(repo.root) {
                 for k in 0..d.index.entries.len() {
                     let known = std.text.from_utf8_lossy(d.index.path(k))
-                    if std.text.lower(known) == std.text.lower(w) { fail bgit.Refusal { code: "refused", message: "Git has $w as $known; name it that way" } }
+                    if std.text.lower(known) == std.text.lower(w) {
+                        if !dry { bgit.refs.finish(held)? }
+                        fail bgit.Refusal { code: "refused", message: "Git has $w as $known; name it that way" }
+                    }
                 }
             }
-            fail bgit.Refusal { code: "refused", message: "$w is ignored by a .gitignore file; use -f to add it anyway" }
+            if !only_known && bgit.state.shut_out(repo.root, shared, w) is .Some(name) {
+                ignored.push(name)
+                continue
+            }
+            if folder && !only_known { continue }
         }
-        fail bgit.Refusal { code: "not-found", message: "nothing here matches '$w'" }
+        if !dry { bgit.refs.finish(held)? }
+        fail bgit.Refusal { code: "not-found", message: if only_known { "nothing Git knows matches '$w'" } else { "nothing here matches '$w'" } }
     }
+    let refusing = ignored.len() > 0
+    if refusing { refused(repo, mut ignored) }
+    embedded(repo, inner)
+    let status: u8 = if refusing { 1 } else { 0 }
     if dry || loud {
         let lines: Vec<(Vec<u8>, bool)> = []
         for p in paths { lines.push((p.clone(), true)) }
         for p in gone { lines.push((p.clone(), false)) }
         lines.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
         let out: Vec<u8> = []
-        for one in lines {
-            out.push_str(if one.1 { "add '" } else { "remove '" })
-            out.push_bytes(one.0)
-            out.push_str("'\n")
+        for fresh in [false, true] {
+            for one in lines {
+                if d.index.find(one.0).is_none() != fresh { continue }
+                out.push_str(if one.1 { "add '" } else { "remove '" })
+                out.push_bytes(one.0)
+                if nested.contains(one.0) { out.push('/') }
+                out.push_str("'\n")
+            }
         }
         std.sys.Stdio.write_out(out)?
-        if dry { return 0 }
+        if dry { return status }
     }
     if paths.len() > 0 || gone.len() > 0 {
         put(repo, v, mut d, paths, gone)?
         give(repo, mut d)?
     }
     bgit.refs.finish(held)?
-    0
+    status
 }
