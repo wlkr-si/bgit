@@ -31,6 +31,94 @@ pub fn grafted(repo: git.Repo) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     out
 }
 
+priv fn off(v: str) -> bool {
+    let w = std.text.lower(v)
+    w == "false" || w == "no" || w == "off" || w == "0" || w.is_empty()
+}
+
+priv fn covers(rule: str, url: str) -> bool {
+    if rule.contains("*") { return true }
+    let want: str = if rule.ends_with("/") { rule[0..rule.len() - 1].clone() } else { rule.clone() }
+    url == want || url.starts_with("$want/")
+}
+
+priv fn web(all: Vec<bgit.config.Line>, url: str, key: str) -> Option<str> {
+    let plain: Option<str> = .None
+    let near: Option<str> = .None
+    for l in all {
+        if l.key != key { continue }
+        if l.section == "http" { plain = .Some(l.value.clone()) }
+        if l.section.starts_with("http.") && covers(l.section[5..l.section.len()].clone(), url) { near = .Some(l.value.clone()) }
+    }
+    if near is .Some(v) { return .Some(v) }
+    plain
+}
+
+priv fn host_of(url: str) -> str {
+    let from: u64 = (url.find("://") ?? 0) + 3
+    let end = url.find_from("/", from) ?? url.len()
+    let at = url.find_from("@", from) ?? url.len()
+    let start = if at < end { at + 1 } else { from }
+    let host: str = url[start..end].clone()
+    let colon = host.find(":") ?? host.len()
+    host[0..colon].clone()
+}
+
+priv fn direct(host: str) -> bool needs { std.sys.Env } {
+    for one in (std.sys.Env.var("no_proxy") ?? std.sys.Env.var("NO_PROXY") ?? "").split(",") {
+        let want = one.trim()
+        if want == "*" || want == host || (!want.is_empty() && host.ends_with(if want.starts_with(".") { want.clone() } else { ".$want" })) { return true }
+    }
+    false
+}
+
+priv fn secret(url: str) -> bool {
+    if !url.contains("://") { return false }
+    let from: u64 = (url.find("://") ?? 0) + 3
+    let end = url.find_from("/", from) ?? url.len()
+    let at = url.find_from("@", from) ?? url.len()
+    let colon = url.find_from(":", from) ?? url.len()
+    at < end && colon < at
+}
+
+pub fn reach(text: str, remote: str, url: str, send: bool, copy: bool) needs { std.sys.Env } fails { bgit.Refusal } {
+    let protocol = match bgit.cli.pipe.way(url)? {
+        .Ssh { .. } => "ssh",
+        .Local { .. } => "file",
+        .Web { url: at } => if at.starts_with("https://") { "https" } else { "http" },
+    }
+    if std.sys.Env.var("GIT_ALLOW_PROTOCOL") is .Some(list) {
+        if !list.split(":").any({ p => p == protocol }) { fail no("GIT_ALLOW_PROTOCOL does not list $protocol, so Git would not connect") }
+    } else {
+        let usual = if protocol == "file" { "user" } else { "always" }
+        let how = std.text.lower(bgit.config.get(text, "protocol.$protocol", "allow") ?? bgit.config.get(text, "protocol", "allow") ?? usual)
+        if !(how == "always" || (how == "user" && !off(std.sys.Env.var("GIT_PROTOCOL_FROM_USER") ?? "1"))) { fail no("the settings do not allow $protocol here (protocol.allow is $how), so Git would not connect") }
+    }
+    if secret(url) && (bgit.config.get(text, "transfer", "credentialsinurl") ?? "") == "die" { fail no("transfer.credentialsInUrl is die and the address holds a password, so Git would not use it") }
+    if !remote.is_empty() && bgit.config.get(text, "remote.$remote", "vcs") is .Some(_) { fail no("remote.$remote.vcs names a remote helper, which bgit does not run; use git for this one") }
+    if !send {
+        if !remote.is_empty() && protocol != "http" && protocol != "https" && bgit.config.get(text, "remote.$remote", "uploadpack") is .Some(_) { fail no("remote.$remote.uploadpack names the program to run there, which bgit does not; use git for this one") }
+        if !copy && bgit.config.yes(text, "fetch", "fsckobjects", bgit.config.yes(text, "transfer", "fsckobjects", false)) { fail no("fetch.fsckObjects or transfer.fsckObjects asks for every piece to be checked, which bgit does not do; use git for this one") }
+    }
+    if protocol != "http" && protocol != "https" { return }
+    let all = bgit.config.entries(text)
+    let own: Option<str> = if remote.is_empty() { .None } else { bgit.config.get(text, "remote.$remote", "proxy") }
+    let proxy: Option<str> = if own is .Some(_) { own } else { web(all, url, "proxy") }
+    if proxy is .Some(p) {
+        if !p.is_empty() { fail no("a proxy is set for this address, which bgit does not use; use git for this one") }
+    } else if protocol == "http" && !direct(host_of(url)) && ["http_proxy", "all_proxy", "ALL_PROXY"].any({ name => !(std.sys.Env.var(name) ?? "").is_empty() }) {
+        fail no("a proxy is set in the environment, which bgit does not use for plain http; use git for this one")
+    }
+    if web(all, url, "followredirects") is .Some(v) && off(v) { fail no("http.followRedirects is off, and bgit follows redirects; use git for this one") }
+    if protocol != "https" { return }
+    for key in ["sslcainfo", "sslcapath", "pinnedpubkey", "sslversion"] {
+        if web(all, url, key) is .Some(_) { fail no("http.$key narrows which server is trusted, which bgit does not follow; use git for this one") }
+    }
+    for name in ["GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "GIT_SSL_VERSION"] {
+        if std.sys.Env.var(name) is .Some(_) { fail no("$name narrows which server is trusted, which bgit does not follow; use git for this one") }
+    }
+}
+
 pub fn ready(repo: git.Repo, verb: str, args: [str]) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     format(repo)?
     readable()?
