@@ -5,6 +5,7 @@ TICK = os.sysconf("SC_CLK_TCK")
 EVERY = 0.025
 ALONE_TOTAL = 0.25
 ALONE_ONE = 0.08
+APART = 60
 
 ap = argparse.ArgumentParser(description="Records git and bgit on one repository into race.json, taking turns, only while the machine is quiet.")
 ap.add_argument("repository")
@@ -100,11 +101,11 @@ class Window:
 
 
 def wait_quiet():
-    told = 0
+    told, began = 0, time.monotonic()
     while True:
         others, kept, rest, worst = Window().close(at_least=2.0)
         if args.any_load or (others <= ALONE_TOTAL and worst[0] <= ALONE_ONE and rest <= ALONE_TOTAL + 0.1 and available() > 3):
-            return
+            return time.monotonic() - began
         if time.monotonic() - told > 120:
             say("waiting: others use %.2f cores, most %s %.2f, all told %.2f, %.1f GB available" % (others, worst[1], worst[0], rest, available()))
             told = time.monotonic()
@@ -264,6 +265,18 @@ def clean(r, adding):
     return r["rest"] <= ALONE_TOTAL + 0.1 and r["disk"] < 4096
 
 
+class Broken(Exception):
+    pass
+
+
+def together(name, argv, cwd, unit, tracked):
+    while True:
+        try:
+            return measure(name, argv, cwd, unit, tracked)
+        except Broken:
+            say("%s: the quiet did not last, starting this command again" % name)
+
+
 def measure(name, argv, cwd, unit, tracked):
     adding = name == "add -A"
     out = {"git": os.path.join(shm, "git"), "bgit": os.path.join(shm, "bgit")}
@@ -283,7 +296,8 @@ def measure(name, argv, cwd, unit, tracked):
             while True:
                 if adding:
                     fresh(cwd)
-                wait_quiet()
+                if wait_quiet() > APART and (got["git"] or got["bgit"]):
+                    raise Broken
                 watch = Watch(cwd) if adding and not args.plain else None
                 r = run([who[p], *argv], cwd, "/dev/null" if args.plain else out[p], watch)
                 if r["code"]:
@@ -294,8 +308,8 @@ def measure(name, argv, cwd, unit, tracked):
                     watch.close()
                 thrown += 1
                 say("threw away %s %s: others %.2f, most %s %.2f, all told %.2f, disk blocks %d" % (p, name, r["others"], r["worst"][1], r["worst"][0], r["rest"], r["disk"]))
-                if thrown > 200:
-                    raise SystemExit("this machine is not quiet enough")
+                if thrown > 2 * args.runs:
+                    raise Broken
             if adding:
                 r["print"] = git(cwd, "write-tree")
                 if watch:
@@ -348,6 +362,31 @@ def under():
     raise SystemExit(code)
 
 
+def machine():
+    chip, cores, package = "", set(), ""
+    with open("/proc/cpuinfo") as f:
+        for l in f:
+            key, _, value = (x.strip() for x in l.partition(":"))
+            if key == "model name":
+                chip = value
+            elif key == "physical id":
+                package = value
+            elif key == "core id":
+                cores.add((package, value))
+    chip = re.sub(r"\(R\)|\(TM\)| CPU| @.*| w/.*", "", chip)
+    return "%s, %d cores, %d threads, Linux" % (chip, len(cores), os.cpu_count())
+
+
+def kept(result):
+    try:
+        with open(args.out) as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        return []
+    same = all(old.get(k) == result[k] for k in ("machine", "git", "bgit", "commits", "method"))
+    return old["runs"] if same and not args.any_load else []
+
+
 def main():
     if args.under:
         under()
@@ -375,11 +414,8 @@ def main():
         git(tree, "add", "-A")
         tracked = set(os.fsencode(p) for p in git(tree, "ls-files", "-z").split("\0") if p)
         say("add -A runs on a copy of %d files" % len(tracked))
-    with open("/proc/cpuinfo") as f:
-        chip = next(l.split(":", 1)[1].strip() for l in f if l.startswith("model name"))
-    chip = re.sub(r"\(R\)|\(TM\)| CPU| @.*", "", chip)
     result = {
-        "machine": "%s cores, %s, Linux" % ({6: "six"}.get(os.cpu_count(), os.cpu_count()), chip),
+        "machine": machine(),
         "git": git(repo, "--version").split()[-1],
         "bgit": "%s (%s)" % (subprocess.run([bgit, "--version"], stdout=subprocess.PIPE, check=True).stdout.decode().split()[-1], args.commit[:7]),
         "commits": int(git(repo, "rev-list", "--count", "HEAD")),
@@ -391,9 +427,17 @@ def main():
     if args.any_load:
         result["draft"] = True
         result["method"] = "DRAFT to fix the shape of this file: recorded on a busy machine, so the times are not a speed claim. " + result["method"]
+    order = [w[0] for w in wanted]
+    had = {} if args.plain else {r["name"]: r for r in kept(result)}
+    result["runs"] = [had[n] for n in order if n in had]
+    quick = ["log -20", "status", "diff %s %s" % (args.old, args.new), "log -p -2000", "log", "add -A", "blame %s" % args.file]
     try:
-        for name, argv, unit in wanted:
-            result["runs"].append(measure(name, argv, tree if name == "add -A" else repo, unit, tracked))
+        for name, argv, unit in sorted(wanted, key=lambda w: quick.index(w[0])):
+            if name in had:
+                say("%s: already recorded" % name)
+                continue
+            result["runs"].append(together(name, argv, tree if name == "add -A" else repo, unit, tracked))
+            result["runs"].sort(key=lambda r: order.index(r["name"]))
             if not args.plain:
                 with open(args.out + ".new", "w") as f:
                     json.dump(result, f, separators=(",", ":"), ensure_ascii=False)
