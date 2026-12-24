@@ -144,12 +144,18 @@ priv fn open_pack(dir: str, stem: str) -> Option<Pack> needs { std.sys.Fs } {
     .Some(Pack { idx, pack, rev, count, name: stem.clone() })
 }
 
+priv fn first_kind(path: str) -> bool needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return false }
+    raw.len() >= 1064 && std.bytes.load_u32_be(raw, 0) != 0xFF74_4F63 && raw.len() == 1064 + std.bytes.load_u32_be(raw, 1020).to_u64() * 24
+}
+
 pub fn open(objects: str) -> Vault needs { std.sys.Fs } fails { bgit.Refusal } { open_dirs(folders(objects)?)? }
 
 pub fn open_own(objects: str) -> Vault needs { std.sys.Fs } fails { bgit.Refusal } { open_dirs([objects.clone()])? }
 
 priv fn open_dirs(dirs: Vec<str>) -> Vault needs { std.sys.Fs } fails { bgit.Refusal } {
     let packs: Vec<Pack> = Vec.new_linear()
+    let unread = ""
     for dir in dirs {
         let home = "$dir/pack"
         let names: Vec<str> = []
@@ -159,11 +165,16 @@ priv fn open_dirs(dirs: Vec<str>) -> Vault needs { std.sys.Fs } fails { bgit.Ref
         for stem in names {
             match open_pack(home, stem) {
                 .Some(p) => packs.push_linear(move p),
-                .None => {},
+                .None => if first_kind("$home/$stem.idx") { unread = "$home/$stem.idx" },
             }
         }
     }
-    Vault { packs, layers: open_layers(dirs[0]), dirs: dirs.clone() }
+    let out = Vault { packs, layers: open_layers(dirs[0]), dirs: dirs.clone() }
+    if !unread.is_empty() {
+        close(move out)
+        fail bgit.Refusal { code: "unsupported", message: "$unread is a pack index of version 1, which bgit does not read; git index-pack --index-version=2 rewrites it, or use git" }
+    }
+    out
 }
 
 priv fn open_layer(path: str, base: u64) -> Option<Layer> needs { std.sys.Fs } {
@@ -650,6 +661,17 @@ pub fn Reader.size(mut r: Reader, v: Vault, id: bgit.Id) -> u64 needs { std.sys.
     r.data.len()
 }
 
+priv fn over(start: [u8]) -> bool {
+    let at: u64 = 0
+    if loose_kind(start, mut at) == 0 { return false }
+    let size: u64 = 0
+    while at < start.len() && start[at] >= '0' && start[at] <= '9' && size <= bgit.MAX_READ {
+        size = size * 10 + (start[at] - '0').to_u64()
+        at += 1
+    }
+    size > bgit.MAX_READ
+}
+
 priv fn loose_kind(raw: [u8], mut at: u64) -> u8 {
     let kind: u8 = 0
     if raw.starts_with("commit ") {
@@ -676,9 +698,18 @@ priv fn Reader.loose(mut r: Reader, v: Vault, id: bgit.Id) -> u8 needs { std.sys
         let raw = try { std.sys.Fs.read("$dir/$a/$b")? } catch { std.sys.IoError { .. } => continue }
         r.delta.clear()
         let opts = std.compress.deflate.Options { max_out: bgit.MAX_READ + 64, size_hint: raw.len() * 3 }
-        let _ = try {
-            std.compress.deflate.inflate_zlib_consumed_with_scratch_into(raw, opts, mut r.scratch, mut r.delta)?
-        } catch { _ => fail damaged("a saved piece cannot be unpacked") }
+        let whole: Option<()> = try {
+            let _ = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(raw, opts, mut r.scratch, mut r.delta)?
+        }
+        if whole is .None {
+            r.delta.clear()
+            let first = std.compress.deflate.Options { max_out: 32, size_hint: 32 }
+            let seen: Option<()> = try {
+                let _ = std.compress.deflate.inflate_zlib_prefix_with_scratch_into(raw, first, mut r.scratch, mut r.delta)?
+            }
+            if seen is .Some(_) && over(r.delta) { fail bgit.Refusal { code: "too-large", message: "a file of this repository is over the ${bgit.MAX_READ} byte limit" } }
+            fail damaged("a saved piece cannot be unpacked")
+        }
         let at: u64 = 0
         let kind = loose_kind(r.delta, mut at)
         if kind == 0 { fail damaged("a saved piece has an unknown kind") }
