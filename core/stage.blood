@@ -23,9 +23,17 @@ priv struct Haul {
     fresh: Vec<Fresh>
     items: Vec<bgit.stow.Item>
     trouble: Option<bgit.Refusal>
+    warned: Map<Vec<u8>, bool>
 }
 
-priv fn Haul.new() -> Haul { Haul { fresh: [], items: [], trouble: .None } }
+priv fn Haul.new() -> Haul { Haul { fresh: [], items: [], trouble: .None, warned: Map.new() } }
+
+priv fn returned(d: [u8]) -> bool { std.bytes.find(d, 0, d.len(), "\r\n") < d.len() }
+
+priv fn unreturned(d: [u8]) -> bool {
+    for i in 0..d.len() { if d[i] == '\n' && (i == 0 || d[i - 1] != '\r') { return true } }
+    false
+}
 
 priv fn had_returns(v: bgit.vault.Vault, x: bgit.index.Index, path: [u8], data: [u8]) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     if std.bytes.find(data, 0, data.len(), "\r\n") == data.len() { return false }
@@ -64,10 +72,14 @@ priv fn take_in(
         if kind.lines is .Auto && had_returns(v, x, path, data)? { kind.lines = .Never }
         let plain = data.clone()
         bgit.dress.clean(mut data, kind)
-        if strict && !(kind.lines is .Unset | .Never) {
+        if (strict || !habits.hushed) && !(kind.lines is .Unset | .Never) {
             let back = data.clone()
             bgit.dress.wear(mut back, kind, bgit.NONE)
-            if !back.view_of().eq(plain) { fail bgit.Refusal { code: "refused", message: "$name would not come back with the same line endings, and core.safecrlf says to stop" } }
+            if !back.view_of().eq(plain) {
+                if strict { fail bgit.Refusal { code: "refused", message: "$name would not come back with the same line endings, and core.safecrlf says to stop" } }
+                let gone = returned(plain) && !returned(back)
+                if gone || (unreturned(plain) && !unreturned(back)) { haul.warned.insert(own.clone(), gone) }
+            }
         }
     }
     let id = bgit.Id.hash_of("blob", data)
@@ -93,7 +105,8 @@ priv fn merge(move hauls: Vec<Haul>) -> Haul {
     let all = Haul.new()
     let seen: Set<bgit.Id> = Set.new()
     for haul in move hauls {
-        let Haul { fresh, items, trouble } = move haul
+        let Haul { fresh, items, trouble, warned } = move haul
+        warned.for_each { path, gone => all.warned.insert(path.clone(), gone) }
         if trouble is .Some(t) { all.trouble = .Some(t) }
         for f in move fresh { all.fresh.push(move f) }
         for one in move items { if seen.insert(one.id) { all.items.push(move one) } }
@@ -141,21 +154,32 @@ priv fn many(root: str, v: bgit.vault.Vault, x: bgit.index.Index, paths: Vec<Vec
     merge(move hauls)
 }
 
-pub fn gather(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, paths: Vec<Vec<u8>>) -> Vec<Fresh> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+priv fn warn(paths: Vec<Vec<u8>>, warned: Map<Vec<u8>, bool>) needs { std.sys.Stdio } {
+    if warned.len() == 0 { return }
+    for path in paths {
+        if warned.lookup(path) is .Some(gone) {
+            std.sys.Stdio.eprintln("warning: in the working copy of '${std.text.from_utf8_lossy(path)}', ${if gone { "CRLF will be replaced by LF" } else { "LF will be replaced by CRLF" }} the next time Git touches it")
+        }
+    }
+}
+
+pub fn gather(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, paths: Vec<Vec<u8>>) -> Vec<Fresh> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
     if paths.len() == 0 { return [] }
     let habits = bgit.attrs.habits(repo)
     habits.spare = bgit.plant.books(v, x, [])?
     if paths.len() <= bgit.stow.FEW {
-        let Haul { fresh, items, trouble } = few(repo.root, v, x, paths, habits)
+        let Haul { fresh, items, trouble, warned } = few(repo.root, v, x, paths, habits)
         if trouble is .Some(t) { fail t }
+        warn(paths, warned)
         bgit.stow.loose(repo, items)?
         return fresh
     }
     let pen = std.sync.Mutex.new(bgit.stow.Packer.open(repo)?)
-    let Haul { fresh, items: _, trouble } = many(repo.root, v, x, paths, habits, pen)
+    let Haul { fresh, items: _, trouble, warned } = many(repo.root, v, x, paths, habits, pen)
     let p = std.sync.Mutex.into_inner(move pen)
     if trouble.is_some() || p.idle() { bgit.stow.Packer.drop(move p) } else { let _ = bgit.stow.Packer.finish(move p)? }
     if trouble is .Some(t) { fail t }
+    warn(paths, warned)
     fresh
 }
 
