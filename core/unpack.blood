@@ -27,7 +27,12 @@ priv fn part(from: u64, to: u64) -> Part { Part { from, to, offsets: [], codes: 
 priv struct Kit {
     scratch: std.compress.deflate.InflateScratch
     data: Vec<u8>
+    made: u64
+    most: u64
+    room: u64
 }
+
+priv fn kit() -> Kit { Kit { scratch: std.compress.deflate.InflateScratch.new(), data: [], made: 0, most: 0, room: 0 } }
 
 priv fn open_up(body: [u8], at: u64, size: u64, mut k: Kit) -> u64 fails { bgit.Refusal } {
     k.data.clear()
@@ -91,16 +96,20 @@ priv fn likely(body: [u8], at: u64) -> bool {
     body[i] == 0x78 && ((body[i].to_u32() << 8) | body[i + 1].to_u32()) % 31 == 0 && (body[i + 1] & 32) == 0
 }
 
-priv fn guess(body: [u8], from: u64, mut k: Kit) -> u64 {
+priv fn guess(body: [u8], from: u64, to: u64, mut k: Kit) -> u64 {
     let end = body.len() - 20
     let at = from
-    while at < end {
+    while at < to && at < end {
         if likely(body, at) {
             let good = try {
                 let h = bgit.vault.head(body, at)?
-                let used = open_up(body, h.body, h.size, mut k)?
-                let next = h.body + used
-                next == end || likely(body, next) || next + 64 > end
+                if h.size > 16_777_216 {
+                    false
+                } else {
+                    let used = open_up(body, h.body, h.size, mut k)?
+                    let next = h.body + used
+                    next == end || likely(body, next) || next + 64 > end
+                }
             } catch { bgit.Refusal { .. } => false }
             if good { return at }
         }
@@ -111,7 +120,7 @@ priv fn guess(body: [u8], from: u64, mut k: Kit) -> u64 {
 
 priv fn read_part(body: [u8], from: u64, to: u64, sure: bool, mut k: Kit) -> Part {
     let end = body.len() - 20
-    let at = if sure { from } else { guess(body, from, mut k) }
+    let at = if sure { from } else { guess(body, from, to, mut k) }
     let p = part(at, at)
     while at < to && at < end {
         at = step(body, at, mut k, mut p) catch {
@@ -130,6 +139,58 @@ priv struct Frame {
     next: u32
     named: Vec<u32>
     data: Vec<u8>
+    dropped: bool
+}
+
+priv fn inflate_at(body: [u8], at: u64, mut k: Kit) fails { bgit.Refusal } {
+    let h = bgit.vault.head(body, at)?
+    let _ = open_up(body, h.body, h.size, mut k)?
+}
+
+priv fn count_in(mut k: Kit, n: u64) fails { bgit.Refusal } {
+    k.made += n
+    if k.made > k.most { fail bgit.Refusal { code: "too-large", message: "the pack unpacks to far more than it holds" } }
+}
+
+priv fn trim(mut line: Vec<Frame>, mut held: u64, room: u64) {
+    let i: u64 = 0
+    while held > room && i + 1 < line.len() {
+        if !line[i].dropped {
+            held -= line[i].data.len()
+            line[i].data = []
+            line[i].dropped = true
+        }
+        i += 1
+    }
+}
+
+priv fn restore(body: [u8], offsets: [u64], mut line: Vec<Frame>, mut held: u64, mut k: Kit) fails { bgit.Refusal } {
+    let top = line.len() - 1
+    if !line[top].dropped { return }
+    let from = top
+    while from > 0 && line[from].dropped { from -= 1 }
+    if line[from].dropped {
+        inflate_at(body, offsets[line[from].node.to_u64()], mut k)?
+        count_in(mut k, k.data.len())?
+        line[from].data = k.data.clone()
+        line[from].dropped = false
+        held += line[from].data.len()
+    }
+    for i in from + 1..top + 1 {
+        inflate_at(body, offsets[line[i].node.to_u64()], mut k)?
+        let made: Vec<u8> = []
+        bgit.vault.patch(line[i - 1].data, k.data, mut made)?
+        count_in(mut k, made.len())?
+        held += made.len()
+        line[i].data = move made
+        line[i].dropped = false
+        if i > 1 && !line[i - 2].dropped && held > k.room {
+            held -= line[i - 2].data.len()
+            line[i - 2].data = []
+            line[i - 2].dropped = true
+        }
+    }
+    trim(mut line, mut held, k.room)
 }
 
 priv struct Wait {
@@ -152,8 +213,7 @@ priv fn spread(
 ) fails { bgit.Refusal } {
     let named = wait.on(id)
     if named.len() == 0 && starts[root.to_u64()] == starts[root.to_u64() + 1] { return }
-    let h = bgit.vault.head(body, offsets[root.to_u64()])?
-    let _ = open_up(body, h.body, h.size, mut k)?
+    inflate_at(body, offsets[root.to_u64()], mut k)?
     let name = bgit.stow.name_of(codes[root.to_u64()])
     branch(body, root, move named, name, offsets, starts, kids, wait, mut k, mut spare, mut out)?
 }
@@ -161,32 +221,37 @@ priv fn spread(
 priv fn branch(
     body: [u8], root: u32, move named: Vec<u32>, name: str, offsets: [u64], starts: [u32], kids: [u32], wait: Wait, mut k: Kit, mut spare: Vec<Vec<u8>>, mut out: Vec<(u32, bgit.Id)>,
 ) fails { bgit.Refusal } {
-    let line: Vec<Frame> = [Frame { node: root, next: starts[root.to_u64()], named, data: std.mem.replace(mut k.data, spare.try_pop() ?? []) }]
+    let line: Vec<Frame> = [Frame { node: root, next: starts[root.to_u64()], named, data: std.mem.replace(mut k.data, spare.try_pop() ?? []), dropped: false }]
+    let held = line[0].data.len()
     while line.len() > 0 {
         let top = line.len() - 1
         let node = line[top].node.to_u64()
         if line[top].next == starts[node + 1] && line[top].named.len() == 0 {
             if line.try_pop() is .Some(f) {
-                let Frame { node: _, next: _, named: _, data } = move f
+                let Frame { node: _, next: _, named: _, data, dropped: _ } = move f
+                held -= data.len()
                 if data.cap() < 4_194_304 { spare.push(move data) }
             }
             continue
         }
+        restore(body, offsets, mut line, mut held, mut k)?
         let kid = line[top].named.try_pop() ?? NOBODY
         if kid == NOBODY {
             kid = kids[line[top].next.to_u64()]
             line[top].next += 1
         }
-        let h = bgit.vault.head(body, offsets[kid.to_u64()])?
-        let _ = open_up(body, h.body, h.size, mut k)?
+        inflate_at(body, offsets[kid.to_u64()], mut k)?
         let made: Vec<u8> = spare.try_pop() ?? []
         bgit.vault.patch(line[top].data, k.data, mut made)?
+        count_in(mut k, made.len())?
         let id = bgit.Id.hash_of(name, made)
         out.push((kid, id))
         let more = wait.on(id)
         if starts[kid.to_u64()] < starts[kid.to_u64() + 1] || more.len() > 0 {
             if line.len() > 4096 { fail bad("a delta chain is too long") }
-            line.push(Frame { node: kid, next: starts[kid.to_u64()], named: more, data: made })
+            held += made.len()
+            line.push(Frame { node: kid, next: starts[kid.to_u64()], named: more, data: made, dropped: false })
+            trim(mut line, mut held, k.room)
         } else if made.cap() < 4_194_304 {
             spare.push(move made)
         }
@@ -212,7 +277,7 @@ pub fn read(body: [u8]) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal 
     let sums: std.sync.Mutex<[u8; 20]> = std.sync.Mutex.new([0; 20])
     let hauls = std.tasks.run_workers(std.num.clamp(many + 1, 1, std.tasks.Tasks.width())) { w =>
         let out: Vec<(u64, Part)> = []
-        let k = Kit { scratch: std.compress.deflate.InflateScratch.new(), data: [] }
+        let k = kit()
         if w == 0 {
             let sum = std.crypto.sha1(body[0..end])
             keep_sum(sums, sum)
@@ -234,12 +299,12 @@ pub fn read(body: [u8]) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal 
     let backs: Vec<u64> = Vec.with_capacity(count)
     let names: Vec<(u64, bgit.Id)> = []
     let at: u64 = 12
-    let kit = Kit { scratch: std.compress.deflate.InflateScratch.new(), data: [] }
+    let again = kit()
     for one in move parts {
         let (i, p) = move one
         let limit = std.num.min(12 + i * size + size, end)
         if at >= limit { continue }
-        if p.from != at { p = read_part(body, at, limit, true, mut kit) }
+        if p.from != at { p = read_part(body, at, limit, true, mut again) }
         if p.trouble is .Some(r) { fail bgit.Refusal { code: r.code.clone(), message: r.message.clone() } }
         let base = t.offsets.len()
         t.offsets.append_copy(p.offsets)
@@ -262,7 +327,9 @@ priv fn check_head(body: [u8]) -> u64 fails { bgit.Refusal } {
     if body.len() < 32 || std.bytes.load_u32_be(body, 0) != 0x5041_434B { fail bad("this is not a pack") }
     let version = std.bytes.load_u32_be(body, 4)
     if version != 2 && version != 3 { fail bad("the pack is a version bgit does not know") }
-    std.bytes.load_u32_be(body, 8).to_u64()
+    let count = std.bytes.load_u32_be(body, 8).to_u64()
+    if count > (body.len() - 32) / 9 { fail bad("the pack claims more than it holds") }
+    count
 }
 
 priv const NOBODY: u32 = 4_294_967_295
@@ -306,8 +373,13 @@ priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move n
     let roots: Vec<u32> = []
     for i in 0..n { if codes[i] < 5 && (starts[i] < starts[i + 1] || wait.lists.contains(t.ids[i])) { roots.push(i.to_u32()) } }
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-    let hauls = std.tasks.run_workers(std.num.clamp(roots.len() / 4 + 1, 1, std.tasks.Tasks.width())) { _w =>
-        let k = Kit { scratch: std.compress.deflate.InflateScratch.new(), data: [] }
+    let width = std.num.clamp(roots.len() / 4 + 1, 1, std.tasks.Tasks.width())
+    let most = std.num.max(274_877_906_944, body.len() * 2000)
+    let room = std.num.max(268_435_456, 4_294_967_296 / width)
+    let hauls = std.tasks.run_workers(width) { _w =>
+        let k = kit()
+        k.most = most
+        k.room = room
         let out: Vec<(u32, bgit.Id)> = []
         let spare: Vec<Vec<u8>> = []
         let trouble: Option<bgit.Refusal> = .None
