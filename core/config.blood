@@ -688,98 +688,228 @@ pub fn trouble(text: str, writing: bool) fails { bgit.Refusal } {
     if !why.is_empty() { fail bgit.Refusal { code: "unsupported", message: "the settings cannot be read the way Git would read them, so nothing was done: $why" } }
 }
 
-priv fn trim(s: str) -> str { s.trim().clone() }
-
-priv fn lowered(s: str) -> str {
-    let out: Vec<u8> = Vec.with_capacity(s.len())
-    for i in 0..s.len() { out.push(std.text.ascii_lower(s.byte(i))) }
-    bgit.text_of(out) ?? ""
+pub enum Edit {
+    Put { head: str, sub: str, key: str, value: str }
+    Drop { head: str, sub: str }
+    Move { head: str, sub: str, to: str }
 }
 
-priv fn unquote(raw: str) -> str {
-    let out: Vec<u8> = []
-    let quoted = false
-    let i: u64 = 0
-    while i < raw.len() {
-        let c = raw.byte(i)
-        if c == '"' {
-            quoted = !quoted
-        } else if c == '\\' && i + 1 < raw.len() {
-            i += 1
-            let n = raw.byte(i)
-            out.push(if n == 'n' { '\n' } else if n == 't' { '\t' } else { n })
-        } else if !quoted && (c == '#' || c == ';') {
-            break
+priv fn pair(mut out: Vec<u8>, key: str, value: str) {
+    let raw: [u8] = value
+    let wrap = raw.len() > 0 && (raw[0] == ' ' || raw[raw.len() - 1] == ' ')
+    for c in raw { if c == '#' || c == ';' || c == '\r' { wrap = true } }
+    out.push('\t')
+    out.push_str(key)
+    out.push_str(" = ")
+    if wrap { out.push('"') }
+    for c in raw {
+        if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\t' {
+            out.push_str("\\t")
         } else {
+            if c == '"' || c == '\\' { out.push('\\') }
             out.push(c)
         }
-        i += 1
     }
-    trim(bgit.text_of(out) ?? "")
+    if wrap { out.push('"') }
+    out.push('\n')
 }
 
-priv fn section_of(line: str) -> str {
-    let end = line.find("]") ?? line.len()
-    let inside = trim(line[1..end])
-    let cut = inside.find(" ") ?? inside.len()
-    let head = lowered(inside[0..cut])
-    if cut == inside.len() { return head }
-    "${head}.${unquote(inside[cut + 1..inside.len()])}"
+pub fn title(mut out: Vec<u8>, head: str, sub: str) {
+    out.push('[')
+    out.push_str(head)
+    out.push_str(" \"")
+    for c in std.bytes.of_str(sub) {
+        if c == '"' || c == '\\' { out.push('\\') }
+        out.push(c)
+    }
+    out.push_str("\"]")
 }
 
-pub fn read(path: str) -> str needs { std.sys.Fs } {
-    bgit.text_of(std.sys.Fs.read_regular_bounded(path, MOST) ?? std.bytes.Bytes.new()) ?? ""
+pub fn line(key: str, value: str) -> str {
+    let out: Vec<u8> = []
+    pair(mut out, key, value)
+    lossy(out)
 }
 
-priv fn escaped(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"") }
+pub fn heading(head: str, sub: str) -> str {
+    let out: Vec<u8> = []
+    title(mut out, head, sub)
+    lossy(out)
+}
 
-pub fn with_server(text: str, url: str, branch: str) -> str {
-    let out = ""
+priv fn start_of(data: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 && data[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+priv fn put(data: [u8], head: str, sub: str, key: str, value: str) -> Vec<u8> fails { bgit.Refusal } {
+    let s = scan(data, true)
+    if s.bad > 0 { fail strange() }
     let inside = false
-    let written = false
-    let branched = false
-    for line in text.lines() {
-        let bare = trim(line)
-        if bare.starts_with("[") {
-            let name = section_of(bare)
-            inside = name == "remote.origin"
-            if name == "branch.$branch" { branched = true }
-            out.push("$line\n")
-            if inside && !written {
-                out.push("\turl = $url\n")
-                written = true
-            }
+    let exact = false
+    let found: Vec<(u64, u64)> = []
+    let spot: Option<u64> = .None
+    for item in s.items {
+        if item.header {
+            exact = item.named && lossy(item.head) == head && lossy(item.sub) == sub
+            inside = exact || (item.dotted && lossy(item.head) == head && lossy(item.sub) == low(std.bytes.of_str(sub)))
+            if inside { spot = .Some(item.to) }
             continue
         }
-        let cut = bare.find("=") ?? bare.len()
-        if inside && lowered(bare[0..cut].trim()) == "url" { continue }
-        out.push("$line\n")
+        if !inside { continue }
+        spot = .Some(item.to)
+        if exact && lossy(item.key) == key { found.push((item.from, item.to)) }
     }
-    if !written { out.push("[remote \"origin\"]\n\turl = $url\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n") }
-    if !branched { out.push("[branch \"${escaped(branch)}\"]\n\tremote = origin\n\tmerge = refs/heads/$branch\n") }
+    if found.len() > 1 { fail bgit.Refusal { code: "unsupported", message: "$head.$sub.$key has more than one value in the settings; use git for this one" } }
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 128)
+    if found.len() == 1 {
+        let (from, to) = found[0]
+        let cut = from
+        while cut > 0 && (data[cut - 1] == ' ' || data[cut - 1] == '\t') { cut -= 1 }
+        out.push_bytes(data[0..cut])
+        if cut > 0 && data[cut - 1] != '\n' { out.push('\n') }
+        pair(mut out, key, value)
+        out.push_bytes(data[to..data.len()])
+        return out
+    }
+    if spot is .Some(at) {
+        out.push_bytes(data[0..at])
+        let ended = at > 0 && data[at - 1] == '\n'
+        if !ended && at < data.len() && (data[at] == '\n' || data[at] == '\r') {
+            let past = at + (if data[at] == '\r' && at + 1 < data.len() { 2u64 } else { 1 })
+            out.push_bytes(data[at..past])
+            pair(mut out, key, value)
+            out.push_bytes(data[past..data.len()])
+            return out
+        }
+        if !ended { out.push('\n') }
+        pair(mut out, key, value)
+        out.push_bytes(data[at..data.len()])
+        return out
+    }
+    out.push_bytes(data)
+    if data.len() > 0 && data[data.len() - 1] != '\n' { out.push('\n') }
+    title(mut out, head, sub)
+    out.push('\n')
+    pair(mut out, key, value)
     out
 }
 
-pub fn follow(text: str, branch: str, remote: str, merge: str) -> str {
-    let out = ""
-    let inside = false
-    let written = false
-    for line in text.lines() {
-        let bare = trim(line)
-        if bare.starts_with("[") {
-            inside = section_of(bare) == "branch.$branch"
-            out.push("$line\n")
-            if inside && !written {
-                out.push("\tremote = $remote\n\tmerge = $merge\n")
-                written = true
-            }
-            continue
-        }
-        let cut = bare.find("=") ?? bare.len()
-        let key = lowered(bare[0..cut].trim())
-        if inside && (key == "remote" || key == "merge") { continue }
-        out.push("$line\n")
+priv fn strange() -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "the settings file has a line bgit cannot read, so it was left alone" } }
+
+priv fn moved(data: [u8], head: str, sub: str, to: Option<str>) -> Vec<u8> fails { bgit.Refusal } {
+    if scan(data, true).bad > 0 { fail strange() }
+    if sub.contains("]") {
+        let same: Vec<u8> = []
+        same.push_bytes(data)
+        return same
     }
-    if !written { out.push("[branch \"${escaped(branch)}\"]\n\tremote = $remote\n\tmerge = $merge\n") }
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 64)
+    let at: u64 = 0
+    let gone = false
+    while at < data.len() {
+        let end = std.num.min(std.bytes.find_byte(data, at, data.len(), '\n') + 1, data.len())
+        let i = at
+        while i < end && space(data[i]) { i += 1 }
+        let ours = false
+        let past: u64 = 0
+        if i < end && data[i] == '[' {
+            gone = false
+            let item = blank()
+            let j = i + 1
+            if header(data, mut j, mut item) {
+                let written = lossy(item.written)
+                let plain: [u8] = item.written
+                let dotted = std.bytes.find_byte(plain, 0, plain.len(), '.') < plain.len()
+                ours = if dotted { written == "$head.$sub" } else { item.named && written == head && lossy(item.sub) == sub }
+                past = j
+            }
+        }
+        if ours {
+            if to is .Some(new) {
+                title(mut out, head, new)
+                out.push('\n')
+                let rest = past
+                while rest < end && (data[rest] == ' ' || data[rest] == '\t') { rest += 1 }
+                if rest < end && data[rest] != '\n' && data[rest] != '\r' {
+                    out.push('\t')
+                    out.push_bytes(data[rest..end])
+                }
+            } else {
+                gone = true
+            }
+        } else if !gone {
+            out.push_bytes(data[at..end])
+        }
+        at = end
+    }
     out
+}
+
+pub fn edited(data: [u8], edit: Edit) -> Vec<u8> fails { bgit.Refusal } {
+    match edit {
+        .Put { head, sub, key, value } => put(data, head, sub, key, value)?,
+        .Drop { head, sub } => moved(data, head, sub, .None)?,
+        .Move { head, sub, to } => moved(data, head, sub, .Some(to.clone()))?,
+    }
+}
+
+priv fn unread(path: str, why: str) -> bgit.Refusal { bgit.Refusal { code: "failed", message: "$path $why, so it was left alone" } }
+
+priv fn whole(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let raw = try { std.sys.Fs.read_regular_bounded(path, MOST)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return [] }
+            fail unread(path, "cannot be read (${kind.message()})")
+        },
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(raw.view_of())
+    out
+}
+
+pub fn save(repo: git.Repo, held: std.os.Fd, path: str, edits: Vec<Edit>) -> bool needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+    let real = path.clone()
+    let there = try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { kind, .. } => if kind is .NotFound { false } else { fail unread(path, "cannot be read (${kind.message()})") } }
+    if there { real = std.path.resolve(path) catch { std.sys.IoError { .. } => fail unread(path, "is a link to nothing") } }
+    let old = whole(real)?
+    let new: Vec<u8> = []
+    new.push_bytes(old)
+    for edit in edits { new = edited(new, edit)? }
+    if new.view_of().eq(old) { return false }
+    let home = std.path.resolve(repo.common_dir)?
+    let inside = real.starts_with("$home/")
+    let lock = "$real.lock"
+    if inside {
+        lock = bgit.refs.lock_file(repo, held, bgit.join(repo.common_dir, real[home.len() + 1..real.len()]))?
+    } else {
+        try { std.sys.Fs.close(std.sys.Fs.open(lock, .CreateNew)?)? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => fail bgit.Refusal { code: "busy", message: "another program is writing the settings; if none is, remove $lock" },
+            _ => ?,
+        }
+    }
+    errdefer bgit.refs.unlock(lock)
+    let draft = if there { "$real.bgit-new" } else { lock.clone() }
+    if there {
+        std.sys.Fs.remove(draft) ?? ()
+        let _ = std.sys.Fs.copy_file(real, draft)?
+    }
+    let fd = std.sys.Fs.open(draft, .Truncate)?
+    let wrote: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, new)?
+        std.sys.Fs.sync(fd, .Stable)?
+        .None
+    } catch { e => .Some(e) }
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Some(e) {
+        std.sys.Fs.remove(draft) ?? ()
+        fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
+    }
+    std.sys.Fs.rename(draft, real)?
+    bgit.shelf.sync_dir(std.path.parent(real) ?? "/")?
+    if there { bgit.refs.unlock(lock) }
+    true
 }
