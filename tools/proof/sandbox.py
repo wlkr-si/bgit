@@ -77,6 +77,12 @@ class Sandbox:
         self.keep = keep
         self.limit = int(memory * 1024 * 1024)
         self.root = os.path.realpath(tempfile.mkdtemp(prefix=f'bgit-{name}-'))
+        above = self.root
+        while os.path.dirname(above) != above:
+            above = os.path.dirname(above)
+            if os.path.exists(os.path.join(above, '.git')) or os.path.isfile(os.path.join(above, 'HEAD')) and os.path.isdir(os.path.join(above, 'objects')):
+                os.rmdir(self.root)
+                raise SystemExit(f'{above} is a Git repository above the temporary folder, and a faulty bgit could write to it: set TMPDIR to a folder with no repository above it')
         self.groups = {}
         self.lock = threading.Lock()
         self.numbers = itertools.count()
