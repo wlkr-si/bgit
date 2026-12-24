@@ -1,10 +1,696 @@
 namespace bgit.config
 
-priv const MOST: u64 = 1_048_576
+priv const MOST: u64 = 16_777_216
+priv const INCLUDES: u64 = 200
+
+pub struct Line {
+    pub section: str
+    pub key: str
+    pub value: str
+    pub bare: bool
+}
+
+priv struct Item {
+    header: bool
+    head: Vec<u8>
+    sub: Vec<u8>
+    named: bool
+    dotted: bool
+    written: Vec<u8>
+    key: Vec<u8>
+    value: Vec<u8>
+    bare: bool
+    from: u64
+    to: u64
+}
+
+priv struct Scan {
+    items: Vec<Item>
+    bad: u64
+}
+
+priv fn blank() -> Item { Item { header: false, head: [], sub: [], named: false, dotted: false, written: [], key: [], value: [], bare: false, from: 0, to: 0 } }
+
+priv fn next(d: [u8], mut at: u64) -> u8 {
+    if at >= d.len() { return '\n' }
+    let c = d[at]
+    at += 1
+    if c == '\r' && at < d.len() && d[at] == '\n' {
+        at += 1
+        return '\n'
+    }
+    c
+}
+
+priv fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn keyish(c: u8) -> bool { letter(c) || (c >= '0' && c <= '9') || c == '-' }
+
+priv fn header(d: [u8], mut at: u64, mut item: Item) -> bool {
+    let name: Vec<u8> = []
+    let extended = false
+    while true {
+        if at >= d.len() { return false }
+        let c = next(d, mut at)
+        if c == ']' { break }
+        if space(c) {
+            extended = true
+            let s = c
+            while space(s) {
+                if s == '\n' { return false }
+                s = next(d, mut at)
+            }
+            if s != '"' { return false }
+            while true {
+                let q = next(d, mut at)
+                if q == '\n' { return false }
+                if q == '"' { break }
+                if q == '\\' {
+                    q = next(d, mut at)
+                    if q == '\n' { return false }
+                }
+                item.sub.push(q)
+            }
+            if next(d, mut at) != ']' { return false }
+            break
+        }
+        if !(keyish(c) || c == '.') { return false }
+        name.push(c)
+    }
+    item.written.push_bytes(name)
+    let dot = std.bytes.find_byte(name, 0, name.len(), '.')
+    for i in 0..dot { item.head.push(std.text.ascii_lower(name[i])) }
+    if dot < name.len() {
+        let rest: Vec<u8> = []
+        for i in dot + 1..name.len() { rest.push(std.text.ascii_lower(name[i])) }
+        if extended {
+            rest.push('.')
+            rest.push_bytes(item.sub)
+        }
+        item.sub = move rest
+    }
+    item.named = extended || dot < name.len()
+    item.dotted = !extended && dot < name.len()
+    true
+}
+
+priv fn value(d: [u8], mut at: u64, mut out: Vec<u8>) -> bool {
+    let quoted = false
+    let comment = false
+    let trim: u64 = 0
+    while true {
+        let c = next(d, mut at)
+        if c == '\n' {
+            if quoted { return false }
+            if trim > 0 { out.truncate(trim) }
+            return true
+        }
+        if comment { continue }
+        if space(c) && !quoted {
+            if trim == 0 { trim = out.len() }
+            if out.len() > 0 { out.push(c) }
+            continue
+        }
+        if !quoted && (c == ';' || c == '#') {
+            comment = true
+            continue
+        }
+        trim = 0
+        if c == '\\' {
+            let n = next(d, mut at)
+            if n == '\n' { continue }
+            if n == 't' { out.push('\t') } else if n == 'n' { out.push('\n') } else if n == 'b' { out.push(8) } else if n == '\\' || n == '"' { out.push(n) } else { return false }
+            continue
+        }
+        if c == '"' {
+            quoted = !quoted
+            continue
+        }
+        out.push(c)
+    }
+    false
+}
+
+priv fn scan(d: [u8], strict: bool) -> Scan {
+    let s = Scan { items: [], bad: 0 }
+    let at: u64 = if d.len() >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF { 3 } else { 0 }
+    let comment = false
+    let line: u64 = 1
+    while at < d.len() {
+        let from = at
+        let c = next(d, mut at)
+        if c == '\n' {
+            comment = false
+            line += 1
+            continue
+        }
+        if comment || space(c) { continue }
+        if c == '#' || c == ';' {
+            comment = true
+            continue
+        }
+        let item = blank()
+        item.from = from
+        if c == '[' {
+            item.header = true
+            if !header(d, mut at, mut item) || (strict && item.written.len() == 0) {
+                s.bad = line
+                break
+            }
+        } else {
+            if !letter(c) {
+                s.bad = line
+                break
+            }
+            item.key.push(std.text.ascii_lower(c))
+            let n = next(d, mut at)
+            while keyish(n) {
+                item.key.push(std.text.ascii_lower(n))
+                n = next(d, mut at)
+            }
+            while n == ' ' || n == '\t' { n = next(d, mut at) }
+            if n == '\n' {
+                item.bare = true
+            } else if n != '=' || !value(d, mut at, mut item.value) {
+                s.bad = line
+                break
+            }
+        }
+        item.to = at
+        if !item.header {
+            for i in from..at { if d[i] == '\n' { line += 1 } }
+        }
+        s.items.push(move item)
+    }
+    s
+}
+
+priv fn spell(mut out: Vec<u8>, v: [u8]) {
+    for c in v {
+        if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == 8 {
+            out.push_str("\\b")
+        } else {
+            if c == '"' || c == '\\' { out.push('\\') }
+            out.push(c)
+        }
+    }
+}
+
+priv fn lossy(raw: [u8]) -> str { bgit.text_of(raw) ?? std.text.from_utf8_lossy(raw) }
+
+priv fn joined(item: Item) -> str {
+    if item.named { "${lossy(item.head)}.${lossy(item.sub)}" } else { lossy(item.head) }
+}
+
+pub fn entries(text: str) -> Vec<Line> {
+    let raw: [u8] = text
+    let s = scan(raw, false)
+    let now = ""
+    let out: Vec<Line> = []
+    for item in s.items {
+        if item.header {
+            now = joined(item)
+            continue
+        }
+        out.push(Line { section: now.clone(), key: lossy(item.key), value: if item.bare { "true" } else { lossy(item.value) }, bare: item.bare })
+    }
+    out
+}
+
+pub fn get(text: str, section: str, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for l in entries(text) { if l.section == section && l.key == key { found = .Some(l.value.clone()) } }
+    found
+}
+
+pub fn every(text: str, section: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in entries(text) { if l.section == section && l.key == key { out.push(if l.bare { "" } else { l.value.clone() }) } }
+    out
+}
+
+priv struct Reading {
+    out: Vec<u8>
+    broken: str
+    unsure: str
+    left: u64
+    git_dir: str
+    home: str
+    branch: str
+    urls: Vec<str>
+    found: Vec<str>
+    asked: bool
+    collecting: bool
+    head: Vec<u8>
+    forbidden: bool
+}
+
+priv fn Reading.new(git_dir: str, home: str, move urls: Vec<str>) -> Reading needs { std.sys.Fs } {
+    let branch = ""
+    if !git_dir.is_empty() && bgit.disk.text("$git_dir/HEAD") is .Some(text) && text.starts_with("ref: refs/heads/") { branch = text[16..text.len()].trim().clone() }
+    Reading { out: [], broken: "", unsure: "", left: INCLUDES, git_dir: git_dir.clone(), home: home.clone(), branch, urls, found: [], asked: false, collecting: false, head: [], forbidden: false }
+}
+
+priv fn Reading.stop(mut r: Reading, why: str) { if r.broken.is_empty() { r.broken = why.clone() } }
+
+priv fn Reading.doubt(mut r: Reading, why: str) { if r.unsure.is_empty() { r.unsure = why.clone() } }
+
+priv fn Reading.put(mut r: Reading, head: [u8], sub: [u8], named: bool, key: [u8], value: [u8], bare: bool, from: str) {
+    if head.eq("bgit") { return }
+    if bgit.text_of(sub) is .None || (bgit.text_of(value) is .None) || std.bytes.find_byte(value, 0, value.len(), 0) < value.len() { r.doubt("${lossy(head)}.${lossy(key)} in $from is not plain UTF-8 text") }
+    if head.eq("remote") && key.eq("url") && named { r.found.push(lossy(value)) }
+    let title: Vec<u8> = []
+    title.push('[')
+    title.push_bytes(head)
+    if named {
+        title.push_str(" \"")
+        spell(mut title, std.bytes.of_str(lossy(sub)))
+        title.push('"')
+    }
+    title.push_str("]\n")
+    if !title.view_of().eq(r.head) {
+        r.out.push_bytes(title)
+        r.head = move title
+    }
+    r.out.push('\t')
+    r.out.push_bytes(key)
+    if !bare {
+        r.out.push_str(" = \"")
+        spell(mut r.out, std.bytes.of_str(lossy(value)))
+        r.out.push('"')
+    }
+    r.out.push('\n')
+}
+
+priv fn low(raw: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for c in raw { out.push(std.text.ascii_lower(c)) }
+    lossy(out)
+}
+
+priv fn absolute(path: str) -> str needs { std.sys.Env } {
+    if path.starts_with("/") { return path.clone() }
+    std.path.normalize("${std.sys.Env.var("PWD") ?? "."}/$path")
+}
+
+priv fn Reading.matches(mut r: Reading, cond: str, from: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if cond.starts_with("gitdir:") || cond.starts_with("gitdir/i:") {
+        let fold = cond.starts_with("gitdir/i:")
+        let want: str = cond[(if fold { 9u64 } else { 7 })..cond.len()].clone()
+        if r.git_dir.is_empty() { return false }
+        if want.starts_with("~/") { want = bgit.join(r.home, want[2..want.len()]) }
+        if want.starts_with("./") {
+            if from.is_empty() {
+                r.stop("relative config include conditionals must come from files")
+                return false
+            }
+            let real = std.path.resolve(from) catch { std.sys.IoError { .. } => absolute(from) }
+            let base = std.path.parent(real) ?? "/"
+            if base.contains("*") || base.contains("?") || base.contains("[") { r.doubt("an includeIf condition in $from cannot be matched safely") }
+            want = "$base/${want[2..want.len()]}"
+        } else if !want.starts_with("/") {
+            want = "**/$want"
+        }
+        if want.ends_with("/") { want.push("**") }
+        let real = std.path.resolve(r.git_dir) catch { std.sys.IoError { .. } => absolute(r.git_dir) }
+        let plain = absolute(r.git_dir)
+        if fold {
+            return bgit.attrs.wild(low(want), low(real)) || bgit.attrs.wild(low(want), low(plain))
+        }
+        return bgit.attrs.wild(want, real) || bgit.attrs.wild(want, plain)
+    }
+    if cond.starts_with("onbranch:") {
+        let want: str = cond[9..cond.len()].clone()
+        if want.ends_with("/") { want.push("**") }
+        return !r.branch.is_empty() && bgit.attrs.wild(want, r.branch)
+    }
+    if cond.starts_with("hasconfig:remote.*.url:") {
+        r.asked = true
+        if r.collecting { return true }
+        let want: str = cond[23..cond.len()].clone()
+        for u in r.urls { if bgit.attrs.wild(want, u) { return true } }
+        return false
+    }
+    r.doubt("an includeIf condition in ${if from.is_empty() { "the command line" } else { from }} is one bgit does not know: $cond")
+    false
+}
+
+priv fn Reading.include(mut r: Reading, raw: [u8], bare: bool, from: str, depth: u64, under: bool) needs { std.sys.Fs, std.sys.Env } {
+    if bare {
+        r.stop("missing value for include.path")
+        return
+    }
+    let .Some(said) = bgit.text_of(raw) else {
+        r.doubt("an include path is not UTF-8 text")
+        return
+    }
+    let path = said.clone()
+    if path == "~" || path.starts_with("~/") {
+        if r.home.is_empty() {
+            r.stop("an include path starts with ~ and there is no HOME")
+            return
+        }
+        path = if path == "~" { r.home.clone() } else { bgit.join(r.home, path[2..path.len()]) }
+    } else if path.starts_with("~") || path.starts_with("%(prefix)/") {
+        r.doubt("an include path is written in a way bgit does not follow: $path")
+        return
+    }
+    if !path.starts_with("/") {
+        if from.is_empty() {
+            r.stop("relative config includes must come from files")
+            return
+        }
+        path = if path.is_empty() { std.path.parent(from) ?? "." } else { bgit.join(std.path.parent(from) ?? ".", path) }
+    }
+    if depth >= 10 || r.left == 0 {
+        r.stop("the settings include themselves, or too many files")
+        return
+    }
+    r.left -= 1
+    r.file(path, false, depth + 1, under)
+}
+
+priv fn Reading.take(mut r: Reading, head: [u8], sub: [u8], named: bool, key: [u8], value: [u8], bare: bool, from: str, depth: u64, under: bool) needs { std.sys.Fs, std.sys.Env } {
+    if under && named && head.eq("remote") && key.eq("url") { r.forbidden = true }
+    r.put(head, sub, named, key, value, bare, if from.is_empty() { "the command line" } else { from })
+    if !key.eq("path") { return }
+    if head.eq("include") && !named { r.include(value, bare, from, depth, under) }
+    if head.eq("includeif") && named {
+        let cond = lossy(sub)
+        if r.matches(cond, from) { r.include(value, bare, from, depth, true) }
+    }
+}
+
+priv fn empty_device(path: str) -> bool needs { std.sys.Fs } {
+    if path == "/dev/null" { return true }
+    let to = std.sys.Fs.read_link(path) catch { std.sys.IoError { .. } => path.clone() }
+    to == "/dev/null"
+}
+
+priv fn Reading.file(mut r: Reading, path: str, own: bool, depth: u64, under: bool) needs { std.sys.Fs, std.sys.Env } {
+    let lenient = own
+    let raw = try { std.sys.Fs.read_regular_bounded(path, MOST)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound | .NotDir || empty_device(path) { return }
+            if lenient && kind is .Denied { r.doubt("$path cannot be read") } else { r.stop("$path cannot be read: ${kind.message()}") }
+            return
+        },
+    }
+    let s = scan(raw.view_of(), true)
+    if s.bad > 0 {
+        r.stop("bad config line ${s.bad} in $path")
+        return
+    }
+    let head: Vec<u8> = []
+    let sub: Vec<u8> = []
+    let named = false
+    for item in s.items {
+        if item.header {
+            head = item.head.clone()
+            sub = item.sub.clone()
+            named = item.named
+            continue
+        }
+        r.take(head, sub, named, item.key, item.value, item.bare, path, depth, under)
+    }
+}
+
+priv fn yes_word(v: str) -> Option<bool> {
+    let w = low(v)
+    if w == "true" || w == "yes" || w == "on" { return .Some(true) }
+    if w == "false" || w == "no" || w == "off" || w.is_empty() { return .Some(false) }
+    let digits: str = if w.ends_with("k") || w.ends_with("m") || w.ends_with("g") { w[0..w.len() - 1].clone() } else { w.clone() }
+    if digits.starts_with("-") || digits.starts_with("+") { digits = digits[1..digits.len()].clone() }
+    if digits.is_empty() { return .None }
+    let nothing = true
+    for c in std.bytes.of_str(digits) {
+        if c < '0' || c > '9' { return .None }
+        if c != '0' { nothing = false }
+    }
+    .Some(!nothing)
+}
+
+priv fn Reading.env(mut r: Reading, name: str) -> Option<str> needs { std.sys.Env } {
+    let got: Option<str> = try { std.sys.Env.var_strict(name)? } catch {
+        std.Malformed { .. } => {
+            r.doubt("$name is not UTF-8 text")
+            .None
+        },
+    }
+    got
+}
+
+priv fn Reading.command(mut r: Reading, key: str, value: str, bare: bool) needs { std.sys.Fs, std.sys.Env } {
+    let parts = key.split(".")
+    if parts.len() < 2 {
+        r.stop("a setting given for one command has no section: $key")
+        return
+    }
+    let name = low(parts[parts.len() - 1])
+    let raw: [u8] = name
+    if raw.len() == 0 || !letter(raw[0]) || !std.bytes.of_str(name).all({ c => keyish(c) }) {
+        r.stop("a setting given for one command has a bad name: $key")
+        return
+    }
+    let head = low(parts[0])
+    let named = parts.len() > 2
+    let sub = if named { std.text.join(parts.slice(1, parts.len() - 1), ".") } else { "" }
+    r.take(std.bytes.of_str(head), std.bytes.of_str(sub), named, raw, std.bytes.of_str(value), bare, "", 0, false)
+}
+
+priv fn quoted(d: [u8], mut at: u64) -> Option<str> {
+    if at >= d.len() || d[at] != '\'' { return .None }
+    let out: Vec<u8> = []
+    at += 1
+    while true {
+        if at >= d.len() { return .None }
+        let c = d[at]
+        at += 1
+        if c != '\'' {
+            out.push(c)
+            continue
+        }
+        if at + 2 < d.len() && d[at] == '\\' && (d[at + 1] == '\'' || d[at + 1] == '!') && d[at + 2] == '\'' {
+            out.push(d[at + 1])
+            at += 3
+            continue
+        }
+        break
+    }
+    .Some(lossy(out))
+}
+
+priv fn Reading.parameters(mut r: Reading, text: str) needs { std.sys.Fs, std.sys.Env } {
+    let d: [u8] = text
+    let at: u64 = 0
+    while at < d.len() {
+        if space(d[at]) {
+            at += 1
+            continue
+        }
+        let .Some(key) = quoted(d, mut at) else {
+            r.stop("bogus format in GIT_CONFIG_PARAMETERS")
+            return
+        }
+        if at < d.len() && d[at] == '=' {
+            at += 1
+            if at >= d.len() || space(d[at]) {
+                r.command(key, "", true)
+                continue
+            }
+            let .Some(value) = quoted(d, mut at) else {
+                r.stop("bogus format in GIT_CONFIG_PARAMETERS")
+                return
+            }
+            r.command(key, value, false)
+        } else if at >= d.len() || space(d[at]) {
+            let cut = key.find("=") ?? key.len()
+            if cut == key.len() { r.command(key, "", true) } else { r.command(key[0..cut], key[cut + 1..key.len()], false) }
+        } else {
+            r.stop("bogus format in GIT_CONFIG_PARAMETERS")
+            return
+        }
+        if at < d.len() && !space(d[at]) {
+            r.stop("bogus format in GIT_CONFIG_PARAMETERS")
+            return
+        }
+    }
+}
+
+priv fn Reading.told(mut r: Reading) needs { std.sys.Fs, std.sys.Env } {
+    if r.env("GIT_CONFIG_COUNT") is .Some(said) && !said.is_empty() {
+        let n = std.num.parse_u64(said.trim()) catch {
+            std.Malformed { .. } => std.u64.MAX,
+            std.Overflow { .. } => std.u64.MAX,
+        }
+        if n > 4096 {
+            r.stop("bogus count in GIT_CONFIG_COUNT")
+        } else {
+            for i in 0..n {
+                let .Some(key) = r.env("GIT_CONFIG_KEY_$i") else {
+                    r.stop("missing config key GIT_CONFIG_KEY_$i")
+                    continue
+                }
+                let .Some(value) = r.env("GIT_CONFIG_VALUE_$i") else {
+                    r.stop("missing config value GIT_CONFIG_VALUE_$i")
+                    continue
+                }
+                r.command(key, value, false)
+            }
+        }
+    }
+    if r.env("GIT_CONFIG_PARAMETERS") is .Some(text) { r.parameters(text) }
+}
+
+priv fn script(path: str) -> bool needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return false }
+    let start = std.bytes.Bytes.new()
+    let got = try std.sys.Fs.read_at(fd, 0, 2, mut start)
+    std.sys.Fs.close_quiet(move fd)
+    got.is_ok() && start.len() == 2 && start.view_of().eq("#!")
+}
+
+priv fn developer() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("DEVELOPER_DIR") is .Some(d) { return if d.ends_with(".app") { "$d/Contents/Developer" } else { d } }
+    std.path.resolve("/var/db/xcode_select_link") catch { std.sys.IoError { .. } => "/Library/Developer/CommandLineTools" }
+}
+
+priv fn apple(dev: str) -> (str, str) { ("$dev/usr/share/git-core/gitconfig", "/etc/gitconfig") }
+
+priv fn root_of(real: str) -> Option<str> {
+    for tail in ["/libexec/git-core/git", "/lib/git-core/git", "/bin/git"] { if real.ends_with(tail) { return .Some(real[0..real.len() - tail.len()].clone()) } }
+    .None
+}
+
+priv fn systems() -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        let real = std.path.resolve("${if dir.is_empty() { "." } else { dir }}/git") catch { std.sys.IoError { .. } => continue }
+        let st = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => continue }
+        if !(st.kind is .File) || (st.mode & 0o111) == 0 || script(real) { continue }
+        if std.os.target() is .MacOs && real == "/usr/bin/git" { return apple(developer()) }
+        let .Some(root) = root_of(real) else { continue }
+        if root.ends_with("/usr") && (root.contains("/Contents/Developer/") || root.contains("CommandLineTools")) { return apple(root[0..root.len() - 4]) }
+        if root.contains("/Cellar/") { return ("", "${root[0..root.find("/Cellar/") ?? 0]}/etc/gitconfig") }
+        return ("", if root == "/usr" || root.is_empty() { "/etc/gitconfig" } else { "$root/etc/gitconfig" })
+    }
+    ("", "/etc/gitconfig")
+}
+
+priv fn Reading.everywhere(mut r: Reading, common: str) needs { std.sys.Fs, std.sys.Env } {
+    let off = if r.env("GIT_CONFIG_NOSYSTEM") is .Some(v) { yes_word(v) } else { Option<bool>.Some(false) }
+    if off is .None { r.stop("GIT_CONFIG_NOSYSTEM is neither true nor false") }
+    if off == .Some(false) {
+        let (extra, usual) = systems()
+        if !extra.is_empty() { r.file(extra, true, 0, false) }
+        r.file(r.env("GIT_CONFIG_SYSTEM") ?? usual, true, 0, false)
+    }
+    if r.env("GIT_CONFIG_GLOBAL") is .Some(only) {
+        if !only.is_empty() { r.file(only, true, 0, false) }
+    } else {
+        let base = r.env("XDG_CONFIG_HOME") ?? ""
+        if base.is_empty() && !r.home.is_empty() { base = bgit.join(r.home, ".config") }
+        if !base.is_empty() { r.file("$base/git/config", true, 0, false) }
+        if !r.home.is_empty() { r.file(bgit.join(r.home, ".gitconfig"), true, 0, false) }
+    }
+    if !common.is_empty() {
+        r.file(bgit.join(common, "config"), false, 0, false)
+        if worktreed(common) { r.file("${r.git_dir}/config.worktree", false, 0, false) }
+    }
+    r.told()
+}
+
+priv fn worktreed(common: str) -> bool needs { std.sys.Fs } { yes(alone(bgit.join(common, "config")), "extensions", "worktreeconfig", false) }
+
+priv fn Reading.done(move r: Reading) -> str {
+    if !r.broken.is_empty() { mark(mut r, "broken", r.broken.clone()) }
+    if !r.unsure.is_empty() { mark(mut r, "unsure", r.unsure.clone()) }
+    lossy(r.out)
+}
+
+priv fn mark(mut r: Reading, key: str, why: str) {
+    r.out.push_str("[bgit]\n\t")
+    r.out.push_str(key)
+    r.out.push_str(" = \"")
+    spell(mut r.out, std.bytes.of_str(why))
+    r.out.push_str("\"\n")
+}
+
+priv fn gather(git_dir: str, common: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.home_dir() ?? ""
+    let first = Reading.new(git_dir, home, [])
+    first.collecting = true
+    first.everywhere(common)
+    if !first.asked { return first.done() }
+    let urls = first.found.clone()
+    let second = Reading.new(git_dir, home, move urls)
+    second.everywhere(common)
+    if !first.broken.is_empty() { second.stop(first.broken) }
+    if first.forbidden { second.stop("a remote address is in a file included by includeIf, which Git refuses beside includeIf.hasconfig") }
+    second.done()
+}
+
+priv fn alone(path: str) -> str needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_regular_bounded(path, MOST)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+    let s = scan(raw.view_of(), true)
+    let out = ""
+    for item in s.items {
+        let line: Vec<u8> = []
+        if item.header {
+            line.push('[')
+            line.push_bytes(item.head)
+            if item.named {
+                line.push_str(" \"")
+                spell(mut line, std.bytes.of_str(lossy(item.sub)))
+                line.push('"')
+            }
+            line.push_str("]\n")
+        } else {
+            line.push('\t')
+            line.push_bytes(item.key)
+            if !item.bare {
+                line.push_str(" = \"")
+                spell(mut line, std.bytes.of_str(lossy(item.value)))
+                line.push('"')
+            }
+            line.push('\n')
+        }
+        out.push(lossy(line))
+    }
+    out
+}
+
+pub fn personal(git_dir: str) -> str needs { std.sys.Fs, std.sys.Env } { gather(git_dir, "") }
+
+pub fn all(repo: git.Repo) -> str needs { std.sys.Fs, std.sys.Env } { gather(repo.git_dir, repo.common_dir) }
+
+pub fn outside() -> str needs { std.sys.Fs, std.sys.Env } { gather("", "") }
+
+pub fn local(repo: git.Repo) -> str needs { std.sys.Fs } {
+    let text = alone(bgit.join(repo.common_dir, "config"))
+    if worktreed(repo.common_dir) { text.push(alone("${repo.git_dir}/config.worktree")) }
+    text
+}
+
+pub fn yes(text: str, section: str, key: str, other: bool) -> bool {
+    let .Some(v) = get(text, section, key) else { return other }
+    yes_word(v) ?? other
+}
+
+pub fn trouble(text: str, writing: bool) fails { bgit.Refusal } {
+    let why = get(text, "bgit", "broken") ?? ""
+    if why.is_empty() && writing { why = get(text, "bgit", "unsure") ?? "" }
+    if !why.is_empty() { fail bgit.Refusal { code: "unsupported", message: "the settings cannot be read the way Git would read them, so nothing was done: $why" } }
+}
 
 priv fn trim(s: str) -> str { s.trim().clone() }
 
-priv fn low(s: str) -> str {
+priv fn lowered(s: str) -> str {
     let out: Vec<u8> = Vec.with_capacity(s.len())
     for i in 0..s.len() { out.push(std.text.ascii_lower(s.byte(i))) }
     bgit.text_of(out) ?? ""
@@ -36,163 +722,13 @@ priv fn section_of(line: str) -> str {
     let end = line.find("]") ?? line.len()
     let inside = trim(line[1..end])
     let cut = inside.find(" ") ?? inside.len()
-    let head = low(inside[0..cut])
+    let head = lowered(inside[0..cut])
     if cut == inside.len() { return head }
     "${head}.${unquote(inside[cut + 1..inside.len()])}"
 }
 
-pub fn get(text: str, section: str, key: str) -> Option<str> {
-    let now = ""
-    let found: Option<str> = .None
-    for raw in text.lines() {
-        let line = trim(raw)
-        if line.len() == 0 || line.byte(0) == '#' || line.byte(0) == ';' { continue }
-        if line.byte(0) == '[' {
-            now = section_of(line)
-            continue
-        }
-        if now != section { continue }
-        let cut = line.find("=") ?? line.len()
-        if low(line[0..cut].trim()) != key { continue }
-        found = .Some(if cut < line.len() { unquote(line[cut + 1..line.len()]) } else { "true" })
-    }
-    found
-}
-
-pub struct Line {
-    pub section: str
-    pub key: str
-    pub value: str
-}
-
-pub fn entries(text: str) -> Vec<Line> {
-    let now = ""
-    let out: Vec<Line> = []
-    for raw in text.lines() {
-        let line = trim(raw)
-        if line.len() == 0 || line.byte(0) == '#' || line.byte(0) == ';' { continue }
-        if line.byte(0) == '[' {
-            now = section_of(line)
-            continue
-        }
-        let cut = line.find("=") ?? line.len()
-        let value = if cut < line.len() { unquote(line[cut + 1..line.len()]) } else { "true" }
-        out.push(Line { section: now.clone(), key: low(line[0..cut].trim()), value })
-    }
-    out
-}
-
-priv fn told() -> str needs { std.sys.Env } {
-    let out = ""
-    let n = std.num.parse_u64(std.sys.Env.var("GIT_CONFIG_COUNT") ?? "0") catch {
-        std.Malformed { .. } => 0,
-        std.Overflow { .. } => 0,
-    }
-    for i in 0..std.num.min(n, 1024) {
-        let .Some(name) = std.sys.Env.var("GIT_CONFIG_KEY_$i") else { continue }
-        let value = std.sys.Env.var("GIT_CONFIG_VALUE_$i") ?? ""
-        let parts = name.split(".")
-        if parts.len() < 2 { continue }
-        let section = if parts.len() == 2 { parts[0].clone() } else { "${parts[0]} \"${escaped(std.text.join(parts.slice(1, parts.len() - 1), "."))}\"" }
-        out.push("[$section]\n\t${parts[parts.len() - 1]} = \"${escaped(value)}\"\n")
-    }
-    out
-}
-
-pub fn outside() -> str needs { std.sys.Fs, std.sys.Env } { "${personal("")}\n${told()}" }
-
-pub fn every(text: str, section: str, key: str) -> Vec<str> {
-    let now = ""
-    let out: Vec<str> = []
-    for raw in text.lines() {
-        let line = trim(raw)
-        if line.len() == 0 || line.byte(0) == '#' || line.byte(0) == ';' { continue }
-        if line.byte(0) == '[' {
-            now = section_of(line)
-            continue
-        }
-        if now != section { continue }
-        let cut = line.find("=") ?? line.len()
-        if low(line[0..cut].trim()) != key { continue }
-        out.push(if cut < line.len() { unquote(line[cut + 1..line.len()]) } else { "" })
-    }
-    out
-}
-
 pub fn read(path: str) -> str needs { std.sys.Fs } {
     bgit.text_of(std.sys.Fs.read_regular_bounded(path, MOST) ?? std.bytes.Bytes.new()) ?? ""
-}
-
-priv fn placed(path: str, base: str, home: str) -> str {
-    if path.starts_with("~/") { return bgit.join(home, path[2..path.len()]) }
-    if path.starts_with("/") { path.clone() } else { bgit.join(std.path.parent(base) ?? "", path) }
-}
-
-priv fn applies(rule: str, git_dir: str, home: str) -> bool {
-    let fold = rule.starts_with("gitdir/i:")
-    if !fold && !rule.starts_with("gitdir:") { return false }
-    let want: str = rule[(if fold { 9u64 } else { 7 })..rule.len()].clone()
-    if want.starts_with("~/") { want = bgit.join(home, want[2..want.len()]) }
-    if want.ends_with("/") { want.push("**") }
-    if !want.starts_with("/") { want = "**/$want" }
-    let at = "$git_dir/"
-    if fold {
-        want = low(want)
-        at = low(at)
-    }
-    bgit.attrs.wild(want, at) || bgit.attrs.wild(want, git_dir)
-}
-
-priv const INCLUDES: u64 = 200
-
-priv fn whole(path: str, git_dir: str, home: str, depth: u64, mut left: u64) -> str needs { std.sys.Fs } {
-    let text = read(path)
-    if !low(text).contains("[include") { return text }
-    let out = ""
-    let now = ""
-    for raw in text.lines() {
-        let line = trim(raw)
-        out.push("$raw\n")
-        if line.starts_with("[") {
-            now = section_of(line)
-            continue
-        }
-        let cut = line.find("=") ?? line.len()
-        if cut == line.len() || low(line[0..cut].trim()) != "path" { continue }
-        if now == "include" || (now.starts_with("includeif.") && applies(now[10..now.len()], git_dir, home)) {
-            if depth >= 10 || left == 0 {
-                out.push("[bgit]\n\toverincluded = true\n")
-            } else {
-                left -= 1
-                out.push(whole(placed(unquote(line[cut + 1..line.len()]), path, home), git_dir, home, depth + 1, mut left))
-            }
-            out.push("\n[${if now == "include" { "include" } else { "includeif \"${now[10..now.len()]}\"" }}]\n")
-        }
-    }
-    out
-}
-
-pub fn personal(git_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let home = std.sys.home_dir() ?? ""
-    let out = if std.sys.Env.var("GIT_CONFIG_NOSYSTEM").is_some() { "" } else { read("/etc/gitconfig") }
-    let left = INCLUDES
-    if std.sys.Env.var("GIT_CONFIG_GLOBAL") is .Some(only) { return "$out\n${whole(only, git_dir, home, 0, mut left)}" }
-    if home == "" { return out }
-    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? bgit.join(home, ".config")
-    "$out\n${whole("$base/git/config", git_dir, home, 0, mut left)}\n${whole(bgit.join(home, ".gitconfig"), git_dir, home, 0, mut left)}"
-}
-
-pub fn of(repo: git.Repo) -> str needs { std.sys.Fs } { read(bgit.join(repo.common_dir, "config")) }
-
-pub fn all(repo: git.Repo) -> str needs { std.sys.Fs, std.sys.Env } {
-    let left = INCLUDES
-    "${personal(repo.git_dir)}\n${whole(bgit.join(repo.common_dir, "config"), repo.git_dir, std.sys.home_dir() ?? "", 0, mut left)}\n${told()}"
-}
-
-pub fn yes(text: str, section: str, key: str, other: bool) -> bool {
-    let .Some(v) = get(text, section, key) else { return other }
-    let w = low(v)
-    if w == "true" || w == "yes" || w == "on" || w == "1" { true } else if w == "false" || w == "no" || w == "off" || w == "0" || w.is_empty() { false } else { other }
 }
 
 priv fn escaped(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"") }
@@ -216,7 +752,7 @@ pub fn with_server(text: str, url: str, branch: str) -> str {
             continue
         }
         let cut = bare.find("=") ?? bare.len()
-        if inside && low(bare[0..cut].trim()) == "url" { continue }
+        if inside && lowered(bare[0..cut].trim()) == "url" { continue }
         out.push("$line\n")
     }
     if !written { out.push("[remote \"origin\"]\n\turl = $url\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n") }
@@ -240,7 +776,7 @@ pub fn follow(text: str, branch: str, remote: str, merge: str) -> str {
             continue
         }
         let cut = bare.find("=") ?? bare.len()
-        let key = low(bare[0..cut].trim())
+        let key = lowered(bare[0..cut].trim())
         if inside && (key == "remote" || key == "merge") { continue }
         out.push("$line\n")
     }
