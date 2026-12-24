@@ -132,6 +132,34 @@ pub fn through(args: [str], body: [u8]) -> Vec<u8> needs { std.sys.Process } fai
     }
 }
 
+priv fn first_word(at: str) -> (Vec<u8>, str) needs { std.sys.Process, std.sys.Stdio } fails { bgit.Refusal } {
+    let tail = "/info/refs?service=git-upload-pack"
+    let all = through(["--location", "--write-out", "\n%{num_redirects} %{url_effective}", "$at$tail"], [])?
+    let cut = all.len()
+    while cut > 0 && all[cut - 1] != '\n' { cut -= 1 }
+    let line: str = std.text.from_utf8_lossy(all[cut..all.len()]).clone()
+    let space = line.find(" ") ?? line.len()
+    if cut == 0 || space == line.len() || !line.ends_with(tail) { fail bgit.Refusal { code: "unreachable", message: "the server sent this to an address bgit cannot follow" } }
+    let moved = line[0..space] != "0"
+    let seen = "${line[space + 1..line.len() - tail.len()]}"
+    let to = if moved { signed_in(seen, at) } else { at.clone() }
+    if moved { std.sys.Stdio.eprintln(std.text.from_utf8_lossy(bgit.wire.clean("warning: redirecting to ${bgit.cli.remote.shown_url(to)}/"))) }
+    all.truncate(cut - 1)
+    (all, to)
+}
+
+priv fn signed_in(to: str, from: str) -> str {
+    let lead: u64 = (from.find("://") ?? 0) + 3
+    let end = from.find_from("/", lead) ?? from.len()
+    let mark = from.find_from("@", lead) ?? from.len()
+    if mark >= end { return to.clone() }
+    if !to.starts_with(from[0..lead]) { return to.clone() }
+    let host: view str = from[mark + 1..end]
+    let theirs = to[lead..(to.find_from("/", lead) ?? to.len())].clone()
+    if theirs != host { return to.clone() }
+    "${from[0..mark + 1]}${to[lead..to.len()]}"
+}
+
 pub fn bring(repo: git.Repo, url: str, p: Pick, loud: bool) -> Haul needs { http.Client, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let v = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move v)
@@ -168,7 +196,7 @@ pub fn bring(repo: git.Repo, url: str, p: Pick, loud: bool) -> Haul needs { http
         },
         .Web { url: at } => {
             let secure = at.starts_with("https://")
-            let first = if secure { through(["$at/info/refs?service=git-upload-pack"], [])? } else { bgit.cli.call(http.ClientRequest.get("$at/info/refs?service=git-upload-pack"))? }
+            let (first, to) = if secure { first_word(at)? } else { (bgit.cli.call(http.ClientRequest.get("$at/info/refs?service=git-upload-pack"))?, at.clone()) }
             let o = bgit.fetch.offer(first)?
             cut_off(o, p)?
             let wants = choose(o, p, v, mut had)
@@ -176,7 +204,7 @@ pub fn bring(repo: git.Repo, url: str, p: Pick, loud: bool) -> Haul needs { http
             let body = bgit.fetch.ask(o, wants, p.haves, p.cut, p.depth, !loud)
             let f = bgit.fetch.Funnel.new(o.has("side-band-64k"))
             if secure {
-                let c = bgit.cli.pipe.curl(["-X", "POST", "-H", "Content-Type: application/x-git-upload-pack-request", "-H", "Accept: application/x-git-upload-pack-result", "--data-binary", "@-", "$at/git-upload-pack"])?
+                let c = bgit.cli.pipe.curl(["--location", "--max-redirs", "0", "-X", "POST", "-H", "Content-Type: application/x-git-upload-pack-request", "-H", "Accept: application/x-git-upload-pack-result", "--data-binary", "@-", "$to/git-upload-pack"])?
                 let sent = try send_and_drain(mut c, body, mut f, path, loud)
                 if sent is .Err(e) {
                     std.sys.IoChild.abort(move c)
