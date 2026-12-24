@@ -137,6 +137,8 @@ The text after `@@` in a patch comes from the diff driver `.gitattributes` names
 | Distinct lines from real projects, between 2,800 and 403,000 for each driver | The same |
 | `log -p` over the history of real projects, three context sizes | The same hunk headings everywhere. From 900 hunks for Fountain, which few projects use, to over 10,000 for most |
 
+Git 2.54 as Apple ships it has no `swift` driver and an older `scheme` one, and reads spaces and bytes outside ASCII differently, so bgit matches the newer Git there.
+
 A driver you define yourself is refused. Git takes the letters outside English that a C# name may hold from the system's tables, and bgit from its own, so the two can differ on rare characters such as superscript digits.
 
 ## Speed
