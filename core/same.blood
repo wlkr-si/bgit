@@ -11,13 +11,15 @@ pub struct Same {
     priv batch: u64
     priv spent: u64
     priv full: bool
+    priv stock: Vec<Memo>
+    pub brief: bool
     pub patience: u64
     pub floor: i64
     pub reach: u64
 }
 
 pub fn Same.new(paths: Vec<str>, first: bool) -> Same {
-    Same { paths: paths.clone(), first, marks: [], known: [], verdict: [], batch: 16, spent: 0, full: false, patience: 8192, floor: std.i64.MIN, reach: 1024 }
+    Same { paths: paths.clone(), first, marks: [], known: [], verdict: [], batch: 16, spent: 0, full: false, stock: [], brief: false, patience: 8192, floor: std.i64.MIN, reach: 1024 }
 }
 
 priv const DULL: u8 = 1
@@ -63,6 +65,55 @@ priv fn trail(v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut memo: Vec<Memo>
     at
 }
 
+priv fn within(v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut memo: Memo, tree: bgit.Id, mut path: Vec<u8>, spec: str, depth: u64) -> bgit.Id needs { std.sys.Fs } fails { bgit.Refusal } {
+    if depth > 200 { fail bgit.compare.too_deep() }
+    let place = bgit.Id.at(std.crypto.sha1(path.view_of()), 0)
+    let key = bgit.Id { a: tree.a ^ place.a, b: tree.b ^ place.b, c: tree.c ^ place.c }
+    let slot = key.b & (memo.keys.len() - 1)
+    if memo.keys[slot] == key { return memo.vals[slot] }
+    r.expect(v, tree, bgit.vault.TREE)?
+    let data: Vec<u8> = []
+    data.push_bytes(r.data)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let e = bgit.compare.row(data, mut at)
+        if e.end + 21 > data.len() { break }
+        let keep = path.len()
+        path.push_bytes(data[e.name..e.end])
+        let id = bgit.Id.at(data, e.end + 1)
+        let named = bgit.compare.under(spec, path.view_of())
+        let part = bgit.NONE
+        if bgit.compare.is_tree(e.mode) {
+            if named {
+                part = id
+            } else {
+                path.push('/')
+                part = within(v, mut r, mut memo, id, mut path, spec, depth + 1)?
+            }
+        } else if named || bgit.compare.globbed(spec, path.view_of()) {
+            part = id
+        }
+        if !part.is_none() {
+            out.push_bytes(data[e.name..e.end + 1])
+            out.push_u32_be(e.mode)
+            part.push_raw(mut out)
+        }
+        path.truncate(keep)
+    }
+    let sum = if out.len() == 0 { bgit.NONE } else { bgit.Id.at(std.crypto.sha1(out), 0) }
+    memo.keys[slot] = key
+    memo.vals[slot] = sum
+    sum
+}
+
+priv fn draw(pool: std.sync.Mutex<Vec<Memo>>) -> Memo {
+    let got: Option<Memo> = pool.with { mut v => v.try_pop() }
+    if got is .Some(memo) { move memo } else { Memo.new(65536) }
+}
+
+priv fn stow(pool: std.sync.Mutex<Vec<Memo>>, move memo: Memo) { pool.with { mut v => v.push(memo) } }
+
 priv fn Same.compute(mut s: Same, v: bgit.vault.Vault, h: bgit.history.History, list: [u32]) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     if list.len() == 0 { return }
     let chunk = std.num.clamp(list.len() / 128, 16, 128)
@@ -77,10 +128,14 @@ priv fn Same.compute(mut s: Same, v: bgit.vault.Vault, h: bgit.history.History, 
         for part in p.split("/") { if !part.is_empty() && part != "." { one.push(part.clone()) } }
         split.push(move one)
     }
+    let specs = s.paths.clone()
+    let pool: std.sync.Mutex<Vec<Memo>> = std.sync.Mutex.new(std.mem.take(mut s.stock))
     let got = std.tasks.run_workers(workers) { _w =>
         let r = bgit.vault.Reader.new()
         let memos: Vec<Vec<Memo>> = []
         for _ in 0..split.len() { memos.push([]) }
+        let wide: Vec<Memo> = []
+        for p in 0..split.len() { wide.push(if bgit.compare.patterned(specs[p]) { draw(pool) } else { Memo.new(1) }) }
         let out: Vec<(u32, u64, bgit.Id)> = []
         let trouble: Option<bgit.Refusal> = .None
         while trouble.is_none() {
@@ -88,18 +143,26 @@ priv fn Same.compute(mut s: Same, v: bgit.vault.Vault, h: bgit.history.History, 
             if c >= chunks { break }
             for i in c * chunk..std.num.min(c * chunk + chunk, list.len()) {
                 for p in 0..split.len() {
-                    let id = trail(v, mut r, mut memos[p], h.tree(list[i]), split[p], cells) catch {
-                        bgit.Refusal { code, message } => {
-                            trouble = .Some(bgit.Refusal { code, message })
-                            break
-                        }
+                    let found: Result<bgit.Id, bgit.Refusal> = if bgit.compare.patterned(specs[p]) {
+                        let path: Vec<u8> = []
+                        try within(v, mut r, mut wide[p], h.tree(list[i]), mut path, specs[p], 0)
+                    } else {
+                        try trail(v, mut r, mut memos[p], h.tree(list[i]), split[p], cells)
                     }
-                    out.push((list[i], p, id))
+                    match found {
+                        .Ok(id) => out.push((list[i], p, id)),
+                        .Err(e) => {
+                            trouble = .Some(bgit.Refusal { code: e.code.clone(), message: e.message.clone() })
+                            break
+                        },
+                    }
                 }
             }
         }
+        while wide.try_pop() is .Some(memo) { if memo.keys.len() > 1 { stow(pool, move memo) } }
         (out, trouble)
     }
+    s.stock = std.sync.Mutex.into_inner(move pool)
     for one in move got {
         let (rows, trouble) = move one
         if trouble is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } }
@@ -204,7 +267,8 @@ priv fn Same.know(mut s: Same, mut h: bgit.history.History, v: bgit.vault.Vault,
     h.load(v, mut r, q)?
     s.room(h.len())
     if s.known[q.to_u64()] != 0 { return }
-    if !s.full && s.spent > s.patience { s.everything(mut h, v, mut r, walk, n)? } else if !s.full { s.ahead(mut h, v, mut r, q)? }
+    let slow = s.brief && s.paths.any({ p => bgit.compare.patterned(p) })
+    if !s.full && !slow && s.spent > s.patience { s.everything(mut h, v, mut r, walk, n)? } else if !s.full { s.ahead(mut h, v, mut r, q)? }
     s.room(h.len())
     if s.known[q.to_u64()] == 0 { s.compute(v, h, [q])? }
 }
