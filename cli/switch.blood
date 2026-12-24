@@ -65,6 +65,52 @@ pub fn sparse(repo: git.Repo) -> bool needs { std.sys.Fs, std.sys.Env } {
     bgit.config.yes("${bgit.config.all(repo)}\n${bgit.config.read("${repo.git_dir}/config.worktree")}", "core", "sparsecheckout", false)
 }
 
+priv fn key(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(path)
+    out
+}
+
+priv fn crossed(staged: [u8], incoming: [u8]) -> bgit.Refusal {
+    bgit.Refusal { code: "conflict", message: "${std.text.from_utf8_lossy(staged)} is staged, and that version puts something else where it sits (${std.text.from_utf8_lossy(incoming)}), so nothing was touched; commit or unstage it first" }
+}
+
+priv fn clashing(root: str, x: bgit.index.Index, writes: Vec<bgit.plant.Leaf>, gone: Vec<Vec<u8>>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let leaving: Set<Vec<u8>> = Set.new()
+    for g in gone { let _ = leaving.insert(g.clone()) }
+    for w in writes {
+        let under = w.path.clone()
+        under.push('/')
+        let j = x.floor(under)
+        while j < x.entries.len() && x.path(j).starts_with(under.view_of()) {
+            if !leaving.contains(key(x.path(j))) { fail crossed(x.path(j), w.path) }
+            j += 1
+        }
+        let path = w.path.view_of()
+        for i in 0..path.len() {
+            if path[i] != '/' { continue }
+            let above = path[0..i]
+            if x.find(above).is_none() || leaving.contains(key(above)) { continue }
+            if there("$root/${std.text.from_utf8_lossy(above)}") { fail crossed(above, path) }
+        }
+    }
+}
+
+priv fn replaced(x: bgit.index.Index, since: Vec<bgit.compare.Change>, coming: Map<Vec<u8>, (u32, bgit.Id)>) fails { bgit.Refusal } {
+    for c in since {
+        if c.old_mode == 0 || x.find(c.path).is_some() { continue }
+        if coming.lookup(c.path) is .Some(next) { if next.0 == c.old_mode && next.1 == c.old { continue } }
+        let path = c.path.view_of()
+        for i in 0..path.len() {
+            if path[i] == '/' && x.find(path[0..i]).is_some() { fail crossed(path[0..i], path) }
+        }
+        let under = c.path.clone()
+        under.push('/')
+        let j = x.floor(under)
+        if j < x.entries.len() && x.path(j).starts_with(under.view_of()) { fail crossed(x.path(j), path) }
+    }
+}
+
 pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, force: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let d = bgit.cli.add.take(repo, held)?
     defer bgit.cli.add.leave(d)
@@ -105,9 +151,12 @@ pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, fo
         head = bgit.names.peel(v, mut r, id, bgit.vault.TREE)?
     }
     let staged: Map<Vec<u8>, (u32, bgit.Id)> = Map.new()
-    if !force { for c in bgit.state.staged(v, d.index, head)? { staged.insert(c.path.clone(), (c.old_mode, c.old)) } }
+    let since: Vec<bgit.compare.Change> = []
+    if !force { since = bgit.state.staged(v, d.index, head)? }
+    for c in since { staged.insert(c.path.clone(), (c.old_mode, c.old)) }
     let coming: Map<Vec<u8>, (u32, bgit.Id)> = Map.new()
     for c in changes { if c.old_mode != 0 { coming.insert(c.path.clone(), (c.old_mode, c.old)) } }
+    replaced(d.index, since, coming)?
     let attrs = bgit.attrs.Attrs.under(repo.root, shared.habits)
     let read = bgit.vault.Reader.new()
     let blocked: Vec<str> = []
@@ -166,6 +215,7 @@ pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, fo
     } }
     let checked = bgit.vault.Reader.new()
     let (_, cache) = bgit.plant.leaves(v, mut checked, to)?
+    if !force { clashing(repo.root, d.index, writes, gone)? }
     bgit.plant.fit(repo.root, repo.git_dir, writes, gone)?
     bgit.plant.plain(repo.root, v, writes, gone, shared.habits)?
     bgit.plant.clear(repo.root, gone)?
