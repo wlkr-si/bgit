@@ -97,7 +97,7 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 - Hunk headings for languages other than C, Python, Rust, Perl, Go, shell, Markdown and device trees, when `.gitattributes` asks for them. Those get Git's plain headings.
 - Commit signing. If `commit.gpgsign` is on, `bgit commit` stops and says so.
 - `textconv`, other diff drivers and external diff programs. Where Git would use one, bgit stops.
-- Settings given with `git -c` that reach bgit through an alias or a hook. It stops instead of ignoring them.
+- Settings it cannot carry out. Where Git would stop on a settings file, bgit stops too. A command that writes or sends also stops when a settings file cannot be read, a setting is not UTF-8 text, an `includeIf` condition is one bgit does not know, `core.sharedRepository` is set, or hooks are named with `hook.NAME.event`.
 - Git filters, such as large file storage, and `working-tree-encoding`. Where Git would run one, `switch`, `restore`, `pull`, `add`, `status`, `diff` and `blame` stop and touch nothing. `clone` writes those files exactly as they are stored and says how many.
 - SHA-256 repositories, partial clones, and split or sparse indexes.
 - In a sparse checkout, `switch`, `pull`, the long `status` and adding a new file.
