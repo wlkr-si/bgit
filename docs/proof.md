@@ -145,6 +145,7 @@ The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already
 - `show --pretty=fuller` on a tag does not line up the `Tagger` name.
 - `status -z --long` answers, where Git refuses the pair.
 - Refusals are bgit's own words and exit codes, not Git's.
+- Against Git 2.98, `tools/twins` finds six differences: `status` during a merge tells you to `git commit` where Git now says `git merge --continue`, and `clone --single-branch` or `--depth` of a folder brings tags that Git no longer does.
 - What bgit does not do at all is listed in the [README](../README.md#what-it-leaves-out).
 
 ## Not proven
