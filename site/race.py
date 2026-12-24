@@ -18,7 +18,7 @@ ap.add_argument("--old", default="v6.0")
 ap.add_argument("--new", default="v6.1")
 ap.add_argument("--file", default="MAINTAINERS")
 ap.add_argument("--only", default="")
-ap.add_argument("--plain", action="store_true", help="time without sampling, output to /dev/null, and write no file")
+ap.add_argument("--plain", action="store_true", help="time without sampling and write no file")
 ap.add_argument("--beside", default="", help="names of processes that are always running and are measured but not waited for")
 ap.add_argument("--under", default="", help="wait for quiet, run this command line and say what else was using the machine meanwhile")
 ap.add_argument("--any-load", action="store_true", help="do not wait for a quiet machine; only for trying the recorder")
@@ -29,7 +29,8 @@ bgit = os.path.abspath(args.bgit)
 work = os.path.abspath(args.work)
 beside = set(filter(None, args.beside.split(",")))
 shm = "/dev/shm/race-%d" % os.getpid()
-env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1", GIT_PAGER="cat", GIT_FLUSH="1", LC_ALL="C.UTF-8", GIT_CEILING_DIRECTORIES=work)
+env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1", GIT_PAGER="cat", LC_ALL="C.UTF-8", GIT_CEILING_DIRECTORIES=work)
 
 
 def say(*a):
@@ -299,7 +300,7 @@ def measure(name, argv, cwd, unit, tracked):
                 if wait_quiet() > APART and (got["git"] or got["bgit"]):
                     raise Broken
                 watch = Watch(cwd) if adding and not args.plain else None
-                r = run([who[p], *argv], cwd, "/dev/null" if args.plain else out[p], watch)
+                r = run([who[p], *argv], cwd, out[p], watch)
                 if r["code"]:
                     raise SystemExit("%s %s ended with %d" % (p, name, r["code"]))
                 if clean(r, adding):
@@ -315,7 +316,9 @@ def measure(name, argv, cwd, unit, tracked):
                 if watch:
                     r["steps"], r["order"] = watch.steps(tracked)
                     watch.close()
-            elif not args.plain:
+            elif args.plain:
+                os.unlink(out[p])
+            else:
                 r["print"] = digest(out[p])
                 r["steps"] = counted(out[p], unit, r["sizes"])
                 r["bytes"] = r["sizes"][-1][1]
@@ -383,7 +386,7 @@ def kept(result):
             old = json.load(f)
     except (OSError, ValueError):
         return []
-    same = all(old.get(k) == result[k] for k in ("machine", "git", "bgit", "commits", "method"))
+    same = all(old.get(k) == result[k] for k in ("machine", "git", "bgit", "commits", "commit_graph", "method"))
     return old["runs"] if same and not args.any_load else []
 
 
@@ -421,7 +424,8 @@ def main():
         "commits": int(git(repo, "rev-list", "--count", "HEAD")),
         "recorded": time.strftime("%Y-%m-%d"),
         "script": "site/race.py",
-        "method": "git and bgit take turns, %d runs each, the middle one is kept. Output goes to a file in memory whose size is read every 25 ms; for add -A, the count is files read so far. Every run of a pair gave the same bytes." % args.runs,
+        "commit_graph": any(os.path.exists(os.path.join(repo, ".git", "objects", "info", n)) for n in ("commit-graph", "commit-graphs")),
+        "method": "git and bgit take turns, %d runs each, the middle one is kept. Each writes to a file in memory, as with > file, and the size of that file is read every 25 ms; for add -A, the count is files read so far. Every run of a pair gave the same bytes." % args.runs,
         "runs": [],
     }
     if args.any_load:
