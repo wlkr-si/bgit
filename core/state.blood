@@ -103,6 +103,7 @@ pub struct Shared {
     pub modes: bool = true
     pub habits: bgit.attrs.Habits = bgit.attrs.Habits {}
     pub fold: bool = false
+    pub compose: bool = false
 }
 
 pub fn shared(repo: git.Repo) -> Shared needs { std.sys.Fs, std.sys.Env } {
@@ -113,7 +114,7 @@ pub fn shared(repo: git.Repo) -> Shared needs { std.sys.Fs, std.sys.Env } {
     if !own.starts_with("/") && !repo.root.is_empty() { own = bgit.join(repo.root, own) }
     let personal = bgit.disk.regular(own).into_vec()
     let exclude = bgit.disk.regular(bgit.join(repo.common_dir, "info/exclude")).into_vec()
-    Shared { personal, exclude, modes: bgit.config.yes(text, "core", "filemode", true), habits: bgit.attrs.habits(repo), fold: bgit.config.yes(text, "core", "ignorecase", false) }
+    Shared { personal, exclude, modes: bgit.config.yes(text, "core", "filemode", true), habits: bgit.attrs.habits(repo), fold: bgit.config.yes(text, "core", "ignorecase", false), compose: std.os.target() is .MacOs && bgit.config.yes(text, "core", "precomposeunicode", false) }
 }
 
 priv fn Rules.new(s: Shared) -> Rules {
@@ -329,19 +330,33 @@ priv fn Kin.of(x: bgit.index.Index, p: Plan, d: u32) -> Kin {
     Kin { ready: true, names }
 }
 
-priv fn Kin.same(k: Kin, x: bgit.index.Index, root: str, rel: str) -> Option<bool> needs { std.sys.Fs } {
+pub fn apart(name: [u8]) -> bool {
+    for i in 0..name.len() {
+        let a = name[i]
+        if a < 0xCC || i + 1 >= name.len() { continue }
+        let b = name[i + 1]
+        if a == 0xCC || (a == 0xCD && b <= 0xAF) { return true }
+        if i + 2 >= name.len() { continue }
+        let c = name[i + 2]
+        if a == 0xE1 && ((b >= 0x84 && b <= 0x87) || (b == 0xAA && c >= 0xB0) || b == 0xAB || b == 0xB7) { return true }
+        if (a == 0xE2 && b == 0x83 && c >= 0x90) || (a == 0xE3 && b == 0x82 && (c == 0x99 || c == 0x9A)) { return true }
+    }
+    false
+}
+
+priv fn Kin.same(k: Kin, x: bgit.index.Index, root: str, rel: str) -> Option<(bool, u64, u64)> needs { std.sys.Fs } {
     let me: u64 = 0
     for n in k.names {
         let path = x.paths.view_range(n.0, n.1)
         if path.eq(rel) || !alike(path, rel) { continue }
         if me == 0 { me = node("$root/$rel") }
-        if me != 0 && node("$root/${std.text.from_utf8_lossy(path)}") == me { return .Some(n.2) }
+        if me != 0 && node("$root/${std.text.from_utf8_lossy(path)}") == me { return .Some((n.2, n.0, n.1)) }
     }
     .None
 }
 
 priv fn one_dir(
-    root: str, x: bgit.index.Index, p: Plan, d: u32, loose: Loose, modes: bool, fold: bool, mut attrs: bgit.attrs.Attrs, mut rules: Rules, mut links: Map<Vec<u8>, bool>, mut out: Found,
+    root: str, x: bgit.index.Index, p: Plan, d: u32, loose: Loose, modes: bool, fold: bool, compose: bool, mut attrs: bgit.attrs.Attrs, mut rules: Rules, mut links: Map<Vec<u8>, bool>, mut out: Found,
 ) needs { std.sys.Fs } {
     let dir = p.dirs[d.to_u64()]
     let path = x.paths.view_range(dir.at.to_u64(), dir.at.to_u64() + dir.len.to_u64())
@@ -372,8 +387,14 @@ priv fn one_dir(
         }
         if fold {
             if !kin.ready { kin = Kin.of(x, p, d) }
-            if kin.same(x, root, if is_dir { rel[0..rel.len() - 1].clone() } else { rel.clone() }) is .Some(folder) {
-                if folder && is_dir { out.clash.push(rel[0..rel.len() - 1].clone()) }
+            let disk: str = if is_dir { rel[0..rel.len() - 1].clone() } else { rel.clone() }
+            if kin.same(x, root, disk) is .Some(found) {
+                let known = x.paths.view_range(found.1, found.2)
+                if found.0 && is_dir {
+                    out.clash.push(disk.clone())
+                } else if !lower(known).view_of().eq(lower(disk)) && !(compose && (apart(disk) || apart(known))) {
+                    out.unknown = "$disk and ${std.text.from_utf8_lossy(known)} are one file on this disk and two names to Git, which bgit does not sort out; use git here"
+                }
                 continue
             }
         }
@@ -412,7 +433,7 @@ pub fn look(root: str, x: bgit.index.Index, loose: Loose, s: Shared) -> Found ne
         while true {
             let c = next.fetch_add(size, std.sync.Ordering.Relaxed)
             if c >= p.dirs.len() { break }
-            for d in c..std.num.min(c + size, p.dirs.len()) { one_dir(root, x, p, d.to_u32(), loose, s.modes, fold, mut attrs, mut rules, mut links, mut out) }
+            for d in c..std.num.min(c + size, p.dirs.len()) { one_dir(root, x, p, d.to_u32(), loose, s.modes, fold, s.compose, mut attrs, mut rules, mut links, mut out) }
         }
         out
     }
