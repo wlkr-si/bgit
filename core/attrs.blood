@@ -26,6 +26,7 @@ pub struct Habits {
     pub fold: bool = false
     pub below: str = ""
     pub above: str = ""
+    pub system: str = ""
 }
 
 pub fn habits(repo: git.Repo) -> Habits needs { std.sys.Fs, std.sys.Env } {
@@ -40,6 +41,7 @@ pub fn habits(repo: git.Repo) -> Habits needs { std.sys.Fs, std.sys.Env } {
         strict: bgit.config.yes(text, "core", "safecrlf", false),
         fold: bgit.config.yes(text, "core", "ignorecase", false),
         below, above: bgit.join(repo.common_dir, "info/attributes"), config: text,
+        system: if std.sys.Env.var("GIT_ATTR_NOSYSTEM").is_some() { "" } else { "/etc/gitattributes" },
     }
 }
 
@@ -83,22 +85,37 @@ pub fn spacing(text: [u8]) -> u32 {
 @derive(Copy, Eq)
 pub enum Lines { Unset, Text, Auto, Never }
 
-@derive(Copy)
-priv struct Word {
-    diff: bool
-    lines: bool
-    filter: bool
-    ident: bool
-    space: bool
-    eol: bool
-    coded: bool
+priv const YES: u8 = 0
+priv const NO: u8 = 1
+priv const CLEARED: u8 = 2
+priv const WORTH: u8 = 3
+
+priv const TEXT: u32 = 0
+priv const CRLF: u32 = 1
+priv const EOL: u32 = 2
+priv const IDENT: u32 = 3
+priv const FILTER: u32 = 4
+priv const DIFF: u32 = 5
+priv const SPACE: u32 = 6
+priv const CODED: u32 = 7
+priv const BINARY: u32 = 8
+priv const MERGE: u32 = 9
+priv const LONGEST: u64 = 2048
+
+priv struct State {
+    attr: u32
+    what: u8
+    value: Vec<u8>
 }
 
 priv struct Rule {
-    pattern: Vec<u8>
-    rooted: bool
-    kind: Kind
-    says: Word
+    pattern: bgit.wild.Pattern
+    states: Vec<State>
+}
+
+priv struct Words {
+    names: Map<Vec<u8>, u32>
+    macros: Map<u32, Vec<State>>
 }
 
 pub struct Attrs {
@@ -108,56 +125,16 @@ pub struct Attrs {
     priv last: Vec<u8>
     priv last_kind: Kind
     priv top: Vec<Rule>
-    priv macros: Map<Vec<u8>, Vec<u8>>
+    priv words: Words
     priv filters: str
     priv autocrlf: u8
     priv crlf: bool
     priv fold: bool
     priv below: std.bytes.Bytes
+    priv above: std.bytes.Bytes
 }
 
 priv const NOTHING: Kind = Kind { driver: .Plain, binary: false, text: false, lines: .Unset, filter: false, ident: false, returns: false, space: UNSAID, eol: 0, coded: false }
-
-priv fn lowered(d: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(d.len())
-    for c in d { out.push(std.text.ascii_lower(c)) }
-    out
-}
-
-priv fn learn(text: [u8], mut macros: Map<Vec<u8>, Vec<u8>>) {
-    let at: u64 = 0
-    while at < text.len() {
-        let end = std.bytes.find_byte(text, at, text.len(), '\n')
-        let line = text[at..end]
-        at = end + 1
-        let i: u64 = 0
-        while i < line.len() && bgit.blank(line[i]) { i += 1 }
-        if !line[i..line.len()].starts_with("[attr]") { continue }
-        let from = i + 6
-        let stop = from
-        while stop < line.len() && !bgit.blank(line[stop]) { stop += 1 }
-        let name: Vec<u8> = []
-        name.push_bytes(line[from..stop])
-        let words: Vec<u8> = []
-        words.push_bytes(line[stop..line.len()])
-        macros.insert(move name, move words)
-    }
-}
-
-priv fn spelled_out(line: [u8], mut out: Vec<u8>, macros: Map<Vec<u8>, Vec<u8>>, depth: u64) {
-    let i: u64 = 0
-    while i < line.len() {
-        while i < line.len() && bgit.blank(line[i]) { i += 1 }
-        let start = i
-        while i < line.len() && !bgit.blank(line[i]) { i += 1 }
-        if start == i { continue }
-        out.push(' ')
-        out.push_bytes(line[start..i])
-        let name: Vec<u8> = []
-        name.push_bytes(line[start..i])
-        if depth < 4 { if macros.get_view(name) is .Some(words) { spelled_out(words.view_of(), mut out, macros, depth + 1) } }
-    }
-}
 
 priv fn set_in(config: str, driver: [u8]) -> bool {
     if config.is_empty() { return false }
@@ -165,232 +142,266 @@ priv fn set_in(config: str, driver: [u8]) -> bool {
     ["clean", "smudge", "process"].any({ key => !(bgit.config.get(config, section, key) ?? "").is_empty() })
 }
 
-priv fn parse(text: [u8], mut out: Vec<Rule>, macros: Map<Vec<u8>, Vec<u8>>, config: str, fold: bool) {
+priv fn copied(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(d)
+    out
+}
+
+priv fn Words.id(mut w: Words, name: [u8]) -> u32 {
+    let key = copied(name)
+    if w.names.lookup(key) is .Some(id) { return id }
+    let id = w.names.len().to_u32()
+    w.names.insert(key, id)
+    id
+}
+
+priv fn Words.new() -> Words {
+    let w = Words { names: Map.new(), macros: Map.new() }
+    for name in ["text", "crlf", "eol", "ident", "filter", "diff", "whitespace", "working-tree-encoding", "binary", "merge"] { let _ = w.id(name) }
+    let off: Vec<State> = []
+    for attr in [DIFF, MERGE, TEXT] { off.push(State { attr, what: NO, value: [] }) }
+    w.macros.insert(BINARY, move off)
+    w
+}
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn skipped(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && blank(d[i]) { i += 1 }
+    i
+}
+
+priv fn reach(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && !blank(d[i]) { i += 1 }
+    i
+}
+
+priv fn unquoted(d: [u8], from: u64, mut out: Vec<u8>) -> Option<u64> {
+    let i = from + 1
+    while i < d.len() {
+        let c = d[i]
+        if c == '"' { return .Some(i + 1) }
+        if c != '\\' {
+            out.push(c)
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= d.len() { return .None }
+        let e = d[i]
+        let plain: u8 = if e == 'a' { 7 } else if e == 'b' { 8 } else if e == 'f' { 12 } else if e == 'n' { '\n' } else if e == 'r' { '\r' } else if e == 't' { '\t' } else if e == 'v' { 11 } else if e == '\\' || e == '"' { e } else { 0 }
+        if plain != 0 {
+            out.push(plain)
+            i += 1
+            continue
+        }
+        if e < '0' || e > '3' || i + 2 >= d.len() || d[i + 1] < '0' || d[i + 1] > '7' || d[i + 2] < '0' || d[i + 2] > '7' { return .None }
+        out.push((e - '0') * 64 + (d[i + 1] - '0') * 8 + (d[i + 2] - '0'))
+        i += 3
+    }
+    .None
+}
+
+priv fn named(name: [u8]) -> bool {
+    if name.len() == 0 || name[0] == '-' { return false }
+    for c in name { if !(c == '-' || c == '.' || c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false } }
+    true
+}
+
+priv fn states(d: [u8], from: u64, mut words: Words) -> Option<Vec<State>> {
+    let out: Vec<State> = []
+    let i = skipped(d, from)
+    while i < d.len() {
+        let end = reach(d, i)
+        let token = d[i..end]
+        i = skipped(d, end)
+        let equals = std.bytes.find_byte(token, 0, token.len(), '=')
+        let start: u64 = if token[0] == '-' || token[0] == '!' { 1 } else { 0 }
+        if start > equals || !named(token[start..equals]) { return .None }
+        let what = if token[0] == '-' { NO } else if token[0] == '!' { CLEARED } else if equals < token.len() { WORTH } else { YES }
+        let value: Vec<u8> = []
+        if what == WORTH { value.push_bytes(token[equals + 1..token.len()]) }
+        out.push(State { attr: words.id(token[start..equals]), what, value })
+    }
+    .Some(out)
+}
+
+priv fn parse(text: [u8], mut out: Vec<Rule>, mut words: Words, macros: bool) {
     let at: u64 = 0
+    if text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { at = 3 }
     while at < text.len() {
         let end = std.bytes.find_byte(text, at, text.len(), '\n')
         let line = text[at..end]
         at = end + 1
-        let i: u64 = 0
-        while i < line.len() && bgit.blank(line[i]) { i += 1 }
-        if i == line.len() || line[i] == '#' || line[i] == '!' || line[i..line.len()].starts_with("[attr]") { continue }
-        let from = i
-        while i < line.len() && !bgit.blank(line[i]) { i += 1 }
-        let pattern: Vec<u8> = []
-        if fold { pattern = lowered(line[from..i]) } else { pattern.push_bytes(line[from..i]) }
-        let kind = NOTHING
-        let says = Word { diff: false, lines: false, filter: false, ident: false, space: false, eol: false, coded: false }
-        let wide: Vec<u8> = []
-        spelled_out(line[i..line.len()], mut wide, macros, 0)
-        line = wide.view_of()
-        i = 0
-        while i < line.len() {
-            while i < line.len() && bgit.blank(line[i]) { i += 1 }
-            let start = i
-            while i < line.len() && !bgit.blank(line[i]) { i += 1 }
-            let word = line[start..i]
-            if word.eq("diff") {
-                kind.text = true
-                kind.binary = false
-                kind.driver = .Plain
-                says.diff = true
-            } else if word.eq("-diff") {
-                kind.binary = true
-                says.diff = true
-            } else if word.eq("binary") {
-                kind.binary = true
-                kind.lines = .Never
-                says.diff = true
-                says.lines = true
-            } else if word.eq("text") || word.eq("crlf") {
-                kind.lines = .Text
-                says.lines = true
-            } else if word.eq("eol=crlf") || word.eq("eol=lf") || word.eq("crlf=input") {
-                kind.eol = if word.eq("eol=crlf") { 2 } else { 1 }
-                says.eol = true
-            } else if word.eq("-eol") || word.eq("!eol") {
-                kind.eol = 0
-                says.eol = true
-            } else if word.eq("text=auto") {
-                kind.lines = .Auto
-                says.lines = true
-            } else if word.eq("-text") || word.eq("-crlf") {
-                kind.lines = .Never
-                says.lines = true
-            } else if word.eq("!text") || word.eq("!crlf") {
-                kind.lines = .Unset
-                says.lines = true
-            } else if word.starts_with("filter=") {
-                kind.filter = set_in(config, word[7..word.len()])
-                says.filter = true
-            } else if word.starts_with("working-tree-encoding=") {
-                kind.coded = word.len() > 22 && !word[22..word.len()].eq("UTF-8") && !word[22..word.len()].eq("utf-8")
-                says.coded = true
-            } else if word.eq("-working-tree-encoding") || word.eq("!working-tree-encoding") {
-                kind.coded = false
-                says.coded = true
-            } else if word.eq("ident") {
-                kind.ident = true
-                says.ident = true
-            } else if word.eq("-ident") {
-                says.ident = true
-            } else if word.eq("-filter") || word.eq("!filter") {
-                kind.filter = false
-                says.filter = true
-            } else if word.starts_with("whitespace=") {
-                kind.space = spacing(word[11..word.len()])
-                says.space = true
-            } else if word.eq("whitespace") {
-                kind.space = EVERY
-                says.space = true
-            } else if word.eq("-whitespace") {
-                kind.space = 0x0800
-                says.space = true
-            } else if word.eq("!whitespace") {
-                kind.space = UNSAID
-                says.space = true
-            } else if word.starts_with("diff=") {
-                let name = word[5..word.len()]
-                says.diff = true
-                let section = "diff.${std.text.from_utf8_lossy(name)}"
-                kind.outside = !config.is_empty() && ["textconv", "command", "binary", "xfuncname", "funcname"].any({ key => bgit.config.get(config, section, key).is_some() })
-                kind.driver = if name.eq("cpp") { .C } else if name.eq("python") { .Python } else if name.eq("rust") { .Rust }
-                    else if name.eq("perl") { .Perl } else if name.eq("golang") { .Go } else if name.eq("bash") { .Bash } else if name.eq("markdown") { .Markdown } else if name.eq("dts") { .Dts } else { .Plain }
+        if line.len() > 0 && line[line.len() - 1] == '\r' { line = line[0..line.len() - 1] }
+        line = line[0..std.bytes.find_byte(line, 0, line.len(), 0)]
+        let i = skipped(line, 0)
+        if i == line.len() || line[i] == '#' || line.len() >= LONGEST { continue }
+        let name: Vec<u8> = []
+        let after: u64 = 0
+        let quoted = false
+        if line[i] == '"' {
+            if unquoted(line, i, mut name) is .Some(stop) {
+                after = stop
+                quoted = true
             }
         }
-        if !says.diff && !says.lines && !says.filter && !says.ident && !says.space && !says.eol && !says.coded { continue }
-        let rooted = std.bytes.find_byte(pattern, 0, pattern.len(), '/') < pattern.len()
-        if pattern.len() > 1 && pattern[0] == '/' { pattern.consume(1) }
-        out.push(Rule { pattern, rooted, kind, says })
+        if !quoted {
+            name.clear()
+            after = reach(line, i)
+            name.push_bytes(line[i..after])
+        }
+        if name.len() > 6 && name.view_of().starts_with("[attr]") {
+            if !macros { continue }
+            let from = skipped(name, 6)
+            let word = name.view_range(from, reach(name, from))
+            if !named(word) { continue }
+            let .Some(list) = states(line, after, mut words) else { continue }
+            let id = words.id(word)
+            words.macros.insert(id, move list)
+            continue
+        }
+        let .Some(list) = states(line, after, mut words) else { continue }
+        if list.len() == 0 { continue }
+        let pattern = bgit.wild.Pattern.read(name)
+        if pattern.negative { continue }
+        out.push(Rule { pattern, states: move list })
     }
+}
+
+priv fn learn(text: [u8], mut words: Words) {
+    let spare: Vec<Rule> = []
+    parse(text, mut spare, mut words, true)
 }
 
 pub fn Attrs.new(root: str) -> Attrs needs { std.sys.Fs } { Attrs.under(root, Habits {}) }
 
 pub fn Attrs.under(root: str, h: Habits) -> Attrs needs { std.sys.Fs } {
     let a = Attrs {
-        root: root.clone(), rules: [], deep: Map.new(), last: [], last_kind: NOTHING, top: [], macros: Map.new(),
-        filters: h.config.clone(), autocrlf: h.autocrlf, crlf: h.crlf, fold: h.fold, below: std.bytes.Bytes.new(),
+        root: root.clone(), rules: [], deep: Map.new(), last: [], last_kind: NOTHING, top: [], words: Words.new(),
+        filters: h.config.clone(), autocrlf: h.autocrlf, crlf: h.crlf, fold: h.fold, below: std.bytes.Bytes.new(), above: std.bytes.Bytes.new(),
     }
     if root.is_empty() { return a }
     let above = if h.above.is_empty() { "$root/.git/info/attributes" } else { h.above.clone() }
-    let below = if h.below.is_empty() { std.bytes.Bytes.new() } else { bgit.disk.regular(h.below) }
-    let own = bgit.disk.own("$root/.gitattributes")
-    let info = bgit.disk.regular(above)
-    learn(below, mut a.macros)
-    learn(own, mut a.macros)
-    learn(info, mut a.macros)
-    parse(below, mut a.rules, a.macros, a.filters, a.fold)
-    parse(own, mut a.rules, a.macros, a.filters, a.fold)
-    parse(info, mut a.top, a.macros, a.filters, a.fold)
+    let below = if h.system.is_empty() { std.bytes.Bytes.new() } else { bgit.disk.regular(h.system) }
+    if below.len() > 0 { below.push_byte('\n') }
+    if !h.below.is_empty() {
+        let own = bgit.disk.regular(h.below)
+        below.push_bytes(own.view_of())
+    }
     a.below = move below
+    a.above = bgit.disk.regular(above)
+    a.settle_root(bgit.disk.own("$root/.gitattributes"))
     a
+}
+
+priv fn Attrs.settle_root(mut a: Attrs, own: [u8]) {
+    let words = Words.new()
+    learn(a.below, mut words)
+    learn(own, mut words)
+    learn(a.above, mut words)
+    let rules: Vec<Rule> = []
+    let top: Vec<Rule> = []
+    parse(a.below, mut rules, mut words, true)
+    parse(own, mut rules, mut words, true)
+    parse(a.above, mut top, mut words, true)
+    a.words = move words
+    a.rules = move rules
+    a.top = move top
+    a.deep.clear()
+    a.last.clear()
 }
 
 pub fn Attrs.pretend(mut a: Attrs, file: [u8], text: [u8]) needs { std.sys.Fs } {
     a.last.clear()
-    let rules: Vec<Rule> = []
     let name = ".gitattributes"
     if file.len() == name.len() {
-        learn(text, mut a.macros)
-        parse(a.below, mut rules, a.macros, a.filters, a.fold)
-        parse(text, mut rules, a.macros, a.filters, a.fold)
-        a.rules = move rules
+        a.settle_root(text)
         return
     }
     let dir = bgit.text_of(file[0..file.len() - name.len() - 1]) ?? ""
-    parse(text, mut rules, a.macros, a.filters, a.fold)
+    let rules: Vec<Rule> = []
+    parse(text, mut rules, mut a.words, false)
     a.deep.insert(dir.clone(), move rules)
 }
 
-pub fn wild(p: [u8], s: [u8]) -> bool { seek(p, s) == FOUND }
+pub fn wild(p: [u8], s: [u8]) -> bool { bgit.wild.matches(p, s, true, false) }
 
-priv const FOUND: u8 = 0
-priv const MISSED: u8 = 1
-priv const SPENT: u8 = 2
-priv const WALLED: u8 = 3
-
-priv fn seek(p: [u8], s: [u8]) -> u8 {
-    let i: u64 = 0
-    let j: u64 = 0
-    while i < p.len() {
-        let c = p[i]
-        if c == '*' {
-            let k = i
-            while k < p.len() && p[k] == '*' { k += 1 }
-            let two = k - i > 1 && (i == 0 || p[i - 1] == '/') && (k == p.len() || p[k] == '/')
-            if two && k < p.len() && p[k] == '/' {
-                let none = seek(p[k + 1..p.len()], s[j..s.len()])
-                if none == FOUND || none == SPENT { return none }
-            }
-            let rest = p[k..p.len()]
-            let m = j
-            while true {
-                let got = seek(rest, s[m..s.len()])
-                if got != MISSED && (!two || got != WALLED) { return got }
-                if m == s.len() { return SPENT }
-                if !two && s[m] == '/' { return WALLED }
-                m += 1
-            }
+priv fn fill(states: [State], words: Words, mut got: Vec<Option<(u8, Vec<u8>)>>, depth: u64) {
+    let i = states.len()
+    while i > 0 {
+        i -= 1
+        let id = states[i].attr.to_u64()
+        while got.len() <= id { got.push(.None) }
+        if got[id].is_some() { continue }
+        got[id] = .Some((states[i].what, states[i].value.clone()))
+        if states[i].what == YES && depth < 8 {
+            if words.macros.get_view(states[i].attr) is .Some(more) { fill(more.view_of(), words, mut got, depth + 1) }
         }
-        if j == s.len() { return SPENT }
-        if c == '?' {
-            if s[j] == '/' { return MISSED }
-            i += 1
-        } else if c == '[' {
-            let k = i + 1
-            let no = k < p.len() && (p[k] == '!' || p[k] == '^')
-            if no { k += 1 }
-            let hit = false
-            let first = true
-            while k < p.len() && (first || p[k] != ']') {
-                first = false
-                let lo = p[k]
-                if lo == '\\' && k + 1 < p.len() {
-                    k += 1
-                    lo = p[k]
-                }
-                let hi = lo
-                if k + 2 < p.len() && p[k + 1] == '-' && p[k + 2] != ']' {
-                    hi = p[k + 2]
-                    k += 2
-                }
-                if s[j] >= lo && s[j] <= hi { hit = true }
-                k += 1
-            }
-            if k >= p.len() { return SPENT }
-            if hit == no || s[j] == '/' { return MISSED }
-            i = k + 1
-        } else {
-            if c == '\\' && i + 1 < p.len() {
-                i += 1
-                c = p[i]
-            }
-            if c != s[j] { return MISSED }
-            i += 1
-        }
-        j += 1
     }
-    if j == s.len() { FOUND } else { MISSED }
 }
 
-priv fn apply(rules: [Rule], path: [u8], base: u64, mut kind: Kind) {
-    for r in rules {
-        let hit = if r.rooted { wild(r.pattern, path) } else { wild(r.pattern, path[base..path.len()]) }
-        if !hit { continue }
-        if r.says.diff {
-            kind.driver = r.kind.driver
-            kind.binary = r.kind.binary
-            kind.text = r.kind.text
-            kind.outside = r.kind.outside
-        }
-        if r.says.lines { kind.lines = r.kind.lines }
-        if r.says.space { kind.space = r.kind.space }
-        if r.says.ident { kind.ident = r.kind.ident }
-        if r.says.filter { kind.filter = r.kind.filter }
-        if r.says.eol { kind.eol = r.kind.eol }
-        if r.says.coded { kind.coded = r.kind.coded }
+priv fn apply(rules: [Rule], words: Words, base: [u8], path: [u8], name: u64, fold: bool, mut got: Vec<Option<(u8, Vec<u8>)>>) {
+    let i = rules.len()
+    while i > 0 {
+        i -= 1
+        if rules[i].pattern.hits(base, path, name, false, fold) { fill(rules[i].states.view_of(), words, mut got, 0) }
     }
+}
+
+priv fn held(got: Vec<Option<(u8, Vec<u8>)>>, id: u32) -> (u8, Vec<u8>) {
+    if id.to_u64() < got.len() { if got[id.to_u64()] is .Some(one) { return (one.0, one.1.clone()) } }
+    (CLEARED, [])
+}
+
+priv fn lines_of(what: u8, value: [u8]) -> (Lines, u8) {
+    if what == YES { return (.Text, 0) }
+    if what == NO { return (.Never, 0) }
+    if what == WORTH && value.eq("auto") { return (.Auto, 0) }
+    if what == WORTH && value.eq("input") { return (.Text, 1) }
+    (.Unset, 0)
+}
+
+priv const OTHERS: str = " ada bibtex csharp css elixir fortran fountain html java kotlin matlab objc pascal php r ruby scheme tex ini "
+
+priv fn meaning(a: Attrs, got: Vec<Option<(u8, Vec<u8>)>>, mut kind: Kind) {
+    let diff = held(got, DIFF)
+    if diff.0 == YES { kind.text = true }
+    if diff.0 == NO { kind.binary = true }
+    if diff.0 == WORTH {
+        let name = diff.1.view_of()
+        let word = std.text.from_utf8_lossy(name)
+        let section = "diff.$word"
+        kind.outside = OTHERS.contains(" $word ") || (!a.filters.is_empty() && ["textconv", "command", "binary", "xfuncname", "funcname"].any({ key => bgit.config.get(a.filters, section, key).is_some() }))
+        kind.driver = if name.eq("cpp") { .C } else if name.eq("python") { .Python } else if name.eq("rust") { .Rust }
+            else if name.eq("perl") { .Perl } else if name.eq("golang") { .Go } else if name.eq("bash") { .Bash } else if name.eq("markdown") { .Markdown } else if name.eq("dts") { .Dts } else { .Plain }
+    }
+    let text = held(got, TEXT)
+    let (lines, eol) = lines_of(text.0, text.1)
+    if lines is .Unset {
+        let old = held(got, CRLF)
+        let (lines2, eol2) = lines_of(old.0, old.1)
+        lines = lines2
+        eol = eol2
+    }
+    let ending = held(got, EOL)
+    if ending.0 == WORTH && ending.1.view_of().eq("lf") { eol = 1 }
+    if ending.0 == WORTH && ending.1.view_of().eq("crlf") { eol = 2 }
+    kind.lines = lines
+    kind.eol = eol
+    kind.ident = held(got, IDENT).0 == YES
+    let filter = held(got, FILTER)
+    kind.filter = filter.0 == WORTH && set_in(a.filters, filter.1)
+    let coded = held(got, CODED)
+    let plain = std.text.ascii_lower_str(std.text.from_utf8_lossy(coded.1))
+    kind.coded = coded.0 == YES || coded.0 == NO || (coded.0 == WORTH && plain != "utf-8" && plain != "utf8")
+    let space = held(got, SPACE)
+    if space.0 == YES { kind.space = EVERY }
+    if space.0 == NO { kind.space = 0x0800 }
+    if space.0 == WORTH { kind.space = spacing(space.1) }
 }
 
 priv fn settle(mut kind: Kind, autocrlf: u8, crlf: bool) {
@@ -407,26 +418,32 @@ priv fn settle(mut kind: Kind, autocrlf: u8, crlf: bool) {
 pub fn Attrs.of(mut a: Attrs, path: [u8]) -> Kind needs { std.sys.Fs } {
     if a.root.is_empty() { return NOTHING }
     if path.len() == a.last.len() && path.eq(a.last) { return a.last_kind }
-    let base = path.len()
-    while base > 0 && path[base - 1] != '/' { base -= 1 }
-    let kind = NOTHING
-    let low: Vec<u8> = []
-    if a.fold { low = lowered(path) }
-    let seen: [u8] = if a.fold { low.view_of() } else { path }
-    apply(a.rules, seen, base, mut kind)
+    let name = path.len()
+    while name > 0 && path[name - 1] != '/' { name -= 1 }
+    let dirs: Vec<u64> = []
     for i in 0..path.len() {
         if path[i] != '/' { continue }
+        dirs.push(i)
         let dir = bgit.text_of(path[0..i]) ?? ""
-        if !a.deep.contains(dir) {
-            let rules: Vec<Rule> = []
-            parse(bgit.disk.own("${a.root}/$dir/.gitattributes"), mut rules, a.macros, a.filters, a.fold)
-            a.deep.insert(dir.clone(), move rules)
-        }
+        if a.deep.contains(dir) { continue }
+        let rules: Vec<Rule> = []
+        parse(bgit.disk.own("${a.root}/$dir/.gitattributes"), mut rules, mut a.words, false)
+        a.deep.insert(dir.clone(), move rules)
+    }
+    let kind = NOTHING
+    let got: Vec<Option<(u8, Vec<u8>)>> = []
+    apply(a.top, a.words, "", path, name, a.fold, mut got)
+    let k = dirs.len()
+    while k > 0 {
+        k -= 1
+        let end = dirs[k]
+        let dir = bgit.text_of(path[0..end]) ?? ""
         if a.deep.get_view(dir) is .Some(rules) {
-            if rules.len() > 0 { apply(rules.view_of(), seen[i + 1..seen.len()], base - i - 1, mut kind) }
+            if rules.len() > 0 { apply(rules.view_of(), a.words, path[0..end], path, name, a.fold, mut got) }
         }
     }
-    apply(a.top, seen, base, mut kind)
+    apply(a.rules, a.words, "", path, name, a.fold, mut got)
+    if got.len() > 0 { meaning(a, got, mut kind) }
     settle(mut kind, a.autocrlf, a.crlf)
     a.last.clear()
     a.last.push_bytes(path)
