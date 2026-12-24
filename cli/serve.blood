@@ -8,11 +8,15 @@ priv const HEALTH: u32 = 4
 priv shareable service House {
     fn root() -> str;
     fn began() -> u64;
+    fn admit(slot: u32, gen: u32, wanted: u64, now: u64) -> bool;
+    fn release(slot: u32, gen: u32);
 }
 
-priv layer House.At(home: str, start: u64): House {
+priv layer House.At(home: str, start: u64, move room: std.sync.Mutex<Map<u32, Held>>): House {
     fn root() -> str { home.clone() }
     fn began() -> u64 { start }
+    fn admit(slot: u32, gen: u32, wanted: u64, now: u64) -> bool { room.with { mut held => admitted(mut held, slot, gen, wanted, now) } }
+    fn release(slot: u32, gen: u32) { room.with { mut held => released(mut held, slot, gen) } }
 }
 
 @derive(std.Json)
@@ -125,6 +129,45 @@ priv layer Work: http.WorkerHandler needs { House, std.sys.Fs, std.sys.Clock, st
     }
 }
 
+priv const ROOM: u64 = 2_147_483_648
+priv const ASKING: u64 = 16_777_216
+priv const ARRIVING_MS: u64 = 300_000
+
+priv fn length(req: http.Request, route: u32) -> u64 {
+    let most = if route == PUSH { bgit.MAX_PACK } else { ASKING }
+    let said = req.header("Content-Length") ?? ""
+    std.num.min(std.num.parse_u64(said) catch {
+        std.Malformed { .. } => most,
+        std.Overflow { .. } => most,
+    }, most)
+}
+
+priv fn full() -> http.Response {
+    refusal(503, "busy", "the server is taking as much as it can at once; try again shortly").with_header("Retry-After", "30")
+}
+
+@derive(Copy)
+priv struct Held {
+    gen: u32
+    bytes: u64
+    until: u64
+}
+
+priv fn admitted(mut held: Map<u32, Held>, slot: u32, gen: u32, wanted: u64, now: u64) -> bool {
+    let done: Vec<u32> = []
+    let taken: u64 = 0
+    held.for_each { k, h => if k == slot || h.until <= now { done.push(k) } else { taken += h.bytes } }
+    for k in done { let _ = held.remove(k) }
+    if wanted == 0 { return true }
+    if taken + wanted > ROOM { return false }
+    held.insert(slot, Held { gen, bytes: wanted, until: now + ARRIVING_MS * 1_000_000 })
+    true
+}
+
+priv fn released(mut held: Map<u32, Held>, slot: u32, gen: u32) {
+    if held.lookup(slot) is .Some(h) { if h.gen == gen { let _ = held.remove(slot) } }
+}
+
 priv layer Door: http.Exchange needs { House, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Get, "/{name}/info/refs", SHOW, http.BodyPlan.Worker { max_bytes: .Some(0) })?
@@ -134,8 +177,12 @@ priv layer Door: http.Exchange needs { House, std.sys.Clock } {
     }
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if turned_away(req, meta.route_id) is .Some(answer) { return .Reply(answer) }
-        .Proceed
+        let now = std.sys.Clock.now()
+        let wanted = if meta.route_id == PUSH || meta.route_id == FETCH { length(req, meta.route_id) } else { 0 }
+        let fits = House.admit(meta.conn_id.slot, meta.conn_id.gen, wanted, now)
+        if fits { .Proceed } else { .Reply(full()) }
     }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { House.release(meta.conn_id.slot, meta.conn_id.gen) }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == HEALTH {
             return .Reply(http.Response.json(200, Health { ok: true, version: bgit.VERSION.clone(), seconds: (std.sys.Clock.now() - House.began()) / 1_000_000_000 }))
@@ -175,7 +222,7 @@ pub fn serve(root: str, place: Place) needs { std.sys.Fs, std.sys.Clock, std.sys
     }
     let n = bgit.house.sweep(home)?
     let began = std.sys.Clock.now()
-    provide { House.At(home, began), http.SseHub.None, Work } {
+    provide { House.At(home, began, std.sync.Mutex.new(Map.new())), http.SseHub.None, Work } {
         let pool = http.WorkerPool.new(http.WorkerConfig {
             offload: http.OffloadOptions { max_in_flight: 16, retry_after_secs: .Some(1) },
             workers: std.num.min(8, http.WorkerPool.max_workers()),
@@ -199,8 +246,8 @@ pub fn serve(root: str, place: Place) needs { std.sys.Fs, std.sys.Clock, std.sys
 }
 
 priv fn answer_calls(place: Place, n: u64) needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
-    let limits = http.Config { max_body: bgit.MAX_PACK, idle_ms: 900_000, read_progress_ms: 60_000, write_ms: 900_000 }
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: place.addr, port: place.port, config: limits, max_conns: 128, drain_ms: 20_000 })?
+    let limits = http.Config { max_body: bgit.MAX_PACK, idle_ms: ARRIVING_MS, read_progress_ms: 60_000, write_ms: 900_000 }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: place.addr, port: place.port, config: limits, max_conns: 512, drain_ms: 20_000 })?
     defer handle.release()
     std.sys.Stdio.eprintln("bgit ${bgit.VERSION} is ready on port ${place.port} with $n repositories")
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => {
