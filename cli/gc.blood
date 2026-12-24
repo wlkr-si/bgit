@@ -1,5 +1,51 @@
 namespace bgit.cli.gc
 
+priv const HALF_DAY: i64 = 43_200_000_000_000
+
+priv fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch { std.os.Errno { code } => code == std.os.EPERM }
+}
+
+priv fn host() -> str needs { std.sys.Env } {
+    std.sys.Env.hostname() catch { std.sys.IoError { .. } => "unknown" }
+}
+
+priv fn holder(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let .Some(text) = bgit.disk.text(path) else { return .None }
+    let written = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => return .None }
+    if std.sys.Clock.wall().ns - written > HALF_DAY { return .None }
+    let words: Vec<str> = []
+    for w in text.replace("\n", " ").replace("\t", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    if words.len() < 2 { return .None }
+    let pid = std.num.parse_u64(words[0]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if pid > 2_147_483_647 || (words[1] == host() && !alive(pid)) { return .None }
+    .Some("process $pid on ${words[1]}")
+}
+
+priv fn take(repo: git.Repo, held: std.os.Fd, mine: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { bgit.Refusal, std.sys.IoError } {
+    let busy = "${repo.objects_dir()}/maintenance.lock"
+    if std.sys.Fs.exists(busy)? { fail bgit.Refusal { code: "busy", message: "git is tidying here; try again in a moment, and if it is not running, remove $busy" } }
+    let path = bgit.join(repo.common_dir, "gc.pid")
+    let lock = bgit.refs.lock_file(repo, held, path)?
+    if holder(path) is .Some(who) {
+        bgit.refs.unlock(lock)
+        fail bgit.Refusal { code: "busy", message: "git gc is running here as $who; if it is not, remove $path" }
+    }
+    bgit.refs.seal(lock, path, mine)?
+    bgit.refs.renew(repo, held, path)?
+    path
+}
+
+priv fn give_back(path: str, mine: str) needs { std.sys.Fs } {
+    if bgit.disk.text(path) is .Some(text) && text == mine { std.sys.Fs.remove(path) ?? () }
+}
+
 priv fn size(n: u64) -> str {
     if n < 1024 { return "$n bytes" }
     let tenths = n * 10 / 1024
@@ -15,7 +61,7 @@ priv fn size(n: u64) -> str {
     "${tenths / 10}.${tenths % 10} $unit"
 }
 
-pub fn run(args: [str], dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+pub fn run(args: [str], dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let all = false
     let quiet = false
     let place = dir.clone()
@@ -30,6 +76,9 @@ pub fn run(args: [str], dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.s
     let held = bgit.refs.hold(repo)?
     defer std.sys.Fs.close_quiet(move held)
     bgit.refs.begin(held)?
+    let mine = "${std.os.current_pid()} ${host()}"
+    let turn = take(repo, held, mine)?
+    defer give_back(turn, mine)
     let r = bgit.tidy.run(repo, all)?
     {
         let v = bgit.vault.open(repo.objects_dir())?
