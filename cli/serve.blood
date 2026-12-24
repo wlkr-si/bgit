@@ -10,14 +10,64 @@ priv shareable service House {
     fn began() -> u64;
     fn admit(slot: u32, gen: u32, wanted: u64, now: u64) -> bool;
     fn release(slot: u32, gen: u32);
+    fn build(bytes: u64);
+    fn built(bytes: u64);
+    fn park(slot: u32, gen: u32, raw: i32, len: u64) -> Option<i32>;
+    fn next(slot: u32, gen: u32, most: u64) -> Option<Piece>;
+    fn unpark(slot: u32, gen: u32) -> Option<i32>;
 }
 
-priv layer House.At(home: str, start: u64, move room: std.sync.Mutex<Map<u32, Held>>): House {
+priv layer House.At(
+    home: str, start: u64, move room: std.sync.Mutex<Map<u32, Held>>, move answers: std.sync.Mutex<Map<u32, Parked>>, memory: std.sync.Semaphore,
+): House {
     fn root() -> str { home.clone() }
     fn began() -> u64 { start }
     fn admit(slot: u32, gen: u32, wanted: u64, now: u64) -> bool { room.with { mut held => admitted(mut held, slot, gen, wanted, now) } }
     fn release(slot: u32, gen: u32) { room.with { mut held => released(mut held, slot, gen) } }
+    fn build(bytes: u64) { memory.acquire(bytes) }
+    fn built(bytes: u64) { memory.release(bytes) }
+    fn park(slot: u32, gen: u32, raw: i32, len: u64) -> Option<i32> { answers.with { mut all => parked(mut all, slot, Parked { gen, raw, at: 0, len }) } }
+    fn next(slot: u32, gen: u32, most: u64) -> Option<Piece> { answers.with { mut all => piece(mut all, slot, gen, most) } }
+    fn unpark(slot: u32, gen: u32) -> Option<i32> { answers.with { mut all => unparked(mut all, slot, gen) } }
 }
+
+@derive(Copy)
+priv struct Parked {
+    gen: u32
+    raw: i32
+    at: u64
+    len: u64
+}
+
+@derive(Copy)
+priv struct Piece {
+    raw: i32
+    at: u64
+    len: u64
+}
+
+priv fn parked(mut all: Map<u32, Parked>, slot: u32, one: Parked) -> Option<i32> {
+    let before: Option<i32> = if all.lookup(slot) is .Some(was) { .Some(was.raw) } else { .None }
+    all.insert(slot, one)
+    before
+}
+
+priv fn piece(mut all: Map<u32, Parked>, slot: u32, gen: u32, most: u64) -> Option<Piece> {
+    let .Some(one) = all.lookup(slot) else { return .None }
+    if one.gen != gen { return .None }
+    let n = std.num.min(most, one.len - one.at)
+    all.insert(slot, Parked { at: one.at + n, ..one })
+    .Some(Piece { raw: one.raw, at: one.at, len: n })
+}
+
+priv fn unparked(mut all: Map<u32, Parked>, slot: u32, gen: u32) -> Option<i32> {
+    let .Some(one) = all.lookup(slot) else { return .None }
+    if one.gen != gen { return .None }
+    let _ = all.remove(slot)
+    .Some(one.raw)
+}
+
+priv fn shut(raw: Option<i32>) needs { std.sys.Fs } { if raw is .Some(fd) { std.sys.Fs.close_quiet(std.os.from_raw(fd)) } }
 
 @derive(std.Json)
 priv struct Health {
@@ -70,9 +120,10 @@ priv fn git_reply(move bytes: Vec<u8>, kind: str) -> http.Response {
     http.Response.bytes(200, move bytes).with_content_type(kind).with_header("Cache-Control", "no-cache")
 }
 
-priv fn reply(req: http.Request, route: u32) -> http.Response needs { House, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn reply(req: http.Request, meta: http.RequestMeta) -> http.Outcome needs { House, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let began = std.sys.Clock.now()
     let root = House.root()
+    let route = meta.route_id
     let name = req.param(0) ?? ""
     if route == SHOW {
         let ask = bgit.text_of(req.query()) ?? ""
@@ -87,20 +138,61 @@ priv fn reply(req: http.Request, route: u32) -> http.Response needs { House, std
             },
             _ => ?,
         }
-        return git_reply(move bytes, "application/x-$service-advertisement")
+        return .Reply(git_reply(move bytes, "application/x-$service-advertisement"))
     }
     let how = req.header("Content-Encoding") ?? ""
-    if how == "" || how == "identity" { return act(root, name, route, req.body_bytes(), began)? }
+    if how == "" || how == "identity" { return act(root, name, meta, req.body_bytes(), began)? }
     let body = unpacked(req, how)?
-    act(root, name, route, body, began)?
+    act(root, name, meta, body, began)?
 }
 
-priv fn act(root: str, name: str, route: u32, body: [u8], began: u64) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    if route == FETCH {
-        let bytes = bgit.upload.answer(bgit.house.open(root, name)?, body)?
-        note("sent", bgit.house.stem(name), "${bytes.len()} bytes ", began)
-        return git_reply(move bytes, "application/x-git-upload-pack-result")
+priv fn weight(repo: git.Repo) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(repo.packs_dir()) ?? [] {
+        if !e.name.ends_with(".pack") { continue }
+        let found: Option<std.sys.Stat> = try std.sys.Fs.stat(bgit.join(repo.packs_dir(), e.name))
+        if found is .Some(st) { n += st.len }
     }
+    std.num.min(n * 2, BUILDING)
+}
+
+priv fn spooled(root: str, bytes: [u8]) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(root)
+    let path = bgit.join(root, "$ANSWER${pid}_$nonce")
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.write_all(fd, bytes)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if wrote is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn fetched(root: str, name: str, meta: http.RequestMeta, body: [u8], began: u64) -> http.Outcome needs { House, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = bgit.house.open(root, name)?
+    let need = weight(repo)
+    House.build(need)
+    defer House.built(need)
+    let bytes = bgit.upload.answer(repo, body)?
+    note("sent", bgit.house.stem(name), "${bytes.len()} bytes ", began)
+    let kind = "application/x-git-upload-pack-result"
+    if bytes.len() <= AT_ONCE { return .Reply(git_reply(move bytes, kind)) }
+    let len = bytes.len()
+    let head = http.ResponseHead {}
+    try {
+        head.headers.set("Content-Type", kind)?
+        head.headers.set("Cache-Control", "no-cache")?
+    } catch { _ => fail bgit.Refusal { code: "failed", message: "the answer could not be labelled" } }
+    shut(House.park(meta.conn_id.slot, meta.conn_id.gen, spooled(root, bytes)?, len))
+    .Pull { head, flight: http.FlightId.new() }
+}
+
+priv fn act(root: str, name: str, meta: http.RequestMeta, body: [u8], began: u64) -> http.Outcome needs { House, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if meta.route_id == FETCH { return fetched(root, name, meta, body, began)? }
     let done = bgit.receive.answer(root, name, body)?
     let refused: u64 = 0
     let kept: u64 = 0
@@ -109,23 +201,22 @@ priv fn act(root: str, name: str, route: u32, body: [u8], began: u64) -> http.Re
         if o.kept is .Some(_) { kept += 1 }
     }
     if done.outcomes.len() > 0 { note("received", bgit.house.stem(name), "${body.len()} bytes, ${done.outcomes.len()} changes, $refused refused, $kept kept ", began) }
-    git_reply(done.reply.clone(), "application/x-git-receive-pack-result")
+    .Reply(git_reply(done.reply.clone(), "application/x-git-receive-pack-result"))
 }
 
 priv layer Work: http.WorkerHandler needs { House, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let answer = try { reply(req, meta.route_id)? } catch {
-            bgit.Refusal { code, message } => refusal(if code == "not-found" { 404 } else { 400 }, code, message),
+        try { reply(req, meta)? } catch {
+            bgit.Refusal { code, message } => .Reply(refusal(if code == "not-found" { 404 } else { 400 }, code, message)),
             std.sys.IoError { kind, .. } => {
                 std.sys.Stdio.eprintln("failed: ${kind.message()}")
-                refusal(500, "failed", "the disk refused: ${kind.message()}")
+                .Reply(refusal(500, "failed", "the disk refused: ${kind.message()}"))
             },
             e => {
                 let r = bgit.wrong(e)
-                refusal(if r.code == "not-found" { 404 } else { 500 }, r.code, r.message)
+                .Reply(refusal(if r.code == "not-found" { 404 } else { 500 }, r.code, r.message))
             },
         }
-        .Reply(answer)
     }
 }
 
@@ -133,8 +224,12 @@ priv const ROOM: u64 = 2_147_483_648
 priv const UNSTATED: u64 = 134_217_728
 priv const SMALL: u64 = 1_048_576
 priv const ASKING: u64 = 4_194_304
+priv const BUILDING: u64 = 2_147_483_648
+priv const AT_ONCE: u64 = 262_144
+priv const AT_A_TIME: u64 = 65_536
 priv const CALLERS: u64 = 512
 priv const ARRIVING_MS: u64 = 300_000
+priv const ANSWER: str = ".bgit-answer-"
 
 priv fn length(req: http.Request) -> u64 {
     let said = req.header("Content-Length") ?? ""
@@ -171,7 +266,7 @@ priv fn released(mut held: Map<u32, Held>, slot: u32, gen: u32) {
     if held.lookup(slot) is .Some(h) { if h.gen == gen { let _ = held.remove(slot) } }
 }
 
-priv layer Door: http.Exchange needs { House, std.sys.Clock } {
+priv layer Door: http.Exchange needs { House, std.sys.Clock, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Get, "/{name}/info/refs", SHOW, http.BodyPlan.Worker { max_bytes: .Some(0) })?
         b.add_with_plan(.Post, "/{name}/git-upload-pack", FETCH, http.BodyPlan.Worker { max_bytes: .Some(ASKING) })?
@@ -185,7 +280,21 @@ priv layer Door: http.Exchange needs { House, std.sys.Clock } {
         let fits = House.admit(meta.conn_id.slot, meta.conn_id.gen, wanted, now)
         if fits { .Proceed } else { .Reply(full()) }
     }
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { House.release(meta.conn_id.slot, meta.conn_id.gen) }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        House.release(meta.conn_id.slot, meta.conn_id.gen)
+        shut(House.unpark(meta.conn_id.slot, meta.conn_id.gen))
+    }
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let .Some(part) = House.next(meta.conn_id.slot, meta.conn_id.gen, AT_A_TIME) else { return .Abort }
+        if part.len == 0 {
+            shut(House.unpark(meta.conn_id.slot, meta.conn_id.gen))
+            return .Done
+        }
+        let fd = std.os.from_raw(part.raw)
+        let got: Option<u64> = try std.sys.Fs.read_at(fd, part.at, part.len, mut out)
+        let _ = std.os.into_raw(move fd)
+        if got == .Some(part.len) { .More } else { .Abort }
+    }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == HEALTH {
             return .Reply(http.Response.json(200, Health { ok: true, version: bgit.VERSION.clone(), seconds: (std.sys.Clock.now() - House.began()) / 1_000_000_000 }))
@@ -224,8 +333,9 @@ pub fn serve(root: str, place: Place) needs { std.sys.Fs, std.sys.Clock, std.sys
         _ => ?,
     }
     let n = bgit.house.sweep(home)?
+    for e in std.sys.Fs.list(home)? { if e.name.starts_with(ANSWER) { std.sys.Fs.remove(bgit.join(home, e.name)) ?? () } }
     let began = std.sys.Clock.now()
-    provide { House.At(home, began, std.sync.Mutex.new(Map.new())), http.SseHub.None, Work } {
+    provide { House.At(home, began, std.sync.Mutex.new(Map.new()), std.sync.Mutex.new(Map.new()), std.sync.Semaphore.new(BUILDING)), http.SseHub.None, Work } {
         let pool = http.WorkerPool.new(http.WorkerConfig {
             offload: http.OffloadOptions { max_in_flight: CALLERS, retry_after_secs: .Some(1) },
             workers: std.num.min(8, http.WorkerPool.max_workers()),

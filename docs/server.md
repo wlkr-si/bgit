@@ -25,6 +25,8 @@ The first send makes the repository on the server. Plain `git` can use the same 
 
 - Pushes that are arriving may add up to 2 GB. Git does not say how big a push over 1 MiB is, so each of those counts as 128 MB, and 16 can arrive together. Past that the server answers 503 and the push has to be run again. A push that says it is 1 MiB or less is not counted.
 - Reading is never counted against that and never refused: clone, fetch and receive wait their turn.
+- Making an answer takes about twice the size of the repository in memory. The server makes as many at once as fit in 2 GB, and a larger repository alone.
+- An answer over 256 KB is put on disk in the root folder, without a name, and sent from there. A reader that stops reading costs disk space and no memory, and is dropped after 15 minutes.
 - There are 512 connections. A request has 5 minutes to arrive and may not stop for more than 1 minute.
 - The count is a guess for a push that does not say its size. Sixteen of them that each grew to 512 MB would reach the 8 GB the service file allows, and systemd would restart the server.
 
