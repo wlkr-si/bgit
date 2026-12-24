@@ -12,6 +12,13 @@ pub struct Found {
     pub loose: Vec<Vec<u8>>
     pub hidden: Vec<Vec<u8>>
     pub fresh: Vec<(u32, u64, u64)>
+    pub clash: Vec<str>
+    pub trouble: str
+}
+
+pub fn Found.sound(f: Found) fails { bgit.Refusal } {
+    if !f.trouble.is_empty() { fail bgit.Refusal { code: "failed", message: f.trouble.clone() } }
+    if f.clash.len() > 0 { fail bgit.Refusal { code: "unsupported", message: "the folder ${f.clash[0]} is in Git with different capital letters, which bgit does not sort out; use git for this one" } }
 }
 
 @derive(Copy)
@@ -196,11 +203,19 @@ priv fn head_of(path: str) -> Option<bgit.Id> needs { std.sys.Fs } {
     bgit.names.read(repo, "HEAD")
 }
 
-priv fn check(root: str, x: bgit.index.Index, i: u32, full: str, modes: bool, mut attrs: bgit.attrs.Attrs, mut out: Found) needs { std.sys.Fs } {
+priv fn check(root: str, x: bgit.index.Index, i: u32, full: str, modes: bool, real: bool, mut attrs: bgit.attrs.Attrs, mut out: Found) needs { std.sys.Fs } {
     let e = x.entries[i.to_u64()]
     if e.stage() != 0 || e.assumed() || e.skipped() { return }
+    if !real {
+        out.local.push(Local { entry: i, what: 'D', mode: 0 })
+        return
+    }
     let st = try { std.sys.Fs.lstat(full)? } catch {
-        std.sys.IoError { .. } => {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound | .NotDir) {
+                out.trouble = "$full: ${kind.message()}"
+                return
+            }
             out.local.push(Local { entry: i, what: 'D', mode: 0 })
             return
         }
@@ -232,7 +247,12 @@ priv fn check(root: str, x: bgit.index.Index, i: u32, full: str, modes: bool, mu
         return
     }
     let data: Vec<u8> = []
-    let read = try { bgit.disk.read(mut data, full, st.kind is .Symlink)?; true } catch { bgit.Refusal { .. } => false }
+    let read = try { bgit.disk.read(mut data, full, st.kind is .Symlink)?; true } catch {
+        bgit.Refusal { message, .. } => {
+            out.trouble = message.clone()
+            false
+        },
+    }
     if read && bgit.Id.hash_of("blob", data) == e.id {
         out.fresh.push((i, st.modified.ns.to_u64(), st.changed.ns.to_u64()))
         return
@@ -250,18 +270,62 @@ priv fn check(root: str, x: bgit.index.Index, i: u32, full: str, modes: bool, mu
     out.local.push(Local { entry: i, what: 'M', mode })
 }
 
-priv fn one_dir(root: str, x: bgit.index.Index, p: Plan, d: u32, loose: Loose, modes: bool, mut attrs: bgit.attrs.Attrs, mut rules: Rules, mut out: Found) needs { std.sys.Fs } {
+priv fn lower(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    for c in d { out.push(std.text.ascii_lower(c)) }
+    out
+}
+
+priv fn alike(a: [u8], b: [u8]) -> bool {
+    if a.any({ c => c >= 128 }) || b.any({ c => c >= 128 }) { return true }
+    lower(a).view_of().eq(lower(b))
+}
+
+priv fn node(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.inode } catch { std.sys.IoError { .. } => 0 } }
+
+priv struct Kin {
+    ready: bool
+    names: Vec<(u64, u64, bool)>
+}
+
+priv fn Kin.of(x: bgit.index.Index, p: Plan, d: u32) -> Kin {
+    let dir = p.dirs[d.to_u64()]
+    let names: Vec<(u64, u64, bool)> = []
+    for k in dir.from..dir.to {
+        let e = x.entries[p.files[k.to_u64()].to_u64()]
+        names.push((e.at.to_u64(), e.at.to_u64() + e.len.to_u64(), false))
+    }
+    for k in 0..p.dirs.len() { if p.dirs[k].up == d { names.push((p.dirs[k].at.to_u64(), p.dirs[k].at.to_u64() + p.dirs[k].len.to_u64(), true)) } }
+    Kin { ready: true, names }
+}
+
+priv fn Kin.same(k: Kin, x: bgit.index.Index, root: str, rel: str) -> Option<bool> needs { std.sys.Fs } {
+    let me: u64 = 0
+    for n in k.names {
+        let path = x.paths.view_range(n.0, n.1)
+        if path.eq(rel) || !alike(path, rel) { continue }
+        if me == 0 { me = node("$root/$rel") }
+        if me != 0 && node("$root/${std.text.from_utf8_lossy(path)}") == me { return .Some(n.2) }
+    }
+    .None
+}
+
+priv fn one_dir(
+    root: str, x: bgit.index.Index, p: Plan, d: u32, loose: Loose, modes: bool, fold: bool, mut attrs: bgit.attrs.Attrs, mut rules: Rules, mut links: Map<Vec<u8>, bool>, mut out: Found,
+) needs { std.sys.Fs } {
     let dir = p.dirs[d.to_u64()]
     let path = x.paths.view_range(dir.at.to_u64(), dir.at.to_u64() + dir.len.to_u64())
     let name = std.text.from_utf8_lossy(path)
     let full = if name.is_empty() { root.clone() } else { "$root/$name" }
+    let real = name.is_empty() || !bgit.plant.linked(root, "$name/", mut links)
+    let kin = Kin { ready: false, names: [] }
     for k in dir.from..dir.to {
         let i = p.files[k.to_u64()]
         let whole = x.path(i.to_u64())
         let leaf = if dir.len == 0 { whole } else { whole[dir.len.to_u64() + 1..whole.len()] }
-        check(root, x, i, "$full/${std.text.from_utf8_lossy(leaf)}", modes, mut attrs, mut out)
+        check(root, x, i, "$full/${std.text.from_utf8_lossy(leaf)}", modes, real, mut attrs, mut out)
     }
-    if loose is .None { return }
+    if loose is .None || !real { return }
     let list = try { std.sys.Fs.list(full)? } catch { std.sys.IoError { .. } => return }
     let entered = false
     for e in list {
@@ -274,6 +338,13 @@ priv fn one_dir(root: str, x: bgit.index.Index, p: Plan, d: u32, loose: Loose, m
             rel.push("/")
             let j = x.floor(rel)
             if j < x.entries.len() && x.path(j).starts_with(rel) { continue }
+        }
+        if fold {
+            if !kin.ready { kin = Kin.of(x, p, d) }
+            if kin.same(x, root, if is_dir { rel[0..rel.len() - 1].clone() } else { rel.clone() }) is .Some(folder) {
+                if folder && is_dir { out.clash.push(rel[0..rel.len() - 1].clone()) }
+                continue
+            }
         }
         if !entered {
             if !rules.enter(x, p, root, d) { return }
@@ -300,21 +371,25 @@ pub fn look(root: str, x: bgit.index.Index, loose: Loose, s: Shared) -> Found ne
     let p = plan(x)
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let size: u64 = 4
+    let fold = !(loose is .None) && bgit.plant.folds(root)
     let workers = std.num.clamp((p.dirs.len() + x.entries.len() / 32) / 8, 1, std.tasks.Tasks.width())
     let parts = std.tasks.run_workers(workers) { _n =>
-        let out = Found { local: [], loose: [], hidden: [], fresh: [] }
+        let out = Found { local: [], loose: [], hidden: [], fresh: [], clash: [], trouble: "" }
+        let links: Map<Vec<u8>, bool> = Map.new()
         let rules = Rules.new(s)
         let attrs = bgit.attrs.Attrs.new(root)
         while true {
             let c = next.fetch_add(size, std.sync.Ordering.Relaxed)
             if c >= p.dirs.len() { break }
-            for d in c..std.num.min(c + size, p.dirs.len()) { one_dir(root, x, p, d.to_u32(), loose, s.modes, mut attrs, mut rules, mut out) }
+            for d in c..std.num.min(c + size, p.dirs.len()) { one_dir(root, x, p, d.to_u32(), loose, s.modes, fold, mut attrs, mut rules, mut links, mut out) }
         }
         out
     }
-    let all = Found { local: [], loose: [], hidden: [], fresh: [] }
+    let all = Found { local: [], loose: [], hidden: [], fresh: [], clash: [], trouble: "" }
     for part in move parts {
-        let Found { local, loose, hidden: _, fresh } = move part
+        let Found { local, loose, hidden: _, fresh, clash, trouble } = move part
+        for c in clash { all.clash.push(c.clone()) }
+        if !trouble.is_empty() { all.trouble = trouble }
         for l in local { all.local.push(l) }
         for f in fresh { all.fresh.push(f) }
         for path in move loose { all.loose.push(move path) }

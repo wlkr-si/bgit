@@ -127,42 +127,67 @@ priv fn read_part(body: [u8], from: u64, to: u64, sure: bool, mut k: Kit) -> Par
 priv struct Frame {
     node: u32
     next: u32
+    named: Vec<u32>
     data: Vec<u8>
 }
 
+priv struct Wait {
+    lists: Map<bgit.Id, Vec<u32>>
+    begun: Vec<std.sync.Atomic<u32>>
+}
+
+priv fn Wait.on(w: Wait, id: bgit.Id) -> Vec<u32> {
+    if w.begun.len() == 0 { return [] }
+    let ready: Vec<u32> = []
+    let row = w.begun.view_of()
+    let .Some(list) = w.lists.get_view(id) else { return ready }
+    for i in 0..list.len() {
+        let (_, won) = row[list[i].to_u64()].compare_exchange(0, 1, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+        if won { ready.push(list[i]) }
+    }
+    ready
+}
+
 priv fn spread(
-    body: [u8], root: u32, offsets: [u64], codes: [u8], starts: [u32], kids: [u32], mut k: Kit, mut spare: Vec<Vec<u8>>, mut out: Vec<(u32, bgit.Id)>,
+    body: [u8], root: u32, id: bgit.Id, offsets: [u64], codes: [u8], starts: [u32], kids: [u32], wait: Wait, mut k: Kit, mut spare: Vec<Vec<u8>>, mut out: Vec<(u32, bgit.Id)>,
 ) fails { bgit.Refusal } {
+    let named = wait.on(id)
+    if named.len() == 0 && starts[root.to_u64()] == starts[root.to_u64() + 1] { return }
     let h = bgit.vault.head(body, offsets[root.to_u64()])?
     let _ = open_up(body, h.body, h.size, mut k)?
     let name = bgit.stow.name_of(codes[root.to_u64()])
-    branch(body, root, name, offsets, starts, kids, mut k, mut spare, mut out)?
+    branch(body, root, move named, name, offsets, starts, kids, wait, mut k, mut spare, mut out)?
 }
 
 priv fn branch(
-    body: [u8], root: u32, name: str, offsets: [u64], starts: [u32], kids: [u32], mut k: Kit, mut spare: Vec<Vec<u8>>, mut out: Vec<(u32, bgit.Id)>,
+    body: [u8], root: u32, move named: Vec<u32>, name: str, offsets: [u64], starts: [u32], kids: [u32], wait: Wait, mut k: Kit, mut spare: Vec<Vec<u8>>, mut out: Vec<(u32, bgit.Id)>,
 ) fails { bgit.Refusal } {
-    let line: Vec<Frame> = [Frame { node: root, next: starts[root.to_u64()], data: std.mem.replace(mut k.data, spare.try_pop() ?? []) }]
+    let line: Vec<Frame> = [Frame { node: root, next: starts[root.to_u64()], named, data: std.mem.replace(mut k.data, spare.try_pop() ?? []) }]
     while line.len() > 0 {
         let top = line.len() - 1
         let node = line[top].node.to_u64()
-        if line[top].next == starts[node + 1] {
+        if line[top].next == starts[node + 1] && line[top].named.len() == 0 {
             if line.try_pop() is .Some(f) {
-                let Frame { node: _, next: _, data } = move f
+                let Frame { node: _, next: _, named: _, data } = move f
                 if data.cap() < 4_194_304 { spare.push(move data) }
             }
             continue
         }
-        let kid = kids[line[top].next.to_u64()]
-        line[top].next += 1
+        let kid = line[top].named.try_pop() ?? NOBODY
+        if kid == NOBODY {
+            kid = kids[line[top].next.to_u64()]
+            line[top].next += 1
+        }
         let h = bgit.vault.head(body, offsets[kid.to_u64()])?
         let _ = open_up(body, h.body, h.size, mut k)?
         let made: Vec<u8> = spare.try_pop() ?? []
         bgit.vault.patch(line[top].data, k.data, mut made)?
-        out.push((kid, bgit.Id.hash_of(name, made)))
-        if starts[kid.to_u64()] < starts[kid.to_u64() + 1] {
+        let id = bgit.Id.hash_of(name, made)
+        out.push((kid, id))
+        let more = wait.on(id)
+        if starts[kid.to_u64()] < starts[kid.to_u64() + 1] || more.len() > 0 {
             if line.len() > 4096 { fail bad("a delta chain is too long") }
-            line.push(Frame { node: kid, next: starts[kid.to_u64()], data: made })
+            line.push(Frame { node: kid, next: starts[kid.to_u64()], named: more, data: made })
         } else if made.cap() < 4_194_304 {
             spare.push(move made)
         }
@@ -258,13 +283,11 @@ priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move n
         }
     }
     if wrong.load(std.sync.Ordering.Relaxed) { fail bad("a piece builds on something that is not in the pack") }
-    let left = names.len()
-    if left > 0 {
-        let known: Map<bgit.Id, u32> = Map.new()
-        let wanted: Set<bgit.Id> = Set.new()
-        for one in names { let _ = wanted.insert(one.1) }
-        for i in 0..n { if codes[i] < 5 && wanted.contains(t.ids[i]) { known.insert(t.ids[i], i.to_u32()) } }
-        for one in names { if known.lookup(one.1) is .Some(p) { up[one.0] = p } }
+    let wait = Wait { lists: Map.new(), begun: std.Vec.zeroed_atomic_u32(if names.len() > 0 { n } else { 0 }) }
+    for one in names {
+        let list = wait.lists.remove(one.1) ?? []
+        list.push(one.0.to_u32())
+        wait.lists.insert(one.1, move list)
     }
     let starts: Vec<u32> = std.Vec.filled(n + 1, 0)
     for i in 0..n { if up[i] != NOBODY { starts[up[i].to_u64() + 1] += 1 } }
@@ -278,7 +301,7 @@ priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move n
         fill[u] += 1
     }
     let roots: Vec<u32> = []
-    for i in 0..n { if codes[i] < 5 && starts[i] < starts[i + 1] { roots.push(i.to_u32()) } }
+    for i in 0..n { if codes[i] < 5 && (starts[i] < starts[i + 1] || wait.lists.contains(t.ids[i])) { roots.push(i.to_u32()) } }
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let hauls = std.tasks.run_workers(std.num.clamp(roots.len() / 4 + 1, 1, std.tasks.Tasks.width())) { _w =>
         let k = Kit { scratch: std.compress.deflate.InflateScratch.new(), data: [] }
@@ -289,7 +312,7 @@ priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move n
             let c = next.fetch_add(16, std.sync.Ordering.Relaxed)
             if c >= roots.len() { break }
             for i in c..std.num.min(c + 16, roots.len()) {
-                try { spread(body, roots[i], t.offsets, codes, starts, kids, mut k, mut spare, mut out)? } catch {
+                try { spread(body, roots[i], t.ids[roots[i].to_u64()], t.offsets, codes, starts, kids, wait, mut k, mut spare, mut out)? } catch {
                     bgit.Refusal { code, message } => {
                         trouble = .Some(bgit.Refusal { code, message })
                         break

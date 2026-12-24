@@ -66,14 +66,91 @@ priv fn low(d: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn folds(root: str) -> bool needs { std.sys.Fs } {
-    let (pid, nonce) = std.sys.Fs.temp_seed(root)
-    let a = "$root/.bgit-case-$pid-$nonce-a"
-    let fd = std.sys.Fs.open(a, .CreateNew) catch { std.sys.IoError { .. } => return std.os.target() is .MacOs }
-    std.sys.Fs.close_quiet(move fd)
-    let both = std.sys.Fs.exists("$root/.bgit-case-$pid-$nonce-A") ?? true
-    std.sys.Fs.remove(a) ?? ()
-    both
+pub fn folds(root: str) -> bool needs { std.sys.Fs } {
+    let one = try { std.sys.Fs.lstat("$root/.git")?.inode } catch { std.sys.IoError { .. } => return std.os.target() is .MacOs }
+    let two = try { std.sys.Fs.lstat("$root/.GIT")?.inode } catch { std.sys.IoError { .. } => return false }
+    one == two
+}
+
+pub fn linked(root: str, path: [u8], mut seen: Map<Vec<u8>, bool>) -> bool needs { std.sys.Fs } {
+    for i in 0..path.len() {
+        if path[i] != '/' { continue }
+        let dir: Vec<u8> = []
+        dir.push_bytes(path[0..i])
+        let away = seen.lookup(dir) ?? {
+            let there = try { !(std.sys.Fs.lstat("$root/${std.text.from_utf8_lossy(dir)}")?.kind is .Dir) } catch { std.sys.IoError { kind, .. } => !(kind is .NotFound) }
+            seen.insert(dir, there)
+            there
+        }
+        if away { return true }
+    }
+    false
+}
+
+priv fn emptied(root: str, dir: str, leaving: Set<Vec<u8>>, top: bool) -> bool needs { std.sys.Fs } {
+    let list = try { std.sys.Fs.list("$root/$dir")? } catch { std.sys.IoError { .. } => return false }
+    if list.len() == 0 { return top }
+    for e in list {
+        let name = "$dir/${e.name}"
+        if e.kind is .Dir {
+            if !emptied(root, name, leaving, false) { return false }
+        } else {
+            let key: Vec<u8> = []
+            key.push_str(name)
+            if !leaving.contains(key) { return false }
+        }
+    }
+    true
+}
+
+pub fn fit(root: str, list: Vec<Leaf>, gone: Vec<Vec<u8>>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let leaving: Set<Vec<u8>> = Set.new()
+    for g in gone { let _ = leaving.insert(g.clone()) }
+    let fine: Set<Vec<u8>> = Set.new()
+    for one in list {
+        let path = one.path.view_of()
+        let absent = false
+        for i in 0..path.len() {
+            if path[i] != '/' { continue }
+            let dir: Vec<u8> = []
+            dir.push_bytes(path[0..i])
+            if absent || !fine.insert(dir.clone()) { continue }
+            let name = std.text.from_utf8_lossy(dir)
+            let kind: u64 = try { if std.sys.Fs.lstat("$root/$name")?.kind is .Dir { 1 } else { 2 } } catch { std.sys.IoError { kind, .. } => if kind is .NotFound { 0 } else { 3 } }
+            if kind == 0 || (kind == 2 && leaving.contains(dir)) {
+                absent = true
+            } else if kind != 1 {
+                fail refuse("conflict", "$name is a link or a file where a folder has to go, so nothing was touched; move it first")
+            }
+        }
+        let name = std.text.from_utf8_lossy(path)
+        if (one.mode >> 12) == 14 { continue }
+        let folder = try { std.sys.Fs.lstat("$root/$name")?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+        if folder && !emptied(root, name, leaving, true) { fail refuse("conflict", "the folder $name holds files that are not saved in Git, and a file has to go there, so nothing was touched; move it first") }
+    }
+    let twice = doubles(list, if list.len() > 0 { folds(root) } else { false })?
+    if twice.len() > 0 { fail refuse("refused", "${std.text.from_utf8_lossy(list[twice.items_view()[0]].path)} is one of two names this disk cannot keep apart, so nothing was touched") }
+}
+
+pub fn clear(root: str, gone: Vec<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let seen: Map<Vec<u8>, bool> = Map.new()
+    let dirs: Set<str> = Set.new()
+    for path in gone {
+        if linked(root, path, mut seen) { continue }
+        let name = std.text.from_utf8_lossy(path)
+        let full = "$root/$name"
+        let kind = try { if std.sys.Fs.lstat(full)?.kind is .Dir { 2u64 } else { 1 } } catch { std.sys.IoError { .. } => 0 }
+        if kind == 1 { std.sys.Fs.remove(full)? }
+        let up = std.path.parent(name) ?? ""
+        while !up.is_empty() && up != "." && dirs.insert(up.clone()) { up = std.path.parent(up) ?? "" }
+    }
+    let order: Vec<str> = []
+    for x in dirs.items_view() { order.push(x.clone()) }
+    order.sort_by { a, b => b.len().cmp(a.len()) }
+    for x in order {
+        let real = try { std.sys.Fs.lstat("$root/$x")?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+        if real && (std.sys.Fs.list("$root/$x") ?? [std.sys.DirEntry { name: "-", kind: .File }]).len() == 0 { std.sys.Fs.remove("$root/$x") ?? () }
+    }
 }
 
 priv fn doubles(list: Vec<Leaf>, fold: bool) -> Set<u64> fails { bgit.Refusal } {
@@ -154,11 +231,21 @@ priv fn poured(path: str, data: [u8], mode: u32) -> std.sys.Stat needs { std.sys
 
 priv fn swap_in(aside: str, full: str, data: [u8], mode: u32) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
     let _ = poured(aside, data, mode)?
-    let moved = try { std.sys.Fs.rename(aside, full)?; true } catch { std.sys.IoError { .. } => false }
-    if moved { return std.sys.Fs.lstat(full)? }
-    std.sys.Fs.remove(aside)?
-    std.sys.Fs.remove(full) ?? ()
-    poured(full, data, mode)?
+    settle_in(aside, full)?
+    std.sys.Fs.lstat(full)?
+}
+
+priv fn settle_in(aside: str, full: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = try { std.sys.Fs.lstat(full)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    try {
+        if folder { std.sys.Fs.remove(full)? }
+        std.sys.Fs.rename(aside, full)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.remove(aside) ?? ()
+            fail std.sys.IoError { kind, path }
+        },
+    }
 }
 
 priv fn write_one(root: str, v: bgit.vault.Vault, one: Leaf, aside: str, look: bgit.attrs.Kind, mut r: bgit.vault.Reader, mut out: Vec<bgit.stage.Fresh>) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
@@ -173,12 +260,14 @@ priv fn write_one(root: str, v: bgit.vault.Vault, one: Leaf, aside: str, look: b
         return
     }
     r.expect(v, one.id, bgit.vault.BLOB)?
-    if !aside.is_empty() && kind != 8 { std.sys.Fs.remove(full) ?? () }
     if kind == 8 && (look.ident || look.returns) { bgit.dress.wear(mut r.data, look, one.id) }
     if kind == 10 {
         let to = bgit.text_of(r.data) ?? ""
         if to.is_empty() { fail refuse("unsupported", "$name is a link bgit cannot make") }
-        std.sys.Fs.symlink(to, full)?
+        if aside.is_empty() { std.sys.Fs.symlink(to, full)? } else {
+            std.sys.Fs.symlink(to, aside)?
+            settle_in(aside, full)?
+        }
         out.push(bgit.stage.Fresh { path: one.path.clone(), id: one.id, mode: one.mode, st: std.sys.Fs.lstat(full)? })
         return
     }
