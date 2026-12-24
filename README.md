@@ -104,7 +104,7 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 - The long `status` during a rebase or `git am`.
 - `branch` can list, make, delete and rename with `-m`. Its other flags, such as `-u`, `-M` and `--contains`, stop.
 - Changing branch during a merge, rebase, cherry-pick or revert.
-- Changing branch when a staged file would have to make way, or when ignored files would have to be deleted to put a file where their folder is. Git carries on in some of these.
+- Changing branch when a staged file would have to make way, when the other version would overwrite an ignored file, or when ignored files would have to be deleted to put a file where their folder is. Git carries on in some of these.
 - `status` and `diff` when a submodule holds changes of its own.
 - Folders more than 200 deep.
 - File names that are not UTF-8, and new names spelled with separate accent marks on a Mac.

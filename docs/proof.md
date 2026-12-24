@@ -81,7 +81,7 @@ Where Git itself lets something go, bgit does the same:
 Where Git carries on and bgit stops instead, touching nothing:
 
 - A staged file that would be dropped or left beside a folder of the same name by a change of branch.
-- Ignored files that would be deleted to put a file where their folder is.
+- Ignored files that would be overwritten by the other version, or deleted to put a file where their folder is.
 - Unsaved files that `restore` or `checkout` would delete to put a file or a folder in their place.
 - `status` and `diff` when a submodule has changes inside.
 
