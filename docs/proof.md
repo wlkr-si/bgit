@@ -183,6 +183,7 @@ The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already
 
 ## Known differences
 
+- On Linux with btrfs, changing branch is slower than Git, about twice on a busy machine. bgit writes each new file inside `.git` and then moves it into place, so a killed switch leaves no half-written or stray file, and btrfs does such a move slowly. It has not been timed on a quiet disk.
 - With `-U0` and colour together, a blank line added at the end of a file can be marked as a mistake where Git leaves it alone: one line in the last 20,000 commits of git/git.
 - In colour, `log --author`, `--committer` and `--grep` do not highlight the words that matched.
 - `show --pretty=fuller` on a tag does not line up the `Tagger` name.
