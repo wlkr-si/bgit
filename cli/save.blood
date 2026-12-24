@@ -1,0 +1,148 @@
+namespace bgit.cli.save
+
+priv fn unsound(repo: git.Repo) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    bgit.work.quiet(repo)?
+    bgit.cli.guard.ready(repo, "commit", [])?
+    bgit.cli.commit.plainly(repo)?
+    let _ = bgit.cli.commit.person_or(repo, "AUTHOR", true)?
+    let _ = bgit.cli.commit.person_or(repo, "COMMITTER", true)?
+}
+
+priv fn listing(dir: str, mut seen: Map<str, Vec<str>>) -> Vec<str> needs { std.sys.Fs } {
+    if seen.get_cloned(dir) is .Some(names) { return names }
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { names.push(e.name.clone()) }
+    seen.insert(dir.clone(), names.clone())
+    names
+}
+
+priv fn spelt(root: str, path: str, mut seen: Map<str, Vec<str>>) -> Option<str> needs { std.sys.Fs } {
+    let out = ""
+    let dir = root.clone()
+    for part in path.split("/") {
+        let names = listing(dir, mut seen)
+        let found = if names.any({ n => n == part }) { part.clone() } else {
+            let other = ""
+            for n in names { if std.text.lower(n) == std.text.lower(part) { other = n.clone() } }
+            other
+        }
+        if found.is_empty() { return .None }
+        out = if out.is_empty() { found.clone() } else { "$out/$found" }
+        dir = "$dir/$found"
+    }
+    .Some(out)
+}
+
+priv fn renamed(root: str, x: bgit.index.Index, mut paths: Vec<Vec<u8>>, mut gone: Vec<Vec<u8>>, mut had: Set<Vec<u8>>) needs { std.sys.Fs } {
+    if !bgit.plant.folds(root) { return }
+    let seen: Map<str, Vec<str>> = Map.new()
+    for i in 0..x.entries.len() {
+        if x.entries[i].mode == bgit.index.LINK { continue }
+        let name = std.text.from_utf8_lossy(x.path(i))
+        let .Some(now) = spelt(root, name, mut seen) else { continue }
+        if now == name { continue }
+        let old: Vec<u8> = []
+        old.push_bytes(x.path(i))
+        let new: Vec<u8> = []
+        new.push_str(now)
+        if !gone.any({ g => g.view_of().eq(old) }) {
+            let kept: Vec<Vec<u8>> = []
+            for p in paths { if !p.view_of().eq(old) { kept.push(p.clone()) } }
+            paths = kept
+            gone.push(old)
+        }
+        if had.insert(new.clone()) { paths.push(new) }
+    }
+}
+
+priv fn files_in(x: bgit.index.Index, gone: Vec<Vec<u8>>, fresh: Vec<bgit.stage.Fresh>, modes: bool) -> Vec<bgit.folder.File> {
+    let out: Map<str, bgit.folder.File> = Map.new()
+    for i in 0..x.entries.len() {
+        if x.entries[i].stage() != 0 || x.entries[i].promised() { continue }
+        let path = std.text.from_utf8_lossy(x.path(i))
+        out.insert(path.clone(), bgit.folder.File { path, mode: x.entries[i].mode, oid: x.entries[i].id.oid() })
+    }
+    for g in gone { let _ = out.remove(std.text.from_utf8_lossy(g)) }
+    for f in fresh {
+        let path = std.text.from_utf8_lossy(f.path)
+        let mode = if !modes && (f.mode >> 12) == 8 { if out.get_view(path) is .Some(was) { was.mode } else { 0o100644 } } else { f.mode }
+        out.insert(path.clone(), bgit.folder.File { path, mode, oid: f.id.oid() })
+    }
+    let list: Vec<bgit.folder.File> = []
+    for f in out.values_view() { list.push(f.clone()) }
+    list.sort_by { a, b => a.path.cmp(b.path) }
+    list
+}
+
+priv struct Staged {
+    changes: Vec<bgit.folder.Change>
+    skipped: Vec<str>
+}
+
+priv fn stage(p: bgit.work.Place, dry: bool) -> Staged needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = p.repo
+    let held = bgit.refs.hold(repo)?
+    defer std.sys.Fs.close_quiet(move held)
+    defer bgit.guard.release(repo.packs_dir())
+    if !dry { bgit.refs.begin(held)? }
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let unmade = !std.sys.Fs.exists(repo.index_path())?
+    let d = if dry { bgit.cli.add.desk(repo)? } else { bgit.cli.add.take(repo, held)? }
+    defer bgit.cli.add.leave(d)
+    let store = git.object.Store.open(repo)?
+    let old = bgit.folder.flatten(mut store, p.head)?
+    let shared = bgit.state.shared(repo)
+    shared.habits.spare = bgit.plant.books(v, d.index, [])?
+    let every = bgit.spec.Specs.new()
+    every.every = true
+    let bgit.cli.add.Swept { paths, gone, had, inner: _, nested } = bgit.cli.add.sweep(repo, d.index, shared, false, every)?
+    let skipped: Vec<str> = []
+    let wanted: Vec<Vec<u8>> = []
+    for path in paths { if nested.contains(path) { skipped.push("${std.text.from_utf8_lossy(path)}/") } else { wanted.push(path.clone()) } }
+    if unmade {
+        for f in old {
+            let path: Vec<u8> = []
+            path.push_str(f.path)
+            if std.sys.Fs.exists(bgit.join(repo.root, f.path))? && had.insert(path.clone()) { wanted.push(path) }
+        }
+    }
+    renamed(repo.root, d.index, mut wanted, mut gone, mut had)
+    let modes = bgit.config.yes(bgit.config.all(repo), "core", "filemode", true)
+    if dry {
+        let fresh = bgit.stage.weigh(repo, v, d.index, wanted, gone)?
+        return Staged { changes: bgit.folder.compare(old, files_in(d.index, gone, fresh, modes)), skipped }
+    }
+    if wanted.len() > 0 || gone.len() > 0 { bgit.cli.add.put(repo, v, mut d, wanted, gone)? }
+    let changes = bgit.folder.compare(old, files_in(d.index, [], [], modes))
+    if wanted.len() > 0 || gone.len() > 0 { bgit.cli.add.give(repo, mut d)? }
+    bgit.refs.finish(held)?
+    Staged { changes, skipped }
+}
+
+priv fn words(message: str, changes: Vec<bgit.folder.Change>) -> str {
+    if !message.trim().is_empty() { return message.trim().clone() }
+    if changes.len() == 1 { return "${changes[0].path} ${changes[0].what}" }
+    "${changes.len()} files changed"
+}
+
+pub fn unsaved(dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let p = bgit.work.open(dir)?
+    bgit.work.quiet(p.repo)?
+    let s = stage(p, true)?
+    if s.changes.len() == 0 { return .None }
+    if s.changes.len() == 1 { return .Some(s.changes[0].path.clone()) }
+    .Some("${s.changes[0].path} and ${s.changes.len() - 1} more")
+}
+
+pub fn run(dir: str, message: str, dry: bool) -> bgit.work.Saved needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let p = bgit.work.open(dir)?
+    unsound(p.repo)?
+    let s = stage(p, dry)?
+    if s.changes.len() == 0 || dry { return bgit.work.Saved { version: p.head, changed: s.changes.len() > 0, changes: s.changes.clone(), skipped: s.skipped.clone() } }
+    let at = bgit.cli.look.Where { base: p.repo.prefix.clone(), repo: p.repo, set: bgit.settings.read(p.repo)? }
+    let code = bgit.cli.commit.run_as(at, ["-q", "--message=${words(message, s.changes)}"], false, true)?
+    let now = bgit.work.open(dir)?
+    if code != 0 || now.head == p.head { fail bgit.Refusal { code: "refused", message: "a hook stopped it, so nothing was saved; the changes are still staged" } }
+    bgit.work.Saved { version: now.head, changed: true, changes: s.changes.clone(), skipped: s.skipped.clone() }
+}

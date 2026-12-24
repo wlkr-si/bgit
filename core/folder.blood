@@ -32,17 +32,6 @@ pub struct Known {
     pub written: i64
 }
 
-pub struct Seen {
-    pub files: Vec<File>
-    pub skipped: Vec<str>
-}
-
-priv struct Walk {
-    known: Known
-    seen: Seen
-    rules: bgit.ignore.Rules
-}
-
 pub fn File.same(a: File, b: File) -> bool { a.mode == b.mode && a.oid == b.oid }
 
 pub fn index_wrong(_e: git.index.Error) -> bgit.Refusal {
@@ -111,93 +100,11 @@ pub fn known(repo: git.Repo) -> Known needs { std.sys.Fs } fails { bgit.Refusal,
     k
 }
 
-priv fn rules_from(path: str) -> Vec<u8> needs { std.sys.Fs } { bgit.disk.regular(path).into_vec() }
-
 pub fn look_at(abs: str, st: std.sys.Stat) -> Option<(u32, Vec<u8>)> needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
     if st.kind is .Symlink { return .Some((SYMLINK, std.bytes.of_str(std.sys.Fs.read_link(abs)?))) }
     if !(st.kind is .File) { return .None }
     if st.len > bgit.MAX_OBJECT { fail bgit.Refusal { code: "too-large", message: "$abs is over the ${bgit.MAX_OBJECT} byte limit; leave it out with .gitignore" } }
     .Some((if (st.mode & 64) != 0 { PROGRAM } else { PLAIN }, std.sys.Fs.read(abs)?))
-}
-
-priv fn walk_in(
-    repo: git.Repo, store: git.object.Store, mut sink: bgit.sink.Sink, mut w: Walk, rel: str, ignored: bool, depth: u64,
-) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
-    if depth > 128 { fail bgit.Refusal { code: "unsupported", message: "folders are nested too deeply at $rel" } }
-    let abs = if rel == "" { repo.root.clone() } else { bgit.join(repo.root, rel) }
-    let list = std.sys.Fs.list_lossless(abs)?
-    for raw in list.invalid { w.seen.skipped.push(bgit.join(rel, std.text.from_utf8_lossy(raw))) }
-    let mark = w.rules.mark()
-    defer w.rules.rewind(mark)
-    for e in list.entries {
-        if depth > 0 && e.name == ".git" {
-            if w.known.files.get_view(rel) is .Some(f) && f.mode == NESTED {
-                w.seen.files.push(File { path: rel.clone(), mode: NESTED, oid: f.oid, marks: f.marks })
-            } else if !ignored {
-                w.seen.skipped.push("$rel/")
-            }
-            return
-        }
-        if e.name == ".gitignore" && e.kind is .File {
-            w.rules.folder(rel, rules_from(bgit.join(abs, e.name)))
-        }
-    }
-    for e in list.entries {
-        if depth == 0 && e.name == ".git" { continue }
-        let path = if rel == "" { e.name.clone() } else { bgit.join(rel, e.name) }
-        if !bgit.look.safe_name(e.name) {
-            w.seen.skipped.push(path)
-            continue
-        }
-        if e.kind is .Dir {
-            let out = ignored || w.rules.ignored(path, true)
-            if out && !w.known.dirs.contains(path) && !w.known.files.contains(path) { continue }
-            walk_in(repo, store, mut sink, mut w, path, out, depth + 1)?
-            continue
-        }
-        let tracked = w.known.files.contains(path)
-        if !tracked && (ignored || w.rules.ignored(path, false)) { continue }
-        let at = bgit.join(repo.root, path)
-        let st = std.sys.Fs.stat(at)?
-        if w.known.files.get_view(path) is .Some(f) && f.marks.agrees(st, w.known.written) && kept_mode(f.mode, st) {
-            w.seen.files.push(File { path: path.clone(), mode: f.mode, oid: f.oid, marks: f.marks })
-            continue
-        }
-        let .Some((mode, data)) = look_at(at, st)? else {
-            w.seen.skipped.push(path)
-            continue
-        }
-        if e.name == ".gitattributes" && (bgit.text_of(data) ?? "").contains("filter=") {
-            fail bgit.Refusal { code: "unsupported", message: "$path turns on Git filters, such as large file storage, which bgit does not run" }
-        }
-        let oid = git.Oid.hash_object(.Sha1, .Blob, data)
-        sink.put(repo, store, oid, .Blob, move data)?
-        w.seen.files.push(File { path: path.clone(), mode, oid, marks: own_marks(st) })
-    }
-}
-
-priv fn kept_mode(mode: u32, st: std.sys.Stat) -> bool {
-    if mode == SYMLINK { return st.kind is .Symlink }
-    st.kind is .File && mode == (if (st.mode & 64) != 0 { PROGRAM } else { PLAIN })
-}
-
-pub fn scan(repo: git.Repo, store: git.object.Store, mut sink: bgit.sink.Sink, move from: Known) -> Seen needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal, std.sys.IoError } {
-    let w = Walk { known: from, seen: Seen { files: [], skipped: [] }, rules: bgit.ignore.Rules.new(false) }
-    let personal = bgit.config.personal(repo.git_dir)
-    let home = std.sys.home_dir() ?? ""
-    let own = bgit.config.get(personal, "core", "excludesfile") ?? "$home/.config/git/ignore"
-    if own.starts_with("~/") { own = bgit.join(home, own[2..own.len()]) }
-    w.rules.everywhere(rules_from(own))
-    w.rules.everywhere(rules_from(bgit.join(repo.common_dir, "info/exclude")))
-    walk_in(repo, store, mut sink, mut w, "", false, 0)?
-    for path in w.known.absent.items_view() {
-        if w.known.files.get_view(path) is .Some(f) && !std.sys.Fs.exists(bgit.join(repo.root, path))? {
-            w.seen.files.push(File { path: path.clone(), mode: f.mode, oid: f.oid, marks: f.marks })
-        }
-    }
-    let Walk { known: _, seen, rules: _ } = move w
-    seen.files.sort_by { a, b => a.path.cmp(b.path) }
-    seen
 }
 
 priv fn mode_text(mode: u32) -> str {

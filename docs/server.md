@@ -19,6 +19,7 @@ The first send makes the repository on the server. Plain `git` can use the same 
 - **Nothing is lost.** A forced change or a deleted branch keeps the version it replaced under `refs/kept/`, where `bgit kept` lists it and `bgit recover` brings it back.
 - **It never merges.** If two machines changed the same folder, one goes first and the other is told. `send --force` or `receive --force` picks a side, and the other side is kept.
 - **It never replaces work you have not saved.**
+- **`save` is `add -A` and `commit`.** It leaves out what Git ignores, converts line endings as Git would, runs your commit hooks and stops where `bgit commit` would, such as when commits are signed. It differs from Git in three ways: with no name set it records your login, it leaves out a repository inside the folder and says so, and a renamed capital letter is recorded on a Mac.
 - One send may be up to 512 MB and one file up to 64 MiB.
 
 ## What it takes at once
