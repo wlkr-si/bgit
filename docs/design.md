@@ -41,7 +41,7 @@ The guess is then proved. The first section starts at a known place, so its chai
 | | |
 | --- | --- |
 | `vault` `history` `choose` `same` `names` | Packs, commits, which commits, which paths, what a name means |
-| `compare` `renames` `lines` `patch` `attrs` `blame` `pretty` | Trees, renamed files, text, patches and what they look like |
+| `compare` `renames` `lines` `patch` `combine` `attrs` `blame` `pretty` | Trees, renamed files, text, patches, merges and what they look like |
 | `index` `state` `spec` `dress` | The index, the working folder, path patterns, line endings |
 | `stow` `stage` `tree` `plant` | Writing pieces, staging, trees, checking files out |
 | `fetch` `unpack` `bundle` | The wire, indexing what arrives, packing what leaves |

@@ -13,6 +13,8 @@ What was run, and what it showed. Standard `git` 2.56 worked beside bgit to chec
 | [anomalyco/blood](https://github.com/anomalyco/blood) | 59 of 59 the same |
 
 - **Merges.** The combined patches of 3,000 merges in git/git match, in colour and with less context too, and so does `show` on 437 merges one at a time.
+- **Colour.** The whole coloured history of git/git, `log -p --color=always`, is the same: 14.7 million lines, with whitespace mistakes marked by the project's own rules.
+- **Random flags.** A throwaway script put thousands of random combinations of flags, versions and paths through both programs on three repositories. Where bgit gave an answer, the last round found one difference in 260, `rev-list --merges --no-merges`. In the rest bgit said it did not know a flag.
 - **An older Git.** On a Mac with Apple's Git 2.54, 57 of 59 match on Blood. Both differences are `blame`, where older versions of Git print one more digit of each commit id.
 - **The Linux kernel.** 20 commands match, including the whole `log` (30 million lines), `log -p` over 5,000 commits, `diff v6.0 v6.1` and `blame` on `MAINTAINERS`.
 
@@ -25,11 +27,12 @@ Twin repositories take the same steps, one through each program. After each step
 | `add` and `commit`: merges, renames, modes, links, odd names, ignore rules | 27 | The same, except the wording of one refusal |
 | `switch`, `checkout`, `restore` and `branch` | 28 | The same, except the exit code of three refusals |
 | `clone`, `fetch`, `push` and `pull` over ssh: tags, deletions, forced changes, a folder put back to an earlier state | 17 | The same |
-| Hooks around `commit`, `switch` and `checkout` | 9 | The same |
+| Hooks around `commit`, `switch`, `checkout` and `push` | 9 | The same |
 | `clone` from GitHub over https, from folders, with `--depth 1` and with `-b TAG` | 7 | The same files, index, branches and settings |
 
+- This repository was first pushed to GitHub with `bgit push`, over ssh.
 - `.idx` and `.rev` files are identical, byte for byte, to the ones Git writes for Blood, git/git and the 6.7 GB Linux pack.
-- Adding and committing the whole Linux source tree, 98,302 files, gives the same commit id.
+- Adding and committing the whole Linux source tree, about 98,000 files, gives the same commit id.
 - `git commit-graph verify` accepts the commit-graph file bgit writes.
 
 ## Nothing is lost
@@ -58,10 +61,61 @@ These were run on the first version of the server, whose code has not changed si
 
 A second AI model reviewed that version for two things only: who can get in, and what could lose data. It found one serious bug, in which a folder that went back to an earlier state could be copied with files missing. That and the smaller faults it found were fixed, and it confirmed the fixes. Nobody has reviewed the newer Git commands in this way yet.
 
+## Speed
+
+The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already in memory, git and bgit took turns, and each number is the middle run. `tools/bench` prints these tables.
+
+**Six cores** (Intel i5-9500T, 2019, Git 2.56.0), 3 runs:
+
+| | git | bgit | | git with a commit-graph | bgit with a commit-graph | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `log` | 17,825 ms | 3,440 ms | 5.2x | 17,885 ms | 2,327 ms | 7.7x |
+| `log --oneline` | 13,221 ms | 3,332 ms | 4.0x | 13,398 ms | 2,236 ms | 6.0x |
+| `rev-list --count HEAD` | 11,016 ms | 1,949 ms | 5.7x | 924 ms | 290 ms | 3.2x |
+| `log --author=torvalds` | 16,045 ms | 3,544 ms | 4.5x | 15,006 ms | 2,154 ms | 7.0x |
+| `log -S mutex_lock v6.0..v6.1` | 5,572 ms | 1,951 ms | 2.9x | 4,643 ms | 1,260 ms | 3.7x |
+| `log --stat -2000` | 1,006 ms | 217 ms | 4.6x | 1,073 ms | 220 ms | 4.9x |
+| `log -p -2000` | 1,343 ms | 226 ms | 6.0x | 1,434 ms | 243 ms | 5.9x |
+| `log -- MAINTAINERS` | 6,434 ms | 2,078 ms | 3.1x | 3,141 ms | 618 ms | 5.1x |
+| `log -- kernel/sched` | 1,785 ms | 1,821 ms | 1.0x | 1,142 ms | 275 ms | 4.2x |
+| `diff --stat v6.0 v6.1` | 2,586 ms | 541 ms | 4.8x | 2,583 ms | 549 ms | 4.7x |
+| `diff v6.0 v6.1` | 4,444 ms | 591 ms | 7.5x | 4,371 ms | 593 ms | 7.4x |
+| `blame MAINTAINERS` | 44,365 ms | 15,910 ms | 2.8x | 41,413 ms | 14,495 ms | 2.9x |
+| `status` | 151 ms | 68 ms | 2.2x | 156 ms | 72 ms | 2.2x |
+| `show HEAD` | 110 ms | 96 ms | 1.1x | 112 ms | 95 ms | 1.2x |
+| `log -20` | 5.5 ms | 8.1 ms | 0.7x | 5.9 ms | 5.7 ms | 1.0x |
+
+**Sixteen threads** (Intel Xeon X5570, 2009, Git 2.43.0), 5 runs:
+
+| | git | bgit | | git with a commit-graph | bgit with a commit-graph | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `log` | 33,736 ms | 3,255 ms | 10.4x | 33,167 ms | 2,150 ms | 15.4x |
+| `log --oneline` | 24,810 ms | 3,053 ms | 8.1x | 23,824 ms | 1,938 ms | 12.3x |
+| `rev-list --count HEAD` | 17,098 ms | 1,664 ms | 10.3x | 2,643 ms | 423 ms | 6.3x |
+| `log --author=torvalds` | 25,792 ms | 3,085 ms | 8.4x | 24,121 ms | 1,931 ms | 12.5x |
+| `log -S mutex_lock v6.0..v6.1` | 10,074 ms | 2,365 ms | 4.3x | 8,665 ms | 1,229 ms | 7.1x |
+| `log --stat -2000` | 2,034 ms | 284 ms | 7.2x | 2,112 ms | 235 ms | 9.0x |
+| `log -p -2000` | 2,551 ms | 289 ms | 8.8x | 2,545 ms | 241 ms | 10.6x |
+| `log -- MAINTAINERS` | 10,657 ms | 1,901 ms | 5.6x | 5,352 ms | 706 ms | 7.6x |
+| `log -- kernel/sched` | 2,979 ms | 1,591 ms | 1.9x | 1,870 ms | 355 ms | 5.3x |
+| `diff --stat v6.0 v6.1` | 5,457 ms | 597 ms | 9.1x | 5,485 ms | 594 ms | 9.2x |
+| `diff v6.0 v6.1` | 8,082 ms | 623 ms | 13.0x | 8,086 ms | 641 ms | 12.6x |
+| `blame MAINTAINERS` | 76,206 ms | 13,441 ms | 5.7x | 77,096 ms | 12,564 ms | 6.1x |
+| `status` | 231 ms | 79 ms | 2.9x | 235 ms | 81 ms | 2.9x |
+| `show HEAD` | 153 ms | 133 ms | 1.2x | 161 ms | 134 ms | 1.2x |
+| `log -20` | 7.5 ms | 8.6 ms | 0.9x | 8.2 ms | 7.7 ms | 1.1x |
+
+**Writing**, on the six cores, 3 runs:
+
+| | git | bgit | |
+| --- | ---: | ---: | ---: |
+| `add -A` on the whole kernel source, 98,249 files, in a new repository | 24,204 ms | 3,416 ms | 7.1x |
+| `commit` of all of it | 683 ms | 160 ms | 4.3x |
+| Size of `.git` afterwards | 726 MB | 345 MB | |
+
 ## Not proven
 
 - Windows.
 - A power cut during `add`, `commit`, `switch` or `gc`. Only kills were tried.
-- Pushing to GitHub over ssh. The ssh checks used a stand-in on one machine.
-- `gc` on a repository of more than about 100 MB.
+- `gc` on a repository of more than about 300 MB.
 - A folder synced through the server that is much larger than 10 MB.

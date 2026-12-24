@@ -30,7 +30,11 @@ The Linux kernel, 1.5 million commits:
 | `status` | 151 ms | 68 ms | 2.2x | 2.9x |
 | `log -20` | 5.5 ms | 8.1 ms | 0.7x | 0.9x |
 
-The times are from a six-core desktop with Git 2.56. The last column is an older 16-thread server with Git 2.43. Each is the middle of several runs, with the repository already in memory and no commit-graph file, which is how a new clone arrives. The more cores, the bigger the gap. On a small repository both take a few milliseconds and there is nothing to win.
+The times are from a six-core desktop with Git 2.56. The last column is an older 16-thread server with Git 2.43. Each is the middle of several runs, with the repository already in memory and no commit-graph file, which is how a new clone arrives. Git's commit-graph file helps both, and bgit more: with one, `log -- kernel/sched` takes 0.28 s against 1.1 s. [Every number is here](docs/proof.md#speed).
+
+Adding the kernel's 98,249 files to a new repository takes 3.4 s against 24.2 s, and leaves 345 MB on the disk instead of 726 MB, with the same commit id.
+
+The more cores, the bigger the gap. On a small repository both take a few milliseconds and there is nothing to win.
 
 `tools/bench REPOSITORY` times both on any repository on your machine.
 
@@ -38,7 +42,7 @@ Git does most of this work on one core. bgit reads the pack through memory, spli
 
 ## The same answers
 
-`tools/compare REPOSITORY` runs 59 commands through `git` and `bgit` and compares every byte. On git/git and Blood all 59 are the same, down to `log -p` over 83,337 commits, and so is the whole `log` of the Linux kernel, 30 million lines. Commands that change things are checked step by step in twin repositories: the same commit ids, index, branches, reflog and files, with `git fsck` clean after each step. They were also killed partway hundreds of times, and no commit was lost. [docs/proof.md](docs/proof.md) has what was run, what it showed and what has not been tried.
+`tools/compare REPOSITORY` runs 59 commands through `git` and `bgit` and compares every byte. On git/git and Blood all 59 are the same, down to `log -p` over 83,337 commits in full colour, and so is the whole `log` of the Linux kernel, 30 million lines. Commands that change things are checked step by step in twin repositories: the same commit ids, index, branches, reflog and files, with `git fsck` clean after each step. They were also killed partway hundreds of times, and no commit was lost. [docs/proof.md](docs/proof.md) has what was run, what it showed and what has not been tried.
 
 ## Install
 
@@ -83,6 +87,7 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 
 - Merging, rebasing, stashing, making tags, submodule updates, worktree commands, `log --graph`, `--follow` and word diffs.
 - Git's other ways of comparing text. bgit always uses Git's default, even if your settings ask for `histogram` or `patience`.
+- Hunk headings for languages other than C, Python, Rust, Perl, Go, shell, Markdown and device trees, when `.gitattributes` asks for them. Those get Git's plain headings.
 - Commit signing. If `commit.gpgsign` is on, `bgit commit` stops and says so.
 - Git filters, such as large file storage. `clone` and `switch` write those files exactly as they are stored and say how many. `add` stops.
 - SHA-256 repositories, partial clones, and split or sparse indexes.

@@ -21,6 +21,8 @@ pub struct Asked {
     pub each: bool
     pub silent: bool
     pub joined: bool
+    pub counted: bool
+    pub limits: bool
     pub words: Vec<(u8, str)>
     pub grep: str
     pub fold: bool
@@ -68,6 +70,8 @@ priv fn when(text: str) -> i64 needs { std.sys.Clock } fails { bgit.Refusal } {
 }
 
 priv fn shape(mut l: bgit.pretty.Look, name: str) fails { bgit.Refusal } {
+    let odd = if name.contains("%") { bgit.pretty.beyond(name) } else { "" }
+    if !odd.is_empty() { fail usage("bgit does not know '$odd' in a format yet; use git for this one") }
     match name {
         "oneline" => l.kind = .Oneline,
         "short" => l.kind = .Short,
@@ -92,18 +96,22 @@ priv fn shape(mut l: bgit.pretty.Look, name: str) fails { bgit.Refusal } {
 pub fn read_args(args: [str], tty: bool, set: bgit.settings.Settings) -> Asked needs { std.sys.Clock } fails { bgit.Refusal } {
     let q = Asked {
         revs: [], paths: [], every: false, branches: false, tags: false, remotes: false, choice: bgit.choose.Choice.new(),
-        look: bgit.pretty.Look.new(), show: bgit.patch.Show.new(), count: false, each: false, silent: false, joined: false, words: [], grep: "", fold: false, wide: false, fixed: false, not: false, every_word: false, cached: false, verdict: false, quiet: false,
+        look: bgit.pretty.Look.new(), show: bgit.patch.Show.new(), count: false, each: false, silent: false, joined: false, counted: false, limits: false, words: [], grep: "", fold: false, wide: false, fixed: false, not: false, every_word: false, cached: false, verdict: false, quiet: false,
     }
     q.look.color = tty
     q.look.decorate = set.decorate ?? tty
     q.look.short_ids = set.short_ids
     if set.date is .Some(d) { q.look.date = d }
-    if set.abbrev is .Some(n) { q.look.digits = n }
+    if set.abbrev is .Some(n) {
+        q.look.digits = n
+        q.counted = true
+    }
     if !set.pretty.is_empty() { shape(mut q.look, set.pretty)? }
     if set.short_ids && q.look.kind is .Raw { q.look.short_ids = false }
     q.show.context = set.context
     q.show.renames = set.renames
     q.show.limit = set.limit
+    q.show.space = set.space
     q.show.quote = set.quote
     q.show.before = set.before.clone()
     q.show.after = set.after.clone()
@@ -179,6 +187,7 @@ pub fn read_args(args: [str], tty: bool, set: bgit.settings.Settings) -> Asked n
             q.show.patch = true
         } else if after(a, "--abbrev=") is .Some(n) {
             q.look.digits = std.num.clamp(number(n)?, 4, 40)
+            q.counted = true
         } else {
             match a {
                 "--oneline" => {
@@ -207,7 +216,10 @@ pub fn read_args(args: [str], tty: bool, set: bgit.settings.Settings) -> Asked n
                     q.show.color = false
                 },
                 "-p" | "-u" | "--patch" => q.show.patch = true,
-                "-s" | "--no-patch" => q.silent = true,
+                "-s" | "--no-patch" => {
+                    q.silent = true
+                    q.show.quiet()
+                },
                 "--stat" => q.show.stat = true,
                 "--shortstat" => q.show.short_stat = true,
                 "--numstat" => q.show.numbers = true,
@@ -231,7 +243,7 @@ pub fn read_args(args: [str], tty: bool, set: bgit.settings.Settings) -> Asked n
                 },
                 "-z" => q.show.nul = true,
                 "-m" => q.each = true,
-                "--cc" | "-c" => q.joined = true,
+                "--cc" => q.joined = true,
                 "-i" | "--regexp-ignore-case" => q.fold = true,
                 "-E" | "--extended-regexp" => q.wide = true,
                 "-F" | "--fixed-strings" => q.fixed = true,
@@ -246,10 +258,18 @@ pub fn read_args(args: [str], tty: bool, set: bgit.settings.Settings) -> Asked n
                 "--no-ext-diff" | "--no-textconv" => {},
                 "--color=auto" => {},
                 "--count" => q.count = true,
-                "--date-order" | "--no-pager" | "--full-history-off" => {},
+                "--no-pager" => {},
                 _ => fail usage("bgit does not know the option $a yet; use git for this one"),
             }
         }
+    }
+    if q.show.any() { q.silent = false }
+    if q.show.names && q.show.states { fail usage("--name-only and --name-status do not go together") }
+    if q.show.names || q.show.states {
+        let names = q.show.names
+        q.show.quiet()
+        q.show.names = names
+        q.show.states = !names
     }
     if q.grep != "" { q.show.grep = .Some(bgit.seek.Pattern.new(q.grep, q.fold, true, false)?) }
     q
@@ -474,13 +494,17 @@ pub fn write_log(
 priv fn write_merge(
     mut out: Vec<u8>, mut r: bgit.vault.Reader, mut press: bgit.patch.Press, v: bgit.vault.Vault, h: bgit.history.History, q: Asked, n: u32, ends: bool, custom: bool, diffs: bool,
 ) needs { std.sys.Fs } fails { bgit.Refusal } {
-    if !ends { out.push('\n') }
+    let stop: u8 = if q.show.nul { 0 } else { '\n' }
+    if !ends { out.push(stop) }
     let id = h.id(v, n)
     h.read(v, mut r, n)?
     bgit.pretty.render(mut out, q.look, v, id, r.data)?
-    if custom && ends { out.push('\n') }
+    if q.show.nul && q.look.kind is .Oneline {
+        out.truncate(out.len() - 1)
+        out.push(0)
+    }
+    if custom && ends { out.push(stop) }
     if !diffs { return }
-    if custom && !ends { out.push('\n') }
     out.push('\n')
     let trees: Vec<bgit.Id> = []
     for k in 0..h.parents(n) {
@@ -514,14 +538,18 @@ priv fn write_one(
     if q.joined && h.parents(n) > 1 && !q.each && !q.choice.first { return write_merge(mut out, mut r, mut press, v, h, q, n, ends, custom, diffs)? }
     let list: Vec<bgit.compare.Change> = if diffs || picky { diffs_of(v, h, q, mut r, mut press, n)? } else { [] }
     if picky && list.len() == 0 { return }
-    if !ends { out.push('\n') }
+    let stop: u8 = if q.show.nul { 0 } else { '\n' }
+    if !ends { out.push(stop) }
     let id = h.id(v, n)
     h.read(v, mut r, n)?
     bgit.pretty.render(mut out, q.look, v, id, r.data)?
-    if custom && ends { out.push('\n') }
+    if q.show.nul && q.look.kind is .Oneline {
+        out.truncate(out.len() - 1)
+        out.push(0)
+    }
+    if custom && ends { out.push(stop) }
     if diffs && list.len() > 0 {
-        if custom && !ends { out.push('\n') }
-        if !(q.look.kind is .Oneline) {
+            if !(q.look.kind is .Oneline) {
             if q.show.both() { out.push_str("---") }
             out.push('\n')
         }
@@ -552,7 +580,13 @@ pub fn log(at: Where, args: [str], plain: bool, tty: bool) -> u8 needs { std.sys
     let h = bgit.history.History.new()
     h.shallow(v, at.repo.common_dir)
     gather(at.repo, v, mut r, mut q)?
-    if q.look.digits == 7 { q.look.digits = v.short() }
+    if !q.counted { q.look.digits = v.short() }
+    if q.joined && !q.show.any() && !q.silent { q.show.patch = true }
+    if q.look.show_parents && q.choice.paths.len() > 0 { fail usage("bgit does not know --parents together with a path yet; use git for this one") }
+    if q.each && (q.choice.paths.len() > 0 || q.show.needle != "" || q.show.filter != "" || q.show.grep.is_some()) { fail usage("bgit does not know -m together with a path yet; use git for this one") }
+    if q.verdict && !q.quiet { fail usage("bgit log does not know --exit-code yet; use git for this one") }
+    if plain && q.show.nul { fail usage("bgit rev-list does not know -z yet; use git for this one") }
+    q.look.listed = plain
     q.show.digits = q.look.digits
     if q.show.width == 0 { q.show.width = at.wide }
     let bare = plain && q.look.kind is .Medium
@@ -563,6 +597,7 @@ pub fn log(at: Where, args: [str], plain: bool, tty: bool) -> u8 needs { std.sys
             _ => false,
         })
         if wants { q.look.marks = bgit.pretty.marks(at.repo, v, mut r, false) }
+        if !plain { q.look.notes = bgit.pretty.notes(at.repo, v, mut r)? }
     }
     if q.choice.hide.len() == 0 && q.choice.sides.len() == 0 && q.choice.since.is_none() && q.choice.most.is_none() { h.patience = 3000 }
     if q.choice.most is .Some(m) { if m > 20_000 || q.choice.paths.len() > 0 { h.patience = 5000 } }

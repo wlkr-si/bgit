@@ -43,6 +43,8 @@ pub struct Look {
     pub marks: Map<bgit.Id, Vec<Mark>>
     pub people: bgit.mailmap.Mailmap
     pub show_parents: bool
+    pub listed: bool
+    pub notes: Map<bgit.Id, Vec<u8>>
 }
 
 priv const YELLOW: str = "\x1b[33m"
@@ -51,7 +53,7 @@ priv const PLAIN: str = "\x1b[m"
 pub fn Look.new() -> Look {
     Look {
         kind: .Medium, short_ids: false, digits: 7, date: .Default, color: false, now: 0, decorate: false,
-        marks: Map.new(), people: bgit.mailmap.Mailmap.new(), show_parents: false,
+        marks: Map.new(), people: bgit.mailmap.Mailmap.new(), show_parents: false, listed: false, notes: Map.new(),
     }
 }
 
@@ -243,10 +245,9 @@ priv fn push_id(mut out: Vec<u8>, v: bgit.vault.Vault, id: bgit.Id, short: bool,
     id.push_hex(mut out, if short { v.digits(id, digits) } else { 40 })
 }
 
-pub fn push_marks(mut out: Vec<u8>, look: Look, id: bgit.Id, open: str, shut: str) {
+pub fn push_marks(mut out: Vec<u8>, look: Look, id: bgit.Id, open: str, shut: str, c: bool) {
     let .Some(marks) = look.marks.get_view(id) else { return }
     let first = true
-    let c = look.color
     let joined = false
     for i in 0..marks.len() {
         if joined {
@@ -324,12 +325,23 @@ priv fn heading(mut out: Vec<u8>, look: Look, v: bgit.vault.Vault, id: bgit.Id, 
         }
     }
     if look.color { out.push_str(PLAIN) }
-    if look.decorate { push_marks(mut out, look, id, " (", ")") }
+    if look.decorate { push_marks(mut out, look, id, " (", ")", look.color) }
 }
 
 priv fn compose(mut out: Vec<u8>, look: Look, v: bgit.vault.Vault, id: bgit.Id, data: [u8], p: Parts) {
     let short = false
     let named = false
+    if look.listed && look.kind is .Custom { .. } {
+        out.push_str("commit ")
+        push_id(mut out, v, id, look.short_ids, look.digits)
+        if look.show_parents {
+            for q in p.parents {
+                out.push(' ')
+                q.push_hex(mut out, 40)
+            }
+        }
+        out.push('\n')
+    }
     match look.kind {
         .Custom { format, ends: _ } => return custom(mut out, look, v, id, data, p, format),
         .Oneline => {
@@ -345,13 +357,14 @@ priv fn compose(mut out: Vec<u8>, look: Look, v: bgit.vault.Vault, id: bgit.Id, 
             id.push_hex(mut out, 40)
             if look.show_parents { for q in p.parents { out.push_str(" ${q.hex()}") } }
             if look.color { out.push_str(PLAIN) }
-            if look.decorate { push_marks(mut out, look, id, " (", ")") }
+            if look.decorate { push_marks(mut out, look, id, " (", ")", look.color) }
             out.push('\n')
             out.push_bytes(data[0..std.num.max(p.message, 1) - 1])
             out.push('\n')
             let start = out.len()
             body(mut out, data, p.message, false, false)
             settle(mut out, start)
+            noted(mut out, look, id)
             return
         },
         .Short => short = true,
@@ -395,6 +408,47 @@ priv fn compose(mut out: Vec<u8>, look: Look, v: bgit.vault.Vault, id: bgit.Id, 
     out.push('\n')
     body(mut out, data, p.message, short, true)
     settle(mut out, start)
+    noted(mut out, look, id)
+}
+
+priv fn noted(mut out: Vec<u8>, look: Look, id: bgit.Id) {
+    let .Some(kept) = look.notes.get_view(id) else { return }
+    let text = kept.view_of()
+    out.push_str("\nNotes:\n")
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        out.push_str("    ")
+        out.push_bytes(text[at..end])
+        out.push('\n')
+        at = end + 1
+    }
+}
+
+priv fn gather_notes(v: bgit.vault.Vault, tree: bgit.Id, under: str, mut out: Map<bgit.Id, Vec<u8>>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let r = bgit.vault.Reader.new()
+    r.expect(v, tree, bgit.vault.TREE)?
+    let data = r.data.clone()
+    let at: u64 = 0
+    while at < data.len() {
+        let e = bgit.compare.row(data, mut at)
+        let name = "$under${std.text.from_utf8_lossy(data.view_range(e.name, e.end))}"
+        let id = bgit.Id.at(data, e.end + 1)
+        if bgit.compare.is_tree(e.mode) {
+            if name.len() < 40 { gather_notes(v, id, name, mut out)? }
+            continue
+        }
+        let .Some(about) = bgit.Id.from_hex(name) else { continue }
+        r.expect(v, id, bgit.vault.BLOB)?
+        out.insert(about, r.data.clone())
+    }
+}
+
+pub fn notes(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader) -> Map<bgit.Id, Vec<u8>> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Map<bgit.Id, Vec<u8>> = Map.new()
+    let .Some(tip) = bgit.names.read(repo, "refs/notes/commits") else { return out }
+    gather_notes(v, bgit.names.peel(v, mut r, tip, bgit.vault.TREE)?, "", mut out)?
+    out
 }
 
 priv fn settle(mut out: Vec<u8>, start: u64) {
@@ -423,6 +477,10 @@ priv fn personal(mut out: Vec<u8>, look: Look, data: [u8], p: Person, what: u8) 
             .Some(s) => out.push_str(s),
             .None => out.push_bytes(data[p.name.a..p.name.b]),
         },
+        'L' => match mapped(look, data, p, true) {
+            .Some(s) => out.push_str(s[0..(s.find("@") ?? s.len())]),
+            .None => out.push_bytes(data[p.mail.a..std.bytes.find_byte(data, p.mail.a, p.mail.b, '@')]),
+        },
         'E' => match mapped(look, data, p, true) {
             .Some(s) => out.push_str(s),
             .None => out.push_bytes(data[p.mail.a..p.mail.b]),
@@ -439,23 +497,81 @@ priv fn personal(mut out: Vec<u8>, look: Look, data: [u8], p: Person, what: u8) 
     true
 }
 
+priv const TONES: [str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+priv const WAYS: [str; 10] = ["", "bold", "dim", "italic", "ul", "blink", "", "reverse", "", "strike"]
+
+priv fn tone(word: str, base: u64) -> str {
+    for i in 0u64..8u64 {
+        if word == TONES[i] { return "${base + i}" }
+        if word == "bright${TONES[i]}" { return "${base + 60 + i}" }
+    }
+    if word.len() == 7 && word.starts_with("#") {
+        let d: [u8] = word
+        return "${base + 8};2;${(hex(d[1]) << 4) | hex(d[2])};${(hex(d[3]) << 4) | hex(d[4])};${(hex(d[5]) << 4) | hex(d[6])}"
+    }
+    let n = bgit.count(word, 256)
+    if n > 255 { return "" }
+    if n < 8 { "${base + n}" } else if n < 16 { "${base + 52 + n}" } else { "${base + 8};5;$n" }
+}
+
 priv fn paint(name: [u8]) -> Option<str> {
-    if name.eq("red") { return .Some("\x1b[31m") }
-    if name.eq("green") { return .Some("\x1b[32m") }
-    if name.eq("yellow") { return .Some("\x1b[33m") }
-    if name.eq("blue") { return .Some("\x1b[34m") }
-    if name.eq("magenta") { return .Some("\x1b[35m") }
-    if name.eq("cyan") { return .Some("\x1b[36m") }
-    if name.eq("white") { return .Some("\x1b[37m") }
-    if name.eq("reset") { return .Some("\x1b[m") }
-    if name.eq("bold") { return .Some("\x1b[1m") }
-    if name.eq("dim") { return .Some("\x1b[2m") }
-    .None
+    let text = bgit.text_of(name) ?? ""
+    if text == "reset" { return .Some("\x1b[m") }
+    let ways: Vec<u64> = []
+    let front = ""
+    let back = ""
+    let spot: u64 = 0
+    for word in text.split(" ") {
+        if word.is_empty() { continue }
+        let way: u64 = 0
+        for i in 0u64..10u64 { if WAYS[i] == word { way = i } }
+        if way > 0 {
+            ways.push(way)
+            continue
+        }
+        if spot > 1 { return .None }
+        let code = if word == "normal" { "" } else { tone(word, if spot == 0 { 30 } else { 40 }) }
+        if code.is_empty() && word != "normal" { return .None }
+        if spot == 0 { front = code } else { back = code }
+        spot += 1
+    }
+    ways.sort()
+    let all: Vec<str> = []
+    for w in ways { all.push("$w") }
+    if !front.is_empty() { all.push(front) }
+    if !back.is_empty() { all.push(back) }
+    if all.len() == 0 { return .Some("") }
+    .Some("\x1b[${std.text.join(all, ";")}m")
+}
+
+pub fn beyond(format: str) -> str {
+    let f: [u8] = format
+    let at: u64 = 0
+    while at + 1 < f.len() {
+        if f[at] != '%' {
+            at += 1
+            continue
+        }
+        let c = f[at + 1]
+        let d: u8 = if at + 2 < f.len() { f[at + 2] } else { 0 }
+        let known = c != 'w' && c != '<' && c != '>' && c != 'G' && c != 'g' && c != '(' && c != 'S' && c != 'N' && c != '+' && c != '-' && c != ' ' && !((c == 'a' || c == 'c') && d == 'h')
+        if !known { return std.text.from_utf8_lossy(f[at..std.num.min(at + 3, f.len())]) }
+        if c == 'C' && d == '(' {
+            let end = std.bytes.find_byte(f, at, f.len(), ')')
+            let name = f[at + 3..end]
+            if name.starts_with("auto,") { name = name[5..name.len()] } else if name.starts_with("always,") { name = name[7..name.len()] }
+            if !name.eq("auto") && paint(name).is_none() { return std.text.from_utf8_lossy(f[at..std.num.min(end + 1, f.len())]) }
+        }
+        at += 2
+    }
+    ""
 }
 
 priv fn custom(mut out: Vec<u8>, look: Look, v: bgit.vault.Vault, id: bgit.Id, data: [u8], p: Parts, format: str) {
     let f: [u8] = format
     let at: u64 = 0
+    let start = out.len()
+    let auto = false
     while at < f.len() {
         let next = std.bytes.find_byte(f, at, f.len(), '%')
         out.push_bytes(f[at..next])
@@ -469,8 +585,11 @@ priv fn custom(mut out: Vec<u8>, look: Look, v: bgit.vault.Vault, id: bgit.Id, d
         match c {
             '%' => out.push('%'),
             'n' => out.push('\n'),
-            'H' => id.push_hex(mut out, 40),
-            'h' => push_id(mut out, v, id, true, look.digits),
+            'H' | 'h' => {
+                if auto { out.push_str(YELLOW) }
+                push_id(mut out, v, id, c == 'h', look.digits)
+                if auto { out.push_str(PLAIN) }
+            },
             'T' => p.tree.push_hex(mut out, 40),
             't' => push_id(mut out, v, p.tree, true, look.digits),
             'P' | 'p' => {
@@ -487,9 +606,9 @@ priv fn custom(mut out: Vec<u8>, look: Look, v: bgit.vault.Vault, id: bgit.Id, d
                 out.push_bytes(data[from..data.len()])
             },
             'B' => out.push_bytes(data[p.message..data.len()]),
-            'd' => push_marks(mut out, look, id, " (", ")"),
-            'D' => push_marks(mut out, look, id, "", ""),
-            'e' | 'N' | 'S' => {},
+            'd' => push_marks(mut out, look, id, " (", ")", auto),
+            'D' => push_marks(mut out, look, id, "", "", auto),
+            'e' => {},
             'x' => {
                 if at + 2 <= f.len() {
                     let byte = (hex(f[at]) << 4) | hex(f[at + 1])
@@ -503,11 +622,19 @@ priv fn custom(mut out: Vec<u8>, look: Look, v: bgit.vault.Vault, id: bgit.Id, d
                 if at < f.len() && personal(mut out, look, data, if c == 'a' { p.author } else { p.committer }, f[at]) { at += 1 } else { good = false }
             },
             'C' => {
+                auto = false
                 if at < f.len() && f[at] == '(' {
                     let end = std.bytes.find_byte(f, at, f.len(), ')')
                     let name = f[at + 1..end]
+                    let always = name.starts_with("always,")
                     if name.starts_with("auto,") { name = name[5..name.len()] }
-                    if paint(name) is .Some(code) { if look.color { out.push_str(code) } }
+                    if always { name = name[7..name.len()] }
+                    if name.eq("auto") {
+                        auto = look.color
+                        if auto && out.len() > start { out.push_str(PLAIN) }
+                    } else if paint(name) is .Some(code) {
+                        if look.color || always { out.push_str(code) }
+                    }
                     at = std.num.min(end + 1, f.len())
                 } else {
                     good = false
