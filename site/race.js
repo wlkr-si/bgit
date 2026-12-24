@@ -22,10 +22,10 @@ void main() {
   for (float i = 0.; i < cores; i++) {
     float u = cores > 1. ? i / (cores - 1.) * 2. - 1. : 0., a = strand(x, u);
     float slope = (strand(x + 1., u) - strand(x - 1., u)) * .5, d = (y - a) / sqrt(1. + slope * slope), r = abs(d);
-    float wide = mix(.85, .72, free), edge = .5 / ratio + .12, line = 1. - smoothstep(wide - edge, wide + edge, r);
+    float wide = mix(1.4, .8, free), edge = .5 / ratio + .12, line = 1. - smoothstep(wide - edge, wide + edge, r);
     float below = max(d, 0.), fall = exp(-below / (spread * .46)) * smoothstep(-1.2, 1.2, d);
     vec3 c = hue((i + .5) / cores);
-    ray += c * line * mix(1., cores * .55, free) * (past + (1. - past) * work * .2 * free);
+    ray += c * line * mix(1., cores * .55, free) * (past + (1. - past) * work * mix(.36, .22, night) * free);
     air += c * (exp(-r / 3.) * .20 + exp(-r / 14.) * (.05 + .12 * near) + fall * (.17 + .10 * near) * spill * edges) * (lead + (1. - lead) * work * .10 * spill);
     whole = max(whole, line);
   }
@@ -77,7 +77,7 @@ const light = (cores) => {
     gl.uniform1f(at.live, live)
     gl.uniform1f(at.night, dark.matches ? 1 : 0)
     gl.uniform1f(at.time, time)
-    gl.uniform1f(at.spread, height * (small ? 0.235 : 0.27))
+    gl.uniform1f(at.spread, small ? Math.min(height * 0.235, (height * 0.62 - 138) / 1.2) : height * 0.27)
     gl.uniform1f(at.cores, cores)
     gl.drawArrays(gl.TRIANGLES, 0, 3)
   }
@@ -93,7 +93,7 @@ const reached = ({ ms, points }, total, now) => {
 const time = (ms, most) => (most < 100 ? `${ms.toFixed(1)} ms` : most < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`)
 const compared = (git, bgit) => {
   const times = git / bgit
-  return times >= 1.05 ? `${times.toFixed(1)}× faster` : times > 0.95 ? 'No faster' : 'Git is faster here'
+  return times >= 1.05 ? `${times.toFixed(1)}× faster` : times > 0.95 ? 'No faster' : 'Git is faster'
 }
 
 const lanes = document.querySelector('.race')
@@ -103,6 +103,7 @@ const race = await fetch('/race.json').then((answer) => answer.json()).catch((er
 const [cores] = race.machine.split(' ')
 const paint = light(numbers[cores] ?? Number(cores))
 if (!paint) settle()
+canvas.addEventListener('webglcontextlost', settle)
 
 let run, now = 0, held = false, began, frame = 0, done, waiting, drift = 0, moved = 0, stale = true
 
@@ -113,7 +114,7 @@ const draw = () => {
   for (const [name, side] of [['git', git], ['bgit', bgit]]) {
     const count = reached(side, total, now)
     get(`${name}-time`).textContent = time(Math.min(now, side.ms), Math.max(git.ms, bgit.ms))
-    get(`${name}-count`).textContent = `${whole.format(Math.floor(count))} ${unit}`
+    get(`${name}-count`).textContent = `${whole.format(Math.floor(count))} ${run.command === 'add -A' ? 'new files' : unit}`
     if (name === 'git') get('git-line').style.transform = `scaleX(${count / total})`
     else if (stale || held || over < 3200) paint?.({ share: count / total, work: still.matches ? 0 : Math.min(1, now / 180), live: Math.exp(-over / 500), time: still.matches ? 0 : moved })
   }
@@ -123,13 +124,15 @@ const draw = () => {
   return now >= Math.max(git.ms, bgit.ms)
 }
 
+const tell = () => { document.querySelector('.heard').textContent = `${run.command}: git ${get('git-time').textContent}, bgit ${get('bgit-time').textContent}.` }
+
 const tick = (at) => {
   frame = 0
   if (held) return
   began ??= at
   now = at - began
   if (draw() && now > run.bgit.ms + 3000) {
-    document.querySelector('.heard').textContent = `${run.command}: git ${get('git-time').textContent}, bgit ${get('bgit-time').textContent}.`
+    tell()
     done?.()
     done = undefined
   } else frame = requestAnimationFrame(tick)
@@ -162,7 +165,10 @@ window.bgit = {
 
 picker.addEventListener('click', ({ target }) => {
   const button = target.closest('button')
-  if (button) window.bgit.run(button.value || run.name)
+  if (!button) return
+  if (!still.matches || !button.value) return window.bgit.run(button.value || run.name)
+  window.bgit.seek(1e9, button.value)
+  tell()
 })
 
 get('copy').addEventListener('click', async ({ currentTarget }) => {

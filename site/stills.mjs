@@ -12,7 +12,7 @@ const open = async (width, height, colorScheme, scale, path = '?at=1e9') => {
   return page
 }
 
-for (const [shape, width, height] of [['', 1440, 900], ['-phone', 390, 760]]) {
+for (const [shape, width, height] of [['', 1440, 900], ['-phone', 320, 568]]) {
   for (const [scheme, name] of [['light', 'day'], ['dark', 'night']]) {
     const page = await open(width, height, scheme, 2)
     await page.waitForFunction(() => window.bgit)
