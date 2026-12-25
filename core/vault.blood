@@ -75,6 +75,7 @@ pub struct Reader {
     priv chain: Vec<Link>
     priv delta: Vec<u8>
     priv spare: Vec<u8>
+    priv depth: u32
     pub data: Vec<u8>
 }
 
@@ -83,7 +84,7 @@ priv fn damaged(what: str) -> bgit.Refusal { bgit.Refusal { code: "damaged", mes
 pub fn Reader.new() -> Reader {
     let slots: Vec<Slot> = Vec.with_capacity(SLOTS)
     for _ in 0..SLOTS { slots.push(Slot {}) }
-    Reader { scratch: std.compress.deflate.InflateScratch.new(), slots, held: 0, sweep: 0, chain: [], delta: [], spare: [], data: [] }
+    Reader { scratch: std.compress.deflate.InflateScratch.new(), slots, held: 0, sweep: 0, chain: [], delta: [], spare: [], depth: 0, data: [] }
 }
 
 pub fn close(move v: Vault) {
@@ -586,7 +587,31 @@ priv fn Reader.keep(mut r: Reader, key: u64, kind: u8) {
     }
 }
 
+pub fn Vault.sound(v: Vault, pack: u64, offset: u64) -> bool {
+    let .Some(i) = v.packs[pack].seat(offset) else { return true }
+    let at = 1032 + v.packs[pack].count * 20 + v.packs[pack].nth(i) * 4
+    let span = v.span(pack, offset)
+    let body = v.packs[pack].bytes()
+    if at + 4 > v.packs[pack].idx.view_of().len() || offset + span > body.len() { return false }
+    bgit.crc.of(body[offset..offset + span]) == std.bytes.load_u32_be(v.packs[pack].idx.view_of(), at)
+}
+
 pub fn Reader.unpack(mut r: Reader, v: Vault, spot: Spot) -> u8 needs { std.sys.Fs } fails { bgit.Refusal } {
+    let got: Result<u8, bgit.Refusal> = try r.walk(v, spot, false)
+    match got {
+        .Ok(kind) => kind,
+        .Err(e) => {
+            if e.code != "damaged" || r.depth >= 4 { fail e }
+            let round: Result<u8, bgit.Refusal> = try r.walk(v, spot, true)
+            match round {
+                .Ok(kind) => kind,
+                .Err(_) => fail e,
+            }
+        },
+    }
+}
+
+priv fn Reader.walk(mut r: Reader, v: Vault, spot: Spot, careful: bool) -> u8 needs { std.sys.Fs } fails { bgit.Refusal } {
     let body = v.packs[spot.pack].bytes()
     let end = body.len() - 20
     let at = spot.offset
@@ -600,6 +625,16 @@ pub fn Reader.unpack(mut r: Reader, v: Vault, spot: Spot) -> u8 needs { std.sys.
             kind = r.slots[s].kind
             from = s
             break
+        }
+        if careful && !v.sound(spot.pack, at) && v.named(spot.pack, at) is .Some(id) {
+            let other = Reader.new()
+            other.depth = r.depth + 1
+            if other.spare_copy(v, id, spot.pack) is .Some(good) {
+                r.data = std.mem.take(mut other.data)
+                kind = good
+                r.keep(key, kind)
+                break
+            }
         }
         let h = head(body, at)?
         if h.code == 6 {
