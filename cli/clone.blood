@@ -449,6 +449,41 @@ priv fn last_part(url: str) -> str {
     if name.ends_with(".git") { name[0..name.len() - 4].clone() } else { name }
 }
 
+priv fn supervised(args: [str], base: str, dir: str, had: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { bgit.Refusal, std.sys.IoError } {
+    let me = std.sys.Process.self_path()?
+    let hit: Option<std.sys.Signal> = .None
+    defer if hit is .Some(sig) { bgit.cli.stop.raise(sig) }
+    let watch = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    defer std.sys.SignalWatcher.close(move watch) ?? ()
+    let cmd = std.sys.command("/usr/bin/env")
+    for a in ["BGIT_CLONING=1", me.clone(), "-C", base.clone(), "clone"] { cmd.args.push(a.clone()) }
+    for a in args { cmd.args.push(a.clone()) }
+    let how = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, how)?
+    let ended: Option<std.sys.Exit> = .None
+    while ended.is_none() && hit.is_none() {
+        ended = std.sys.IoChild.try_wait(mut child) catch { std.sys.IoError { .. } => .Some(.Unknown) }
+        while (std.sys.Signals.try_recv(watch) catch { std.sys.IoError { .. } => .None }) is .Some(sig) { if !bgit.cli.stop.ignored(sig) { hit = .Some(sig) } }
+        if ended.is_none() && hit.is_none() { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    if ended.is_none() { ended = std.sys.IoChild.try_wait(mut child) catch { std.sys.IoError { .. } => .None } }
+    std.sys.IoChild.abort(move child)
+    let status: u8 = if ended is .Some(exit) { if exit is .Code { code } { code } else { 1 } } else { 1 }
+    let finished = if ended is .Some(exit) { exit is .Code { code: 0 } } else { false }
+    if !finished && (hit.is_some() || ended is .Some(.Signal { number: _ })) { discard(dir, had) }
+    status
+}
+
+priv fn discard(dir: str, had: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let copied: Option<git.Repo> = try git.open(dir)
+    if copied is .Some(repo) && bgit.names.read(repo, "HEAD") is .Some(_) {
+        let _: Option<()> = try { std.sys.Fs.close_quiet(bgit.refs.hold(repo)?) }
+        std.sys.Stdio.eprintln("warning: Clone succeeded, but checkout failed.\nYou can inspect what was checked out with 'git status'\nand retry with 'git restore --source=HEAD :/'")
+        return
+    }
+    undo(dir, had)
+}
+
 priv fn plain_copy(filled: bool) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
     bgit.cli.init.plain_start("clone")?
     let set = bgit.config.outside()
@@ -470,7 +505,7 @@ priv fn here(base: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys
     std.path.normalize(if base.starts_with("/") { base.clone() } else { "$shell/$base" })
 }
 
-pub fn run(args: [str], base: str, loud: bool) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+pub fn run(args: [str], base: str, loud: bool) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     for name in ["GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"] {
         if std.sys.Env.var(name) is .Some(_) { fail bgit.Refusal { code: "unsupported", message: "$name is set, and bgit does not clone into what it names; use git for this one" } }
     }
@@ -528,6 +563,7 @@ pub fn run(args: [str], base: str, loud: bool) -> u8 needs { std.sys.FsSys, http
     let dir = if base == "." || named.starts_with("/") { named.clone() } else { "$base/$named" }
     let had = std.sys.Fs.exists(dir)?
     if had && std.sys.Fs.list(dir)?.len() > 0 { fail bgit.Refusal { code: "refused", message: "$dir already has something in it" } }
+    if std.sys.Env.var("BGIT_CLONING").is_none() { return supervised(args, base, dir, had)? }
     if !p.quiet { std.sys.Stdio.eprintln("Cloning into${if bare { " bare repository" } else { "" }} '$named'...") }
     if local && !reach.starts_with("file://") && p.depth > 0 {
         std.sys.Stdio.eprintln("warning: --depth is ignored in local clones; use file:// instead.")
