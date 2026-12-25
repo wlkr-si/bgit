@@ -93,18 +93,27 @@ pub fn put(repo: git.Repo, v: bgit.vault.Vault, mut d: Desk, paths: Vec<Vec<u8>>
     d.index = bgit.stage.apply(d.index, move edits, mut d.cache)
 }
 
-priv fn all_under(root: str, path: str, mut out: Vec<Vec<u8>>, depth: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }
+
+priv fn holds(x: bgit.index.Index, path: str) -> bool {
+    let under = "$path/"
+    let j = x.floor(under)
+    j < x.entries.len() && x.path(j).starts_with(under)
+}
+
+priv fn all_under(root: str, x: bgit.index.Index, path: str, mut out: Vec<Vec<u8>>, depth: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
     if depth > 200 { fail bgit.Refusal { code: "unsupported", message: "folders are nested too deeply" } }
     let full = if path.is_empty() { root.clone() } else { "$root/$path" }
     let st = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => return }
-    if !(st.kind is .Dir) || (!path.is_empty() && bgit.state.nested(full)) {
+    if st.kind is .Dir && x.find(path) is .Some(k) { if x.entries[k].mode == bgit.index.LINK { return } }
+    if !(st.kind is .Dir) || (!path.is_empty() && bgit.state.nested(full) && !holds(x, path)) {
         out.push(bytes(path))
         return
     }
     let found = try { std.sys.Fs.list_lossless(full)? } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "$full: ${kind.message()}" } }
     if found.invalid.len() > 0 { fail bgit.Refusal { code: "unsupported", message: "$full holds a name that is not UTF-8 text, which bgit cannot keep track of; use git here" } }
     let std.os.DirListing { entries, invalid: _ } = move found
-    for e in entries { if e.name != ".git" { all_under(root, if path.is_empty() { e.name.clone() } else { "$path/${e.name}" }, mut out, depth + 1)? } }
+    for e in entries { if e.name != ".git" { all_under(root, x, if path.is_empty() { e.name.clone() } else { "$path/${e.name}" }, mut out, depth + 1)? } }
 }
 
 priv fn within(root: str, x: bgit.index.Index, words: Vec<str>) needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -125,16 +134,19 @@ priv fn inode(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.lstat(pa
 
 priv fn forced(root: str, x: bgit.index.Index, specs: bgit.spec.Specs, words: Vec<str>) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { bgit.Refusal } {
     let found: Vec<Vec<u8>> = []
-    if specs.every || specs.globs.len() > 0 { all_under(root, "", mut found, 0)? } else { for w in specs.plain { all_under(root, w, mut found, 0)? } }
+    if specs.every || specs.globs.len() > 0 { all_under(root, x, "", mut found, 0)? } else { for w in specs.plain { all_under(root, x, w, mut found, 0)? } }
     let spelt: Map<str, str> = Map.new()
+    let folders: Map<str, str> = Map.new()
+    let subs: Map<str, str> = Map.new()
     if bgit.plant.folds(root) {
         for i in 0..x.entries.len() {
             let whole = std.text.from_utf8_lossy(x.path(i))
-            spelt.insert(std.text.lower(whole), whole.clone())
+            spelt.insert(std.text.ascii_lower_str(whole), whole.clone())
+            if x.entries[i].mode == bgit.index.LINK { subs.insert(std.text.ascii_lower_str(whole), whole.clone()) }
             for k in 0..whole.len() {
                 if whole.byte(k) != '/' { continue }
                 let above: str = whole[0..k].clone()
-                spelt.insert(std.text.lower(above), above.clone())
+                folders.insert(std.text.ascii_lower_str(above), above.clone())
             }
         }
     }
@@ -146,7 +158,9 @@ priv fn forced(root: str, x: bgit.index.Index, specs: bgit.spec.Specs, words: Ve
         for k in 0..name.len() + 1 {
             if k < name.len() && name.byte(k) != '/' { continue }
             let part: str = name[0..k].clone()
-            if spelt.get_cloned(std.text.lower(part)) is .Some(was) {
+            let low = std.text.ascii_lower_str(part)
+            let known: Option<str> = if k < name.len() { if folders.get_cloned(low) is .Some(was) { .Some(was) } else { subs.get_cloned(low) } } else if spelt.get_cloned(low) is .Some(was) { .Some(was) } else if folder("$root/$part") { folders.get_cloned(low) } else { .None }
+            if known is .Some(was) {
                 if was != part && inode("$root/$was") == inode("$root/$part") {
                     other = .Some(was)
                     break
@@ -222,6 +236,18 @@ pub struct Swept {
     pub odd: Vec<Vec<u8>>
 }
 
+priv fn aliased(root: str, x: bgit.index.Index, path: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let name = std.text.from_utf8_lossy(path)
+    let low = std.text.ascii_lower_str(name)
+    for i in 0..x.entries.len() {
+        if x.path(i).len() != path.len() || std.text.ascii_lower_str(std.text.from_utf8_lossy(x.path(i))) != low { continue }
+        let was: Vec<u8> = []
+        was.push_bytes(x.path(i))
+        if !was.view_of().eq(path) && inode("$root/${std.text.from_utf8_lossy(was)}") == inode("$root/$name") { return .Some(was) }
+    }
+    .None
+}
+
 pub fn sweep(repo: git.Repo, x: bgit.index.Index, shared: bgit.state.Shared, only_known: bool, specs: bgit.spec.Specs) -> Swept needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
     let found = bgit.state.look(repo.root, x, if only_known { .None } else { .All }, shared)
     let odd: Vec<Vec<u8>> = []
@@ -253,6 +279,15 @@ pub fn sweep(repo: git.Repo, x: bgit.index.Index, shared: bgit.state.Shared, onl
             if specs.has(own) {
                 inner.push(std.text.from_utf8_lossy(own))
                 let _ = nested.insert(own.clone())
+            }
+        }
+        if nested.contains(own) && shared.fold {
+            if aliased(repo.root, x, own) is .Some(was) {
+                if had.contains(was) { continue }
+                if specs.has(own) {
+                    let name = std.text.from_utf8_lossy(own)
+                    fail bgit.Refusal { code: "refused", message: "$name is one file with ${std.text.from_utf8_lossy(was)} on this disk, and Git has it as ${std.text.from_utf8_lossy(was)}; name it that way" }
+                }
             }
         }
         if specs.has(own) && had.insert(own.clone()) { paths.push(own) } else if specs.has(own) && x.find(own) is .Some(k) {
