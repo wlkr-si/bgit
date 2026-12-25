@@ -28,7 +28,7 @@ The first send makes the repository on the server. Plain `git` can use the same 
 - Reading is never counted against that and never refused: clone, fetch and receive wait their turn.
 - Making an answer takes about twice the size of the repository in memory. The server makes as many at once as fit in 2 GB, and a larger repository alone.
 - An answer over 256 KB is put on disk in the root folder, without a name, and sent from there. A reader that stops reading costs disk space and no memory, and is dropped after 15 minutes. If the disk is full the answer is sent from memory instead, so that reading still works.
-- There are 512 connections. A request has 5 minutes to arrive and may not stop for more than 1 minute.
+- There are 512 connections. A request that has started may take as long as 6 hours, so long as it does not stop for more than 1 minute, so a slow line can still send 512 MB. A connection that says nothing at all is also held for 6 hours.
 - The count is a guess for a push that does not say its size. Sixteen of them that each grew to 512 MB would reach the 8 GB the service file allows, and systemd would restart the server.
 
 ## Run it
