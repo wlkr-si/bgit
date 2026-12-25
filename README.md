@@ -130,6 +130,7 @@ bgit stops at all of these, says so and touches nothing. Use `git` for them.
 
 **Settings**
 
+- `clone` when your own `core.hooksPath` holds a `post-checkout` hook, as with some shared hook folders. `bgit -c core.hooksPath= clone` leaves the hook out.
 - `textconv`, your own diff drivers and external diff programs.
 - Proxies, `fsckObjects`, `core.sharedRepository`, hooks named with `hook.NAME.event`, `fetch.all` with more than one remote, and a fetch setting that writes into your own branches.
 - Settings that change the output in a way bgit does not draw, such as `diff.orderFile`. bgit names the setting it stopped at.
