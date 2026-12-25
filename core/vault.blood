@@ -9,6 +9,7 @@ priv const SLOTS: u64 = 1024
 priv const SLOT_MOST: u64 = 4_194_304
 priv const HELD_MOST: u64 = 50_331_648
 priv const DEEPEST: u64 = 4096
+priv const HOPS: u32 = 64
 
 pub linear struct Pack {
     priv idx: std.ReadMap
@@ -76,6 +77,8 @@ pub struct Reader {
     priv delta: Vec<u8>
     priv spare: Vec<u8>
     priv depth: u32
+    priv hops: u32
+    priv stuck: bool
     pub data: Vec<u8>
 }
 
@@ -84,7 +87,7 @@ priv fn damaged(what: str) -> bgit.Refusal { bgit.Refusal { code: "damaged", mes
 pub fn Reader.new() -> Reader {
     let slots: Vec<Slot> = Vec.with_capacity(SLOTS)
     for _ in 0..SLOTS { slots.push(Slot {}) }
-    Reader { scratch: std.compress.deflate.InflateScratch.new(), slots, held: 0, sweep: 0, chain: [], delta: [], spare: [], depth: 0, data: [] }
+    Reader { scratch: std.compress.deflate.InflateScratch.new(), slots, held: 0, sweep: 0, chain: [], delta: [], spare: [], depth: 0, hops: 0, stuck: false, data: [] }
 }
 
 pub fn close(move v: Vault) {
@@ -165,7 +168,7 @@ priv fn covered(path: str, mut listed: Set<str>) -> u64 needs { std.sys.Fs } {
             after = std.bytes.load_u64_be(raw, at + 16)
         }
     }
-    if fan == 0 || fan + 1024 > raw.len() || names == 0 || after > raw.len() || after < names { return 0 }
+    if fan == 0 || fan > raw.len() - 1024 || names == 0 || after > raw.len() || after < names { return 0 }
     let from = names
     for end in names..after {
         if raw[end] != 0 { continue }
@@ -375,7 +378,8 @@ pub fn Pack.seat(p: Pack, offset: u64) -> Option<u64> {
 pub fn Vault.span(v: Vault, pack: u64, offset: u64) -> u64 {
     let .Some(i) = v.packs[pack].seat(offset) else { return 0 }
     let next = if i + 1 < v.packs[pack].count { v.packs[pack].offset(v.packs[pack].nth(i + 1)) } else { v.packs[pack].bytes().len() - 20 }
-    next - offset
+    let end = v.packs[pack].bytes().len() - 20
+    if next <= offset || offset >= end { 0 } else { std.num.min(next, end) - offset }
 }
 
 pub fn Vault.named(v: Vault, pack: u64, offset: u64) -> Option<bgit.Id> {
@@ -447,7 +451,7 @@ pub fn Vault.find(v: Vault, id: bgit.Id) -> Option<Spot> {
 
 pub fn head(body: [u8], offset: u64) -> Head fails { bgit.Refusal } {
     let limit = body.len() - 20
-    if offset < 12 || offset + 24 > body.len() { fail damaged("a pack entry is outside its pack") }
+    if offset < 12 || offset > body.len() - 24 { fail damaged("a pack entry is outside its pack") }
     let at = offset
     let c = body[at]
     at += 1
@@ -486,7 +490,7 @@ pub fn head(body: [u8], offset: u64) -> Head fails { bgit.Refusal } {
 }
 
 pub fn code_at(body: [u8], offset: u64) -> u8 {
-    if offset + 24 > body.len() { return 0 }
+    if offset > body.len() - 24 { return 0 }
     (body[offset] >> 4) & 7
 }
 
@@ -525,10 +529,6 @@ priv fn delta_size(delta: [u8], mut at: u64) -> u64 fails { bgit.Refusal } {
     n
 }
 
-pub fn patch(base: [u8], delta: [u8], mut out: Vec<u8>) fails { bgit.Refusal } {
-    out.clear()
-    let at: u64 = 0
-    let from = delta_size(delta, mut at)?
 pub fn outcome(delta: [u8]) -> u64 {
     let at: u64 = 0
     try {
@@ -617,7 +617,8 @@ pub fn Reader.unpack(mut r: Reader, v: Vault, spot: Spot) -> u8 needs { std.sys.
     match got {
         .Ok(kind) => kind,
         .Err(e) => {
-            if e.code != "damaged" || r.depth >= 4 { fail e }
+            if r.stuck || e.code != "damaged" || r.depth >= 4 { fail e }
+    if r.hops == 0 { r.stuck = false }
             let round: Result<u8, bgit.Refusal> = try r.walk(v, spot, true)
             match round {
                 .Ok(kind) => kind,
@@ -650,6 +651,7 @@ priv fn Reader.walk(mut r: Reader, v: Vault, spot: Spot, careful: bool) -> u8 ne
                 kind = good
                 r.keep(key, kind)
                 break
+            other.hops = r.hops + 1
             }
         }
         let h = head(body, at)?
@@ -664,7 +666,14 @@ priv fn Reader.walk(mut r: Reader, v: Vault, spot: Spot, careful: bool) -> u8 ne
                 at = v.packs[spot.pack].offset(n)
             } else {
                 let chain = std.mem.take(mut r.chain)
-                kind = r.load(v, h.base)?
+                if r.hops >= HOPS {
+                    r.stuck = true
+                    fail damaged("saved pieces in different packs lean on each other without end")
+                }
+                r.hops += 1
+                let found: Result<u8, bgit.Refusal> = try r.load(v, h.base)
+                r.hops -= 1
+                kind = found?
                 r.chain = move chain
                 break
             }
@@ -856,7 +865,7 @@ pub fn Reader.load(mut r: Reader, v: Vault, id: bgit.Id) -> u8 needs { std.sys.F
         match got {
             .Ok(kind) => return kind,
             .Err(e) => {
-                if r.spare_copy(v, id, spot.pack) is .Some(kind) { return kind }
+                if !r.stuck && r.spare_copy(v, id, spot.pack) is .Some(kind) { return kind }
                 fail e
             },
         }
