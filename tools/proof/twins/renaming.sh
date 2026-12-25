@@ -1,0 +1,208 @@
+=== setup
+export LC_ALL=C TZ=UTC GIT_AUTHOR_NAME=T GIT_COMMITTER_NAME=T GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_EMAIL=t@example.invalid
+unset GIT_EDITOR GIT_CONFIG_COUNT XDG_CONFIG_HOME
+export HOME=$(dirname "$PWD")/home; mkdir -p "$HOME"; export Z=$(dirname "$PWD") GIT_SSH_COMMAND="$GIT_SSH" GIT_CONFIG_GLOBAL=$HOME/.gitconfig
+printf '[user]\n\tname = T\n\temail = t@example.invalid\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n' > "$GIT_CONFIG_GLOBAL"
+seed() { git init -q -b main .; for i in 1 2 3; do echo base > f$i; done; mkdir d; echo d > d/one; git add .; git commit -qm base; }
+far() { git init -q --bare -b main ../far; git remote add origin "ssh://x$(cd ../far && pwd)"; git push -q -u origin main 2>/dev/null; }
+other() { git clone -q ../far ../o 2>/dev/null; ( cd ../o; eval "$1" ); rm -rf ../o; }
+hook() { mkdir -p .git/hooks; printf '#!/bin/sh\n%s\n' "$2" > .git/hooks/$1; chmod +x .git/hooks/$1; }
+export -f seed far other hook
+state() { [ -d .git ] || return 0; echo "--HEAD"; cat .git/HEAD; git rev-parse -q --verify HEAD; git for-each-ref; git status --porcelain; cat .git/FETCH_HEAD .git/ORIG_HEAD .git/config 2>/dev/null; ls -A; (cd .git && find logs -type f | sort | while read -r f; do echo "[$f]"; cut -f2- "$f"; done); git fsck 2>&1 | grep -v dangling; }
+
+=== refuse M-worktree-target
+seed; git branch -q other; echo n > f; git commit -qam n; git worktree add -q ../w other
+--- then
+$G branch -M main other
+
+=== refuse M-worktree-source
+seed; git branch -q other; echo n > f; git commit -qam n; git worktree add -q ../w other
+--- then
+$G branch -M other zz
+
+=== check M-in-worktree state
+seed; git branch -q other; echo n > f; git commit -qam n; git worktree add -q ../w other; cd ../w; $G branch -M zz 2>&1; git status -sb; cat $(git rev-parse --git-path logs/HEAD); cd ../in; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check M-config-both state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; git branch other; git config branch.other.description keep; git config branch.main.description mine; $G branch -M other 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check M-config-comment state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; printf '# note\n[branch "main"] ; tail\n\tdescription = x\n' >> .git/config; $G branch -M trunk 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== refuse M-unborn
+git init -q -b master .
+--- then
+$G branch -M main
+
+=== refuse m-unborn
+git init -q -b master .
+--- then
+$G branch -m main
+
+=== check M-detached state
+seed; git branch -q other; echo n > f; git commit -qam n; git switch -q --detach; $G branch -M main zz 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== refuse M-detached-one
+seed; git branch -q other; echo n > f; git commit -qam n; git switch -q --detach
+--- then
+$G branch -M zz
+
+=== check M-packed state
+seed; git branch -q other; echo n > f; git commit -qam n; git pack-refs --all; $G branch -M other 2>&1; git gc -q; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== refuse M-into-folder
+seed; git branch -q other; echo n > f; git commit -qam n
+--- then
+$G branch -M other other/deep
+
+=== refuse M-folder-to-parent
+seed; git branch -q other; echo n > f; git commit -qam n; git branch a/b
+--- then
+$G branch -M a/b a
+
+=== refuse M-under-taken
+seed; git branch -q other; echo n > f; git commit -qam n; git branch a
+--- then
+$G branch -M other a/b
+
+=== refuse M-group-taken
+seed; git branch -q other; echo n > f; git commit -qam n; git branch a/b
+--- then
+$G branch -M other a
+
+=== check M-no-log state
+seed; git branch -q other; echo n > f; git commit -qam n; rm .git/logs/refs/heads/main; $G branch -M other 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check M-log-off state
+seed; git branch -q other; echo n > f; git commit -qam n; git config core.logAllRefUpdates false; $G branch -M other 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check M-missing state
+seed; git branch -q other; echo n > f; git commit -qam n; $G branch -M nope zz 2>&1 | wc -l; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== refuse M-three
+seed; git branch -q other; echo n > f; git commit -qam n
+--- then
+$G branch -M a b c
+
+=== refuse M-none
+seed; git branch -q other; echo n > f; git commit -qam n
+--- then
+$G branch -M
+
+=== check M-same-other state
+seed; git branch -q other; echo n > f; git commit -qam n; $G branch -M other other 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check M-previous state
+seed; git branch -q other; echo n > f; git commit -qam n; git switch -q other; $G branch -M main zz; git switch -q - 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check M-upstream state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; git branch t origin/main; $G branch -M t u 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check M-followed state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; git branch --track loc main 2>/dev/null >&2; $G branch -M main trunk 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check M-reset-head state
+seed; git branch -q other; echo n > f; git commit -qam n; git reflog expire --expire=now --all; $G branch -M zz 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check fetch-forced state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); git fetch -q; (cd ../s; git reset -q --hard HEAD~1; echo z > z; git add z; git commit -qm z; git push -qf ../far main); $G fetch origin main 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check fetch-slash state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; git branch a/b; git push -q ../far a/b); $G fetch origin a/b 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check fetch-other-remote state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); git remote rename origin up 2>/dev/null; $G fetch up main 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check fetch-tagopt state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); git config remote.origin.tagOpt --tags; $G fetch origin main 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check fetch-notags state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); git config remote.origin.tagOpt --no-tags; $G fetch origin main 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check fetch-prune-setting state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); git fetch -q; (cd ../s; git push -q ../far :side); git config fetch.prune true; $G fetch origin main 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check fetch-single state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git branch side; git push -q ../far main side); git clone -q --single-branch "ssh://x$(cd ../far; pwd)" .; $G fetch origin side 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== refuse fetch-head-word
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags)
+--- then
+$G fetch origin HEAD
+
+=== check fetch-quiet state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); $G fetch -q origin main 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== refuse fetch-d-f
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; git push -q ../far main:x); git fetch -q; (cd ../s; git push -q ../far :x; git push -q ../far main:x/y)
+--- then
+$G fetch origin x/y
+
+=== refuse fetch-two-names
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags)
+--- then
+$G fetch origin main side
+
+=== check fetch-shallow state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; for i in 1 2 3; do echo $i > f; git add f; git commit -qm $i; done; git push -q ../far main); git clone -q --depth 1 "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo 4 > f; git commit -qam 4; git push -q ../far main); $G fetch origin main 2>&1; cat .git/shallow; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check pull-forced state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); git pull -q; (cd ../s; git reset -q --hard HEAD~1; git push -qf ../far main); $G pull origin main 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check pull-dirty-elsewhere state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); echo u > u; $G pull origin main 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check pull-dirty-same state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); echo mine > f; $G pull origin main >/dev/null 2>&1; cat f; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check pull-staged-same state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); echo mine > f; git add f; $G pull origin main >/dev/null 2>&1; cat f; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check pull-untracked-in-way state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo theirs > new; git add new; git commit -qm new; git push -q ../far main); echo mine > new; $G pull origin main >/dev/null 2>&1; cat new; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check pull-worktree state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; git worktree add -qb wt ../w; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); cd ../w; $G pull origin main 2>&1; git log --oneline; cd ../in; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check pull-rebase-setting state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; git config pull.rebase true; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); $G pull origin main 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check pull-ff-only-flag state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); $G pull --ff-only origin main 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check pull-ahead state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; echo l > l; git add l; git commit -qm l; $G pull origin main 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check pull-stat-off state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); git config merge.stat false; $G pull origin main 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check pull-renames state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; mkdir d; git mv f d/f; printf 'x\n' > n; chmod +x n; git add n; git commit -qm mv; git push -q ../far main); $G pull origin main 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check pull-hook state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); hook post-merge 'echo merged $@ >> ../../ran'; $G pull origin main 2>&1; cat ../ran; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== refuse pull-detached
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); git switch -q --detach
+--- then
+$G pull origin main
+
+=== check many-new state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; for i in $(seq 40); do git branch b$i; git branch g$((i%5))/x$i; done; git push -q ../far --all); $G fetch 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check many-mixed state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; for i in $(seq 40); do git branch b$i; done; git push -q ../far --all); git fetch -q; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); (cd ../s; for i in $(seq 1 20); do git branch -f b$i main; done; for i in $(seq 60); do git branch c$i; git tag t$i; done; git push -q ../far --all --tags); $G fetch 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check many-again state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; for i in $(seq 40); do git branch b$i; done; git push -q ../far --all); $G fetch -q; git pack-refs --all; $G fetch 2>&1; git gc -q; git for-each-ref | wc -l; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check many-prune-to-folder state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; for i in $(seq 30); do git branch b$i; done; git push -q ../far --all); git fetch -q; (cd ../s; for i in $(seq 30); do git push -q ../far :b$i; git branch -D b$i; git branch b$i/in; done; git push -q ../far --all) >/dev/null 2>&1; $G fetch -p 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== check many-packed-with-tags state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; git tag -a -m t zz; git pack-refs --all; (cd ../s; for i in $(seq 30); do git branch b$i; done; git push -q ../far --all); $G fetch 2>&1; git show-ref -d; cat .git/packed-refs | grep '\^'; [ $? = 0 ] && echo rc=0 || echo rc=bad
+
+=== refuse many-latin1
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; h=$(git rev-parse HEAD); for x in 351b 350c 352a; do git update-ref "refs/heads/$(printf "x\\$x")" $h; done; git pack-refs --all; (cd ../s; for i in $(seq 30); do git branch b$i; done; git push -q ../far --all)
+--- then
+$G fetch -q
