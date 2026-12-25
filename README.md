@@ -93,6 +93,8 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 ### What it leaves out
 
 - Merging, rebasing, stashing, making tags, submodule updates, worktree commands, `log --graph`, `--follow` and word diffs.
+- Aliases that start with `!`, which run a shell command, and aliases that start with an option of `git` itself, such as `-c`. Your other aliases work.
+- Of the options before the command, `-C`, `-c`, `--git-dir`, `--work-tree`, `--no-pager` and `--no-optional-locks` work. `--git-dir` and `--work-tree` must name the repository bgit would find from that folder, or a bare one.
 - Git's other ways of comparing text. When your settings ask for `histogram` or `patience`, `diff`, `show`, `blame` and `log -p` stop and name the setting.
 - Commit signing. If `commit.gpgsign` is on, `bgit commit` stops and says so.
 - `textconv`, other diff drivers and external diff programs. Where Git would use one, bgit stops.

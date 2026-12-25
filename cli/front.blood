@@ -1,0 +1,217 @@
+namespace bgit.cli.front
+
+pub struct Given {
+    pub dir: str
+    pub page: bool
+}
+
+priv const GIT: str = "add am annotate apply archimport archive backfill bisect blame branch bugreport bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout--worker checkout-index cherry cherry-pick citool clean clone column commit commit-graph commit-tree config count-objects credential credential-cache credential-cache--daemon credential-libsecret credential-osxkeychain credential-store cvsexportcommit cvsimport cvsserver daemon describe diagnose diff diff-files diff-index diff-pairs diff-tree difftool difftool--helper fast-export fast-import fetch fetch-pack filter-branch fmt-merge-msg for-each-ref for-each-repo format-patch format-rev fsck fsck-objects fsmonitor--daemon gc get-tar-commit-id grep gui gui--askpass gui--askyesno hash-object help history hook http-backend http-fetch http-push imap-send index-pack init init-db instaweb interpret-trailers last-modified log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-recursive-ours merge-recursive-theirs merge-resolve merge-subtree merge-tree mergetool mktag mktree multi-pack-index mv name-rev notes p4 pack-objects pack-redundant pack-refs patch-id pickaxe prune prune-packed pull push quiltimport range-diff read-tree rebase receive-pack reflog refs remote remote-ext remote-fd remote-ftp remote-ftps remote-http remote-https repack replace replay repo request-pull rerere reset restore rev-list rev-parse revert rm send-email send-pack sh-i18n--envsubst shell shortlog show show-branch show-index show-ref sparse-checkout stage stash status stripspace submodule submodule--helper subtree svn switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive upload-archive--writer upload-pack url-parse var verify-commit verify-pack verify-tag version web--browse whatchanged worktree write-tree"
+
+priv const OWN: str = "save send receive kept recover serve snapshot skill describe --help -h --version -V"
+
+priv fn no(message: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: message.clone() } }
+
+priv fn joined(dir: str, next: str) -> str { if next.is_empty() { dir.clone() } else if next.starts_with("/") || dir == "." { next.clone() } else { "$dir/$next" } }
+
+priv fn value(a: str, name: str) -> Option<str> { if a.starts_with(name) { .Some(a[name.len()..a.len()].clone()) } else { .None } }
+
+priv fn quote(mut out: str, text: str) {
+    out.push("'")
+    out.push(text.replace("'", "'\\''").replace("!", "'\\!'"))
+    out.push("'")
+}
+
+priv fn found(dir: str, path: str) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    let whole = joined(dir, path)
+    try { std.path.resolve(whole)? } catch { std.sys.IoError { kind, .. } => fail no("$path: ${kind.message()}") }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn bare(path: str) -> bool needs { std.sys.Fs } {
+    if !there("$path/HEAD") || !there("$path/objects") { return false }
+    let found: Option<git.Repo> = try bgit.house.exact(path)
+    let .Some(repo) = found else { return false }
+    repo.root.is_empty()
+}
+
+pub fn read(mut words: Vec<str>) -> Given needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys } fails { bgit.Refusal } {
+    let dir = "."
+    let page = true
+    let given: Vec<str> = []
+    let git_dir: Option<str> = .None
+    let tree: Option<str> = .None
+    let locks = true
+    while words.len() > 0 {
+        let w = words[0].clone()
+        let next = words.len() > 1
+        if w == "-C" && next {
+            dir = joined(dir, words[1])
+            words.drop_front(2)
+        } else if w == "-c" && next {
+            given.push(words[1].clone())
+            words.drop_front(2)
+        } else if w == "--git-dir" && next {
+            git_dir = .Some(words[1].clone())
+            words.drop_front(2)
+        } else if w == "--work-tree" && next {
+            tree = .Some(words[1].clone())
+            words.drop_front(2)
+        } else if value(w, "--git-dir=") is .Some(v) {
+            git_dir = .Some(v)
+            words.drop_front(1)
+        } else if value(w, "--work-tree=") is .Some(v) {
+            tree = .Some(v)
+            words.drop_front(1)
+        } else if w == "--no-optional-locks" {
+            locks = false
+            words.drop_front(1)
+        } else if w == "--no-pager" || w == "-P" {
+            page = false
+            words.drop_front(1)
+        } else {
+            break
+        }
+    }
+    if given.len() == 0 && git_dir.is_none() && tree.is_none() && locks { return Given { dir, page } }
+    again(words, dir, page, given, git_dir, tree, locks)?
+    Given { dir, page }
+}
+
+priv fn again(words: Vec<str>, dir: str, page: bool, given: Vec<str>, git_dir: Option<str>, tree: Option<str>, locks: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys } fails { bgit.Refusal } {
+    let env = std.sys.Env.snapshot()
+    let pairs: Vec<(str, str)> = []
+    if !locks { pairs.push(("GIT_OPTIONAL_LOCKS", "0")) }
+    if given.len() > 0 {
+        let all = std.sys.Env.var("GIT_CONFIG_PARAMETERS") ?? ""
+        for one in given {
+            let cut = one.find("=") ?? one.len()
+            if cut == 0 { fail no("-c needs a name, as in -c core.abbrev=12") }
+            if !all.is_empty() { all.push(" ") }
+            quote(mut all, one[0..cut])
+            all.push("=")
+            if cut < one.len() { quote(mut all, one[cut + 1..one.len()]) }
+        }
+        pairs.push(("GIT_CONFIG_PARAMETERS", all))
+    }
+    let at = dir.clone()
+    if git_dir.is_some() || tree.is_some() {
+        if words.len() > 0 && (words[0] == "clone" || words[0] == "init" || words[0] == "gc") { fail no("bgit ${words[0]} takes the folder itself, not --git-dir or --work-tree; use git for this one") }
+        if git_dir is .Some(g) {
+            let real = found(dir, g)?
+            pairs.push(("GIT_DIR", real.clone()))
+            if tree is .None && bare(real) { at = real }
+        }
+        if tree is .Some(t) {
+            let top = found(dir, t)?
+            pairs.push(("GIT_WORK_TREE", top.clone()))
+            let here = found(".", dir)?
+            if git_dir.is_some() && here != top && !here.starts_with("$top/") {
+                for i in 1..words.len() {
+                    if words[i] == "--" { break }
+                    if !words[i].starts_with("-") && there("$top/${words[i]}") && !there("$here/${words[i]}") { fail no("${words[i]} is a file under --work-tree but not here; put -- before file names") }
+                }
+                at = top
+            }
+        }
+    }
+    for p in pairs {
+        env = try { (move env).set(p.0, p.1)? } catch { std.Malformed { .. } => fail no("${p.0} would hold a byte that cannot be passed on") }
+    }
+    let me = try { std.sys.Process.self_path()? } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "bgit cannot find itself (${kind.message()})" } }
+    let argv: Vec<str> = [me.clone()]
+    if at != "." {
+        argv.push("-C")
+        argv.push(at)
+    }
+    if !page { argv.push("--no-pager") }
+    for w in words { argv.push(w.clone()) }
+    try { std.sys.exec_replace(me, argv, env)? } catch { std.os.Errno { .. } => fail bgit.Refusal { code: "failed", message: "bgit could not start itself again with those settings" } }
+}
+
+priv fn listed(names: str, name: str) -> bool { names.split(" ").any({ n => n == name }) }
+
+priv fn outside_program(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if name.contains("/") { return false }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        let st = std.sys.Fs.stat("${if dir.is_empty() { "." } else { dir }}/git-$name") catch { std.sys.IoError { .. } => continue }
+        if st.kind is .File && (st.mode & 0o111) != 0 { return true }
+    }
+    false
+}
+
+priv fn settings(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } {
+    let found: Option<git.Repo> = try bgit.house.find(dir)
+    if found is .Some(repo) {
+        let ours: Option<bool> = try { bgit.cli.trust(repo)?; true }
+        if ours.is_some() { return bgit.config.all(repo) }
+    }
+    bgit.config.outside()
+}
+
+priv fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn split(name: str, line: str) -> Vec<str> fails { bgit.Refusal } {
+    let d: [u8] = line
+    let out: Vec<str> = []
+    let word: Vec<u8> = []
+    let quoted: u8 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if quoted == 0 && space(c) {
+            out.push(bgit.text_of(word) ?? "")
+            word.clear()
+            while i < d.len() && space(d[i]) { i += 1 }
+            continue
+        }
+        if quoted == 0 && (c == '\'' || c == '"') {
+            quoted = c
+        } else if c == quoted {
+            quoted = 0
+        } else {
+            if c == '\\' && quoted != '\'' {
+                i += 1
+                if i >= d.len() { fail no("the alias $name ends with a lone backslash, which Git does not accept") }
+            }
+            word.push(d[i])
+        }
+        i += 1
+    }
+    if quoted != 0 { fail no("the alias $name has a quote that is never closed, which Git does not accept") }
+    out.push(bgit.text_of(word) ?? "")
+    out
+}
+
+priv fn meaning(text: str, name: str) -> Option<bgit.config.Line> {
+    let low = std.text.ascii_lower_str(name)
+    let under = "alias.$name"
+    let found: Option<bgit.config.Line> = .None
+    for l in bgit.config.entries(text) {
+        if (l.section == "alias" && l.key == low) || (l.section == under && l.key == "command") { found = .Some(bgit.config.Line { section: l.section.clone(), key: l.key.clone(), value: l.value.clone(), bare: l.bare }) }
+    }
+    found
+}
+
+priv fn real(name: str) -> bool { name == "help" || listed(GIT, name) || listed(OWN, name) }
+
+pub fn expand(mut words: Vec<str>, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } fails { bgit.Refusal } {
+    if words.len() == 0 { return }
+    if real(words[0]) { return }
+    let text = settings(dir)
+    let seen: Vec<str> = []
+    while !real(words[0]) {
+        let name = words[0].clone()
+        let .Some(line) = meaning(text, name) else { return }
+        if outside_program(name) { fail no("there is a program called git-$name, which Git runs before an alias of that name and bgit does not") }
+        if line.bare { fail no("the alias $name has no value") }
+        if line.value.starts_with("!") { fail no("'$name' is an alias that runs a shell command, which bgit does not do; use git for this one") }
+        if seen.any({ s => s == name }) { fail no("the alias $name leads back to itself") }
+        seen.push(name.clone())
+        let meant = split(name, line.value)?
+        if meant[0].is_empty() { fail no("the alias $name is empty, or starts with a space") }
+        if meant[0].starts_with("-") { fail no("the alias $name starts with ${meant[0]}, an option before the command, which bgit does not take from an alias; use git for this one") }
+        for k in 1..words.len() { meant.push(words[k].clone()) }
+        words = move meant
+    }
+}
