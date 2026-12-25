@@ -29,15 +29,11 @@ git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > 
 === check M-config-comment state
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; printf '# note\n[branch "main"] ; tail\n\tdescription = x\n' >> .git/config; $G branch -M trunk 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
 
-=== refuse M-unborn
-git init -q -b master .
---- then
-$G branch -M main
+=== check M-unborn state
+git init -q -b master .; $G branch -M main; [ $? = 0 ] && echo rc=0 || echo rc=bad
 
-=== refuse m-unborn
-git init -q -b master .
---- then
-$G branch -m main
+=== check m-unborn state
+git init -q -b master .; $G branch -m main; [ $? = 0 ] && echo rc=0 || echo rc=bad
 
 === check M-detached state
 seed; git branch -q other; echo n > f; git commit -qam n; git switch -q --detach; $G branch -M main zz 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
