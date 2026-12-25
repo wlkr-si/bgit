@@ -17,7 +17,7 @@ const bar = (side, ms, most) => `<span><svg aria-hidden="true"><rect width="${((
 const [first] = race.runs
 const runs = Math.min(...race.runs.map(({ git, bgit }) => Math.min(git.all_ms.length, bgit.all_ms.length)))
 const count = { 3: 'three', 5: 'five', 7: 'seven' }[runs] ?? runs
-const machine = race.machine[0].toUpperCase() + race.machine.slice(1)
+const machine = race.machine.replace(/(\d+) cores, (\d+) threads/, (_, cores, threads) => `${words[cores] ?? cores} cores${threads === cores ? '' : `, ${threads} threads`}`)
 const parts = {
   'git-command': `git ${first.command}`,
   'bgit-command': `bgit ${first.command}`,
@@ -37,6 +37,6 @@ const fill = (find, text) => {
 }
 for (const [id, text] of Object.entries(parts)) fill(new RegExp(`( id="${id}"[^>]*>)[\\s\\S]*?(${id === 'times' ? '</ul>' : '</'})`), text)
 fill(/(<div class="pick"[^>]*>)[\s\S]*?(<\/div>)/, race.runs.filter(({ name }) => chosen[name]).map(({ name }) => `<button type="button" value="${name}" aria-pressed="${name === first.name}">${chosen[name]}</button>`).join('') + '<button type="button" class="again"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8a5 5 0 1 0 1.6-3.7L3 5.8M3 2.6v3.2h3.2"/></svg><span>Run again</span></button>')
-fill(/(<p class="note">)[^<]*(<\/p>)/, `${race.draft ? 'Draft replays of real runs on the Linux kernel, recorded while the machine was busy' : 'Replays of real runs on the Linux kernel'}, one program at a time, with everything they print written to a file. ${machine}, with Git ${race.git} and bgit ${race.bgit}.`)
+fill(/(<p class="note">)[^<]*(<\/p>)/, `${race.draft ? 'Draft replays of real runs on the Linux kernel, recorded while the machine was busy' : 'Replays of real runs on the Linux kernel'}, one program at a time, with everything they print written to a file. ${machine}, with Git ${race.git} and bgit ${race.bgit.split(' ')[0]}.`)
 fill(/(aria-label="One line splits into )[^"]*( and comes back together as one line")/, `${words[cores] ?? cores} coloured strands, one for each core,`)
 writeFileSync(here('index.html'), page)

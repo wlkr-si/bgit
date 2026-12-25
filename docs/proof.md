@@ -138,7 +138,7 @@ Refusals are bgit's own words and exit codes. A few have the wrong words: `resto
 
 ## Speed
 
-The Linux kernel, 1,531,069 commits, already in memory. git and bgit took turns and each number is the middle of five runs. The six-core numbers are from an Intel i5-9500T (2019) with Git 2.56.0 and bgit 0.3.0 built from `dab1032`, taken on 2026-12-25 while nothing else was working on the machine. `tools/bench` prints the first table.
+The Linux kernel, 1,531,069 commits, already in memory. git and bgit took turns and each number is the middle of five runs. The six-core numbers are from an Intel i5-9500T (2019) with Git 2.56.0 and bgit 0.3.0 built from `dab1032`, taken on 2026-12-25 while nothing else was working on the machine. `tools/bench` prints the first table. The times on [bgit.wlkr.si](https://bgit.wlkr.si) differ a little because that page replays a separate recording, in which each program writes to a file that is read as it grows.
 
 **Six cores:**
 
