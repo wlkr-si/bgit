@@ -19,7 +19,7 @@ CHECKS = [
     ('gc-days', 'tidying/gc-days.sh', 'slow'),
     ('gc-stopped', 'tidying/gc-stopped.sh', 'slow'),
     ('holds', 'tidying/holds.sh', 'slow'),
-    ('orphan-pack', 'tidying/orphan-pack.sh', 'linux'),
+    ('orphan-pack', 'tidying/orphan-pack.sh', 'linux ns'),
     ('reused-piece-editor', 'tidying/reused-piece-editor.sh', ''),
     ('reused-piece', 'tidying/reused-piece.sh', 'slow'),
     ('readers', 'reading/readers.py', 'slow cc'),
