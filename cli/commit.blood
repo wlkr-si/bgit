@@ -393,13 +393,14 @@ priv struct Mark {
     inode: u64
     time: u64
     size: u64
+    print: str
 }
 
 priv fn mark_of(path: str) -> Mark needs { std.sys.Fs } {
     try {
         let st = std.sys.Fs.lstat(path)?
-        Mark { inode: st.inode, time: st.modified.ns.to_u64(), size: st.len }
-    } catch { std.sys.IoError { .. } => Mark { inode: 0, time: 0, size: 0 } }
+        Mark { inode: st.inode, time: st.modified.ns.to_u64(), size: st.len, print: bgit.refs.print_of(path) }
+    } catch { std.sys.IoError { .. } => Mark { inode: 0, time: 0, size: 0, print: "" } }
 }
 
 priv fn heads(path: str) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
@@ -443,7 +444,7 @@ priv fn spare(repo: git.Repo, held: std.os.Fd, seen: Mark, mut d: bgit.cli.add.D
     let lock = bgit.stage.claim(repo, held) catch { bgit.Refusal { .. } => return, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
     errdefer bgit.refs.unlock(held, lock)
     let now = mark_of("${repo.git_dir}/index")
-    if now.inode == seen.inode && now.time == seen.time && now.size == seen.size { bgit.stage.publish(repo, lock, mut d.index, d.cache)? } else { bgit.refs.unlock(held, lock) }
+    if now.inode == seen.inode && now.time == seen.time && now.size == seen.size && now.print == seen.print { bgit.stage.publish(repo, lock, mut d.index, d.cache)? } else { bgit.refs.unlock(held, lock) }
 }
 
 priv fn stopped(watch: std.sys.SignalWatcher, mut hit: Option<std.sys.Signal>, editing: bool) -> bool needs { std.sys.Signals, std.sys.Process } fails { std.sys.IoError } {
@@ -476,21 +477,21 @@ priv fn half(id: bgit.Id, why: str) -> bgit.Refusal {
     bgit.Refusal { code: "failed", message: "the commit was made as ${id.hex()}, but the disk failed after it ($why), so it may not be safe against a power cut, and post-commit was not run; do not commit it again" }
 }
 
-priv fn pin(lock: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn pin(lock: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(lock, .Read)?
     let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
     let _ = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
     let _ = std.os.into_raw(move fd)
     match found {
-        .Ok(st) => st.inode,
+        .Ok(st) => "${st.inode} ${bgit.refs.print_of(lock)}",
         .Err(e) => fail e,
     }
 }
 
-priv fn still(lock: str, inode: u64) -> bool needs { std.sys.Fs } {
+priv fn still(lock: str, pinned: str) -> bool needs { std.sys.Fs } {
     let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(lock)
     let .Some(st) = found else { return false }
-    st.inode == inode
+    "${st.inode} ${bgit.refs.print_of(lock)}" == pinned
 }
 
 priv fn replaced(lock: str) -> bgit.Refusal { bgit.Refusal { code: "conflict", message: "another program took away $lock, so nothing was committed" } }
@@ -515,7 +516,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     let watch = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
     defer std.sys.SignalWatcher.close(move watch) ?? ()
     let lock = bgit.stage.claim(repo, held)?
-    let mine: u64 = 0
+    let mine = ""
     let due = ""
     defer if !lock.is_empty() && still(lock, mine) {
         if !due.is_empty() && bgit.refs.points_at(repo, repo.git_dir, due) { std.sys.Fs.rename(lock, "${repo.git_dir}/index") ?? () } else { std.sys.Fs.remove(lock) ?? () }
@@ -531,9 +532,11 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
         let d = bgit.cli.add.desk(repo)?
         bgit.cli.add.update(repo, before, mut d)?
         bgit.stage.owned(repo.root, mut d.index)
+        let fresh = d.index.write(d.cache.bytes())
+        bgit.refs.filling(lock, fresh)?
         let fd = std.sys.Fs.open(lock, .Truncate)?
         let wrote: Option<std.sys.IoError> = try {
-            std.sys.Fs.write_all(fd, d.index.write(d.cache.bytes()))?
+            std.sys.Fs.write_all(fd, fresh)?
             std.sys.Fs.sync(fd, .Ordered)?
             .None
         } catch { e => .Some(e) }
