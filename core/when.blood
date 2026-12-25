@@ -417,96 +417,259 @@ pub fn shown(mut out: Vec<u8>, m: Moment, how: Mode, here: Here) {
     }
 }
 
-priv fn number(word: str) -> Option<i64> {
+priv fn digits(w: [u8]) -> Option<i64> {
+    if w.len() == 0 || w.len() > 12 { return .None }
+    let n: i64 = 0
+    for c in w {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    .Some(n)
+}
+
+priv fn counted(word: str) -> Option<i64> {
+    let named = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
+    for i in 0..10u64 { if word == named[i] { return .Some(i.to_i64() + 1) } }
+    let n = digits(word)?
+    if n > 100_000 { .None } else { .Some(n) }
+}
+
+priv fn span(word: str) -> Option<(i64, i64)> {
     match word {
-        "a" | "an" | "one" | "last" => return .Some(1),
-        "two" => return .Some(2),
-        "three" => return .Some(3),
-        _ => {},
-    }
-    try { .Some(std.num.parse_i64(word)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
-}
-
-priv fn unit(word: str) -> i64 {
-    let w = if word.ends_with("s") { word[0..word.len() - 1].clone() } else { word.clone() }
-    match w {
-        "second" | "sec" => 1,
-        "minute" | "min" => 60,
-        "hour" => 3600,
-        "day" => 86400,
-        "week" => 604800,
-        "month" => 2629746,
-        "year" => 31556952,
-        _ => 0,
+        "second" | "seconds" => .Some((1, 0)),
+        "minute" | "minutes" => .Some((60, 0)),
+        "hour" | "hours" => .Some((3600, 0)),
+        "day" | "days" => .Some((86400, 0)),
+        "week" | "weeks" => .Some((604800, 0)),
+        "month" | "months" => .Some((0, 1)),
+        "year" | "years" => .Some((0, 12)),
+        _ => .None,
     }
 }
 
-priv fn iso(text: str, now: i64, offset: i64) -> Option<i64> {
-    let b: [u8] = text
-    let n: Vec<i64> = []
-    let i: u64 = 0
-    while i < b.len() {
-        if b[i] >= '0' && b[i] <= '9' {
-            let v: i64 = 0
-            while i < b.len() && b[i] >= '0' && b[i] <= '9' && v < 100000 {
-                v = v * 10 + (b[i] - '0').to_i64()
-                i += 1
-            }
-            n.push(v)
-        } else if n.len() >= 6 && (b[i] == '+' || b[i] == '-') {
-            break
-        } else {
-            i += 1
-        }
-    }
-    if n.len() < 3 || n[0] < 1970 || n[1] < 1 || n[1] > 12 || n[2] < 1 || n[2] > 31 { return .None }
-    let t = days_of(n[0], n[1], n[2]) * 86400
-    if n.len() >= 5 {
-        t += n[3] * 3600 + n[4] * 60 + (if n.len() >= 6 { n[5] } else { 0 })
+priv fn zoned(t: i64) -> i64 needs { std.sys.Clock } {
+    let at: Option<i64> = try { .Some(std.sys.Clock.zone_offset(std.time.Timestamp { ns: t * 1_000_000_000 })?) } catch { std.sys.IoError { .. } => .None }
+    at ?? 0
+}
+
+priv fn local(wall: i64) -> i64 needs { std.sys.Clock } {
+    let first = wall - zoned(wall)
+    let t = wall - zoned(first)
+    if t + zoned(t) == wall { t } else { first }
+}
+
+priv fn zone_of(w: [u8]) -> Option<i64> {
+    if w.eq("z") || w.eq("utc") || w.eq("gmt") { return .Some(0) }
+    if w.len() < 3 || (w[0] != '+' && w[0] != '-') { return .None }
+    let rest = w[1..w.len()]
+    let hours: i64 = 0
+    let minutes: i64 = 0
+    if rest.len() == 2 {
+        hours = digits(rest)?
+    } else if rest.len() == 4 {
+        hours = digits(rest[0..2])?
+        minutes = digits(rest[2..4])?
+    } else if rest.len() == 5 && rest[2] == ':' {
+        hours = digits(rest[0..2])?
+        minutes = digits(rest[3..5])?
     } else {
-        t += (now + offset) - floor_div(now + offset, 86400) * 86400 - offset
+        return .None
     }
-    let fixed = i + 5 <= b.len() && (b[i] == '+' || b[i] == '-')
-    if n.len() >= 5 && !fixed && !text.ends_with("Z") { t -= offset }
-    if fixed {
-        let z = ((b[i + 1] - 48).to_i64() * 10 + (b[i + 2] - 48).to_i64()) * 3600
-        t = if b[i] == '+' { t - z } else { t + z }
-    }
-    .Some(t)
+    if hours > 14 || minutes > 59 { return .None }
+    let east = hours * 3600 + minutes * 60
+    .Some(if w[0] == '-' { -east } else { east })
 }
 
-pub fn parse(text: str, now: i64, offset: i64) -> Option<i64> {
-    let words: Vec<str> = []
-    for w in text.replace(".", " ").replace(",", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
-    if words.len() == 0 { return .None }
-    match words[0] {
-        "now" => return .Some(now),
-        "today" => return .Some(now),
-        "yesterday" => return .Some(now - 86400),
-        _ => {},
+@derive(Copy)
+priv struct Hour {
+    at: i64
+    named: bool
+}
+
+priv fn halved(hour: i64, half: str) -> Option<i64> {
+    if hour < 1 || hour > 12 { return .None }
+    .Some(hour % 12 + (if half == "pm" { 12 } else { 0 }))
+}
+
+priv fn timed(words: [str], mut i: u64) -> Option<(Hour, Option<i64>)> {
+    if i >= words.len() { return .None }
+    let w: [u8] = words[i]
+    if words[i] == "noon" || words[i] == "midnight" {
+        let at: i64 = if words[i] == "noon" { 43200 } else { 0 }
+        i += 1
+        return .Some((Hour { at, named: true }, .None))
     }
-    if words.len() >= 2 {
-        let total: i64 = 0
-        let i: u64 = 0
-        while i + 1 < words.len() {
-            let .Some(n) = number(words[i]) else { break }
-            let u = unit(words[i + 1])
-            if u == 0 { break }
-            i += 2
-            if u == 2629746 || u == 31556952 {
-                let c = civil(Moment { time: now - total + offset, zone: 0 })
-                let months = c.year * 12 + c.month - 1 - (if u == 31556952 { n * 12 } else { n })
-                let there = days_of(months / 12, months % 12 + 1, c.day) * 86400 + c.hour * 3600 + c.minute * 60 + c.second - offset
-                total = now - there
-                continue
+    let k: u64 = 0
+    while k < w.len() && w[k] >= '0' && w[k] <= '9' { k += 1 }
+    if k == 0 || k > 2 { return .None }
+    let hour = digits(w[0..k])?
+    let minute: i64 = 0
+    let second: i64 = 0
+    let colon = k < w.len() && w[k] == ':'
+    if colon {
+        if k + 3 > w.len() { return .None }
+        minute = digits(w[k + 1..k + 3])?
+        k += 3
+        if k + 3 <= w.len() && w[k] == ':' {
+            second = digits(w[k + 1..k + 3])?
+            k += 3
+            if k < w.len() && w[k] == '.' {
+                k += 1
+                while k < w.len() && w[k] >= '0' && w[k] <= '9' { k += 1 }
             }
-            total += n * u
         }
-        if total > 0 { return .Some(now - total) }
     }
-    if words.len() == 1 {
-        let raw = if words[0].starts_with("@") { words[0][1..words[0].len()].clone() } else { words[0].clone() }
-        if raw.len() >= 9 && number(raw) is .Some(n) { return .Some(n) }
+    i += 1
+    let rest: str = bgit.text_of(w[k..w.len()]) ?? "?"
+    if rest.is_empty() && i < words.len() && (words[i] == "am" || words[i] == "pm") {
+        rest = words[i].clone()
+        i += 1
     }
-    iso(text, now, offset)
+    let zone: Option<i64> = .None
+    if rest == "am" || rest == "pm" {
+        hour = halved(hour, rest)?
+    } else {
+        if !colon { return .None }
+        if !rest.is_empty() { zone = .Some(zone_of(rest)?) }
+    }
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    .Some((Hour { at: hour * 3600 + minute * 60 + second, named: false }, zone))
+}
+
+priv fn month_length(year: i64, month: i64) -> i64 {
+    days_of(if month == 12 { year + 1 } else { year }, if month == 12 { 1 } else { month + 1 }, 1) - days_of(year, month, 1)
+}
+
+priv fn dated(words: [str], now: i64) -> Option<i64> needs { std.sys.Clock } {
+    let head: [u8] = words[0]
+    if head.len() < 8 { return .None }
+    let year = digits(head[0..4])?
+    let mark = head[4]
+    if mark != '-' && mark != '/' && mark != '.' { return .None }
+    let k: u64 = 5
+    while k < head.len() && head[k] >= '0' && head[k] <= '9' { k += 1 }
+    if k == 5 || k > 7 || k >= head.len() || head[k] != mark { return .None }
+    let month = digits(head[5..k])?
+    let from = k + 1
+    let end = from
+    while end < head.len() && head[end] >= '0' && head[end] <= '9' { end += 1 }
+    if end == from || end > from + 2 { return .None }
+    let day = digits(head[from..end])?
+    if year < 1970 || year > 2099 || month < 1 || month > 12 || day < 1 || day > month_length(year, month) { return .None }
+    let rest: Vec<str> = []
+    if end < head.len() {
+        if head[end] != 't' || end + 1 == head.len() { return .None }
+        rest.push(bgit.text_of(head[end + 1..head.len()]) ?? "?")
+    }
+    for i in 1..words.len() { rest.push(words[i].clone()) }
+    let midnight = days_of(year, month, day) * 86400
+    if rest.len() == 0 {
+        let offset = zoned(now)
+        return .Some(midnight + (now + offset) - floor_div(now + offset, 86400) * 86400 - offset)
+    }
+    let i: u64 = 0
+    let (hour, zone) = timed(rest, mut i)?
+    if zone.is_none() && i < rest.len() {
+        zone = .Some(zone_of(rest[i])?)
+        i += 1
+    }
+    if i < rest.len() { return .None }
+    if zone is .Some(east) { return .Some(midnight + hour.at - east) }
+    .Some(local(midnight + hour.at))
+}
+
+priv fn pieces(words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in words {
+        let w: [u8] = word
+        if word.contains(":") {
+            out.push(word.clone())
+            continue
+        }
+        let from: u64 = 0
+        for i in 0..w.len() + 1 {
+            let cut = i == w.len() || w[i] == '.'
+            let turns = i > from && i < w.len() && (w[i] >= '0' && w[i] <= '9') != (w[i - 1] >= '0' && w[i - 1] <= '9') && w[i] != '.' && w[i - 1] != '.'
+            if !cut && !turns { continue }
+            if i > from { out.push(bgit.text_of(w[from..i]) ?? "?") }
+            from = if cut { i + 1 } else { i }
+        }
+    }
+    out
+}
+
+priv fn spoken(words: [str], now: i64) -> Option<i64> needs { std.sys.Clock } {
+    let parts = pieces(words)
+    let offset = zoned(now)
+    let wall = now + offset
+    let today = false
+    let moved = false
+    let time: Option<Hour> = .None
+    let i: u64 = 0
+    while i < parts.len() {
+        let w = parts[i].clone()
+        if w == "today" {
+            if today || moved { return .None }
+            today = true
+            i += 1
+            continue
+        }
+        let amount: Option<i64> = if w == "yesterday" { .Some(1) } else if w == "last" { .Some(1) } else if i + 1 < parts.len() { counted(w) } else { .None }
+        let unit: Option<(i64, i64)> = if w == "yesterday" { .Some((86400, 0)) } else if i + 1 < parts.len() { span(parts[i + 1]) } else { .None }
+        if amount is .Some(n) && unit is .Some(u) {
+            if today { return .None }
+            moved = true
+            i += if w == "yesterday" { 1 } else { 2 }
+            if u.1 == 0 {
+                let t = wall - offset - n * u.0
+                offset = zoned(t)
+                wall = t + offset
+            } else {
+                let c = civil(Moment { time: wall, zone: 0 })
+                let months = c.year * 12 + c.month - 1 - n * u.1
+                if months < 1970 * 12 { return .None }
+                wall = (days_of(months / 12, months % 12 + 1, 1) + c.day - 1) * 86400 + wall - floor_div(wall, 86400) * 86400
+            }
+            if w != "yesterday" && i < parts.len() && parts[i] == "ago" { i += 1 }
+            continue
+        }
+        if w == "at" { i += 1 }
+        let (hour, zone) = timed(parts, mut i)?
+        if time.is_some() || zone.is_some() { return .None }
+        time = .Some(hour)
+    }
+    let day = floor_div(wall, 86400) * 86400
+    if time is .Some(hour) {
+        if hour.named && !today && !moved && wall - day < hour.at {
+            let t = wall - offset - 86400
+            offset = zoned(t)
+            day = floor_div(t + offset, 86400) * 86400
+        }
+        wall = day + hour.at
+    } else if today {
+        wall = day
+    } else if !moved {
+        return .None
+    }
+    .Some(wall - offset)
+}
+
+pub fn parse(text: str, now: i64) -> Option<i64> needs { std.sys.Clock } {
+    let words: Vec<str> = []
+    for w in std.text.ascii_lower_str(text).replace(",", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    if words.len() == 0 { return .None }
+    if words.len() == 1 && words[0] == "now" { return .Some(now) }
+    if words.len() == 1 && words[0] == "never" { return .Some(0) }
+    let head: [u8] = words[0]
+    let stamped = head[0] == '@'
+    if digits(if stamped { head[1..head.len()] } else { head }) is .Some(n) {
+        if !stamped && n < 100_000_000 && words.len() == 1 { return .None }
+        if stamped || n >= 100_000_000 {
+            if words.len() > 2 || (words.len() == 2 && zone_of(words[1]).is_none()) { return .None }
+            if n < 100_000_000 || n > 4_102_444_800 { return .None }
+            return .Some(n)
+        }
+    }
+    if dated(words, now) is .Some(t) { return .Some(t) }
+    spoken(words, now)
 }
