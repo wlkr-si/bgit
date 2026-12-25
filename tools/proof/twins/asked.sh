@@ -133,8 +133,7 @@ all "-c $s log -3" "-c $s log --oneline -3" "-c $s log --name-status -3" "-c $s 
 done
 all '-c grep.patternType=perl diff HEAD~2' '-c grep.patternType=perl log -p -2' '-c grep.patternType=perl log --grep=first -E' '-c log.showSignature=false show' '-c log.showSignature=true log -2 --no-show-signature' '-c diff.algorithm=histogram log -S five --oneline'
 
-=== refuse algorithm-patch
+=== check algorithm-patch
 story
---- then
-$G -c diff.algorithm=histogram log -p
+all '-c diff.algorithm=histogram log -p' '-c diff.algorithm=patience log -p' '-c diff.algorithm=histogram diff HEAD~2' '-c diff.algorithm=minimal show'
 
