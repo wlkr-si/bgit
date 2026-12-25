@@ -1,6 +1,6 @@
 # Proof
 
-What was run, and what it showed. Standard `git` 2.56 worked beside bgit to check every result, with personal settings switched off. The repositories that were changed were made up. The numbers are what the commands printed on 2026-12-23 and 2026-12-24.
+What was run, and what it showed. Standard `git` 2.56 worked beside bgit to check every result, with personal settings switched off. The repositories that were changed were made up. The numbers are what the commands printed from 2026-12-23 to 2026-12-25.
 
 ## The same output as Git
 
@@ -16,6 +16,7 @@ What was run, and what it showed. Standard `git` 2.56 worked beside bgit to chec
 - **Colour.** The whole coloured history of git/git, `log -p --color=always`, is the same: 14.7 million lines, with whitespace mistakes marked by the project's own rules.
 - **Random flags.** A throwaway script put several thousand random combinations of flags, versions and paths through both programs on three repositories. Each difference they turned up was fixed and the script run again. In the last round, 2,400 commands got 1,055 answers and 1,345 refusals of a flag bgit does not know. Three answers differed. What is still open from them is under known differences.
 - **A second round on the reading commands.** Random flags and settings, piped and on a terminal, from subfolders and linked working folders, on nine repositories: a shallow one, ones with octopus merges, submodules, odd encodings and dates, one with a commit-graph, git/git, OpenSSL and the Linux kernel. Each difference was fixed or is now refused. The later rounds still turned up one or two in every few thousand commands: the last, of 2,700, found one, since fixed.
+- **A third round, after a review of the reading commands.** The review ran 108,000 commands and found about 20 causes of a different answer. Each is fixed, or the command is now refused. After that, 39,000 commands on 16 repositories, covering aliases, date forms, options and settings people use, got 22,000 answers the same, 14,800 refusals and 2,600 that stopped in both, with none different. Neither did 5,100 random commands on 19 repositories.
 - **Ranges and dates.** 12,800 random ranges with paths on made-up repositories, some with commit dates running backwards. 4 differ, all of those with dates backwards.
 - **Moved lines.** With every mode of `diff.colorMoved` and `diff.colorMovedWS`, 104,000 commit diffs from flask, redis, django, git and the Linux kernel are the same, with 900,000 lines marked as moved. So are release diffs up to Linux v6.0 to v6.1, where Git takes three minutes and bgit two seconds, and 370,000 diffs of made-up files with repeated, moved and re-indented blocks, CRLF and no last newline, except where the same diff without moved colors also differs, listed under known differences.
 - **Blame.** 190 files of git/git picked at random, through all their renames: the same.
@@ -193,6 +194,26 @@ The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already
 | `show HEAD` | 153 ms | 133 ms | 1.2x | 161 ms | 134 ms | 1.2x |
 | `log -20` | 7.5 ms | 8.6 ms | 0.9x | 8.2 ms | 7.7 ms | 1.1x |
 
+**Where bgit is slower.** A command that stops after a few results can take several times as long as Git. The same kernel without a commit-graph, sixteen threads (AMD Ryzen AI 7 PRO 450), Git 2.56.1, 5 runs, with a load of 6 to 13 from other work:
+
+| | git | bgit |
+| --- | ---: | ---: |
+| `log -20` | 4 ms | 6 ms |
+| `log -p \| head -100` | 3 ms | 10 ms |
+| `log --oneline \| head -5` | 3 ms | 25 ms |
+| `log --author=torvalds --oneline -20` | 4 ms | 8 ms |
+| `log --author=Greg -5` | 111 ms | 933 ms |
+| `log -S mutex_lock --oneline -5` | 82 ms | 103 ms |
+| `log --oneline -5 -- MAINTAINERS` | 4 ms | 33 ms |
+| `log --oneline -5 -- drivers/net` | 12 ms | 47 ms |
+| `log --oneline -5 -- kernel/sched/core.c` | 17 ms | 32 ms |
+| `log --oneline --no-merges -10 -- mm` | 20 ms | 46 ms |
+| `log --oneline -20 -- '*.rst'` | 36 ms | 483 ms |
+| `log --oneline -5 -- '*/Kconfig'` | 41 ms | 216 ms |
+| `log --oneline -3 -- arch/alpha/kernel/time.c` | 410 ms | 1,089 ms |
+| `blame -L 1,10 README` | 502 ms | 1,061 ms |
+| `blame -L 100,120 kernel/sched/core.c` | 1,292 ms | 1,855 ms |
+
 **Writing**, on the six cores, 3 runs:
 
 | | git | bgit | |
@@ -205,6 +226,7 @@ The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already
 
 ## Known differences
 
+- `--since` and `--until` read dates as Git 2.56 does. Apple's Git 2.54 takes `today` to mean this moment rather than midnight, and before midday takes `yesterday noon`, or `noon` after a date, to be one day earlier.
 - With a path and an excluded version, on history whose commit dates run backwards, `log` and `rev-list` can list a commit more or fewer than Git: 4 of 12,800 random ranges.
 - On Linux with btrfs, changing branch is slower than Git, about twice on a busy machine. bgit writes each new file inside `.git` and then moves it into place, so a killed switch leaves no half-written or stray file, and btrfs does such a move slowly. It has not been timed on a quiet disk.
 - In color, a blank line added at the end of a file can be marked as a mistake where Git leaves it alone: with `-U0`, one line in the last 20,000 commits of git/git, and in made-up files that end up holding nothing but blank lines.
