@@ -211,6 +211,8 @@ The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already
 - `status -z --long` answers, where Git refuses the pair.
 - On a terminal, the code that clears the line comes after a server's words, as in Git 2.54. Git 2.56 puts it first.
 - Refusals are bgit's own words and exit codes, not Git's.
+- Where a list of what to leave out, or of how to store files, cannot be read, Git warns and carries on and bgit refuses, touching nothing: `add` and `save` for the first, and for the second every command that would store or write a file it governs. `status` and `diff` warn as Git does. `log` and `show` say nothing.
+- `switch` and `restore` refuse, before writing anything, a link whose target is not UTF-8, holds a zero byte or is too long for the system. Git makes the first, cuts the second short and leaves out the third.
 - On a Mac, `restore` puts a file's saved text into the file as the folder now spells it, `Foo` for a saved `foo`. Git also gives it the saved spelling.
 - On a Mac, on a branch that holds two names the disk takes for one, `switch` can list the changed files differently.
 - Where a link stands in a submodule's place, Git stops and `status` in bgit reports it.
