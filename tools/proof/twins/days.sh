@@ -332,7 +332,7 @@ $G commit -qm early
 === check merge-editor-message
 seed; git switch -qc s; echo s > f1; git commit -qam s; git switch -q main; echo m > f1; git commit -qam m; git merge s >/dev/null 2>&1; echo r > f1; git add f1; GIT_EDITOR=true $G commit -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git log -1 --format=%B
 
-=== check mail-only-host
+=== check mail-only-host linux
 seed; unset GIT_AUTHOR_NAME; git config --global --unset user.name; git config --global --unset user.email; echo x > f1; $G commit -qam x 2>/dev/null; [ $? = 0 ] && echo made; git config --global user.name T; git config --global user.email t@example.invalid
 
 === check case-hook-stdin
@@ -407,12 +407,12 @@ seed; far; other "more 6 a; git push -q"; git pull -q; x=$(git rev-parse HEAD~4:
 === check hole-in-earlier-tree
 seed; far; other "more 6 a; git push -q"; git pull -q; x=$(git rev-parse HEAD~4:d); git repack -adq; mkdir ../p; mv .git/objects/pack/* ../p; for p in ../p/*.pack; do git unpack-objects -q < $p; done; rm -f .git/objects/$(echo $x | cut -c1-2)/$(echo $x | cut -c3-); other "git checkout -q HEAD~4 -- d; git commit -qm back; more 1 b; git push -q"; $G fetch -q 2>/dev/null; [ $? != 0 ] && echo refused; git log -1 --format=%s origin/main
 
-=== refuse latin1-packed
+=== refuse latin1-packed linux
 seed; far; git branch w1; git tag v1; git tag v2; git update-ref refs/heads/$(printf 'a\351b') HEAD; git pack-refs --all
 --- then
 $G branch
 
-=== refuse latin1-loose
+=== refuse latin1-loose linux
 seed; far; git branch w1; git tag v1; git tag v2; git update-ref refs/heads/$(printf 'a\351b') HEAD
 --- then
 $G branch
@@ -438,32 +438,32 @@ seed; far; git branch w1; git tag v1; git tag v2; touch .git/refs/heads/w1.lock;
 === check gone-object
 seed; far; git branch w1; git tag v1; git tag v2; echo 1111111111111111111111111111111111111111 > .git/refs/heads/w9; $G branch; echo "branch rc $?"; $G push --tags 2>&1 | tail -2; echo "push --tags rc ${PIPESTATUS[0]}"; git ls-remote --tags origin | wc -l; $G log --oneline --decorate | grep -c main; $G branch -a | wc -l; $G fetch -p; echo "fetch rc $?"
 
-=== refuse tag-moved-in-silence
+=== refuse tag-moved-in-silence linux
 seed; far; other "for i in \$(seq 16); do git branch b\$i; done; git commit -q --allow-empty -m theirs; git tag v1; git push -q --all; git push -q --tags"; git commit -q --allow-empty -m mine; git tag v1; git update-ref "refs/heads/$(printf "a\\351b")" HEAD; git pack-refs --all
 --- then
 $G fetch -q
 
-=== refuse branch-kept
+=== refuse branch-kept linux
 seed; far; other "for i in \$(seq 16); do git branch b\$i; done; git push -q --all"; git switch -qc topic; git commit -q --allow-empty -m mine; git switch -q main; git update-ref "refs/heads/$(printf "a\\351b")" HEAD; git pack-refs --all
 --- then
 $G fetch -q
 
-=== refuse tag-lost
+=== refuse tag-lost linux
 seed; far; other "for i in \$(seq 16); do git branch b\$i; done; git commit -q --allow-empty -m theirs; git tag v1; git push -q --all; git push -q --tags"; git switch -q --detach; echo only here > f1; git commit -qam mine; git tag v1; x=$(git rev-parse v1); git switch -q main; git update-ref "refs/heads/$(printf "a\\351b")" HEAD; git pack-refs --all; git reflog expire --expire=now --all
 --- then
 $G fetch -q
 
-=== refuse colleague
+=== refuse colleague linux
 seed; far; other "git push -q origin HEAD:refs/heads/\$(printf "a\\\\351b") HEAD:zed"; cd ..
 --- then
 $G clone -q ssh://x$PWD/far w
 
-=== refuse colleague-fetch
+=== refuse colleague-fetch linux
 seed; far; other "git push -q origin HEAD:refs/heads/\$(printf "a\\\\351b") HEAD:zed"
 --- then
 $G fetch
 
-=== refuse many-latin1
+=== refuse many-latin1 linux
 seed; far; for x in 351b 350c 352a; do git update-ref "refs/heads/$(printf "x\\$x")" HEAD; done; git pack-refs --all; other "for i in \$(seq 16); do git branch b\$i; done; git push -q --all"
 --- then
 $G fetch -q

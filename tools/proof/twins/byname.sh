@@ -172,7 +172,7 @@ seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirna
 === check push-local-upstream-full state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git switch -qc topic; git branch -q --set-upstream-to=main; echo secret>f; git commit -qam secret; $G push -q origin topic; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== refuse amend-latin1
+=== refuse amend-latin1 linux
 seed; body="tree %s\nauthor J\351 <j@e> 1700000000 +0000\ncommitter T <t@e> 1700000000 +0000\n\ncaf\351\n"; t=$(git write-tree); h=$(printf "$body" "$t" | git hash-object -t commit -w --stdin); git update-ref refs/heads/main $h; echo 3>f; git add f
 --- then
 $G commit -q --amend --no-edit

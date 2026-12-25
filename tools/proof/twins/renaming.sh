@@ -202,7 +202,7 @@ git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > 
 === check many-packed-with-tags state
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; git tag -a -m t zz; git pack-refs --all; (cd ../s; for i in $(seq 30); do git branch b$i; done; git push -q ../far --all); $G fetch 2>&1; git show-ref -d; cat .git/packed-refs | grep '\^'; [ $? = 0 ] && echo rc=0 || echo rc=bad
 
-=== refuse many-latin1
+=== refuse many-latin1 linux
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; h=$(git rev-parse HEAD); for x in 351b 350c 352a; do git update-ref "refs/heads/$(printf "x\\$x")" $h; done; git pack-refs --all; (cd ../s; for i in $(seq 30); do git branch b$i; done; git push -q ../far --all)
 --- then
 $G fetch -q

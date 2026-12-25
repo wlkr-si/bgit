@@ -159,13 +159,13 @@ seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other
 === check global-sshcommand-fetch state
 seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; printf "[core]\n\tsshCommand = %s\n" "$GIT_SSH_COMMAND" > ../cfg; unset GIT_SSH_COMMAND; export GIT_CONFIG_GLOBAL=$(dirname "$PWD")/cfg; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad
 
-=== hold packed-latin1-branch
+=== hold packed-latin1-branch linux
 seed; git branch loose; echo n > n; git add n; git update-ref refs/heads/$(printf "a\351b") HEAD; git pack-refs --all; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B branch > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
 
-=== hold loose-latin1-branch
+=== hold loose-latin1-branch linux
 seed; git branch loose; echo n > n; git add n; git update-ref refs/heads/$(printf "a\351b") HEAD; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B branch > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
 
-=== hold loose-latin1-commit
+=== hold loose-latin1-commit linux
 seed; git branch loose; echo n > n; git add n; git update-ref refs/heads/$(printf "a\351b") HEAD; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B commit -qm n > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
 
 === hold packed-unreadable

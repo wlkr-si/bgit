@@ -376,7 +376,7 @@ seed; git config filter.lfs.clean "tr a-z A-Z"; git config filter.lfs.smudge "tr
 === check staged-over-dir state
 seed; git switch -qc o; mkdir d; echo theirs > d/a; git add d; git commit -qm d; git switch -q main; echo staged-only > d; git add d; rm d; "$G" switch o; rc; git status --porcelain
 
-=== check staged-over-dir-present state
+=== check staged-over-dir-present state linux
 seed; git switch -qc o; mkdir d; echo theirs > d/a; git add d; git commit -qm d; git switch -q main; echo staged-only > d; git add d; "$G" switch o; rc; git status --porcelain
 
 === check odd-names state

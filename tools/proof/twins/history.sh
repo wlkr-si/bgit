@@ -23,7 +23,7 @@ echo 3 > f; git add f
 --- then
 $G commit -q --amend --no-edit
 
-=== refuse amend-bytes-without-encoding
+=== refuse amend-bytes-without-encoding linux
 seed; t=$(git write-tree); h=$( (printf "tree %s\nauthor J\351 <j@e> 1700000000 +0000\ncommitter T <t@e> 1700000000 +0000\n\ncaf\351\n" $t) | git hash-object -t commit -w --stdin); git update-ref refs/heads/main $h
 echo 3 > f; git add f
 --- then
