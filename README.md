@@ -146,4 +146,4 @@ A forced change or a deleted branch keeps the version it replaced. [docs/server.
 
 Pull requests are welcome. [AGENTS.md](AGENTS.md) has the rules the code follows, for people and agents, and `tools/check` and `tools/compare` are the checks.
 
-MIT. bgit is made by [WLKR.SI](https://wlkr.si) and is not an Anomaly project. It builds on Blood's own `git`, `walk`, `regex` and `http` packages, whose licence is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+MIT. bgit is made by [WLKR.SI](https://wlkr.si) and is not an Anomaly project. It builds on Blood's own `git`, `walk`, `regex` and `http` packages, whose licence is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), as is the one for JGit, whose histogram comparing it follows.
