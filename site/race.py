@@ -449,7 +449,7 @@ def main():
     order = [w[0] for w in wanted]
     had = {} if args.plain else {r["name"]: r for r in kept(result)}
     result["runs"] = [had[n] for n in order if n in had]
-    quick = ["log -20", "status", "diff %s %s" % (args.old, args.new), "log -p -2000", "log", "add -A", "blame %s" % args.file]
+    quick = ["blame %s" % args.file, "log", "log -p -2000", "diff %s %s" % (args.old, args.new), "status", "log -20", "add -A"]
     try:
         for name, argv, unit in sorted(wanted, key=lambda w: quick.index(w[0])):
             if name in had:
