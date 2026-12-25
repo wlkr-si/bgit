@@ -1,7 +1,7 @@
 # bgit
 
-> [!WARNING]
-> **Do not use bgit on work you care about yet.** A review on 2026-12-24 found that versions 0.2.0 to 0.2.3 can lose data: `gc` can delete commits when a repository has a pack marked `.keep`, and `restore`, `switch`, `add` and `commit` can overwrite unsaved work in some situations. The downloads are withdrawn until it is fixed and checked again.
+> [!IMPORTANT]
+> bgit is only days old, and no outside person has reviewed it yet: keep a copy of anything you cannot replace. **Do not use versions 0.2.0 to 0.2.3.** They can lose work.
 
 bgit runs Git's everyday commands on every core of your machine. It takes `git`'s own flags, prints `git`'s own output and works in the repositories you already have. It does not have every command or flag yet, `log --graph` and `diff -w` among them. For those [it stops and says so](#what-it-leaves-out), and you use `git` in the same folder. It is written in [Blood](https://github.com/anomalyco/blood) and never calls `git`.
 
@@ -67,13 +67,13 @@ Or, on a Mac with Apple silicon and macOS 15 or later:
 curl -fsSL https://github.com/wlkr-si/bgit/releases/latest/download/bgit-macos-arm64.tar.gz | tar -xz bgit
 ```
 
-On 64-bit Intel or AMD Linux with glibc 2.34 or later:
+On 64-bit Intel or AMD Linux with glibc 2.34 or later, such as Ubuntu 22.04, Debian 12 or Red Hat 9:
 
 ```sh
 curl -fsSL https://github.com/wlkr-si/bgit/releases/latest/download/bgit-linux-x86_64.tar.gz | tar -xz bgit
 ```
 
-Either `curl` line leaves a single program, `bgit`. Move it somewhere on your `PATH`.
+Either `curl` line leaves a single program, `bgit`. Move it somewhere on your `PATH`. The checksums are in `SHA256SUMS.txt` beside each [release](https://github.com/wlkr-si/bgit/releases/latest).
 
 To build it yourself you need [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and Clang 16 or later:
 

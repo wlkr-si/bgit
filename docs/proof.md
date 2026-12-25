@@ -3,8 +3,8 @@
 This page is for deciding whether to trust bgit with your work: what was wrong, how it was looked for, what still differs from Git and what nobody has tried.
 
 - **Versions 0.2.0 to 0.2.3 can lose work. Do not use them.** They were announced as safe, and they were not.
-- What was found has since been fixed on `main`, and the last reviewer knows of nothing left there that loses work where Git would have kept it, on a computer's own disk. [The statement is below](#what-the-last-reviewers-said).
-- No drive has really lost power in these checks, and none of them ran on ext4, a common disk format on Linux. [What was never tried](#never-tried) has the rest.
+- What was found is fixed in 0.3.0, and the last reviewer knows of nothing left in it that loses work where Git would have kept it, on a computer's own disk. [The statement is below](#what-the-last-reviewers-said).
+- No drive has really lost power in these checks, and few of them ran on ext4, a common disk format on Linux. [What was never tried](#never-tried) has the rest.
 - What bgit prints was checked as well. It may say "the same bytes as Git, or a clear refusal", with [the reviewer's words beside it](#what-the-last-reviewers-said) and a list of [known differences](#known-differences).
 
 ## What was wrong, and is fixed
@@ -30,7 +30,7 @@ Some repairs brought new faults. One could make `gc` delete everything, and was 
 
 Sixteen independent reviews in two days were asked to break bgit and to show every finding with a command. The one of everything that writes took five looks, and the one of the commands that read took three. The reviewers were AI models, as the author was. None had made the repairs it checked. The first came from another company than the author. The later ones were the same model that first wrote bgit, so they are fresh eyes on the repairs, less so on the design. No outside person has reviewed it yet.
 
-Git 2.56 on Linux and Apple's Git 2.54 on a Mac worked beside bgit, on made-up repositories and copies of public ones. The Linux disks were btrfs and memory. The Mac disks were APFS and HFS+, with disk images of ExFAT and FAT32.
+Git 2.56 on Linux and Apple's Git 2.54 on a Mac worked beside bgit, on made-up repositories and copies of public ones. The Linux disks were btrfs and memory, and `tools/twins` and `tools/kill` also ran on ext4 with the released 0.3.0. The Mac disks were APFS and HFS+, with disk images of ExFAT and FAT32.
 
 **Is work kept?**
 
@@ -91,7 +91,7 @@ That was done at [`ae6f844`](https://github.com/wlkr-si/bgit/commit/ae6f844). Th
 
 - A drive that really loses power. Recordings and disk images stood in for it.
 - A real USB stick or outside drive. Disk images stood in for them.
-- ext4, ExFAT and FAT on Linux, and disks reached over a network.
+- ExFAT and FAT on Linux, and disks reached over a network. On ext4, power cuts and full disks.
 - Windows, and Linux on ARM.
 - Editors and other tools that call `git`, with bgit in its place.
 - The server for more than an hour of steady use, or over a real slow line.
@@ -119,10 +119,12 @@ Refusals are bgit's own words and exit codes. A few have the wrong words: `resto
 **What is done**
 
 - `init`, `clone`, `snapshot --to` and `serve --root` refuse a folder that is itself a link and say it is "not a folder". Git follows the link. The real path works, and so does `link/.` ([#13](https://github.com/wlkr-si/bgit/issues/13)).
+- When the other branch holds a file name too long for the disk, `switch -f` fails in both programs after some files are rewritten. Git ends on the other branch and bgit stays on yours.
 - A push in which one name is rejected sends nothing. Git sends the others.
 - An amend that changes nothing, within a second of the commit, writes a reflog line that Git leaves out.
 - `gc` never removes anything, and packs what nothing points to as well.
 - When an ignore or attributes list is there but cannot be read, commands that would store or write by it refuse. Git often warns and goes on. `log` and `show` go on and say nothing.
+- Where `/bin/sh` is dash, as on Debian and Ubuntu, Ctrl-C while an editor that ignores it is open makes `commit` stop and say that nothing was committed. Git goes on when the editor closes. In `vim` Ctrl-C works as it does with Git.
 - A hook that is not executable is skipped, as in Git, but without Git's hint.
 - On a Mac, `restore` keeps the folder's spelling of a name, `Foo` for a saved `foo`. Git also changes the spelling.
 - Where a link stands in a submodule's place, `status` answers and Git stops.
