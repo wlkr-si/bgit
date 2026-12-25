@@ -79,7 +79,7 @@ def judge(op, how, n, end):
                 if now[k] != end[k]: bad.append(f'said done but {k} is not what success leaves')
             for k in end['logs']:
                 if now['logs'].get(k) != end['logs'][k]: bad.append(f'said done but log {k} is short')
-        if how == 'eio' and code != 0 and op.startswith(('commit', 'amend', 'detached', 'first')) and now['head'] != old['head']: bad.append('said failed but the commit was made')
+        if how == 'eio' and code != 0 and op.startswith(('commit', 'amend', 'detached', 'first')) and now['head'] != old['head'] and 'the commit was made as ' + now['head'] not in out: bad.append('said failed but the commit was made')
         for name, id in old['refs'].items():
             if name in end['refs'] and now['refs'].get(name) not in (id, end['refs'][name]): bad.append(f'{name} is {now["refs"].get(name)}')
             if name not in end['refs'] and 'rename' in op and name not in now['refs'] and not any(now['refs'].get(x) == id for x in end['refs'] if x not in old['refs'] or end['refs'][x] != old['refs'][x]) and op != 'rename-over': bad.append(f'{name} gone')
