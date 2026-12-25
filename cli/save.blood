@@ -1,5 +1,27 @@
 namespace bgit.cli.save
 
+priv const PATIENCE_NS: u64 = 30_000_000_000
+
+priv fn turn(git_dir: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, std.sys.IoError } {
+    let fd = std.sys.Fs.open(git_dir, .Read)?
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    let busy = loop {
+        let got: Option<std.sys.IoError> = try {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            .None
+        } catch { e => .Some(e) }
+        let .Some(e) = got else { break false }
+        if !(e.kind is .WouldBlock) { break false }
+        if std.sys.Clock.now() > until { break true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    if busy {
+        std.sys.Fs.close_quiet(move fd)
+        fail bgit.Refusal { code: "busy", message: "another bgit save has been running here for 30 seconds; run bgit save again when it has finished" }
+    }
+    fd
+}
+
 priv fn unsound(repo: git.Repo) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     bgit.work.quiet(repo)?
     bgit.cli.guard.ready(repo, "commit", [])?
@@ -214,6 +236,25 @@ pub fn unsaved(dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys
 pub fn run(dir: str, message: str, dry: bool) -> bgit.work.Saved needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let p = bgit.work.open(dir)?
     unsound(p.repo)?
+    if dry { return once(dir, message, true)? }
+    let mine = turn(p.repo.git_dir)?
+    defer std.sys.Fs.close_quiet(move mine)
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    loop {
+        let done: Option<bgit.work.Saved> = try { .Some(once(dir, message, false)?) } catch {
+            bgit.Refusal { code, message: why } => {
+                if !(code == "busy" || code == "conflict") || std.sys.Clock.now() > until { fail bgit.Refusal { code: code.clone(), message: why.clone() } }
+                .None
+            },
+            _ => ?,
+        }
+        if done is .Some(saved) { break saved }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn once(dir: str, message: str, dry: bool) -> bgit.work.Saved needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let p = bgit.work.open(dir)?
     let s = stage(p, dry)?
     if s.changes.len() == 0 || dry { return bgit.work.Saved { version: p.head, changed: s.changes.len() > 0, changes: s.changes.clone(), skipped: s.skipped.clone() } }
     let at = bgit.cli.look.Where { base: p.repo.prefix.clone(), repo: p.repo, set: bgit.settings.read(p.repo)? }
