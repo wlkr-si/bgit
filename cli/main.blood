@@ -133,9 +133,38 @@ priv fn say<T: std.Json>(value: T, json: bool, words: str) needs { std.sys.Stdio
     if json { std.sys.Stdio.write_out("${std.json.encode(value)}\n")? } else { std.sys.Stdio.write_out("$words\n")? }
 }
 
+priv fn harmless(message: str) -> str {
+    let data: [u8] = message
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let i: u64 = 0
+    while i < data.len() {
+        let c = data[i]
+        if c == 0xC2 && i + 1 < data.len() && data[i + 1] >= 0x80 && data[i + 1] <= 0x9F {
+            bgit.patch.push_escaped(mut out, data[i..i + 2], true)
+            i += 2
+            continue
+        }
+        if (c >= 32 && c != 127) || (c == '\n' && data[i + 1..data.len()].starts_with("remote: ")) { out.push(c) } else { bgit.patch.push_escaped(mut out, data[i..i + 1], false) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn legible(name: str, quote: bool) -> str {
+    let out: Vec<u8> = []
+    bgit.patch.push_path(mut out, "", name, quote)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn quoting(folder: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let found: Option<git.Repo> = try bgit.house.find(folder)
+    let .Some(repo) = found else { return true }
+    bgit.config.yes(bgit.config.all(repo), "core", "quotepath", true)
+}
+
 priv fn sorry(code: str, message: str, json: bool) -> u8 needs { std.sys.Stdio } {
     if json { std.sys.Stdio.write_out("${std.json.encode(Sorry { error: Trouble { code: code.clone(), message: message.clone() } })}\n") ?? () }
-    std.sys.Stdio.eprintln("bgit: ${std.text.from_utf8_lossy(bgit.wire.clean(message))} ($code)")
+    std.sys.Stdio.eprintln("bgit: ${harmless(message)} ($code)")
     exit_of(code)
 }
 
@@ -145,7 +174,7 @@ priv fn rows(changes: Vec<bgit.folder.Change>) -> Vec<Row> {
     out
 }
 
-priv fn listing(changes: Vec<bgit.folder.Change>, skipped: Vec<str>) -> str {
+priv fn listing(changes: Vec<bgit.folder.Change>, skipped: Vec<str>, quote: bool) -> str {
     let out = ""
     let n: u64 = 0
     for c in changes {
@@ -153,10 +182,10 @@ priv fn listing(changes: Vec<bgit.folder.Change>, skipped: Vec<str>) -> str {
             out.push("\n  and ${changes.len() - 20} more")
             break
         }
-        out.push("\n  ${c.what} ${c.path}")
+        out.push("\n  ${c.what} ${legible(c.path, quote)}")
         n += 1
     }
-    for s in skipped { out.push("\n  not saved: $s") }
+    for s in skipped { out.push("\n  not saved: ${legible(s, quote)}") }
     out
 }
 
@@ -189,14 +218,14 @@ priv fn spare(folder: str, offline: bool, json: bool) needs { http.Client, std.s
     let words = if out.len() == 0 { "Nothing has been replaced by force" } else { "" }
     for s in out {
         if words != "" { words.push("\n") }
-        words.push("${s.name}  ${if s.here && s.server { "here and on the server" } else if s.here { "here" } else { "on the server" }}")
+        words.push("${legible(s.name, true)}  ${if s.here && s.server { "here and on the server" } else if s.here { "here" } else { "on the server" }}")
     }
     say(Spares { kept: out }, json, words)?
 }
 
-priv fn landed(t: Taken, dry: bool, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn landed(t: Taken, dry: bool, json: bool, quote: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let words = if !t.changed { if t.ahead { "This folder is ahead of the server; run bgit send" } else { "Already up to date" } }
-        else { "${if dry { "Would move to" } else { "Now at" }} ${short(t.version)}, ${files(t.changes.len())}${listing(t.changes, [])}${if t.kept is .Some(k) { "\nYour earlier version is kept as $k" } else { "" }}" }
+        else { "${if dry { "Would move to" } else { "Now at" }} ${short(t.version)}, ${files(t.changes.len())}${listing(t.changes, [], quote)}${if t.kept is .Some(k) { "\nYour earlier version is kept as ${legible(k, true)}" } else { "" }}" }
     say(Moved { changed: t.changed, version: t.version.to_hex(), ahead: t.ahead, kept: t.kept.clone(), changes: rows(t.changes) }, json, words)?
 }
 
@@ -214,20 +243,21 @@ priv fn run_local(c: Command) needs { http.Client, std.sys.Fs, std.sys.Env, std.
         .Save { message, folder, dry_run, json } => {
             yours(folder)?
             let s = bgit.cli.save.run(folder, message, dry_run)?
-            let words = if !s.changed { "Nothing to save${listing([], s.skipped)}" }
-                else if dry_run { "Would save ${files(s.changes.len())}${listing(s.changes, s.skipped)}" }
-                else { "Saved ${if s.version is .Some(v) { short(v) } else { "" }}, ${files(s.changes.len())}${listing(s.changes, s.skipped)}" }
+            let quote = quoting(folder)
+            let words = if !s.changed { "Nothing to save${listing([], s.skipped, quote)}" }
+                else if dry_run { "Would save ${files(s.changes.len())}${listing(s.changes, s.skipped, quote)}" }
+                else { "Saved ${if s.version is .Some(v) { short(v) } else { "" }}, ${files(s.changes.len())}${listing(s.changes, s.skipped, quote)}" }
             say(told(s), json, words)?
         },
         .Send { force, folder, dry_run, json } => {
             yours(folder)?
             let s = send(folder, force, dry_run)?
-            let words = if !s.changed { "The server already has ${short(s.version)}" } else { "${if dry_run { "Would send" } else { "Sent" }} ${short(s.version)}${if s.kept is .Some(k) { "\nThe server's earlier version is kept as $k" } else { "" }}" }
+            let words = if !s.changed { "The server already has ${short(s.version)}" } else { "${if dry_run { "Would send" } else { "Sent" }} ${short(s.version)}${if s.kept is .Some(k) { "\nThe server's earlier version is kept as ${legible(k, true)}" } else { "" }}" }
             say(Moved { changed: s.changed, version: s.version.to_hex(), ahead: false, kept: s.kept.clone(), changes: [] }, json, words)?
         },
         .Receive { force, folder, dry_run, json } => {
             yours(folder)?
-            landed(receive(folder, force, dry_run)?, dry_run, json)?
+            landed(receive(folder, force, dry_run)?, dry_run, json, quoting(folder))?
         },
         .Kept { folder, offline, json } => {
             yours(folder)?
@@ -243,7 +273,7 @@ priv fn run_local(c: Command) needs { http.Client, std.sys.Fs, std.sys.Env, std.
             if bgit.cli.save.unsaved(folder)? is .Some(name) { fail bgit.Refusal { code: "unsaved", message: "$name has changes that are not saved; run bgit save first" } }
             let people = "author ${bgit.cli.commit.person_or(repo, "AUTHOR", true)?} ${bgit.cli.commit.moment(repo, "AUTHOR")?}\ncommitter ${bgit.cli.commit.person_or(repo, "COMMITTER", true)?} ${bgit.cli.commit.moment(repo, "COMMITTER")?}\n"
             let s = bgit.work.restore(folder, from, paths, dry_run, people)?
-            let words = if !s.changed { "The folder already matches ${short(from)}" } else { "${if dry_run { "Would bring back" } else { "Brought back" }} ${short(from)}, ${files(s.changes.len())}${listing(s.changes, [])}" }
+            let words = if !s.changed { "The folder already matches ${short(from)}" } else { "${if dry_run { "Would bring back" } else { "Brought back" }} ${short(from)}, ${files(s.changes.len())}${listing(s.changes, [], quoting(folder))}" }
             say(told(s), json, words)?
         },
         _ => {},
