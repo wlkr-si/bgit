@@ -14,6 +14,7 @@ pub linear struct Pack {
     priv idx: std.ReadMap
     priv pack: std.ReadMap
     priv rev: std.ReadMap
+    priv home: str
     pub count: u64
     pub name: str
 }
@@ -33,6 +34,7 @@ pub linear struct Vault {
     priv layers: Vec<Layer>
     priv dirs: Vec<str>
     priv roughly: u64
+    priv renewed: Vec<std.sync.Atomic<u32>>
 }
 
 
@@ -84,13 +86,13 @@ pub fn Reader.new() -> Reader {
 }
 
 pub fn close(move v: Vault) {
-    let Vault { packs, layers, dirs: _, roughly: _ } = move v
+    let Vault { packs, layers, dirs: _, roughly: _, renewed: _ } = move v
     layers.drain_with { move x => {
         let Layer { map, base: _, count: _, fan: _, ids: _, rows: _, edges: _ } = move x
         let _ = try std.ReadMap.close(move map)
     } }
     packs.drain_with { move p => {
-        let Pack { idx, pack, rev, count: _, name: _ } = move p
+        let Pack { idx, pack, rev, home: _, count: _, name: _ } = move p
         let _ = try std.ReadMap.close(move idx)
         let _ = try std.ReadMap.close(move pack)
         let _ = try std.ReadMap.close(move rev)
@@ -142,7 +144,7 @@ priv fn open_pack(dir: str, stem: str) -> Option<Pack> needs { std.sys.Fs } {
         return .None
     }
     let rev = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/$stem.rev"))? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
-    .Some(Pack { idx, pack, rev, count, name: stem.clone() })
+    .Some(Pack { idx, pack, rev, home: dir.clone(), count, name: stem.clone() })
 }
 
 priv fn covered(path: str, mut listed: Set<str>) -> u64 needs { std.sys.Fs } {
@@ -201,7 +203,8 @@ priv fn open_dirs(dirs: Vec<str>) -> Vault needs { std.sys.Fs } fails { bgit.Ref
     let listed: Set<str> = Set.new()
     for dir in dirs { roughly += covered("$dir/pack/multi-pack-index", mut listed) }
     for i in 0..packs.len_linear() { if !listed.contains(packs[i].name) { roughly += packs[i].count } }
-    let out = Vault { packs, layers: open_layers(dirs[0]), dirs: dirs.clone(), roughly }
+    let renewed = std.Vec.zeroed_atomic_u32(packs.len_linear())
+    let out = Vault { packs, layers: open_layers(dirs[0]), dirs: dirs.clone(), roughly, renewed }
     if !unread.is_empty() {
         close(move out)
         fail bgit.Refusal { code: "unsupported", message: "$unread is a pack index of version 1, which bgit does not read; git index-pack --index-version=2 rewrites it, or use git" }
@@ -882,6 +885,30 @@ pub fn Vault.digits(v: Vault, id: bgit.Id, least: u64) -> u64 {
         if n < p.count { need = std.num.max(need, shared(p.id(n), id) + 1) }
     }
     std.num.min(need, 40)
+}
+
+priv fn touched(path: str) -> bool needs { std.sys.Fs } {
+    let done: Option<()> = try std.sys.Fs.set_times(path, .Now, .Now)
+    done is .Some(_)
+}
+
+pub fn Vault.renew(v: Vault, id: bgit.Id) -> bool needs { std.sys.Fs } {
+    let done = v.renewed.view_of()
+    for i in 0..v.packs.len_linear() {
+        if v.packs[i].find(id) is .None { continue }
+        if done[i].load(std.sync.Ordering.Relaxed) == 1 { return true }
+        let stem = "${v.packs[i].home}/${v.packs[i].name}"
+        if std.sys.Fs.exists("$stem.mtimes") ?? true { continue }
+        if touched("$stem.pack") {
+            done[i].store(1, std.sync.Ordering.Relaxed)
+            return true
+        }
+    }
+    let hex = id.hex()
+    let a: view str = hex[0..2]
+    let b: view str = hex[2..40]
+    for dir in v.dirs { if touched("$dir/$a/$b") { return true } }
+    false
 }
 
 pub fn Vault.has(v: Vault, id: bgit.Id) -> bool needs { std.sys.Fs } {
