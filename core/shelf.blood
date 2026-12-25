@@ -27,6 +27,14 @@ pub fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
 }
 
+pub fn flush_dir(dir: str) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    try { sync_dir(dir)?; .None } catch { e => .Some(e) }
+}
+
+pub fn swept(kind: std.sys.IoKind, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    kind is .NotFound || !std.sys.Fs.exists(path)?
+}
+
 priv fn rank(kind: git.ObjectKind) -> u8 {
     match kind {
         .Blob => 0,
@@ -44,33 +52,43 @@ pub fn keep_loose(repo: git.Repo, store: git.object.Store, fresh: Vec<bgit.look.
         defer bgit.vault.close(move v)
         bgit.stow.again(repo, v, old)?
     }
-    let dirs: Set<str> = Set.new()
     let scratch = std.compress.deflate.CompressScratch.new()
     let objects = repo.objects_dir()
     let raw: Vec<u8> = []
     let packed: Vec<u8> = []
-    for turn in 0u8..4u8 {
-        for f in fresh {
-            if rank(f.kind) != turn || store.exists(f.oid) { continue }
-            raw.clear()
-            packed.clear()
-            raw.push_bytes(std.bytes.of_str("${f.kind.name()} ${f.data.len()}"))
-            raw.push(0)
-            raw.push_bytes(f.data)
-            let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(raw, LEVEL, mut scratch, mut packed)
-            let hex = f.oid.to_hex()
-            let dir = "${objects}/${hex[0..2]}"
-            if !dirs.contains(dir) {
-                if !std.sys.Fs.exists(dir)? {
-                    std.sys.Fs.make_dir_all(dir)?
-                    let _ = dirs.insert(objects.clone())
+    for _ in 0u32..bgit.stow.TURNS {
+        let dirs: Set<str> = Set.new()
+        for turn in 0u8..4u8 {
+            for f in fresh {
+                if rank(f.kind) != turn || store.exists(f.oid) { continue }
+                raw.clear()
+                packed.clear()
+                raw.push_bytes(std.bytes.of_str("${f.kind.name()} ${f.data.len()}"))
+                raw.push(0)
+                raw.push_bytes(f.data)
+                let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(raw, LEVEL, mut scratch, mut packed)
+                let hex = f.oid.to_hex()
+                let dir = "${objects}/${hex[0..2]}"
+                if !dirs.contains(dir) {
+                    if !std.sys.Fs.exists(dir)? {
+                        std.sys.Fs.make_dir_all(dir)?
+                        let _ = dirs.insert(objects.clone())
+                    }
+                    let _ = dirs.insert(dir.clone())
                 }
-                let _ = dirs.insert(dir.clone())
+                place("${dir}/${hex[2..40]}", scratch_name(dir, "tmp_obj_bgit_"), packed, .Ordered)?
             }
-            place("${dir}/${hex[2..40]}", scratch_name(dir, "tmp_obj_bgit_"), packed, .Ordered)?
         }
+        let gone = false
+        for d in dirs.items_view() {
+            if flush_dir(d) is .Some(e) {
+                if !swept(e.kind, d)? { fail std.sys.IoError { kind: e.kind, path: d.clone() } }
+                gone = true
+            }
+        }
+        if !gone { return }
     }
-    for d in dirs.items_view() { sync_dir(d)? }
+    fail std.sys.IoError { kind: .NotFound, path: objects.clone() }
 }
 
 pub fn keep_pack(repo: git.Repo, pack: [u8], move entries: Vec<bgit.pack.Entry>, sum: git.Oid) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
@@ -276,11 +294,25 @@ pub fn settle(repo: git.Repo, v: bgit.vault.Vault, items: Vec<bgit.stow.Item>, t
             if e.0 == 0o040000 { open.push((e.2, if was.0 == 0o040000 { was.1 } else { bgit.NONE })) }
         }
     }
+    let objects = repo.objects_dir()
+    for _ in 0u32..bgit.stow.TURNS {
+        if held(repo, items, mine, found)? { return }
+    }
+    fail std.sys.IoError { kind: .NotFound, path: objects.clone() }
+}
+
+priv fn held(repo: git.Repo, items: Vec<bgit.stow.Item>, mine: Map<bgit.Id, u64>, found: Vec<bgit.Id>) -> bool needs { std.sys.Fs, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let now = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move now)
     let named: Vec<bgit.Id> = []
-    for id in found { if !mine.contains(id) { named.push(id) } }
+    let lost: Vec<bgit.stow.Item> = []
+    for id in found {
+        if mine.lookup(id) is .Some(i) {
+            if !now.renew(id) { lost.push(bgit.stow.Item { kind: items[i].kind, id, data: items[i].data.clone() }) }
+        } else { named.push(id) }
+    }
     bgit.stow.again(repo, now, named)?
+    bgit.stow.loose(repo, lost)?
     let objects = repo.objects_dir()
     let paths: Vec<str> = []
     let dirs: Set<str> = Set.new()
@@ -291,17 +323,28 @@ pub fn settle(repo: git.Repo, v: bgit.vault.Vault, items: Vec<bgit.stow.Item>, t
         let _ = dirs.insert("$objects/${hex[0..2]}")
         paths.push(path)
     }
-    if paths.len() == 0 { return }
+    if paths.len() == 0 { return true }
     let flushed = std.tasks.par_map(paths) { path =>
         try {
             let fd = std.sys.Fs.open(path, .Read)?
-            let done = try std.sys.Fs.sync(fd, .Ordered)
+            let done: Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, .Ordered)
             std.sys.Fs.close_quiet(move fd)
             done?
-            true
-        } catch { std.sys.IoError { .. } => false }
+            Option<std.sys.IoError>.None
+        } catch { e => .Some(e) }
     }
-    for ok in flushed { if !ok { fail std.sys.IoError { kind: .Other { code: 5 }, path: objects.clone() } } }
-    for d in dirs.items_view() { sync_dir(d)? }
+    for i in 0..flushed.len() {
+        if flushed[i] is .Some(e) {
+            if !swept(e.kind, paths[i])? { fail std.sys.IoError { kind: e.kind, path: paths[i].clone() } }
+            return false
+        }
+    }
+    for d in dirs.items_view() {
+        if flush_dir(d) is .Some(e) {
+            if !swept(e.kind, d)? { fail std.sys.IoError { kind: e.kind, path: d.clone() } }
+            return false
+        }
+    }
     sync_dir(objects)?
+    true
 }

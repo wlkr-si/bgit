@@ -152,46 +152,63 @@ pub fn Packer.finish(move p: Packer) -> str needs { std.sys.Fs, bgit.mark.Mark }
     }
 }
 
+pub const TURNS: u32 = 16
+
 pub fn loose(repo: git.Repo, items: Vec<Item>) needs { std.sys.Fs, std.tasks.Tasks, bgit.mark.Mark } fails { std.sys.IoError } {
-    if items.len() == 0 { return }
     let objects = repo.objects_dir()
-    let dirs: Set<str> = Set.new()
-    let fresh = false
-    for one in items { let _ = dirs.insert("$objects/${one.id.hex()[0..2]}") }
-    for d in dirs.items_view() {
-        if !std.sys.Fs.exists(d)? {
-            std.sys.Fs.make_dir_all(d)?
-            fresh = true
-        }
-    }
-    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let pending: Vec<u64> = Vec.with_capacity(items.len())
+    for i in 0..items.len() { pending.push(i) }
     let run = bgit.mark.run()
-    let got = std.tasks.run_workers(std.num.clamp(items.len(), 1, std.tasks.Tasks.width() * 2)) { _n =>
-        let s = std.compress.deflate.CompressScratch.new()
-        let raw: Vec<u8> = []
-        let packed: Vec<u8> = []
-        let wrong: Option<std.sys.IoError> = .None
-        while wrong.is_none() {
-            let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
-            if i >= items.len() { break }
-            raw.clear()
-            packed.clear()
-            raw.push_str("${name_of(items[i].kind)} ${items[i].data.len()}")
-            raw.push(0)
-            raw.push_bytes(items[i].data)
-            let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(raw, 1, mut s, mut packed)
-            let hex = items[i].id.hex()
-            let dir = "$objects/${hex[0..2]}"
-            try { bgit.shelf.place("$dir/${hex[2..40]}", scratch(dir, "tmp_obj_bgit_", run), packed, .Ordered)? } catch { e => { wrong = .Some(e) } }
+    for _ in 0u32..TURNS {
+        if pending.len() == 0 { return }
+        let dirs: Set<str> = Set.new()
+        let fresh = false
+        for n in pending { let _ = dirs.insert("$objects/${items[n].id.hex()[0..2]}") }
+        for d in dirs.items_view() {
+            if !std.sys.Fs.exists(d)? {
+                std.sys.Fs.make_dir_all(d)?
+                fresh = true
+            }
         }
-        wrong
+        let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let got = std.tasks.run_workers(std.num.clamp(pending.len(), 1, std.tasks.Tasks.width() * 2)) { _n =>
+            let s = std.compress.deflate.CompressScratch.new()
+            let raw: Vec<u8> = []
+            let packed: Vec<u8> = []
+            let wrong: Option<std.sys.IoError> = .None
+            while wrong.is_none() {
+                let k = next.fetch_add(1, std.sync.Ordering.Relaxed)
+                if k >= pending.len() { break }
+                let i = pending[k]
+                raw.clear()
+                packed.clear()
+                raw.push_str("${name_of(items[i].kind)} ${items[i].data.len()}")
+                raw.push(0)
+                raw.push_bytes(items[i].data)
+                let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(raw, 1, mut s, mut packed)
+                let hex = items[i].id.hex()
+                let dir = "$objects/${hex[0..2]}"
+                try { bgit.shelf.place("$dir/${hex[2..40]}", scratch(dir, "tmp_obj_bgit_", run), packed, .Ordered)? } catch { e => { wrong = .Some(e) } }
+            }
+            wrong
+        }
+        for w in got { if w is .Some(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } } }
+        let all: Vec<str> = []
+        for d in dirs.items_view() { all.push(d.clone()) }
+        if fresh { all.push(objects.clone()) }
+        let synced = std.tasks.par_map(all) { d => bgit.shelf.flush_dir(d) }
+        let gone: Set<str> = Set.new()
+        for i in 0..synced.len() {
+            if synced[i] is .Some(e) {
+                if !bgit.shelf.swept(e.kind, all[i])? { fail std.sys.IoError { kind: e.kind, path: all[i].clone() } }
+                let _ = gone.insert(all[i].clone())
+            }
+        }
+        let left: Vec<u64> = []
+        for n in pending { if gone.contains("$objects/${items[n].id.hex()[0..2]}") { left.push(n) } }
+        pending = left
     }
-    for w in got { if w is .Some(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } } }
-    let all: Vec<str> = []
-    for d in dirs.items_view() { all.push(d.clone()) }
-    if fresh { all.push(objects) }
-    let synced = std.tasks.par_map(all) { d => try { bgit.shelf.sync_dir(d)?; true } catch { std.sys.IoError { .. } => false } }
-    for ok in synced { if !ok { fail std.sys.IoError { kind: .Other { code: 5 }, path: repo.objects_dir() } } }
+    if pending.len() > 0 { fail std.sys.IoError { kind: .NotFound, path: objects.clone() } }
 }
 
 pub fn again(repo: git.Repo, v: bgit.vault.Vault, ids: Vec<bgit.Id>) needs { std.sys.Fs, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
