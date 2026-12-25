@@ -56,3 +56,9 @@ story; echo x >> README
 === check hook-sees-given state
 story; printf '#!/bin/sh\necho "[$GIT_CONFIG_PARAMETERS]" >&2\ngit config user.name >&2\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; echo x >> README
 "$G" -c user.name=Given commit -qam given 2>&1; echo rc=$?
+
+=== check format-empty
+story
+for f in --format= --pretty= --format=format: --format=tformat:; do
+all "log $f -3" "log $f -p -3" "log $f --stat" "log $f --name-only" "log $f --name-status" "log $f -p --stat -2" "log $f -z --name-only -3" "log $f --reverse --name-only" "log $f --cc -p" "log $f --name-only -- README" "show $f" "show $f --stat HEAD~1" "show $f v1" "rev-list $f -3 HEAD"
+done
