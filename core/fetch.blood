@@ -165,45 +165,43 @@ pub fn land(repo: git.Repo, path: str) -> (u64, str) needs { std.sys.Fs, std.tas
 
 priv fn gone(id: bgit.Id) -> bgit.Refusal { bgit.Refusal { code: "damaged", message: "pieces of that history are not here, such as ${id.hex()}, so nothing was moved or written${bgit.MEND}" } }
 
-priv fn entries(data: [u8], mut out: Map<Vec<u8>, (u32, bgit.Id)>) {
-    let at: u64 = 0
-    while at < data.len() {
-        let e = bgit.compare.row(data, mut at)
-        if e.end + 21 > data.len() { return }
-        let name: Vec<u8> = []
-        name.push_bytes(data[e.name..e.end])
-        out.insert(move name, (e.mode, bgit.Id.at(data, e.end + 1)))
-    }
-}
-
 priv fn there(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, before: Vec<bgit.Id>, mut seen: Set<bgit.Id>, depth: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
     if depth > 512 { fail bgit.Refusal { code: "unsupported", message: "folders are nested too deeply" } }
     if before.contains(tree) || seen.contains(tree) { return }
     try { r.expect(v, tree, bgit.vault.TREE)? } catch { bgit.Refusal { .. } => fail gone(tree) }
     let data: Vec<u8> = []
     data.push_bytes(r.data)
-    let old: Vec<Map<Vec<u8>, (u32, bgit.Id)>> = []
+    let old: Vec<Vec<u8>> = []
     for b in before {
         let read: Option<()> = try r.expect(v, b, bgit.vault.TREE)
         if read is .None { continue }
-        let one: Map<Vec<u8>, (u32, bgit.Id)> = Map.new()
-        entries(r.data, mut one)
+        let one: Vec<u8> = []
+        one.push_bytes(r.data)
         old.push(move one)
     }
+    let reached: Vec<u64> = std.Vec.filled(old.len(), 0)
     let at: u64 = 0
     while at < data.len() {
         let e = bgit.compare.row(data, mut at)
         if e.end + 21 > data.len() { fail gone(tree) }
         if (e.mode >> 12) == 14 { continue }
         let id = bgit.Id.at(data, e.end + 1)
-        let name: Vec<u8> = []
-        name.push_bytes(data[e.name..e.end])
         let known = false
         let under: Vec<bgit.Id> = []
         for i in 0..old.len() {
-            if old[i].lookup(name) is .Some(was) {
-                if was.1 == id { known = true }
-                if bgit.compare.is_tree(was.0) { under.push(was.1) }
+            while reached[i] < old[i].len() {
+                let next = reached[i]
+                let f = bgit.compare.row(old[i], mut next)
+                if f.end + 21 > old[i].len() { break }
+                let side = bgit.compare.order(old[i], f, data, e)
+                if side is .Greater { break }
+                reached[i] = next
+                if side is .Equal {
+                    let was = bgit.Id.at(old[i], f.end + 1)
+                    if was == id { known = true }
+                    if bgit.compare.is_tree(f.mode) { under.push(was) }
+                    break
+                }
             }
         }
         if known { continue }
@@ -261,14 +259,17 @@ pub fn whole(v: bgit.vault.Vault, common: str, tips: Vec<bgit.Id>, old: Vec<bgit
         work.push(Commit { tree, before })
     }
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-    let parts = std.tasks.run_workers(std.num.clamp(work.len() / 8 + 1, 1, std.tasks.Tasks.width())) { _n =>
+    let parts = std.tasks.run_workers(std.num.clamp(work.len() / 64 + 1, 1, std.tasks.Tasks.width())) { _n =>
         let reader = bgit.vault.Reader.new()
         let seen: Set<bgit.Id> = Set.new()
         let trouble: Option<bgit.Refusal> = .None
         while trouble.is_none() {
-            let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
-            if i >= work.len() { break }
-            try { there(v, mut reader, work[i].tree, work[i].before, mut seen, 0)? } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
+            let from = next.fetch_add(64, std.sync.Ordering.Relaxed)
+            if from >= work.len() { break }
+            for i in from..std.num.min(from + 64, work.len()) {
+                if trouble.is_some() { break }
+                try { there(v, mut reader, work[i].tree, work[i].before, mut seen, 0)? } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
+            }
         }
         trouble
     }
