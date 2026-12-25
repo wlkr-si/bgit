@@ -97,6 +97,42 @@ priv fn note_server(p: bgit.work.Place, at: git.Oid) needs { std.sys.Fs, std.sys
     if old != .Some(at) { bgit.refs.put(p.repo, held, p.server_name(), old, .Some(at))? }
 }
 
+priv fn called(mut store: git.object.Store, tree: git.Oid, want: git.Oid, under: str, depth: u64) -> Option<str> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if depth > 100 { return .None }
+    let data = store.read(tree)?.data
+    let at: u64 = 0
+    while at < data.len() {
+        let space = std.bytes.find_byte(data, at, data.len(), ' ')
+        let end = std.bytes.find_byte(data, std.num.min(space, data.len()), data.len(), 0)
+        if end + 21 > data.len() { break }
+        let name = std.text.from_utf8_lossy(data[space + 1..end])
+        let .Some(id) = git.Oid.try_from_bytes(.Sha1, data[end + 1..end + 21]) else { break }
+        if id == want { return .Some("$under$name") }
+        if data[at] == '4' { if called(mut store, id, want, "$under$name/", depth + 1)? is .Some(found) { return .Some(found) } }
+        at = end + 21
+    }
+    .None
+}
+
+priv fn sendable(mut store: git.object.Store, branch: str, mine: git.Oid, need: Vec<git.Oid>) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    for id in need {
+        let head = store.read_header(id)?
+        if !(head.kind is .Blob) || head.size <= bgit.MAX_OBJECT { continue }
+        let name = ""
+        let at: Option<git.Oid> = .Some(mine)
+        let seen: u64 = 0
+        while name.is_empty() && seen < 1000 {
+            let .Some(version) = at else { break }
+            let c = bgit.graph.load(mut store, version)?
+            if called(mut store, c.tree, id, "", 0)? is .Some(found) { name = found }
+            at = if c.parents.len() > 0 { .Some(c.parents[0]) } else { .None }
+            seen += 1
+        }
+        let what = if name.is_empty() { "a file in a saved version" } else { "$name in a saved version" }
+        fail bgit.Refusal { code: "too-large", message: "$what is ${head.size} bytes, over the ${bgit.MAX_OBJECT} byte limit, so nothing was sent; take it out of the versions not yet sent (git reset --soft origin/$branch), leave it out with .gitignore, then bgit save and bgit send" }
+    }
+}
+
 priv fn send(dir: str, force: bool, dry: bool) -> Sent needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let p = bgit.work.open(dir)?
     let url = server(p.repo, true)?
@@ -117,6 +153,7 @@ priv fn send(dir: str, force: bool, dry: bool) -> Sent needs { http.Client, std.
     let known: Vec<git.Oid> = []
     for r in there.refs { known.push(r.oid) }
     let need = bgit.graph.missing(mut store, [mine], known)?
+    sendable(mut store, p.branch, mine, need)?
     let pack = bgit.shelf.bundle(p.repo, mut store, need, 4)?
     let words: Vec<u8> = []
     let answer = bgit.ask.bands(post(url, bgit.upload.PUSH, bgit.ask.send(p.ref_name(), theirs, mine, pack.bytes))?, mut words)?
