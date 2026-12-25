@@ -62,3 +62,32 @@ story
 for f in --format= --pretty= --format=format: --format=tformat:; do
 all "log $f -3" "log $f -p -3" "log $f --stat" "log $f --name-only" "log $f --name-status" "log $f -p --stat -2" "log $f -z --name-only -3" "log $f --reverse --name-only" "log $f --cc -p" "log $f --name-only -- README" "show $f" "show $f --stat HEAD~1" "show $f v1" "rev-list $f -3 HEAD"
 done
+
+=== check versions-ranges
+story
+for r in HEAD~2..HEAD ..HEAD~2 HEAD~3.. v1..main v1...side 'HEAD^!' 'HEAD~2^!' 'v1^!' '^HEAD~2 HEAD' 'HEAD ^HEAD~2'; do
+all "show $r" "show --oneline $r" "show --stat $r" "show -s $r" "log --oneline $r" "show --oneline $r -- docs" "show --stat $r docs/f1"
+done
+
+=== check versions-counted
+story
+all 'show -1' 'show -3' 'show -n2 --oneline' 'show --max-count=2 --stat' 'show -3 -s v1' 'show -1 HEAD~1 HEAD~2'
+
+=== check versions-then-files
+story
+for f in docs/f1 README docs; do all "show HEAD $f" "show --stat v1 $f" "log --oneline side $f" "diff HEAD~2 $f"; done
+all 'show HEAD README docs' 'show HEAD README nothere' 'show HEAD nothere' 'log README nothere' 'log --oneline -2 README -p' 'diff README nothere' "show HEAD 'docs/*'" "log --oneline 'docs/*'"
+cd docs; all 'show HEAD f1' 'log --oneline -2 f1' 'diff HEAD~2 f1'
+
+=== check versions-diff
+story; echo seven >> README
+for r in '^HEAD~2 HEAD' 'HEAD ^HEAD~2' '^HEAD~2' '^HEAD' 'HEAD^!' 'HEAD~2^!' 'v1^!' 'side^!' '^v1 ^side' 'HEAD~4^!'; do
+all "diff $r" "diff --stat $r" "diff --name-status $r -- docs" "diff --cached $r"
+done
+
+=== check versions-at-a-date state
+story
+for d in yesterday '2020-09-15' '2020-09-16' '2020-09-17' '2020-09-18' '2 weeks ago' now '2030-01-01' '2019-01-01'; do
+for n in '' main HEAD side; do all "log -1 --oneline '$n@{$d}'"; done
+all "show -s --oneline '@{$d}'" "log --oneline '@{$d}..'" "diff --stat '@{$d}'" "show 'main@{$d}:docs/f1'"
+done

@@ -155,6 +155,16 @@ priv fn head_tree(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader)
     bgit.names.peel(v, mut r, id, bgit.vault.TREE)?
 }
 
+priv fn combined() -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "this compares more than two versions at once, which bgit diff does not show; use git diff" } }
+
+priv fn twice() -> bgit.Refusal { bgit.Refusal { code: "usage", message: "--cached compares what is staged with one version, not two" } }
+
+priv fn bare(text: str) -> str {
+    if text.starts_with("^") { return text[1..text.len()].clone() }
+    if text.ends_with("^!") { return text[0..text.len() - 2].clone() }
+    text.clone()
+}
+
 pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let q = bgit.cli.look.read_args(args, tty, at.set)?
     let v = bgit.vault.open(at.repo.objects_dir())?
@@ -168,21 +178,18 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
     let revs: Vec<str> = []
     let i: u64 = 0
     while i < q.revs.len() {
-        let bad = q.revs[i] == ".." || (try { let _ = bgit.names.parse(at.repo, v, mut r, if q.revs[i].contains("..") { "HEAD" } else { q.revs[i] })?; false } catch { bgit.Refusal { code, message } => {
+        let bad = q.revs[i] == ".." || (try { let _ = bgit.cli.look.version(at.repo, v, mut r, if q.revs[i].contains("..") { "HEAD" } else { bare(q.revs[i]) })?; false } catch { bgit.Refusal { code, message } => {
             if code == "missing" || code == "damaged" { fail bgit.Refusal { code, message } }
             true
         } })
         if bad {
             let there = std.sys.Fs.exists("${at.repo.root}/${bgit.cli.look.clean(at.repo.prefix, q.revs[i])}") ?? false
-            if !there || q.dashed { fail bgit.Refusal { code: "not-found", message: "nothing here is called '${q.revs[i]}'" } }
-            while i < q.revs.len() {
-                q.paths.push(q.revs[i].clone())
-                i += 1
-            }
+            if !(there || bgit.compare.patterned(q.revs[i])) || q.dashed { fail bgit.Refusal { code: "not-found", message: "nothing here is called '${q.revs[i]}'" } }
+            bgit.cli.look.trailing(at.repo, mut q, i)?
             break
         }
         bgit.cli.look.single(at.repo, q.dashed, q.revs[i])?
-        if !q.revs[i].contains("..") { bgit.cli.look.sure(at.repo, v, q.revs[i])? }
+        if !q.revs[i].contains("..") { bgit.cli.look.sure(at.repo, v, bare(q.revs[i]))? }
         revs.push(q.revs[i].clone())
         i += 1
     }
@@ -192,15 +199,34 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
     let press = bgit.patch.Press.under(paths, at.repo.root, q.habits)
     let old: Option<bgit.Id> = .None
     let new: Option<bgit.Id> = .None
-    if revs.len() == 1 && revs[0].contains("..") {
+    if revs.len() > 2 || (revs.len() == 2 && revs.any({ t => t.contains("..") || t.ends_with("^!") })) { fail combined() }
+    if q.cached && (revs.len() == 2 || revs.any({ t => t.contains("..") })) { fail twice() }
+    if revs.len() == 2 && revs[1].starts_with("^") {
+        let first = revs[0].clone()
+        revs[0] = revs[1].clone()
+        revs[1] = first
+    }
+    if revs.len() == 1 && revs[0].ends_with("^!") {
+        let id = bgit.cli.look.version(at.repo, v, mut r, bare(revs[0]))?
+        let one = bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)?
+        let above = bgit.cli.look.parents_of(v, mut r, one)?
+        if above.len() > 1 { fail combined() }
+        if q.cached && above.len() == 1 { fail twice() }
+        if above.len() == 0 {
+            old = .Some(bgit.names.peel(v, mut r, one, bgit.vault.TREE)?)
+        } else {
+            old = .Some(bgit.names.peel(v, mut r, above[0], bgit.vault.TREE)?)
+            new = .Some(bgit.names.peel(v, mut r, one, bgit.vault.TREE)?)
+        }
+    } else if revs.len() == 1 && !revs[0].starts_with("^") && revs[0].contains("..") {
         let text = revs[0].clone()
         let two = text.find("..") ?? 0
         let three = text.contains("...")
         let left: str = if two == 0 { "HEAD" } else { text[0..two].clone() }
         let from = two + (if three { 3 } else { 2 })
         let right: str = if from == text.len() { "HEAD" } else { text[from..text.len()].clone() }
-        let a = bgit.names.parse(at.repo, v, mut r, left)?
-        let b = bgit.names.parse(at.repo, v, mut r, right)?
+        let a = bgit.cli.look.version(at.repo, v, mut r, left)?
+        let b = bgit.cli.look.version(at.repo, v, mut r, right)?
         if three {
             let h = bgit.history.History.new()
             let x = bgit.names.peel(v, mut r, a, bgit.vault.COMMIT)?
@@ -213,10 +239,10 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
         old = .Some(bgit.names.peel(v, mut r, a, bgit.vault.TREE)?)
         new = .Some(bgit.names.peel(v, mut r, b, bgit.vault.TREE)?)
     } else if revs.len() >= 1 {
-        let a = bgit.names.parse(at.repo, v, mut r, revs[0])?
+        let a = bgit.cli.look.version(at.repo, v, mut r, bare(revs[0]))?
         old = .Some(bgit.names.peel(v, mut r, a, bgit.vault.TREE)?)
         if revs.len() >= 2 {
-            let b = bgit.names.parse(at.repo, v, mut r, revs[1])?
+            let b = bgit.cli.look.version(at.repo, v, mut r, bare(revs[1]))?
             new = .Some(bgit.names.peel(v, mut r, b, bgit.vault.TREE)?)
         }
     }
@@ -279,6 +305,10 @@ priv fn tag_text(mut out: Vec<u8>, d: [u8], q: bgit.cli.look.Asked) {
 
 pub fn show(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let q = bgit.cli.look.read_args(args, tty, at.set)?
+    if q.choice.most.is_some() || q.revs.any({ t => t.starts_with("^") || t.ends_with("^!") || (t.contains("..") && !t.contains(":")) }) {
+        if q.each { fail bgit.Refusal { code: "usage", message: "bgit show does not know -m over a range yet; use git for this one" } }
+        return bgit.cli.look.log(at, args, false, tty, true)?
+    }
     q.joined = true
     q.habits = bgit.attrs.habits(at.repo)
     let v = bgit.vault.open(at.repo.objects_dir())?
@@ -299,6 +329,16 @@ pub fn show(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.s
     })
     if wants { q.look.marks = bgit.pretty.marks(at.repo, v, mut r, q.whole_names)? }
     if !q.unnoted { q.look.notes = bgit.pretty.notes(at.repo, v, mut r)? }
+    let k: u64 = 0
+    while k < q.revs.len() && !q.dashed && !at.repo.root.is_empty() {
+        let known = try { let _ = bgit.cli.look.version(at.repo, v, mut r, q.revs[k])?; true } catch { bgit.Refusal { .. } => false }
+        if !known {
+            if !(std.sys.Fs.exists("${at.repo.root}/${bgit.cli.look.clean(at.repo.prefix, q.revs[k])}") ?? false) && !bgit.compare.patterned(q.revs[k]) { fail bgit.Refusal { code: "not-found", message: "nothing here is called '${q.revs[k]}'" } }
+            bgit.cli.look.trailing(at.repo, mut q, k)?
+            break
+        }
+        k += 1
+    }
     for text in q.revs { bgit.cli.look.single(at.repo, q.dashed, text)? }
     if q.revs.len() == 0 { q.revs.push("HEAD") }
     for p in q.paths { q.choice.paths.push(bgit.cli.look.spec(at.repo.prefix, p)?) }
@@ -309,7 +349,7 @@ pub fn show(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.s
     let told: Set<bgit.Id> = Set.new()
     for text in q.revs {
         bgit.cli.look.sure(at.repo, v, text)?
-        let id = bgit.names.parse(at.repo, v, mut r, text)?
+        let id = bgit.cli.look.version(at.repo, v, mut r, text)?
         while true {
             let kind = r.proven(v, id)?
             if kind == bgit.vault.BLOB {

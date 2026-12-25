@@ -22,6 +22,7 @@ pub struct Asked {
     pub silent: bool
     pub joined: bool
     pub dashed: bool
+    pub late: u64
     pub formed: bool
     pub lead: bool
     pub whole_names: bool
@@ -124,7 +125,7 @@ priv fn narrowed(asked: str) -> str fails { bgit.Refusal } {
 pub fn read_args(args: [str], tty: bool, set: bgit.settings.Settings) -> Asked needs { std.sys.Clock } fails { bgit.Refusal } {
     let q = Asked {
         revs: [], paths: [], every: false, branches: false, tags: false, remotes: false, choice: bgit.choose.Choice.new(),
-        look: bgit.pretty.Look.new(), show: bgit.patch.Show.new(), count: false, each: false, silent: false, joined: false, whole_names: false, unnoted: false, counted: false, limits: false, words: [], grep: "", fold: false, wide: false, fixed: false, not: false, every_word: false, cached: false, verdict: false, quiet: false, dashed: false, lead: false, formed: false,
+        look: bgit.pretty.Look.new(), show: bgit.patch.Show.new(), count: false, each: false, silent: false, joined: false, whole_names: false, unnoted: false, counted: false, limits: false, words: [], grep: "", fold: false, wide: false, fixed: false, not: false, every_word: false, cached: false, verdict: false, quiet: false, dashed: false, lead: false, formed: false, late: 0,
     }
     q.look.color = tty
     q.look.decorate = set.decorate ?? tty
@@ -175,6 +176,7 @@ pub fn read_args(args: [str], tty: bool, set: bgit.settings.Settings) -> Asked n
             q.revs.push(a)
             continue
         }
+        q.late = q.revs.len()
         if digits_only(a[1..a.len()]) {
             q.choice.most = .Some(number(a[1..a.len()])?)
             continue
@@ -554,10 +556,39 @@ pub fn clean(base: str, path: str) -> str {
     if whole == "." { "" } else if whole.ends_with("/") { whole[0..whole.len() - 1].clone() } else { whole }
 }
 
-priv fn add(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut c: bgit.choose.Choice, text: str) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+priv fn dated(repo: git.Repo, text: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let brace = text.find("@{") ?? text.len()
+    if brace == text.len() { return text.clone() }
+    let end = text.find_from("}", brace) catch { std.NotFound { .. } => return text.clone() }
+    let inner: str = text[brace + 2..end].clone()
+    if inner == "u" || inner == "upstream" || inner == "push" || inner.is_empty() || inner.starts_with("-") || (digits_only(inner) && inner.len() < 9) { return text.clone() }
+    let .Some(at) = bgit.when.parse(inner, now(), offset()) else { return text.clone() }
+    let name: str = text[0..brace].clone()
+    let (id, early) = bgit.names.at_time(repo, name, at)?
+    if early is .Some(first) {
+        let line: Vec<u8> = []
+        line.push_str("warning: log for '${if name.is_empty() { bgit.names.branch(repo) ?? "HEAD" } else { name.clone() }}' only goes back to ")
+        bgit.when.push(mut line, first, .Rfc, now())
+        std.sys.Stdio.eprintln(std.text.from_utf8_lossy(line))
+    }
+    "${id.hex()}${text[end + 1..text.len()]}"
+}
+
+pub fn version(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, text: str) -> bgit.Id needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    bgit.names.parse(repo, v, mut r, dated(repo, text)?)?
+}
+
+priv fn add(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut c: bgit.choose.Choice, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
     if text.starts_with("^") {
-        let id = bgit.names.parse(repo, v, mut r, text[1..text.len()])?
+        let id = version(repo, v, mut r, text[1..text.len()].clone())?
         if walked(v, mut r, id)? is .Some(one) { c.hide.push(one) }
+        return
+    }
+    if text.ends_with("^!") {
+        let id = version(repo, v, mut r, text[0..text.len() - 2].clone())?
+        let one = bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)?
+        for p in parents_of(v, mut r, one)? { c.hide.push(p) }
+        c.tips.push(one)
         return
     }
     let three = text.find("...") ?? text.len()
@@ -566,8 +597,8 @@ priv fn add(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut c
         let gap: u64 = if three == two { 3 } else { 2 }
         let left: str = if two == 0 { "HEAD" } else { text[0..two].clone() }
         let right: str = if two + gap == text.len() { "HEAD" } else { text[two + gap..text.len()].clone() }
-        let x = bgit.names.parse(repo, v, mut r, left)?
-        let y = bgit.names.parse(repo, v, mut r, right)?
+        let x = version(repo, v, mut r, left)?
+        let y = version(repo, v, mut r, right)?
         if gap == 3 {
             let a = bgit.names.peel(v, mut r, x, bgit.vault.COMMIT)?
             let b = bgit.names.peel(v, mut r, y, bgit.vault.COMMIT)?
@@ -578,8 +609,26 @@ priv fn add(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut c
         }
         return
     }
-    let id = bgit.names.parse(repo, v, mut r, text)?
+    let id = version(repo, v, mut r, text)?
     if walked(v, mut r, id)? is .Some(one) { c.tips.push(one) }
+}
+
+pub fn parents_of(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Vec<bgit.Id> = []
+    r.expect(v, id, bgit.vault.COMMIT)?
+    let _ = bgit.history.facts(r.data, mut out)?
+    out
+}
+
+pub fn trailing(repo: git.Repo, mut q: Asked, from: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if q.late > from { fail usage("put options before the file names, as Git wants") }
+    for k in from..q.revs.len() {
+        let name = q.revs[k].clone()
+        let seen = try { let _ = std.sys.Fs.lstat("${repo.root}/${clean(repo.prefix, name)}")?; true } catch { std.sys.IoError { .. } => false }
+        if !seen && !bgit.compare.patterned(name) { fail bgit.Refusal { code: "not-found", message: "'$name' is not a version or a file here; put -- before the names of files that are gone" } }
+        q.paths.push(name)
+    }
+    q.revs.truncate(from)
 }
 
 priv fn walked(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -598,7 +647,7 @@ pub fn single(repo: git.Repo, dashed: bool, text: str) needs { std.sys.Fs } fail
     }
 }
 
-pub fn gather(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut q: Asked) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+pub fn gather(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut q: Asked) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
     let i: u64 = 0
     let versions: u64 = 0
     while i < q.revs.len() {
@@ -609,12 +658,9 @@ pub fn gather(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut
         if bad == "" { single(repo, q.dashed, text)? }
         if bad != "" {
             let there = std.sys.Fs.exists("${repo.root}/${clean(repo.prefix, text)}") ?? false
-            if !q.dashed && !repo.root.is_empty() && there {
+            if !q.dashed && !repo.root.is_empty() && (there || bgit.compare.patterned(text)) {
                 q.choice.tips.truncate(was)
-                while i < q.revs.len() {
-                    q.paths.push(q.revs[i].clone())
-                    i += 1
-                }
+                trailing(repo, mut q, i)?
                 break
             }
             fail bgit.Refusal { code: "not-found", message: bad }
@@ -794,8 +840,12 @@ pub fn mapped(kind: bgit.pretty.Kind, asked: bool) -> bool {
     false
 }
 
-pub fn log(at: Where, args: [str], plain: bool, tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+pub fn log(at: Where, args: [str], plain: bool, tty: bool, showing: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let q = read_args(args, tty, if plain { bgit.settings.Settings { pretty: "", short_ids: false, date: .None, decorate: .Some(false), ..at.set.clone() } } else { at.set.clone() })?
+    if showing {
+        q.joined = true
+        if q.quiet { q.silent = true }
+    }
     if plain {
         for a in args {
             if a == "--" { break }
@@ -923,7 +973,7 @@ pub fn run(verb: str, args: [str], dir: str) -> Option<u8> needs { http.Client, 
     let at = Where { wide: std.num.max(wide, 20), ..at }
     if ["log", "rev-list", "show", "diff", "blame"].any({ k => k == verb }) { unfollowed(verb, args, at.set.text, tty)? }
     .Some(match verb {
-        "rev-list" => log(at, args, true, tty)?,
+        "rev-list" => log(at, args, true, tty, false)?,
         "diff" => bgit.cli.diff.run(at, args, tty)?,
         "show" => bgit.cli.diff.show(at, args, tty)?,
         "fetch" => bgit.cli.remote.run_fetch(at, args, std.sys.Stdio.is_tty(2))?,
@@ -937,6 +987,6 @@ pub fn run(verb: str, args: [str], dir: str) -> Option<u8> needs { http.Client, 
         "commit" => bgit.cli.commit.run(at, args, tty)?,
         "blame" => bgit.cli.blame.run(at, args)?,
         "status" => bgit.cli.status.run(at, args, tty)?,
-        _ => log(at, args, false, tty)?,
+        _ => log(at, args, false, tty, false)?,
     })
 }
