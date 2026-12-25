@@ -47,7 +47,11 @@ Git does most of this work on one core. bgit reads the pack through memory, spli
 
 ## The same answers
 
-`tools/compare REPOSITORY` runs 59 commands through `git` and `bgit` and compares every byte. On git/git all 59 are the same. `tools/twins` runs more than 1,300 steps and checks through both and compares the files, the index, the branches and the reflog. `tools/kill` kills commands partway and checks that nothing is lost.
+bgit prints "the same bytes as Git, or a clear refusal". That was reviewed, and may be said with these words beside it:
+
+> in English, for the commands and options bgit knows, and apart from the [known differences](https://github.com/wlkr-si/bgit/blob/main/docs/proof.md#known-differences). Checked against Git 2.56 on Linux and Apple's Git 2.54 on a Mac in more than 250,000 commands; if you find one that differs, it is a bug.
+
+`tools/compare REPOSITORY` runs 59 commands through `git` and `bgit` and compares every byte. On git/git all 59 are the same. `tools/twins` runs more than 1,400 steps and checks through both and compares the files, the index, the branches and the reflog. `tools/kill` kills commands partway and checks that nothing is lost.
 
 Versions 0.2.0 to 0.2.3 lost work all the same. [docs/proof.md](docs/proof.md) has what was wrong, how it was tested since, where the output still differs and what has not been tried.
 
@@ -110,12 +114,13 @@ bgit stops at all of these, says so and touches nothing. Use `git` for them.
 - **Large file storage and other filters,** and `working-tree-encoding`. `clone` is the exception: it writes those files as they are stored and says how many.
 - **In the middle of a merge or a rebase:** `diff` while a conflict is open, `blame` on uncommitted lines, the long `status` during a rebase or `git am`, committing a cherry-pick, a merged annotated tag or a merge with `--autostash` or `rerere`, and changing branch.
 - **Changing branch over ignored files** the other version would replace, or over a staged file that would have to make way. Git goes on in some of these.
-- **Patterns Git reads differently from one system to another,** in `--grep`, `--author` and `-G`: `\d`, `\w`, `\s`, `\b`, back references, a backslash inside `[ ]`, `[[:alpha:]]` and the other named groups (`[[:digit:]]` and `[[:xdigit:]]` work on Linux), and letters outside ASCII with `-i`. `[0-9]` and `[A-Za-z_]` work everywhere.
+- **Patterns Git reads differently from one system to another,** in `--grep`, `--author` and `-G`: `\d`, `\w`, `\s`, `\b`, back references, a backslash inside `[ ]`, `[[:alpha:]]` and the other named groups (`[[:digit:]]` and `[[:xdigit:]]` work on Linux), and letters outside ASCII with `-i`. On a Mac, `-G` also stops at a changed line that is not UTF-8. `[0-9]` and `[A-Za-z_]` work everywhere.
 - **Dates and formats it does not know in full,** such as `--since="last friday"`, `"a week ago"` or `%G?`. `today`, `"3 days ago"` and `"2020-07-01 12:00"` work. `%c`, `%x` and `%X` work only in the C locale.
 - **Aliases that run a shell command** or start with an option such as `-c`. Your other aliases work.
 
 **Kinds of repository**
 
+- Making one in a folder that is itself a link, with `init` or `clone`. The real path works.
 - SHA-256 names, the `reftable` format, and split or sparse indexes.
 - Fetching into a partial clone. In a sparse checkout, `switch`, `pull`, the long `status` and adding new files.
 - Replaced versions (`git replace`) and grafts. `fetch` and `push` work, and `pull` when a graft only changes older history.

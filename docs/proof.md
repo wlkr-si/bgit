@@ -3,9 +3,9 @@
 This page is for deciding whether to trust bgit with your work: what was wrong, how it was looked for, what still differs from Git and what nobody has tried.
 
 - **Versions 0.2.0 to 0.2.3 can lose work. Do not use them.** They were announced as safe, and they were not.
-- What was found has since been fixed on `main`, and the last reviewer found nothing left there that loses work where Git would have kept it. [The statement is below](#what-the-last-reviewer-said).
+- What was found has since been fixed on `main`, and the last reviewer knows of nothing left there that loses work where Git would have kept it, on a computer's own disk. [The statement is below](#what-the-last-reviewers-said).
 - No drive has really lost power in these checks, and none of them ran on ext4, a common disk format on Linux. [What was never tried](#never-tried) has the rest.
-- Where bgit cannot do what Git does, it should refuse and touch nothing. The [known differences](#known-differences) are where it does something else.
+- What bgit prints was checked as well. It may say "the same bytes as Git, or a clear refusal", with [the reviewer's words beside it](#what-the-last-reviewers-said) and a list of [known differences](#known-differences).
 
 ## What was wrong, and is fixed
 
@@ -13,21 +13,22 @@ The first review, on 2026-12-24, showed 15 ways in which 0.2.3 lost or damaged w
 
 1. **`gc` deleted commits.** In a repository with a pack marked `.keep` it could delete the only copy of a commit, and then say that every version was still there.
 2. **Files outside the folder were deleted or written.** `restore` and `switch` followed a linked folder out of the repository. A branch made by somebody else could write above your folder, or plant a hook that then ran.
-3. **Edits were overwritten.** `switch` replaced edited files marked `skip-worktree` or `assume-unchanged`. `restore -- ''`, as an empty shell variable gives, put back every file. A staged file could be dropped by a change of branch.
-4. **Commits were made without their files.** `add` of more than 100 files on a full disk said it had worked and saved nothing. A commit could lose files if `git gc` or `git repack` ran while the editor was open.
-5. **Commits were damaged or wrong.** When a file became a folder, both stayed in the commit. A folder that could not be read was recorded as deleted. On a Mac, renaming `f` to `F` tracked both.
-6. **Git's locks were taken too late or taken away.** A Git working at the same moment could lose what it had staged or committed.
-7. **Branches were moved or deleted.** `fetch` could overwrite a local branch, one `+` in a push forced every branch in it, and branches in use in another worktree could be deleted.
-8. **Settings were skipped or erased.** One letter that was not UTF-8 could cost you most of `.git/config`. A push could go to a server your settings had turned away from, and a commit could go unsigned when signing was on.
-9. **An incomplete copy was accepted.** `clone` and `fetch` could take a history with a piece missing, and no later fetch would mend it.
-10. **"Committed" was said too early.** In a recording of what had reached the disk, a power cut could leave an index Git cannot read, or a branch at its old version.
-11. **Some output was wrong.** Every error in a terminal ended with exit code 0. `log .`, `--since=today` and `show -m` gave other answers than Git, and `show` crashed on a merge of 64 parents.
+3. **A folder nobody meant was changed.** A `clone` that failed could delete a full folder that was there before, when the way to it went through a folder that does not exist and back, as in `../typo/../work`. `snapshot --to` could replace one. `bgit -C typo commit`, with no folder of that name, committed in the repository around you.
+4. **Edits were overwritten.** `switch` replaced edited files marked `skip-worktree` or `assume-unchanged`. `restore -- ''`, as an empty shell variable gives, put back every file. A staged file could be dropped by a change of branch.
+5. **Commits were made without their files.** `add` of more than 100 files on a full disk said it had worked and saved nothing. A commit could lose files if `git gc` or `git repack` ran while the editor was open.
+6. **Commits were damaged or wrong.** When a file became a folder, both stayed in the commit. A folder that could not be read was recorded as deleted. On a Mac, renaming `f` to `F` tracked both.
+7. **Git's locks were taken too late or taken away.** A Git working at the same moment could lose what it had staged or committed.
+8. **Branches were moved or deleted.** `fetch` could overwrite a local branch, one `+` in a push forced every branch in it, and branches in use in another worktree could be deleted.
+9. **Settings were skipped or erased.** One letter that was not UTF-8 could cost you most of `.git/config`. A push could go to a server your settings had turned away from, and a commit could go unsigned when signing was on.
+10. **An incomplete copy was accepted.** `clone` and `fetch` could take a history with a piece missing, and no later fetch would mend it.
+11. **"Committed" was said too early.** In a recording of what had reached the disk, a power cut could leave an index Git cannot read, or a branch at its old version.
+12. **Some output was wrong.** Every error in a terminal ended with exit code 0. `log .`, `--since=today`, `show -m`, some search patterns, and a `log` with two path patterns gave other answers than Git. `show` crashed on a merge of 64 parents.
 
 Some repairs brought new faults. One could make `gc` delete everything, and was on `main` for an hour and a half. None of those was in a release, and the reviews that followed went looking for them.
 
 ## How it was tested
 
-Sixteen independent reviews in two days were asked to break bgit and to show every finding with a command. The reviewers were AI models, as the author was. None had made the repairs it checked. The first came from another company than the author. The later ones were the same model that first wrote bgit, so they are fresh eyes on the repairs, less so on the design. No outside person has reviewed it yet.
+Sixteen independent reviews in two days were asked to break bgit and to show every finding with a command. The one of everything that writes took five looks, and the one of the commands that read took three. The reviewers were AI models, as the author was. None had made the repairs it checked. The first came from another company than the author. The later ones were the same model that first wrote bgit, so they are fresh eyes on the repairs, less so on the design. No outside person has reviewed it yet.
 
 Git 2.56 on Linux and Apple's Git 2.54 on a Mac worked beside bgit, on made-up repositories and copies of public ones. The Linux disks were btrfs and memory. The Mac disks were APFS and HFS+, with disk images of ExFAT and FAT32.
 
@@ -35,8 +36,9 @@ Git 2.56 on Linux and Apple's Git 2.54 on a Mac worked beside bgit, on made-up r
 
 | What was tried | What happened |
 | --- | --- |
-| The same steps through both programs in twin repositories, comparing files, index, branches, reflog and output (`tools/twins`) | 1,417 of 1,417 on Linux and 1,392 of 1,392 on a Mac the same, or refused where a refusal is expected |
-| Commands killed at random (`tools/kill`) | 218 and 222 kills in two runs, nothing lost |
+| The same steps through both programs in twin repositories, comparing files, index, branches, reflog and output (`tools/twins`) | 1,452 of 1,452 on Linux and 1,427 of 1,427 on a Mac the same, or refused where a refusal is expected |
+| Commands killed at random (`tools/kill`) | 192 and 224 kills in two runs, nothing lost |
+| Commands given a missing, empty, linked or otherwise odd place, with full repositories beside it: 7,453 runs | No repository or folder harmed that Git would have left alone |
 | Commands that write to the folder stopped partway, or out of disk space: 30,464 cases | No text lost, and the next command could go on |
 | Ctrl-C at random moments, 903 times | No lock left, and all 592 commits said to be made were there |
 | Three bgit and one Git committing at once, half of the bgit runs interrupted | All 3,326 commits there |
@@ -51,19 +53,24 @@ Git 2.56 on Linux and Apple's Git 2.54 on a Mac worked beside bgit, on made-up r
 **Is the output the same?**
 
 - `tools/compare` runs 59 commands through both and compares every byte. On git/git, with 83,000 commits, 59 of 59 are the same.
-- The review of `log`, `show`, `diff`, `blame` and `rev-list` compared 108,000 commands on 12 public projects and found about 20 causes of a different answer. Each is now fixed or refused.
-- After that, 39,386 everyday commands gave 22,040 answers the same, 14,794 refusals, 2,552 that stop in both programs and none that differed. Nor did any of 10,260 random ones. **More than a third were refused:** bgit still lacks many of Git's options.
-- The same reviewer is checking those repairs again. Until that is done, only those who made them have confirmed them.
+- The review of `log`, `show`, `diff`, `blame` and `rev-list` compared about 108,000 commands, then 95,000, then 70,000, on more than 30 public projects and on made-up repositories. It found about 20 causes of a different answer, then five that it had missed, then a handful more. Each is now fixed, refused or in the [known differences](#known-differences).
+- In one of those sets, 39,386 everyday commands gave 22,040 answers the same, 14,794 refusals and 2,552 that stop in both programs. **More than a third were refused:** bgit still lacks many of Git's options.
 - With `histogram`, `patience` and `minimal`, 114,542 file diffs from five public projects are the same with each. So are 104,000 commit diffs with moved lines in color.
 - The text after `@@` is the same for all 28 languages Git 2.56 knows, on 100,000 made-up lines for each and in the history of 40 projects.
 
 You can run all of this on your own repositories. [CONTRIBUTING.md](../CONTRIBUTING.md#prove-it) says how.
 
-## What the last reviewer said
+## What the last reviewers said
 
-About everything that writes, on 2026-12-25, at commit [`9f04033`](https://github.com/wlkr-si/bgit/commit/9f04033). The server it speaks of is one that still runs version 0.1.0.
+**About everything that writes,** on 2026-12-25, at commit [`a8bb6bc`](https://github.com/wlkr-si/bgit/commit/a8bb6bc). The server it speaks of is one that still runs version 0.1.0.
 
-> **I have nothing left that loses work where Git would have kept it.** On a computer's own disk, kills, Ctrl-C, full disks, many programs at once and power cuts simulated from recordings of what was flushed took no commit that bgit said was made. No drive really lost power. A power cut can take the last line of the log, as with Git. On disks without hard links, such as ExFAT and FAT32 sticks, bgit leaves a lock behind after a `kill -9` more often than Git does, and names the file to delete; deleting it after a killed `commit -a` can make the next commit undo that change, as with Git, and the text stays in the history. In a rare moment there bgit can also make a Git command that runs beside it fail; no work was lost when it did. 0.3.0 may be released, and it may take over the server.
+> **I know of nothing in bgit that loses work where Git would have kept it, on a computer's own disk.** The four faults that made me say no at 94c0e0b are gone, and I looked for others like them in every place where bgit removes or writes a file. I have been wrong once: I said yes to 9f04033, and those faults were in it. Kills, Ctrl-C, full disks, many programs at once and power cuts simulated from recordings took no commit that bgit said was made. No drive really lost power. A power cut can take the last line of the log, as with Git. On disks without hard links, such as ExFAT and FAT32 sticks, bgit leaves a lock behind after a `kill -9` more often than Git does; deleting it after a killed `commit -a` can make the next commit undo that change, as with Git, and the text stays in the history. In a rare moment there bgit can also make a Git command that runs beside it fail; no work was lost when it did. bgit refuses to make a repository in a folder that is itself a link, where Git does it. 0.3.0 may be released, and it may take over the server if the server's data folder is not a link.
+
+**About what `log`, `show`, `diff`, `blame` and `rev-list` print,** on 2026-12-25. At [`e218035`](https://github.com/wlkr-si/bgit/commit/e218035) the reviewer said "No, not yet", named what had to be fixed, refused or listed, and allowed these words once that was done and the reviewer's own checks showed nothing that is not listed:
+
+> **Yes.** The page may say "the same bytes as Git, or a clear refusal", with these words beside it: "in English, for the commands and options bgit knows, and apart from the [known differences](https://github.com/wlkr-si/bgit/blob/main/docs/proof.md#known-differences). Checked against Git 2.56 on Linux and Apple's Git 2.54 on a Mac in more than 250,000 commands; if you find one that differs, it is a bug."
+
+That was done at [`ae6f844`](https://github.com/wlkr-si/bgit/commit/ae6f844). The checks were run there by the one who made the repairs. The reviewer has not looked again.
 
 ## What can still go wrong
 
@@ -92,25 +99,26 @@ About everything that writes, on 2026-12-25, at commit [`9f04033`](https://githu
 
 ## Known differences
 
-Refusals are bgit's own words and exit codes. A few have the wrong words: `:/text` is called not found, and the full path of a file in the folder is called outside the repository. What it refuses is in the [README](../README.md#what-it-leaves-out). Here is where it goes on and does something else than Git 2.56.
+Refusals are bgit's own words and exit codes. A few have the wrong words: `restore` and `blame` say there is no such file when you give its full path, and `diff` with the id of Git's empty tree says that a saved piece is missing. What it refuses is in the [README](../README.md#what-it-leaves-out). Here is where it goes on and does something else than Git 2.56.
 
 **What is printed**
 
-- `gc` says what it packed. `clone` of a folder leaves out the last line, `done.`
+- Language: bgit speaks English, as Git does in the C locale. On Linux Git translates its words, relative dates and the names of months and days, and bgit does not, so `%a`, `%A`, `%b`, `%B`, `%h`, `%p` and `%r` in a date can differ too. Apple's Git is always English.
+- `show A...B`, for two versions with no history in common, prints every commit of both. Git prints only the two.
 - With a path, an excluded version and commit dates that run backwards, `log` and `rev-list` can list a commit more or fewer: 4 of 12,800 random ranges.
-- In color, a blank line added at the end of a file can be marked as a mistake where Git leaves it alone, and a hunk heading that ends in a carriage return and a vertical tab is colored one byte further.
-- C# hunk headings can differ on rare characters, such as superscript digits.
-- bgit speaks English, as Git does in the C locale. In another language Git on Linux translates its words, month and day names and relative dates, and bgit does not, so `%a`, `%A`, `%b`, `%B`, `%h`, `%p` and `%r` in a date can differ too. Apple's Git is always English. `%c`, `%x` and `%X` are refused outside the C locale.
-- A rename of a file that `.gitattributes` marks `-diff` or `binary` is scored as text: where only CRLF became LF, bgit can show a rename that Git does not.
 - A damaged commit, with a date before 1970 or a broken author line, can be printed with other dates.
-- In color, a hunk heading that starts with a no-break space can get a color code that Git leaves out.
-- `status -z --long` answers, where Git refuses the pair.
+- A file that `.gitattributes` marks `-diff` or `binary` can be shown as renamed where Git does not, when only its line ends changed from CRLF to LF.
+- C# hunk headings can differ on rare characters, such as superscript digits.
+- Color can differ in three rare places: a blank line added at the end of a file can be marked as a mistake, and a hunk heading that starts with a no-break space, or ends in a carriage return and a vertical tab, can be colored a little differently.
+- `gc` says what it packed. `clone` of a folder leaves out the last line, `done.`
+- `status -z --long` answers, where Git refuses the pair. Git also stops at a color it does not know in your settings, or at `-c .a=1`, where bgit goes on if the command does not need it.
 - On a terminal, the code that clears the line comes after a server's words, not before.
 - On a Mac, on a branch that holds two names the disk takes for one, `switch` can list the changed files differently.
 - `fetch.output=compact`, `merge.stat=compact`, `color.advice`, `branch.sort` and `column.ui` for `branch` are ignored. The commit editor opens without Git's list of what is staged.
 
 **What is done**
 
+- `init`, `clone`, `snapshot --to` and `serve --root` refuse a folder that is itself a link and say it is "not a folder". Git follows the link. The real path works, and so does `link/.` ([#13](https://github.com/wlkr-si/bgit/issues/13)).
 - A push in which one name is rejected sends nothing. Git sends the others.
 - An amend that changes nothing, within a second of the commit, writes a reflog line that Git leaves out.
 - `gc` never removes anything, and packs what nothing points to as well.
