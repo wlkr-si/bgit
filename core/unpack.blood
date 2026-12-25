@@ -9,6 +9,7 @@ priv struct Part {
     ids: Vec<bgit.Id>
     backs: Vec<u64>
     names: Vec<(u64, bgit.Id)>
+    large: Vec<(u64, u64)>
     trouble: Option<bgit.Refusal>
 }
 
@@ -22,7 +23,7 @@ pub struct Table {
 
 priv fn bad(why: str) -> bgit.Refusal { bgit.Refusal { code: "bad-pack", message: why.clone() } }
 
-priv fn part(from: u64, to: u64) -> Part { Part { from, to, offsets: [], codes: [], crcs: [], ids: [], backs: [], names: [], trouble: .None } }
+priv fn part(from: u64, to: u64) -> Part { Part { from, to, offsets: [], codes: [], crcs: [], ids: [], backs: [], names: [], large: [], trouble: .None } }
 
 priv const WASTE: u64 = 67_108_864
 
@@ -47,14 +48,22 @@ priv fn open_up(body: [u8], at: u64, size: u64, mut k: Kit) -> u64 fails { bgit.
     got.consumed
 }
 
-priv fn step(body: [u8], at: u64, mut k: Kit, mut p: Part) -> u64 fails { bgit.Refusal } {
+priv fn step(body: [u8], at: u64, gate: std.sync.Semaphore, mut k: Kit, mut p: Part) -> u64 fails { bgit.Refusal } {
     let h = bgit.vault.head(body, at)?
+    let weight = if h.size > bgit.LARGE { std.num.min(h.size, bgit.ROOM) } else { 0 }
+    if weight > 0 { std.sync.Semaphore.acquire(gate, weight) }
+    defer if weight > 0 {
+        k.data = []
+        std.sync.Semaphore.release(gate, weight)
+    }
     let used = open_up(body, h.body, h.size, mut k)?
     let end = h.body + used
     let i = p.offsets.len()
     p.offsets.push(at)
     p.codes.push(h.code)
     p.crcs.push(bgit.crc.of(body[at..end]))
+    let size = if h.code < 5 { h.size } else { std.num.max(h.size, bgit.vault.outcome(k.data)) }
+    if size > bgit.LARGE { p.large.push((i, size)) }
     if h.code < 5 {
         p.ids.push(bgit.Id.hash_of(bgit.stow.name_of(h.code), k.data))
         p.backs.push(0)
@@ -123,12 +132,12 @@ priv fn guess(body: [u8], from: u64, to: u64, mut k: Kit) -> u64 {
     end
 }
 
-priv fn read_part(body: [u8], from: u64, to: u64, sure: bool, mut k: Kit) -> Part {
+priv fn read_part(body: [u8], from: u64, to: u64, sure: bool, gate: std.sync.Semaphore, mut k: Kit) -> Part {
     let end = body.len() - 20
     let at = if sure { from } else { guess(body, from, to, mut k) }
     let p = part(at, at)
     while at < to && at < end {
-        at = step(body, at, mut k, mut p) catch {
+        at = step(body, at, gate, mut k, mut p) catch {
             bgit.Refusal { code, message } => {
                 p.trouble = .Some(bgit.Refusal { code, message })
                 break
@@ -280,6 +289,7 @@ pub fn read(body: [u8]) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal 
     let many = (end - 12 + size - 1) / size
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let sums: std.sync.Mutex<[u8; 20]> = std.sync.Mutex.new([0; 20])
+    let gate = std.sync.Semaphore.new(bgit.ROOM)
     let hauls = std.tasks.run_workers(std.num.clamp(many + 1, 1, std.tasks.Tasks.width())) { w =>
         let out: Vec<(u64, Part)> = []
         let k = kit()
@@ -290,7 +300,7 @@ pub fn read(body: [u8]) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal 
         while true {
             let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
             if i >= many { break }
-            out.push((i, read_part(body, 12 + i * size, std.num.min(12 + i * size + size, end), i == 0, mut k)))
+            out.push((i, read_part(body, 12 + i * size, std.num.min(12 + i * size + size, end), i == 0, gate, mut k)))
         }
         out
     }
@@ -303,13 +313,14 @@ pub fn read(body: [u8]) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal 
     let codes: Vec<u8> = Vec.with_capacity(count)
     let backs: Vec<u64> = Vec.with_capacity(count)
     let names: Vec<(u64, bgit.Id)> = []
+    let large: Vec<(u64, u64)> = []
     let at: u64 = 12
     let again = kit()
     for one in move parts {
         let (i, p) = move one
         let limit = std.num.min(12 + i * size + size, end)
         if at >= limit { continue }
-        if p.from != at { p = read_part(body, at, limit, true, mut again) }
+        if p.from != at { p = read_part(body, at, limit, true, gate, mut again) }
         if p.trouble is .Some(r) { fail bgit.Refusal { code: r.code.clone(), message: r.message.clone() } }
         let base = t.offsets.len()
         t.offsets.append_copy(p.offsets)
@@ -318,11 +329,13 @@ pub fn read(body: [u8]) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal 
         codes.append_copy(p.codes)
         backs.append_copy(p.backs)
         for n in p.names { names.push((base + n.0, n.1)) }
+        for n in p.large { large.push((base + n.0, n.1)) }
         at = p.to
         if t.offsets.len() > count { fail bad("the pack holds more pieces than it says") }
     }
     if at != end || t.offsets.len() != count { fail bad("the pack is cut short") }
-    settle(body, mut t, codes, backs, move names)?
+    again.data = []
+    settle(body, mut t, codes, backs, move names, large, gate)?
     t
 }
 
@@ -339,7 +352,27 @@ priv fn check_head(body: [u8]) -> u64 fails { bgit.Refusal } {
 
 priv const NOBODY: u32 = 4_294_967_295
 
-priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move names: Vec<(u64, bgit.Id)>) needs { std.tasks.Tasks } fails { bgit.Refusal } {
+priv struct Heavy {
+    roots: Map<u64, u64>
+    any: u64
+}
+
+priv fn heavy(up: Vec<u32>, codes: Vec<u8>, large: Vec<(u64, u64)>) -> Heavy {
+    let h = Heavy { roots: Map.new(), any: 0 }
+    let passed: Map<u64, u64> = Map.new()
+    for one in large {
+        let at = one.0
+        while up[at] != NOBODY && (passed.lookup(at) ?? 0) < one.1 {
+            passed.insert(at, one.1)
+            at = up[at].to_u64()
+        }
+        if up[at] != NOBODY { continue }
+        if codes[at] < 5 { h.roots.insert(at, std.num.max(h.roots.lookup(at) ?? 0, one.1)) } else { h.any = std.num.max(h.any, one.1) }
+    }
+    h
+}
+
+priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move names: Vec<(u64, bgit.Id)>, large: Vec<(u64, u64)>, gate: std.sync.Semaphore) needs { std.tasks.Tasks } fails { bgit.Refusal } {
     let n = t.offsets.len()
     let up: Vec<u32> = std.Vec.filled(n, NOBODY)
     let wrong: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -381,6 +414,7 @@ priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move n
     let width = std.num.clamp(roots.len() / 4 + 1, 1, std.tasks.Tasks.width())
     let most = std.num.max(274_877_906_944, body.len() * 2000)
     let room = std.num.max(268_435_456, 4_294_967_296 / width)
+    let weighed = heavy(up, codes, large)
     let hauls = std.tasks.run_workers(width) { _w =>
         let k = kit()
         k.most = most
@@ -392,12 +426,21 @@ priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move n
             let c = next.fetch_add(16, std.sync.Ordering.Relaxed)
             if c >= roots.len() { break }
             for i in c..std.num.min(c + 16, roots.len()) {
-                try { spread(body, roots[i], t.ids[roots[i].to_u64()], t.offsets, codes, starts, kids, wait, mut k, mut spare, mut out)? } catch {
-                    bgit.Refusal { code, message } => {
-                        trouble = .Some(bgit.Refusal { code, message })
-                        break
-                    }
+                let most_here = std.num.max(weighed.roots.lookup(roots[i].to_u64()) ?? 0, weighed.any)
+                let weight = std.num.min(most_here * 2, bgit.ROOM)
+                if weight > 0 {
+                    std.sync.Semaphore.acquire(gate, weight)
+                    k.room = 268_435_456
                 }
+                try { spread(body, roots[i], t.ids[roots[i].to_u64()], t.offsets, codes, starts, kids, wait, mut k, mut spare, mut out)? } catch {
+                    bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) }
+                }
+                if weight > 0 {
+                    k.data = []
+                    k.room = room
+                    std.sync.Semaphore.release(gate, weight)
+                }
+                if trouble.is_some() { break }
             }
         }
         (out, trouble)
