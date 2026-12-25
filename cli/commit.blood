@@ -420,12 +420,19 @@ priv fn told_of(path: str, source: str) -> Vec<str> {
     out
 }
 
-priv fn edited(repo: git.Repo, start: str, source: str, draft: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal, std.sys.IoError } {
+priv fn exported(author: str) -> Vec<str> {
+    let open = author.find(" <") ?? author.len()
+    let shut = author.find("> ") ?? 0
+    if shut < open + 2 { return [] }
+    ["GIT_AUTHOR_NAME=${author[0..open]}", "GIT_AUTHOR_EMAIL=${author[open + 2..shut]}", "GIT_AUTHOR_DATE=@${author[shut + 2..author.len()]}"]
+}
+
+priv fn edited(repo: git.Repo, start: str, source: str, draft: str, given: [str]) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal, std.sys.IoError } {
     let path = "${repo.git_dir}/COMMIT_EDITMSG"
     let note = "\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n"
     comment_mark(repo)?
     std.sys.write_text(path, "$start$note")?
-    if !bgit.cli.hook.run_on(repo, "prepare-commit-msg", told_of(path, source), draft)? { fail bgit.Refusal { code: "refused", message: "the prepare-commit-msg hook said no; nothing was committed" } }
+    if !bgit.cli.hook.run_on(repo, "prepare-commit-msg", told_of(bgit.cli.hook.near(repo, path), source), draft, given)? { fail bgit.Refusal { code: "refused", message: "the prepare-commit-msg hook said no; nothing was committed" } }
     if !std.sys.Stdio.is_tty(0) && std.sys.Env.var("GIT_EDITOR").is_none() { fail bad("there is no message; use -m") }
     let editor = std.sys.Env.var("GIT_EDITOR") ?? setting(repo, "core", "editor") ?? std.sys.Env.var("VISUAL") ?? std.sys.Env.var("EDITOR") ?? "vi"
     if !bgit.cli.hook.call("/bin/sh", ["-c", "$editor \"$@\"", editor, path.clone()], repo.root)? { return .None }
@@ -531,12 +538,35 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     }
     let ordinary = if repo.git_dir == "${repo.root}/.git" { ".git/index" } else { "${repo.git_dir}/index" }
     if draft.is_empty() { draft = ordinary.clone() }
+    let who = person_or(repo, "AUTHOR", easy)?
+    let author = "$who ${moment(repo, "AUTHOR")?}"
+    if a.amend && bgit.names.read(repo, "HEAD") is .Some(id) {
+        let v0 = bgit.vault.open(repo.objects_dir())?
+        defer bgit.vault.close(move v0)
+        let r0 = bgit.vault.Reader.new()
+        r0.expect(v0, id, bgit.vault.COMMIT)?
+        for l in std.text.from_utf8_lossy(r0.data).lines() {
+            if l.is_empty() { break }
+            if l.starts_with("author ") { author = l[7..l.len()].clone() }
+        }
+    }
+    if a.author != "" || a.date != "" {
+        let cut = author.find("> ") ?? author.len()
+        let name = if a.author != "" { a.author.clone() } else { author[0..cut + 1].clone() }
+        if !name.contains(" <") || !name.ends_with(">") { fail bad("--author needs the form 'Name <email>'") }
+        let time = if a.date != "" { stamp(a.date)? } else { author[std.num.min(cut + 2, author.len())..author.len()].clone() }
+        author = "$name $time"
+    }
+    let silent = a.messages.len() > 0 || a.file != "" || a.keep_words
+    let given = exported(author)
+    let quiet_given = exported(author)
+    if silent { quiet_given.push("GIT_EDITOR=:") }
     if !a.skip_hooks && bgit.cli.hook.path_of(repo, "pre-commit") is .Some(_) {
         if a.all {
             away = bgit.refs.stand_aside(repo, lock)
             bgit.refs.pause(held)?
         }
-        let fine = bgit.cli.hook.run_on(repo, "pre-commit", [], draft)?
+        let fine = bgit.cli.hook.run_on(repo, "pre-commit", [], draft, quiet_given)?
         if a.all {
             back(repo, held, watch, mut hit)?
             clear(mut away)
@@ -602,6 +632,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     let hollow = parents.len() == 0 && d.index.entries.len() == 0 || parents.len() == 1 && tree == base_tree
     if a.amend && !a.empty && hollow { fail bgit.Refusal { code: "refused", message: "amending would leave the commit empty; add --allow-empty, or drop the commit with git reset HEAD^" } }
     let words = ""
+    let template = ""
     let source = "message"
     let ready = false
     if a.messages.len() > 0 {
@@ -627,7 +658,13 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
             start = "${squashed ?? ""}${merged ?? ""}"
             source = if squashed is .Some(_) { "squash" } else if merged is .Some(_) || others.len() > 0 { "merge" } else { "" }
         }
-        let left = !a.amend && !source.is_empty()
+        if source.is_empty() && setting(repo, "commit", "template") is .Some(set) {
+            let path = if set.starts_with("~/") { "${std.sys.home_dir() ?? ""}/${set[2..set.len()]}" } else if set.starts_with("/") { set.clone() } else { "${repo.root}/$set" }
+            template = std.sys.Fs.read_text(path) catch { _ => fail bad("could not read '$set'") }
+            start = template.clone()
+            source = "template"
+        }
+        let left = !a.amend && !source.is_empty() && source != "template"
         words = if a.keep_words || (left && start != "" && !std.sys.Stdio.is_tty(0)) {
             if left && !a.keep_words { comment_mark(repo)? }
             tidy(start, left && !a.keep_words)
@@ -637,7 +674,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
             away = bgit.refs.stand_aside(repo, lock)
             bgit.refs.pause(held)?
         }
-            let said = edited(repo, start, source, draft)?
+            let said = edited(repo, start, source, draft, given)?
             if stopped(watch, mut hit, true)? { fail bgit.Refusal { code: "refused", message: "interrupted, so nothing was committed" } }
             if a.all {
                 back(repo, held, watch, mut hit)?
@@ -649,9 +686,16 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
             text
         }
     }
-    let who = person_or(repo, "AUTHOR", easy)?
     let me = person_or(repo, "COMMITTER", easy)?
     if a.sign_off && !words.trim().is_empty() { words = signed(words, me) }
+    if source == "template" && !a.no_words {
+        let untouched = tidy(template, !a.keep_words)
+        let after: str = if words.starts_with(untouched) { words[untouched.len()..words.len()].clone() } else { "" }
+        if words.starts_with(untouched) && !untouched.is_empty() && after.split("\n").all({ line => line.starts_with("Signed-off-by: ") || line.trim().is_empty() }) {
+            std.sys.Stdio.eprintln("Aborting commit; you did not edit the message.")
+            return 1
+        }
+    }
     if !ready && bgit.cli.hook.path_of(repo, "prepare-commit-msg") is .Some(_) {
         let path = "${repo.git_dir}/COMMIT_EDITMSG"
         std.sys.write_text(path, words)?
@@ -659,7 +703,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
             away = bgit.refs.stand_aside(repo, lock)
             bgit.refs.pause(held)?
         }
-        let fine = bgit.cli.hook.run_on(repo, "prepare-commit-msg", told_of(path, source), draft)?
+        let fine = bgit.cli.hook.run_on(repo, "prepare-commit-msg", told_of(bgit.cli.hook.near(repo, path), source), draft, quiet_given)?
         if a.all {
             back(repo, held, watch, mut hit)?
             clear(mut away)
@@ -677,7 +721,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
             away = bgit.refs.stand_aside(repo, lock)
             bgit.refs.pause(held)?
         }
-        let fine = bgit.cli.hook.run_on(repo, "commit-msg", [path.clone()], draft)?
+        let fine = bgit.cli.hook.run_on(repo, "commit-msg", [bgit.cli.hook.near(repo, path)], draft, quiet_given)?
         if a.all {
             back(repo, held, watch, mut hit)?
             clear(mut away)
@@ -692,24 +736,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
         std.sys.Stdio.eprintln("Aborting commit due to empty commit message.")
         return 1
     }
-    let when = moment(repo, "AUTHOR")?
     let now = moment(repo, "COMMITTER")?
-    let author = "$who $when"
-    if a.amend {
-        let line = ""
-        for l in std.text.from_utf8_lossy(old_raw).lines() {
-            if l.is_empty() { break }
-            if l.starts_with("author ") { line = l[7..l.len()].clone() }
-        }
-        author = line
-    }
-    if a.author != "" || a.date != "" {
-        let cut = author.find("> ") ?? author.len()
-        let name = if a.author != "" { a.author.clone() } else { author[0..cut + 1].clone() }
-        if !name.contains(" <") || !name.ends_with(">") { fail bad("--author needs the form 'Name <email>'") }
-        let time = if a.date != "" { stamp(a.date)? } else { author[std.num.min(cut + 2, author.len())..author.len()].clone() }
-        author = "$name $time"
-    }
     let text: Vec<u8> = []
     text.push_str("tree ${tree.hex()}\n")
     for p in parents { text.push_str("parent ${p.hex()}\n") }
@@ -742,9 +769,9 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "REVERT_HEAD", "SQUASH_MSG", "AUTO_MERGE", "MERGE_LABELS"] { std.sys.Fs.remove("${repo.git_dir}/$name") ?? () }
     bgit.refs.pause(held)?
     if stopped(watch, mut hit, false)? { return 1 }
-    let _ = bgit.cli.hook.run_on(repo, "post-commit", [], ordinary)?
+    let _ = bgit.cli.hook.run_on(repo, "post-commit", [], ordinary, quiet_given)?
     if stopped(watch, mut hit, false)? { return 1 }
-    if a.amend { if head is .Some(was) { let _ = bgit.cli.hook.told(repo, "post-rewrite", ["amend"], "${was.hex()} ${id.hex()}\n")? } }
+    if a.amend { if head is .Some(was) { let _ = bgit.cli.hook.told(repo, "post-rewrite", ["amend"], "${was.hex()} ${id.hex()}\n", given)? } }
     if stopped(watch, mut hit, false)? { return 1 }
     if a.quiet { return 0 }
     let after = bgit.vault.open(repo.objects_dir())?

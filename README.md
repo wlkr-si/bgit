@@ -100,10 +100,13 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 - Git filters, such as large file storage, and `working-tree-encoding`. Where Git would run one, `switch`, `restore`, `pull`, `add`, `status`, `diff` and `blame` stop and touch nothing. `clone` writes those files exactly as they are stored and says how many.
 - SHA-256 repositories, partial clones, and split or sparse indexes.
 - History with replaced versions (`git replace`) or grafts. Every command but `fetch` and `push` stops.
+- `branch.sort`, `column.ui` and `column.branch` only change how a list looks, and `bgit branch` does not follow them: one branch a line, by name.
+- The commit editor opens without Git's list of what is staged and what is not.
+- `fetch.all` with more than one remote, `fetch.pruneTags` when pruning, and `pull` with `pull.rebase` set while there are changes not committed. bgit stops.
 - Commits written in an encoding other than UTF-8, Latin-1, Latin-2 and Latin-9. `log`, `show`, `rev-list` and `blame` stop where they would print one.
 - In a sparse checkout, `switch`, `pull`, the long `status` and adding a new file.
 - The long `status` during a rebase or `git am`.
-- `branch` can list, make, delete and rename with `-m`. Its other flags, such as `-u`, `-M` and `--contains`, stop.
+- `branch` can list, make, delete and rename with `-m` and `-M`. Its other flags, such as `-u` and `--contains`, stop.
 - Changing branch during a merge, rebase, cherry-pick or revert.
 - Changing branch when a staged file would have to make way, when the other version would overwrite an ignored file, or when ignored files would have to be deleted to put a file where their folder is. Git carries on in some of these.
 - `status` and `diff` when a submodule holds changes of its own.
