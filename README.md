@@ -99,6 +99,8 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 - Settings it cannot carry out. Where Git would stop on a settings file, bgit stops too. A command that writes or sends also stops when a settings file cannot be read, a setting is not UTF-8 text, an `includeIf` condition is one bgit does not know, `core.sharedRepository` is set, or hooks are named with `hook.NAME.event`.
 - Git filters, such as large file storage, and `working-tree-encoding`. Where Git would run one, `switch`, `restore`, `pull`, `add`, `status`, `diff` and `blame` stop and touch nothing. `clone` writes those files exactly as they are stored and says how many.
 - SHA-256 repositories, partial clones, and split or sparse indexes.
+- History with replaced versions (`git replace`) or grafts. Every command but `fetch` and `push` stops.
+- Commits written in an encoding other than UTF-8, Latin-1, Latin-2 and Latin-9. `log`, `show`, `rev-list` and `blame` stop where they would print one.
 - In a sparse checkout, `switch`, `pull`, the long `status` and adding a new file.
 - The long `status` during a rebase or `git am`.
 - `branch` can list, make, delete and rename with `-m`. Its other flags, such as `-u`, `-M` and `--contains`, stop.
