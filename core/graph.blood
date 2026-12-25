@@ -75,15 +75,27 @@ priv fn open_end(line: Vec<Spot>, mine: Set<git.Oid>) -> bool {
     false
 }
 
+priv fn folder(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: git.Oid) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
+    r.expect(v, bgit.Id.of(id), bgit.vault.TREE)?
+    let out: Vec<u8> = []
+    out.push_bytes(r.data)
+    out
+}
+
+priv fn version(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: git.Oid) -> bgit.look.Commit needs { std.sys.Fs } fails { bgit.Refusal } {
+    r.expect(v, bgit.Id.of(id), bgit.vault.COMMIT)?
+    bgit.look.commit(r.data)?
+}
+
 priv fn walk_tree(
-    mut store: git.object.Store, tree: git.Oid, old: Option<git.Oid>, mut seen: Set<git.Oid>, mut out: Vec<git.Oid>, depth: u64,
-) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: git.Oid, old: Option<git.Oid>, mut seen: Set<git.Oid>, mut out: Vec<git.Oid>, depth: u64,
+) needs { std.sys.Fs } fails { bgit.Refusal } {
     if depth > 512 { fail bgit.Refusal { code: "unsupported", message: "folders are nested too deeply" } }
     if old is .Some(o) && o == tree { return }
     if !seen.insert(tree) { return }
     out.push(tree)
-    let data = store.read(tree)?.data
-    let before: Vec<u8> = if old is .Some(o) { store.read(o)?.data } else { [] }
+    let data = folder(v, mut r, tree)?
+    let before: Vec<u8> = if old is .Some(o) { folder(v, mut r, o)? } else { [] }
     let at: u64 = 0
     let back: u64 = 0
     while at < data.len() {
@@ -106,7 +118,7 @@ priv fn walk_tree(
         }
         if same is .Some(o) && o == e.oid { continue }
         if e.is_dir() {
-            walk_tree(mut store, e.oid, same, mut seen, mut out, depth + 1)?
+            walk_tree(v, mut r, e.oid, same, mut seen, mut out, depth + 1)?
         } else if seen.insert(e.oid) {
             out.push(e.oid)
         }
@@ -114,8 +126,11 @@ priv fn walk_tree(
 }
 
 pub fn missing(
-    mut store: git.object.Store, wants: Vec<git.Oid>, haves: Vec<git.Oid>,
-) -> Vec<git.Oid> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    repo: git.Repo, wants: Vec<git.Oid>, haves: Vec<git.Oid>,
+) -> Vec<git.Oid> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
     let mine: Set<git.Oid> = Set.new()
     let queued: Set<git.Oid> = Set.new()
     let commits: Map<git.Oid, bgit.look.Commit> = Map.new()
@@ -124,11 +139,18 @@ pub fn missing(
     let out: Vec<git.Oid> = []
     let seen: Set<git.Oid> = Set.new()
     for h in haves {
-        if !store.exists(h) { continue }
-        let (at, kind) = peel(mut store, h)?
+        if !v.has(bgit.Id.of(h)) { continue }
+        let at = h
+        let kind = r.load(v, bgit.Id.of(at))?
+        for _ in 0u64..100_000u64 {
+            if kind != bgit.vault.TAG { break }
+            let (to, _) = bgit.look.tag_target(r.data)?
+            at = to
+            kind = r.load(v, bgit.Id.of(at))?
+        }
         if at != h { let _ = seen.insert(h) }
-        if !(kind is .Commit) || !mine.insert(at) { continue }
-        let c = load(mut store, at)?
+        if kind != bgit.vault.COMMIT || !mine.insert(at) { continue }
+        let c = version(v, mut r, at)?
         let _ = queued.insert(at)
         queue(mut line, Spot { time: c.time, oid: at })
         commits.insert(at, c)
@@ -136,21 +158,21 @@ pub fn missing(
     for w in wants {
         let at = w
         loop {
-            let kind = store.read_header(at)?.kind
-            if kind is .Tag {
+            let kind = r.load(v, bgit.Id.of(at))?
+            if kind == bgit.vault.TAG {
                 if seen.insert(at) { out.push(at) }
-                let (to, _) = bgit.look.tag_target(store.read(at)?.data)?
+                let (to, _) = bgit.look.tag_target(r.data)?
                 at = to
                 continue
             }
-            if kind is .Commit {
+            if kind == bgit.vault.COMMIT {
                 if queued.insert(at) {
-                    let c = load(mut store, at)?
+                    let c = version(v, mut r, at)?
                     queue(mut line, Spot { time: c.time, oid: at })
                     commits.insert(at, c)
                 }
-            } else if kind is .Tree {
-                walk_tree(mut store, at, .None, mut seen, mut out, 0)?
+            } else if kind == bgit.vault.TREE {
+                walk_tree(v, mut r, at, .None, mut seen, mut out, 0)?
             } else if seen.insert(at) {
                 out.push(at)
             }
@@ -166,7 +188,7 @@ pub fn missing(
             let news = own && mine.insert(p)
             let first = queued.insert(p)
             if !news && !first { continue }
-            if !commits.contains(p) { commits.insert(p, load(mut store, p)?) }
+            if !commits.contains(p) { commits.insert(p, version(v, mut r, p)?) }
             if commits.get_view(p) is .Some(c) { queue(mut line, Spot { time: c.time, oid: p }) }
         }
     }
@@ -180,7 +202,7 @@ pub fn missing(
             let first = c.parents[0]
             if commits.get_view(first) is .Some(f) { old = .Some(f.tree) }
         }
-        walk_tree(mut store, tree, old, mut seen, mut out, 0)?
+        walk_tree(v, mut r, tree, old, mut seen, mut out, 0)?
     }
     out
 }

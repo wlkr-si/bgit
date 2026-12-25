@@ -183,6 +183,7 @@ pub fn mend(repo: git.Repo) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys
 priv struct Spot {
     at: u64
     oid: git.Oid
+    n: u64
 }
 
 priv fn find(spots: Vec<Spot>, at: u64) -> Option<u64> {
@@ -197,7 +198,7 @@ priv fn find(spots: Vec<Spot>, at: u64) -> Option<u64> {
 }
 
 pub fn bundle(
-    repo: git.Repo, mut store: git.object.Store, wanted: Vec<git.Oid>, level: u8,
+    repo: git.Repo, wanted: Vec<git.Oid>, level: u8,
 ) -> bgit.pack.Builder needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let b = bgit.pack.Builder.new(level)
     let going: Set<git.Oid> = Set.with_capacity(wanted.len())
@@ -209,17 +210,19 @@ pub fn bundle(
         if !f.name.ends_with(".idx") { continue }
         let stem = "${dir}/${f.name[0..f.name.len() - 4]}"
         if !std.sys.Fs.exists("${stem}.pack")? { continue }
-        let ix = git.pack.parse_idx_options(.Sha1, std.sys.Fs.read("${stem}.idx")?, false)?
+        let listed = std.sys.Fs.read("${stem}.idx")?
+        if listed.len() < 1032 || std.bytes.load_u32_be(listed, 0) != 0xFF74_4F63 { continue }
+        let ix = git.pack.parse_idx_options(.Sha1, listed.clone(), false)?
         let hits: Vec<Spot> = []
         for w in wanted {
             if done.contains(w) { continue }
-            if ix.find(w) is .Some(at) { hits.push(Spot { at, oid: w }) }
+            if ix.find(w) is .Some(at) { hits.push(Spot { at, oid: w, n: 0 }) }
         }
         if hits.len() < 16 { continue }
         let spots: Vec<Spot> = Vec.with_capacity(ix.len())
         for i in 0..ix.len() {
             let .Some(oid) = ix.oid_at(i) else { continue }
-            if ix.find(oid) is .Some(at) { spots.push(Spot { at, oid }) }
+            if ix.find(oid) is .Some(at) { spots.push(Spot { at, oid, n: i }) }
         }
         spots.sort_by { a, b => a.at.cmp(b.at) }
         hits.sort_by { a, b => a.at.cmp(b.at) }
@@ -229,6 +232,8 @@ pub fn bundle(
         for h in hits {
             let .Some(i) = find(spots, h.at) else { continue }
             let end = if i + 1 < spots.len() { spots[i + 1].at } else { limit }
+            let sum = 1032 + ix.len() * 20 + spots[i].n * 4
+            if sum + 4 > listed.len() || bgit.crc.of(raw.view_of()[h.at..end]) != std.bytes.load_u32_be(listed, sum) { continue }
             let head = bgit.pack.head(raw, h.at, end)?
             let base: Option<git.Oid> = if head.code == 6 {
                 if find(spots, head.base) is .Some(j) { .Some(spots[j].oid) } else { .None }
@@ -241,10 +246,18 @@ pub fn bundle(
             let _ = done.insert(h.oid)
         }
     }
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
     for w in wanted {
         if !done.insert(w) { continue }
-        let o = store.read(w)?
-        b.add(w, o.kind, o.data)
+        let kind = r.load(v, bgit.Id.of(w))?
+        b.add(w, match kind {
+            bgit.vault.COMMIT => .Commit,
+            bgit.vault.TREE => .Tree,
+            bgit.vault.TAG => .Tag,
+            _ => .Blob,
+        }, r.data)
     }
     let _ = b.finish()
     b
