@@ -46,7 +46,7 @@ Every command below was killed at a random moment, then `git` checked what was l
 | --- | --- |
 | `add` and `commit`, 150 rounds, 114 killed partway | All 187 confirmed versions still there. The files were never touched and the next run finished the job |
 | `switch`, 150 rounds, 74 killed partway | Running it again finished the job every time |
-| `gc`, 150 rounds, 150 killed partway | None of 16,740 pieces lost. A killed run can leave a small unused file behind |
+| `gc`, 150 rounds, 150 killed partway | None of 16,740 pieces lost. A killed run can leave an unused file behind, at worst a pack without its index |
 | The server, 150 kills, 146 during a push | All 157 confirmed versions still there |
 | `save` and `receive`, 150 rounds, 293 kills | All 157 confirmed versions still there, and both folders the same after the next run |
 
@@ -209,6 +209,6 @@ The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already
 ## Not proven
 
 - Windows, and Linux on ARM.
-- A power cut during `add`, `commit`, `switch` or `gc`. Only kills were tried.
+- A real power cut. What was tried instead is a recording of every write and flush of 35 commands, among them `add`, `commit`, `switch`, `gc`, `fetch`, `pull`, `clone`, `save`, the server and `snapshot`, replayed as far as each flush. No repository was left broken. The last reflog line and the name of the folder `clone` or `init` had just made could be lost, as they can with Git.
 - `gc` on a repository of more than about 300 MB.
 - A folder synced through the server that is much larger than 10 MB.
