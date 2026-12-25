@@ -166,6 +166,17 @@ priv fn width_of(n: u64) -> u64 {
     w
 }
 
+priv fn came_from(v: bgit.vault.Vault, mut r: bgit.vault.Reader, repo: git.Repo, tree: bgit.Id, path: str) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    let x = bgit.index.read(repo.git_dir)?
+    let .Some(held) = x.find(path) else { fail bgit.Refusal { code: "not-found", message: "there is no file '$path' in HEAD or ready to be committed" } }
+    let bare = x.entries[held].id == bgit.Id.hash_of("blob", "") && (try { std.sys.Fs.lstat("${repo.root}/$path")?.len > 0 } catch { std.sys.IoError { .. } => false })
+    let list = bgit.state.staged(v, x, tree)?
+    bgit.renames.find(mut list, v, mut r, 1000, Map.new())?
+    for c in list { if c.renamed && c.path.view_of().eq(path) { return bgit.text_of(c.old_path) ?? path.clone() } }
+    if (bare || !list.any({ c => c.path.view_of().eq(path) })) && list.any({ c => c.new_mode == 0 || c.renamed }) { fail bgit.Refusal { code: "unsupported", message: "$path is only marked to be added and another file is gone, which bgit blame does not put together; use git blame" } }
+    path.clone()
+}
+
 priv fn had_returns(v: bgit.vault.Vault, repo: git.Repo, path: str) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     let x = bgit.index.read(repo.git_dir)?
     let .Some(k) = x.find(path) else { return false }
@@ -201,8 +212,11 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
     let id = bgit.names.parse(at.repo, v, mut r, if rev.is_empty() { "HEAD" } else { rev })?
     let n = h.number(v, bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)?)
     h.load(v, mut r, n)?
+    let fresh = rev.is_empty() && !at.repo.root.is_empty()
+    let origin = path.clone()
+    if fresh && bgit.blame.sort_at(h, v, mut r, n, path)? == 0 { origin = came_from(v, mut r, at.repo, h.tree(n), path)? }
     let saved: Vec<u8> = []
-    if bgit.blame.blob_at(h, v, mut r, n, path)? is .Some(blob) {
+    if bgit.blame.blob_at(h, v, mut r, n, origin)? is .Some(blob) {
         r.expect(v, blob, bgit.vault.BLOB)?
         saved.push_bytes(r.data)
     } else if !rev.is_empty() || at.repo.root.is_empty() {
@@ -210,7 +224,6 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
     }
     let text: Vec<u8> = saved.clone()
     let sort: u32 = 8
-    let fresh = rev.is_empty() && !at.repo.root.is_empty()
     let attrs = bgit.attrs.Attrs.under(at.repo.root, bgit.attrs.habits(at.repo))
     let kind = attrs.of(path)
     if kind.outside { fail bgit.Refusal { code: "unsupported", message: "$path has a diff driver that changes what is shown, which bgit does not run; use git blame" } }
@@ -232,7 +245,7 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
     let (lo, hi) = range(a.range, total)?
     let given: Vec<bgit.blame.Given> = []
     let hand: Vec<bgit.blame.Seg> = [bgit.blame.Seg { line: lo, count: hi - lo, from: lo }]
-    let tracked = bgit.blame.sort_at(h, v, mut r, n, path)?
+    let tracked = bgit.blame.sort_at(h, v, mut r, n, origin)?
     if fresh && !text.view_of().eq(saved) {
         if std.sys.Fs.exists("${at.repo.git_dir}/MERGE_HEAD") ?? false { fail bgit.Refusal { code: "unsupported", message: "a merge is not finished, and bgit blame does not look into the branch being merged; use git blame" } }
         let w = bgit.lines.Work.new()
@@ -240,10 +253,10 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
         let up: Vec<bgit.blame.Seg> = []
         let stay: Vec<bgit.blame.Seg> = []
         bgit.blame.pass(edits, hand, mut up, mut stay)
-        for one in stay { given.push(bgit.blame.Given { commit: .None, path: path.clone(), seg: one, before: if tracked == sort { .Some((n, path.clone())) } else { .None } }) }
+        for one in stay { given.push(bgit.blame.Given { commit: .None, path: path.clone(), seg: one, before: if tracked == sort { .Some((n, origin.clone())) } else { .None } }) }
         hand = move up
     }
-    if hand.len() > 0 { for one in move bgit.blame.trace(mut h, v, mut r, n, path, move hand, a.first)? { given.push(move one) } }
+    if hand.len() > 0 { for one in move bgit.blame.trace(mut h, v, mut r, n, origin, move hand, a.first)? { given.push(move one) } }
     given.sort_by { x, y => x.seg.line.cmp(y.seg.line) }
     let joined: Vec<bgit.blame.Given> = []
     for one in move given {
