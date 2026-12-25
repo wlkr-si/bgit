@@ -12,11 +12,40 @@ priv fn draft(dir: str, start: str) -> str needs { std.sys.Fs } {
     "$dir/$start${pid}_$nonce"
 }
 
-pub fn claim(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .CreateNew)?
-    let locked: Option<()> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+pub fn own(path: str) -> (str, std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = path.clone()
+    let turn: u32 = 0
+    loop {
+        if turn > 8 { fail std.sys.IoError { kind: .Other { code: 5 }, path: at.clone() } }
+        let fd = std.sys.Fs.open(at, .ReadWriteCreateNew)?
+        let locked: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        match locked {
+            .Ok(_) => if std.sys.Fs.exists(at) ?? false { return (at, fd) },
+            .Err(e) => if !(e.kind is .WouldBlock) {
+                std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.remove(at) ?? ()
+                fail std.sys.IoError { kind: e.kind, path: at.clone() }
+            },
+        }
+        std.sys.Fs.close_quiet(move fd)
+        turn += 1
+        at = "${path}_$turn"
+    }
+}
+
+pub fn claim(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (at, fd) = own(path)?
     let _ = std.os.into_raw(move fd)
-    if locked is .None { fail std.sys.IoError { kind: .Other { code: 5 }, path: path.clone() } }
+    at
+}
+
+pub fn clear(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked: Option<()> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+    if locked is .None { return }
+    if path.ends_with(".keep") { unfinished(path) }
+    gone(path)?
 }
 
 pub fn dead(path: str) -> bool needs { std.sys.Fs } {
@@ -30,13 +59,12 @@ pub fn dead(path: str) -> bool needs { std.sys.Fs } {
 
 priv fn hold(dir: str, stem: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = "$stem.keep"
-    let made = draft(dir, "tmp_keep_bgit_")
-    let raw = std.os.into_raw(std.sys.Fs.open(made, .CreateNew)?)
+    let (made, open) = own(draft(dir, "tmp_keep_bgit_"))?
+    let raw = std.os.into_raw(move open)
     let fd = std.os.from_raw(raw)
     let held: Result<bool, std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, "${mine()}$raw$STILL")?
         std.sys.Fs.sync(fd, .Ordered)?
-        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
         let linked: Result<(), std.sys.IoError> = try std.sys.Fs.link_os(std.path.OsPath.from_str(made), std.path.OsPath.from_str(path))
         match linked {
             .Ok(_) => .Ok(true),
@@ -106,12 +134,9 @@ pub fn left_behind(packs: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     for e in std.sys.Fs.list(packs) ?? [] {
         let path = bgit.join(packs, e.name)
         if e.name.ends_with(".keep") {
-            if bgit.disk.text(path) is .Some(text) && text.starts_with("bgit ") && text.ends_with(STILL) && dead(path) {
-                unfinished(path)
-                gone(path)?
-            }
-        } else if e.name.starts_with("tmp_") && e.name.contains("_bgit_") && dead(path) {
-            gone(path)?
+            if bgit.disk.text(path) is .Some(text) && text.starts_with("bgit ") && text.ends_with(STILL) { clear(path)? }
+        } else if e.name.starts_with("tmp_") && e.name.contains("_bgit_") {
+            clear(path)?
         }
     }
 }
