@@ -16,28 +16,30 @@ bgit clone git@github.com:you/project
 
 ## How much faster
 
-The Linux kernel, 1.5 million commits:
+The Linux kernel, 1.5 million commits, on a six-core desktop with Git 2.56 and bgit 0.3.0:
 
-| | git | bgit | 6 cores | 16 threads |
-| --- | ---: | ---: | ---: | ---: |
-| `log` | 17.8 s | 3.4 s | 5.2x | 10.4x |
-| `log --oneline` | 13.2 s | 3.3 s | 4.0x | 8.1x |
-| `rev-list --count HEAD` | 11.0 s | 1.9 s | 5.7x | 10.3x |
-| `log --author=torvalds` | 16.0 s | 3.5 s | 4.5x | 8.4x |
-| `log -S mutex_lock v6.0..v6.1` | 5.6 s | 2.0 s | 2.9x | 4.3x |
-| `log -p -2000` | 1.34 s | 0.23 s | 6.0x | 8.8x |
-| `log -- MAINTAINERS` | 6.4 s | 2.1 s | 3.1x | 5.6x |
-| `log -- kernel/sched` | 1.8 s | 1.8 s | 1.0x | 1.9x |
-| `diff v6.0 v6.1` | 4.4 s | 0.59 s | 7.5x | 13.0x |
-| `blame MAINTAINERS` | 44.4 s | 15.9 s | 2.8x | 5.7x |
-| `status` | 151 ms | 68 ms | 2.2x | 2.9x |
-| `log -20` | 5.5 ms | 8.1 ms | 0.7x | 0.9x |
+| | git | bgit | faster |
+| --- | ---: | ---: | ---: |
+| `log` | 18.1 s | 3.8 s | 4.7x |
+| `log --oneline` | 13.3 s | 3.8 s | 3.5x |
+| `rev-list --count HEAD` | 11.2 s | 1.9 s | 5.9x |
+| `log --author=torvalds` | 16.2 s | 3.7 s | 4.4x |
+| `log -S mutex_lock v6.0..v6.1` | 5.7 s | 2.1 s | 2.7x |
+| `log -p -2000` | 1.45 s | 0.29 s | 4.9x |
+| `log -- MAINTAINERS` | 6.9 s | 2.3 s | 3.0x |
+| `log -- kernel/sched` | 1.9 s | 2.0 s | 1.0x |
+| `diff v6.0 v6.1` | 4.4 s | 0.66 s | 6.7x |
+| `blame MAINTAINERS` | 44.9 s | 16.8 s | 2.7x |
+| `status` | 150 ms | 69 ms | 2.2x |
+| `log -20` | 5.8 ms | 9.8 ms | 0.6x |
 
-The times are from a six-core desktop with Git 2.56. The last column is an older 16-thread server with Git 2.43. Each is the middle of several runs, with the repository already in memory and no commit-graph file, which is how a new clone arrives. Git's commit-graph file helps both, and on most commands it helps bgit more: with one, `log -- kernel/sched` takes 0.28 s against 1.1 s. [Every number is here](docs/proof.md#speed).
+Each is the middle of five runs, with the repository already in memory and no commit-graph file, which is how a new clone arrives. Git's commit-graph file helps both, and on most commands it helps bgit more: with one, `log -- kernel/sched` takes 0.30 s against 1.2 s.
 
-Adding the kernel's 98,249 files to a new repository takes 3.4 s against 24.2 s, and leaves 345 MB on the disk instead of 726 MB, with the same commit id.
+A command that stops after a few results can be slower than Git, up to 15 times: `log --author=Greg -5` takes 1.8 s against 0.15 s. [Every number is here](docs/proof.md#speed), with where bgit is slower.
 
-The more cores, the bigger the gap. On a small repository both take a few milliseconds and there is nothing to win.
+Adding the kernel's source, about 98,000 files, to a new repository takes 3.8 s against 24.1 s, with the same result.
+
+On a small repository both take a few milliseconds and there is nothing to win.
 
 `tools/bench REPOSITORY` times both on any repository on your machine.
 

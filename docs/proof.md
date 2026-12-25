@@ -71,8 +71,8 @@ About everything that writes, on 2026-12-25, at commit [`9f04033`](https://githu
 - **USB sticks and other ExFAT or FAT disks.** They have no hard links, so after a `kill -9` bgit cannot prove that a lock is its own. It leaves it and names the file to delete. Of 120 commits killed at random, 54 on ExFAT and 64 on FAT32 left one, against 22 and 36 with Git. On other disks bgit clears its own locks.
 - **Huge files need memory.** Git streams large files and bgit holds them. Adding five new files of 1.1 GB took 2.1 GB of memory against Git's 11 MB, and cloning five such files took 1.2 GB against 16 MB. Over plain `http` the whole answer is held as well. Files over 2 GiB are refused.
 - **Some things are slower than in Git.**
-  - Asking for a few results, such as `log -5 -- PATH` or `blame -L`: up to 13 times in [the table below](#where-bgit-is-slower).
-  - Small commits, because bgit waits for the disk before it says "committed" and Git mostly does not. On a Mac, `commit` after `add` took 41 ms against 25, and `commit -a` of one file 50 ms against 26.
+  - Asking for a few results, such as `log -5 -- PATH` or `blame -L`: up to 15 times in [the table below](#where-bgit-is-slower).
+  - Small commits, because bgit waits for the disk before it says "committed" and Git mostly does not. On a Mac, `commit` after `add` took 41 ms against 25, and `commit -a` of one file 50 ms against 26. On six Linux cores with the whole kernel source, `commit -a` of one file took 143 ms against 115.
   - Changing branch on Linux with btrfs, about twice on a busy machine. Each file is written inside `.git` and moved into place, so a kill leaves no half-written file.
   - `gc` when the cores are busy. On git/git it took 3.9 s against 6.5 s, but 24 s of processor against 7 s.
 - **`gc` beside other tidying.** When several Git tidyings overlap, Git can lose history to itself. With `bgit gc` beside them that happened in 1 of 160 hard runs, with `git gc` in 18 of 90, and with neither in 0 of 160.
@@ -130,29 +130,44 @@ Refusals are bgit's own words and exit codes. A few have the wrong words: `:/tex
 
 ## Speed
 
-The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already in memory, git and bgit took turns, and each number is the middle run. `tools/bench` prints these tables.
+The Linux kernel, 1,531,069 commits, already in memory. git and bgit took turns and each number is the middle of five runs. The six-core numbers are from an Intel i5-9500T (2019) with Git 2.56.0 and bgit 0.3.0 built from `dab1032`, taken on 2026-12-25 while nothing else was working on the machine. `tools/bench` prints the first table.
 
-**Six cores** (Intel i5-9500T, 2019, Git 2.56.0), 3 runs:
+**Six cores:**
 
 | | git | bgit | | git with a commit-graph | bgit with a commit-graph | |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `log` | 17,825 ms | 3,440 ms | 5.2x | 17,885 ms | 2,327 ms | 7.7x |
-| `log --oneline` | 13,221 ms | 3,332 ms | 4.0x | 13,398 ms | 2,236 ms | 6.0x |
-| `rev-list --count HEAD` | 11,016 ms | 1,949 ms | 5.7x | 924 ms | 290 ms | 3.2x |
-| `log --author=torvalds` | 16,045 ms | 3,544 ms | 4.5x | 15,006 ms | 2,154 ms | 7.0x |
-| `log -S mutex_lock v6.0..v6.1` | 5,572 ms | 1,951 ms | 2.9x | 4,643 ms | 1,260 ms | 3.7x |
-| `log --stat -2000` | 1,006 ms | 217 ms | 4.6x | 1,073 ms | 220 ms | 4.9x |
-| `log -p -2000` | 1,343 ms | 226 ms | 6.0x | 1,434 ms | 243 ms | 5.9x |
-| `log -- MAINTAINERS` | 6,434 ms | 2,078 ms | 3.1x | 3,141 ms | 618 ms | 5.1x |
-| `log -- kernel/sched` | 1,785 ms | 1,821 ms | 1.0x | 1,142 ms | 275 ms | 4.2x |
-| `diff --stat v6.0 v6.1` | 2,586 ms | 541 ms | 4.8x | 2,583 ms | 549 ms | 4.7x |
-| `diff v6.0 v6.1` | 4,444 ms | 591 ms | 7.5x | 4,371 ms | 593 ms | 7.4x |
-| `blame MAINTAINERS` | 44,365 ms | 15,910 ms | 2.8x | 41,413 ms | 14,495 ms | 2.9x |
-| `status` | 151 ms | 68 ms | 2.2x | 156 ms | 72 ms | 2.2x |
-| `show HEAD` | 110 ms | 96 ms | 1.1x | 112 ms | 95 ms | 1.2x |
-| `log -20` | 5.5 ms | 8.1 ms | 0.7x | 5.9 ms | 5.7 ms | 1.0x |
+| `log` | 18,095 ms | 3,841 ms | 4.7x | 17,357 ms | 2,434 ms | 7.1x |
+| `log --oneline` | 13,341 ms | 3,782 ms | 3.5x | 12,544 ms | 2,361 ms | 5.3x |
+| `rev-list --count HEAD` | 11,247 ms | 1,914 ms | 5.9x | 953 ms | 313 ms | 3.0x |
+| `log --author=torvalds` | 16,248 ms | 3,673 ms | 4.4x | 15,337 ms | 2,248 ms | 6.8x |
+| `log -S mutex_lock v6.0..v6.1` | 5,673 ms | 2,100 ms | 2.7x | 4,688 ms | 1,313 ms | 3.6x |
+| `log --stat -2000` | 1,075 ms | 283 ms | 3.8x | 1,073 ms | 249 ms | 4.3x |
+| `log -p -2000` | 1,445 ms | 293 ms | 4.9x | 1,441 ms | 259 ms | 5.6x |
+| `log -- MAINTAINERS` | 6,913 ms | 2,290 ms | 3.0x | 3,234 ms | 679 ms | 4.8x |
+| `log -- kernel/sched` | 1,922 ms | 1,983 ms | 1.0x | 1,172 ms | 298 ms | 3.9x |
+| `diff --stat v6.0 v6.1` | 2,595 ms | 613 ms | 4.2x | 2,612 ms | 613 ms | 4.3x |
+| `diff v6.0 v6.1` | 4,404 ms | 657 ms | 6.7x | 4,413 ms | 657 ms | 6.7x |
+| `blame MAINTAINERS` | 44,920 ms | 16,763 ms | 2.7x | 42,627 ms | 15,083 ms | 2.8x |
+| `status` | 150 ms | 69 ms | 2.2x | 152 ms | 68 ms | 2.2x |
+| `show HEAD` | 161 ms | 141 ms | 1.1x | 162 ms | 141 ms | 1.2x |
+| `log -20` | 5.8 ms | 9.8 ms | 0.6x | 6.0 ms | 7.9 ms | 0.8x |
 
-**Sixteen threads** (Intel Xeon X5570, 2009, Git 2.43.0), 5 runs:
+**What making it safe cost.** 0.2.3 and 0.3.0 took turns on the same machine, without a commit-graph, and printed the same bytes. 0.3.0 is slower at reading:
+
+| | 0.2.3 | 0.3.0 | |
+| --- | ---: | ---: | ---: |
+| `log` | 3,823 ms | 3,928 ms | 3% slower |
+| `log --oneline` | 3,644 ms | 3,769 ms | 3% slower |
+| `log -p -2000` | 282 ms | 292 ms | 3% slower |
+| `log --oneline -5 -- MAINTAINERS` | 44 ms | 48 ms | 8% slower |
+| `diff v6.0 v6.1` | 608 ms | 663 ms | 9% slower |
+| `blame MAINTAINERS` | 16,474 ms | 16,832 ms | 2% slower |
+| `status` | 62 ms | 67 ms | 9% slower |
+| `log -20` | 7.9 ms | 9.5 ms | 20% slower |
+
+The table published for 0.2.3 had lower times for it than it gave here, `log` in 3,440 ms for one, so compare only numbers taken side by side.
+
+**Sixteen threads, an earlier version.** These are 0.2.3 on an Intel Xeon X5570 (2009) with Git 2.43.0, 5 runs. It has not been measured again:
 
 | | git | bgit | | git with a commit-graph | bgit with a commit-graph | |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -174,34 +189,38 @@ The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already
 
 ### Where bgit is slower
 
-A command that stops after a few results can take several times as long as Git. The same kernel without a commit-graph, sixteen threads (AMD Ryzen AI 7 PRO 450), Git 2.56.1, 5 runs, with a load of 6 to 13 from other work:
+A command that stops after a few results can take several times as long as Git. Six cores, the same kernel without a commit-graph, 0.3.0, 5 runs, output to a file:
 
 | | git | bgit |
 | --- | ---: | ---: |
-| `log -20` | 4 ms | 6 ms |
-| `log -p \| head -100` | 3 ms | 10 ms |
-| `log --oneline \| head -5` | 3 ms | 25 ms |
-| `log --author=torvalds --oneline -20` | 4 ms | 8 ms |
-| `log --author=Greg -5` | 111 ms | 933 ms |
-| `log -S mutex_lock --oneline -5` | 82 ms | 103 ms |
-| `log --oneline -5 -- MAINTAINERS` | 4 ms | 33 ms |
-| `log --oneline -5 -- drivers/net` | 12 ms | 47 ms |
-| `log --oneline -5 -- kernel/sched/core.c` | 17 ms | 32 ms |
-| `log --oneline --no-merges -10 -- mm` | 20 ms | 46 ms |
-| `log --oneline -20 -- '*.rst'` | 36 ms | 483 ms |
-| `log --oneline -5 -- '*/Kconfig'` | 41 ms | 216 ms |
-| `log --oneline -3 -- arch/alpha/kernel/time.c` | 410 ms | 1,089 ms |
-| `blame -L 1,10 README` | 502 ms | 1,061 ms |
-| `blame -L 100,120 kernel/sched/core.c` | 1,292 ms | 1,855 ms |
+| `log -20` | 5 ms | 10 ms |
+| `log -p \| head -100` | 4 ms | 16 ms |
+| `log --oneline \| head -5` | 5 ms | 37 ms |
+| `log --author=torvalds --oneline -20` | 5 ms | 13 ms |
+| `log --author=Greg -5` | 145 ms | 1,818 ms |
+| `log -S mutex_lock --oneline -5` | 124 ms | 184 ms |
+| `log --oneline -5 -- MAINTAINERS` | 4 ms | 48 ms |
+| `log --oneline -5 -- drivers/net` | 16 ms | 66 ms |
+| `log --oneline -5 -- kernel/sched/core.c` | 22 ms | 44 ms |
+| `log --oneline --no-merges -10 -- mm` | 24 ms | 65 ms |
+| `log --oneline -20 -- '*.rst'` | 47 ms | 700 ms |
+| `log --oneline -5 -- '*/Kconfig'` | 43 ms | 308 ms |
+| `log --oneline -3 -- arch/alpha/kernel/time.c` | 495 ms | 1,943 ms |
+| `blame -L 1,10 README` | 601 ms | 1,926 ms |
+| `blame -L 100,120 kernel/sched/core.c` | 780 ms | 2,377 ms |
 
 ### Writing
 
-On the six cores, 3 runs:
+Six cores, 0.3.0, the whole kernel source in a new repository, 5 runs:
 
 | | git | bgit | |
 | --- | ---: | ---: | ---: |
-| `add -A` on the whole kernel source, 98,249 files, in a new repository | 24,204 ms | 3,416 ms | 7.1x |
-| `commit` of all of it | 683 ms | 160 ms | 4.3x |
-| Size of `.git` afterwards | 726 MB | 345 MB | |
-| `gc` on git/git from six packs, 414,729 pieces | 12,692 ms | 8,077 ms | 1.6x |
-| Size of its packs afterwards | 230 MB | 208 MB | |
+| `add -A`, about 98,000 files | 24,111 ms | 3,788 ms | 6.4x |
+| `commit` of all of it, with Git's automatic tidying off | 675 ms | 343 ms | 2.0x |
+| Size of `.git` afterwards, before Git has tidied | 726 MB | 345 MB | |
+| `commit` of one changed file after `add` | 105 ms | 98 ms | 1.1x |
+| `commit -a` of one changed file | 115 ms | 143 ms | 0.8x |
+
+Git's automatic tidying, which runs after a commit like this one, later packed its copy to 309 MB.
+
+`gc` was last measured with 0.2.3, on the same machine, 3 runs: on git/git from six packs, 414,729 pieces, 12,692 ms with Git and 8,077 ms with bgit, leaving 230 MB and 208 MB of packs.
