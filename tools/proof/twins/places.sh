@@ -95,3 +95,76 @@ git init -q -b main outer; cd outer; echo a > a; git add a; git commit -qm one; 
 git init -q -b main ../away; echo o > ../away/o
 $G -C ../away save -m away >/dev/null
 test "$(git -C ../away log --format=%s)" = away && test "$(git log --format=%s)" = one
+
+=== hold places-clone-keeps-a-full-folder
+stops() { if "$@" >/dev/null 2>&1; then return 1; fi; }
+git init -q -b main src; ( cd src; echo a > a; git add a; git commit -qm one ); git clone -q --bare src far.git
+mkdir -p w/work w/in; echo day > w/work/notes; cd w/in
+for from in ../../nothing.git ../../far.git http://127.0.0.1:9/x; do
+for to in ../typo/../work nothere/../../work; do
+stops $G clone -q "$from" "$to"
+stops $G clone -q --bare "$from" "$to"
+done
+done
+stops $G clone -q ../../nothing.git made
+test "$(cat ../work/notes)" = day; test "$(ls ../work)" = notes; test -z "$(ls -A)"; test ! -e ../typo
+
+=== hold places-snapshot-keeps-a-full-folder
+stops() { if "$@" >/dev/null 2>&1; then return 1; fi; }
+git init -q -b main src; ( cd src; echo a > a; git add a; git commit -qm one ); mkdir srv work; git clone -q --bare src srv/a.git; echo day > work/notes
+stops $G snapshot --root srv --to typo/../work
+test "$(cat work/notes)" = day; test "$(ls work)" = notes; test ! -e typo; test ! -e work.new; test ! -e work.old
+
+=== hold places-pull-with-no-folder-of-files
+says() { rc=0; "$@" >/dev/null 2>&1 || rc=$?; test $rc = 2; }
+git init -q -b main --bare far.git; git init -q -b main src; ( cd src; echo a > a; git add a; git commit -qm one; git push -q ../far.git main )
+git clone -q far.git here; git clone -q --bare far.git hollow.git; git -C hollow.git config branch.main.remote origin; git -C hollow.git config branch.main.merge refs/heads/main
+( cd src; echo b > b; git add b; git commit -qm two; git push -q ../far.git main )
+( cd hollow.git; says $G pull -q; test ! -e a; test ! -e b )
+( cd here/.git; says $G pull -q; test ! -e a; test ! -e b )
+test ! -e here/b; test "$(git -C here rev-parse HEAD)" = "$(git -C hollow.git rev-parse HEAD)"
+
+=== hold places-work-tree-named-from-below
+stops() { if "$@" >/dev/null 2>&1; then return 1; fi; }
+story
+for at in . .. / ''; do
+export GIT_WORK_TREE="$at"
+if [ "$at" != .. ]; then stops $G restore .; stops $G commit -am x; stops $G add -A; fi
+done
+unset GIT_WORK_TREE
+grep -q dirty s; grep -q dirty ../a; test -f new
+
+=== hold places-core-worktree-elsewhere
+stops() { if "$@" >/dev/null 2>&1; then return 1; fi; }
+story
+cp ../.git/config ../.git/config.kept
+for at in / '' ../.. ../typo/..; do
+cp ../.git/config.kept ../.git/config; printf '[core]\n\tworktree = "%s"\n' "$at" >> ../.git/config
+stops $G restore .; stops $G commit -am x; stops $G switch -c made
+done
+cp ../.git/config.kept ../.git/config
+grep -q dirty s; grep -q dirty ../a
+
+=== hold places-gc-under-C
+stops() { if "$@" >/dev/null 2>&1; then return 1; fi; }
+git init -q -b main here; cd here; echo a > a; git add a; git commit -qm one; mkdir ../away
+stops $G -C ../away gc -q .
+test -z "$(ls .git/objects/pack)"
+git init -q -b main ../away; ( cd ../away; echo o > o; git add o; git commit -qm o )
+$G -C ../away gc -q .
+test -z "$(ls .git/objects/pack)"; test -n "$(ls ../away/.git/objects/pack)"
+
+=== hold places-init-empty-name
+stops() { if "$@" >/dev/null 2>&1; then return 1; fi; }
+mkdir w; cd w; echo x > file
+stops $G init --bare ''
+stops $G init ''
+stops $G init -q file
+stops $G init -q typo/..
+test -f file; test ! -e HEAD; test ! -e .git; test ! -e objects
+
+=== check places-clone-address-kept state
+git init -q -b main src; ( cd src; echo a > a; git add a; git commit -qm one ); mkdir -p w/in; cd w
+top=$(cd ..; pwd -P)
+$G clone -q ../src/ one; $G clone -q ../w/../src two; $G clone -q in/../../src three 2>/dev/null || echo stopped
+for at in one two three; do git -C $at config remote.origin.url | sed "s|$top|TOP|"; done

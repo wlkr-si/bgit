@@ -101,7 +101,6 @@ Refusals are bgit's own words and exit codes. A few have the wrong words: `:/tex
 - In color, a blank line added at the end of a file can be marked as a mistake where Git leaves it alone, and a hunk heading that ends in a carriage return and a vertical tab is colored one byte further.
 - C# hunk headings can differ on rare characters, such as superscript digits.
 - `status -z --long` answers, where Git refuses the pair.
-- `commit` and `pull` go on when `diff.algorithm` holds a word Git does not know. Git stops.
 - On a terminal, the code that clears the line comes after a server's words, not before.
 - On a Mac, on a branch that holds two names the disk takes for one, `switch` can list the changed files differently.
 - `fetch.output=compact`, `merge.stat=compact`, `color.advice`, `branch.sort` and `column.ui` for `branch` are ignored. The commit editor opens without Git's list of what is staged.
