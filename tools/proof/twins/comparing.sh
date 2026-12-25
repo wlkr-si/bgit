@@ -50,6 +50,24 @@ two "x" "u p p p"; git config diff.algorithm histogram; rows p p p u > f; $G com
 === check summary-of-a-pull state
 two "u p p p" "p p p u"; git clone -q . ../near; git -C ../near config diff.algorithm histogram; git -C ../near reset -q --hard HEAD~1; cd ../near; $G pull 2>/dev/null
 
+=== check blame-flags linux
+seed; printf 'a\na\na\na\na' > f; git add f; git commit -qm one; printf 'b\nb\nb\nb\nb\na\nb\nb\n' > f; git commit -qam two; for a in --minimal --patience --histogram "--minimal --diff-algorithm=myers" "--diff-algorithm=myers --minimal" "--minimal --patience"; do echo "== $a"; $G blame -s $a f; done; for c in minimal histogram; do git config diff.algorithm $c; echo "== $c"; $G blame -s f; $G blame -s --patience f; $G blame -s --diff-algorithm=myers f; done
+
+=== refuse blame-minimal-with-histogram
+two "a" "b"
+--- then
+$G blame --histogram --diff-algorithm=histogram --minimal f
+
+=== refuse diff-algorithm-unknown-in-log
+two "a" "b"; git config diff.algorithm fastest
+--- then
+$G log --oneline
+
+=== refuse diff-algorithm-unknown-in-status
+two "a" "b"; git config diff.algorithm fastest
+--- then
+$G status
+
 === refuse diff-algorithm-unknown
 two "a" "b"; git config diff.algorithm fastest
 --- then
