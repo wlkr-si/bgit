@@ -96,7 +96,6 @@ Refusals are bgit's own words and exit codes. A few have the wrong words: `:/tex
 
 **What is printed**
 
-- `bgit describe` lists bgit's own commands. It is not `git describe`.
 - `gc` says what it packed. `clone` of a folder leaves out the last line, `done.`
 - With a path, an excluded version and commit dates that run backwards, `log` and `rev-list` can list a commit more or fewer: 4 of 12,800 random ranges.
 - In color, a blank line added at the end of a file can be marked as a mistake where Git leaves it alone, and a hunk heading that ends in a carriage return and a vertical tab is colored one byte further.

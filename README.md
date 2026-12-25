@@ -100,7 +100,7 @@ bgit stops at all of these, says so and touches nothing. Use `git` for them.
 
 - **`log --graph`.**
 - **`diff -w` and `-b`,** and every other way to ignore spaces.
-- **`merge`, `rebase`, `stash`, `tag`, `reset`, `cherry-pick`, `revert`, `rm`, `mv`, `remote`, `config`, `reflog`, `worktree`, `submodule`** and every other command that is not in the table above. `bgit describe` is a command of bgit's own, not `git describe`.
+- **`merge`, `rebase`, `stash`, `tag`, `reset`, `cherry-pick`, `revert`, `rm`, `mv`, `remote`, `config`, `reflog`, `worktree`, `submodule`** and every other command that is not in the table above. bgit's own list of commands is `bgit commands`.
 - **Looking:** `log --follow`, `log -L`, `log -g`, word diffs, `diff -R`, `diff --no-index`, `blame -w`, `blame -C`, `status --ignored`, and `-m` without `--first-parent`.
 - **Changing:** `add -p`, `add -N`, `commit FILE`, `commit -v`, `commit --fixup`, `checkout --ours`, `branch -u`, `branch --contains`, `branch --list NAME`.
 - **Sharing:** `push --all`, `push --follow-tags`, `fetch --all`, `fetch --depth`, `pull --rebase`, `clone --recurse-submodules`, `clone --mirror`, and pushing to a folder on the same machine.
@@ -147,7 +147,7 @@ A forced change or a deleted branch keeps the version it replaced. [docs/server.
 
 ## For agents
 
-`bgit skill` prints a short guide. `bgit describe --json` lists every command and exit code. A refusal ends with a code in brackets, such as `(conflict)`, and an exit code to match.
+`bgit skill` prints a short guide. `bgit commands --json` lists every command and exit code. A refusal ends with a code in brackets, such as `(conflict)`, and an exit code to match.
 
 ## Help
 
