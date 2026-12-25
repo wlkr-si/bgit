@@ -129,7 +129,7 @@ Three things are still worse or stricter than Git:
 
 - bgit holds each file in memory while unpacking it, where Git streams large ones, so a clone needs at least as much memory as its largest file. Cloning a pack of 2 MB that holds one 1.9 GB file took 1.9 GB against Git's 11 MB. Files over 2 GiB are refused.
 - Files over 32 MB are unpacked and written a few at a time: at most 512 MB of them together, or one larger file alone. A clone of five files of 1.1 GB peaked at 1.2 GB, where it used 3.3 GB before this limit and Git used 16 MB. Smaller files are unpacked on every core, so long chains of changes to middling files can still hold a few GB. What arrives over the network is mapped from the disk and counts too: eight files of 400 MB that do not compress away peaked at 1.6 GB, Git at 385 MB.
-- `add` and `save` have no such limit. Adding five new files of 1.1 GB at once ran past 8 GB and was stopped.
+- `add` and `commit -a` share the same limit, and so do `status` and `diff` for large changed files. Adding five new files of 1.1 GB that do not compress peaked at 2.1 GB, where it passed 8 GB and was stopped before, and Git used 11 MB. Forty files of 60 MB took 0.8 GB against 5.2 GB before. It can be slower: six text files of 300 MB were added in 14 s, where it took 7 s before and Git took 22 s. `save` refuses files over 64 MB.
 - `fetch`, `pull` and a `file://` clone from another person's folder are refused unless `safe.directory` names it, though Git allows them. So is any folder with a link among its pieces.
 - Checking that a copy is whole makes a clone over a network slower than it was. It was still faster than `git clone` where tried, on a busy machine, so no figure is given here.
 
