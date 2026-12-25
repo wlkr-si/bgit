@@ -216,9 +216,10 @@ eval "$shal"; cd ../in; git switch -q main; echo 5 > f; git commit -qam c5; git 
 === check fetch-shallow-returning-file
 eval "$shal"; cd ../in; git switch -q main; echo 2 > f; git commit -qam back; git push -q ../far main; git -C ../far update-ref -d refs/heads/side; git -C ../far update-ref -d refs/heads/old; git -C ../far repack -adbq; cd ../cut; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git show origin/main:f 2>&1; git fsck 2>&1 | grep -v "^notice\|dangling" | cut -c1-60
 
-=== check fetch-blobless
+=== refuse fetch-blobless
 seed; for i in 1 2 3; do echo $i > f; echo $i > n$i; git add .; git commit -qm c$i; done; far; cd ..; git clone -q --filter=blob:none "ssh://x$PWD/far" cut; cd in; echo 9 > n9; git add .; git commit -qm c9; git push -q origin main 2>/dev/null; cd ../cut
-$G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git fsck 2>&1 | grep -v "^notice\|dangling" | cut -c1-60; git gc -q 2>&1 | head -3; git log --format=%s origin/main | head -2; git merge -q origin/main 2>&1 | tail -1; git status --porcelain | head
+--- then
+$G fetch -q
 
 === check fetch-tagopt
 seed; far; git config remote.origin.tagOpt --no-tags; git -C ../far tag t1; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git tag

@@ -389,8 +389,10 @@ seed; far; other "for b in x y z; do git switch -qc \$b main; echo \$b > \$b; gi
 === check clock-skew
 seed; far; other "GIT_COMMITTER_DATE=\"2000000000 +0000\" git commit -q --allow-empty -m future; GIT_COMMITTER_DATE=\"1000000000 +0000\" git commit -q --allow-empty -m past; more 3 a; git push -q"; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; other "GIT_COMMITTER_DATE=\"900000000 +0000\" git commit -q --allow-empty -m past2; git push -q"; $G pull -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
 
-=== check partial
-seed; far; other "more 6 a; git push -q"; git clone -q --filter=blob:none $(u) ../w; cd ../w; other "more 1 b; git push -q"; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; $G status -sb
+=== refuse partial
+seed; far; other "more 6 a; git push -q"; git clone -q --filter=blob:none $(u) ../w; cd ../w; other "more 1 b; git push -q"
+--- then
+$G fetch -q
 
 === check alternates
 seed; far; git clone -q -s ../far ../w 2>/dev/null; cd ../w; git remote set-url origin $(u); other "more 2 b; git push -q"; $G pull -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; echo z > f2; $G commit -qam z; $G push -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
