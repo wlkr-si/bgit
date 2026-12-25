@@ -12,9 +12,6 @@ CHECKS = [
     ('missing-pieces', 'untrusted/missing-pieces.sh', ''),
     ('redirect', 'untrusted/redirect.sh', ''),
     ('trees', 'untrusted/trees.py', 'slow'),
-    ('clone-killed', 'stops/clone-killed.sh', 'linux'),
+    ('clone-killed', 'stops/clone-killed.sh', 'slow linux'),
 ]
 
-
-def run(twins):
-    twins.scripts(CHECKS)

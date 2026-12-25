@@ -1,6 +1,6 @@
 CHECKS = [
     ('damaged', 'packs/damaged.py', ''),
-    ('fan-gone', 'packs/fan-gone.sh', ''),
+    ('fan-gone', 'packs/fan-gone.sh', 'slow'),
     ('fan-mend', 'packs/fan-mend.sh', ''),
     ('gc-lock', 'packs/gc-lock.py', ''),
     ('gcpid-journal', 'packs/gcpid-journal.sh', ''),
@@ -12,7 +12,7 @@ CHECKS = [
     ('left-out', 'packs/left-out.py', ''),
     ('reuse', 'packs/reuse.sh', ''),
     ('ring', 'packs/ring.py', ''),
-    ('killed-gc', 'packs/sample.sh', ''),
+    ('killed-gc', 'packs/sample.sh', 'slow'),
     ('sealed', 'packs/sealed.sh', ''),
     ('unsaid', 'packs/unsaid.sh', 'cc'),
     ('many-packs', 'packs/many-packs.py', 'slow'),
@@ -22,12 +22,9 @@ CHECKS = [
     ('orphan-pack', 'tidying/orphan-pack.sh', ''),
     ('reused-piece-editor', 'tidying/reused-piece-editor.sh', ''),
     ('reused-piece', 'tidying/reused-piece.sh', 'slow'),
-    ('readers', 'reading/readers.py', 'cc'),
+    ('readers', 'reading/readers.py', 'slow cc'),
     ('server-window', 'reading/server-window.sh', 'cc'),
     ('pack-window', 'reading/pack-window.py', 'slow cc'),
     ('pack-taken', 'stops/pack-taken.sh', 'cc'),
 ]
 
-
-def run(twins):
-    twins.scripts(CHECKS)

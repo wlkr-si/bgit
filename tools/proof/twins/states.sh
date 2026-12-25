@@ -246,6 +246,7 @@ git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > 
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); ! $B clone -q "ssh://x/nowhere-at-all" ../w 2>/dev/null && [ ! -e ../w ]
 
 === hold clone-stopped-while-writing-files
+set +e
 git init -q -b main ../s; (cd ../s; for i in $(seq 3000); do echo "blob $i" > a$i; done; git add .; git commit -qm many); git clone -q --bare ../s ../far 2>/dev/null; bad=0; for t in 0.05 0.1 0.2 0.3 0.45 0.6; do rm -rf ../w; timeout -s INT $t $B clone -q "ssh://x$(cd ../far; pwd)" ../w 2>/dev/null; r=$?; if [ $r != 0 ] && [ -e ../w ]; then git -C ../w rev-parse -q --verify HEAD >/dev/null && [ -z "$(find ../w/.git -name '*.lock' ! -name bgit.lock)" ] && git -C ../w restore --source=HEAD --staged --worktree :/ && [ -z "$(git -C ../w status --porcelain)" ] || { echo broken at $t rc $r; bad=1; }; fi; done; [ $bad = 0 ]
 
 === check linked-hook state
@@ -279,6 +280,7 @@ seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; NAP=3 $B commit -qa 2>../
 seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; git commit -q --allow-empty -m second; NAP=3 $B commit -qa 2>../err & p=$!; for _ in $(seq 200); do [ -e "$UP" ] && break; sleep 0.05; done; git update-ref refs/heads/main HEAD~1; ! wait $p && grep -q 'moved HEAD' ../err && [ ! -e .git/index.lock ] && [ "$(git log -1 --format=%s)" = base ]
 
 === hold term-while-editing
+set +e
 seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; NAP=2 $B commit -qa & p=$!; for _ in $(seq 200); do [ -e "$UP" ] && break; sleep 0.05; done; kill -TERM $p; wait $p; [ $? = 143 ] && [ "$(git log -1 --format=%s)" = base ] && [ -z "$(find .git -name '*.lock' ! -name bgit.lock)" ]
 
 === hold int-while-editing

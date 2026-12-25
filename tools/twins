@@ -318,27 +318,35 @@ class Twins:
             else:
                 place = os.path.join(self.box.root, str(number), str(i))
                 waiting.append((name, body, pool.submit(self.case, kind, flags, place, setup, body, when, {})))
-        for name, body, future in waiting:
-            problems, detail = future.result()
-            self.result(name, problems, body if problems else '', detail)
+        def collect():
+            self.file = label
+            for name, body, future in waiting:
+                problems, detail = future.result()
+                self.result(name, problems, body if problems else '', detail)
 
-    def scripts(self, checks):
-        wanted_now = []
-        for name, path, flags in checks:
-            why = unwanted(flags.split(), self.slow)
-            if why:
-                self.skipped[why] = self.skipped.get(why, 0) + 1
-                continue
-            wanted_now.append((name, path))
+        label = self.file
+        return collect
 
+    def scripts(self, checks, pool):
         def one(item):
             path = os.path.join(HERE, 'scripts', item[1])
             program = 'python3' if path.endswith('.py') else 'bash'
             env = dict(self.box.env, BGIT=self.box.bgit, PROOF_DIR=os.path.join(self.box.root, 'tmp'))
             return self.box.run([program, path, self.box.bgit], self.box.root, env, timeout=900)
 
-        with concurrent.futures.ThreadPoolExecutor(min(self.jobs, 4)) as pool:
-            for (name, path), (code, out, _) in zip(wanted_now, pool.map(one, wanted_now)):
+        waiting = []
+        for name, path, flags in checks:
+            why = unwanted(flags.split(), self.slow)
+            if why:
+                self.skipped[why] = self.skipped.get(why, 0) + 1
+                continue
+            waiting.append((name, path, pool.submit(one, (name, path))))
+        label = self.file
+
+        def collect():
+            self.file = label
+            for name, path, future in waiting:
+                code, out, _ = future.result()
                 lines = out.decode(errors='replace').splitlines()
                 bad = [line for line in lines if line.startswith(('FAIL', 'UNSAFE', 'WRONG', 'DIFFERS', 'LOCKED'))]
                 if code == 0 and not bad:
@@ -346,6 +354,8 @@ class Twins:
                     continue
                 detail = ''.join(f'    {line[:200]}\n' for line in (bad or lines)[-self.lines:])
                 self.result(name, [f'does not hold (exit {code})'], '', detail + f'    script: tools/proof/scripts/{path}\n')
+
+        return collect
 
     def script_of(self, name, args=(), limit=600):
         code, out, _ = self.box.run([*args, os.path.join(HERE, 'scripts', name)], self.box.root, dict(self.box.env, BGIT=self.box.bgit), timeout=limit)
@@ -362,11 +372,14 @@ class Twins:
         if code != 0 or not judged:
             self.result(name, [f'ended with exit {code}'], '', ''.join(f'    {line[:200]}\n' for line in lines[-self.lines:]))
 
-    def python(self, path):
+    def python(self, path, pool):
         spec = importlib.util.spec_from_file_location('case', path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        if hasattr(module, 'CHECKS'):
+            return self.scripts(module.CHECKS, pool)
         module.run(self)
+        return None
 
 
 def main():
@@ -382,7 +395,7 @@ def main():
     ap.add_argument('--bgit', help='the program to check (default: $BGIT, or build/bgit)')
     ap.add_argument('--keep', action='store_true', help='keep the temporary folder')
     ap.add_argument('--slow', action='store_true', help='also run the cases that take many minutes or many rounds')
-    ap.add_argument('--jobs', '-j', type=int, default=min(8, os.cpu_count() or 1), help='cases run side by side (default: up to 8)')
+    ap.add_argument('--jobs', '-j', type=int, default=min(12, os.cpu_count() or 1), help='cases run side by side (default: up to 12)')
     ap.add_argument('--memory', type=float, default=2.0, help='GB one command may use (default 2)')
     ap.add_argument('--lines', type=int, default=6, help='lines shown of a difference (default 6)')
     ap.add_argument('--random', metavar='REPOSITORY', help='instead, put random flags through both on a repository you have; only reads it')
@@ -408,12 +421,16 @@ def main():
     version = box.git_version()
     os.chdir(box.root)
     with concurrent.futures.ThreadPoolExecutor(twins.jobs) as pool:
-        for number, path in enumerate(chosen):
+        later = []
+        for number, path in sorted(enumerate(chosen), key=lambda item: not item[1].endswith('.py')):
             twins.file = os.path.splitext(os.path.basename(path))[0]
             if path.endswith('.py'):
-                twins.python(path)
+                later.append(twins.python(path, pool))
             else:
-                twins.shell(path, number, pool)
+                later.append(twins.shell(path, number, pool))
+        for collect in later:
+            if collect:
+                collect()
     if twins.skipped:
         reasons = {'slow': 'run only with --slow', 'mac': 'need a Mac', 'linux': 'need Linux', 'cc': 'need a C compiler', 'notroot': 'need a user who is not root'}
         print('left out: ' + ', '.join(f'{n} that {reasons[why]}' for why, n in sorted(twins.skipped.items())))

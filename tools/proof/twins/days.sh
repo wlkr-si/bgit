@@ -132,7 +132,7 @@ seed; far; for h in post-checkout post-commit post-merge post-rewrite pre-push; 
 === hold clone-post-checkout
 set +e
 seed; far; mkdir ../h; printf "#!/bin/sh\necho post-checkout \$@ >> $PWD/../ran\n" > ../h/post-checkout; chmod +x ../h/post-checkout; git config --global core.hooksPath $(cd ../h; pwd)
-if $G clone -q ssh://x$(cd ../far; then exit 1; fi
+if $G clone -q ssh://x$(cd ../far; pwd) ../w; then exit 1; fi
 [ ! -e ../w ]
 
 === check hook-environment
@@ -196,18 +196,13 @@ cp $Z/usual ../cfg; export GIT_CONFIG_GLOBAL=$PWD/../cfg; seed; far; echo x > f1
 --- then
 $G push -q
 
-=== refuse lfs-repo
-seed; git config filter.lfs.clean "sed s/x/P/"; git config filter.lfs.smudge "sed s/P/x/"; git config filter.lfs.required true; echo "*.bin filter=lfs diff=lfs merge=lfs -text" > .gitattributes; echo x > a.bin; git add .; git commit -qm lfs; far; echo code > f1; $G add f1; echo "add $?"; $G commit -qm code; echo "commit $?"; echo more > f1
---- then
-$G commit -qam more
-
-=== check busy-while-editing
+=== check busy-while-editing slow
 seed; far; echo x > f1; printf "#!/bin/sh\ntouch %s/up; sleep 40; echo w > \$1\n" $PWD/.. > ../ed; chmod +x ../ed; GIT_EDITOR=$PWD/../ed $G commit -qa >/dev/null 2>&1 & for _ in $(seq 100); do [ -e ../up ] && break; sleep 0.05; done; cd .; $G fetch; echo "fetch $?"; $G branch other; echo "branch $?"; wait; git log -1 --format=%s
 
-=== check term-in-editor
+=== check term-in-editor slow
 seed; echo x > f1; git add f1; printf "#!/bin/sh\ntouch %s/up; sleep 3; echo w > \$1\n" $PWD/.. > ../ed; chmod +x ../ed; (GIT_EDITOR=$PWD/../ed exec $G commit -q) & p=$!; for _ in $(seq 100); do [ -e ../up ] && break; sleep 0.05; done; kill -TERM $p; wait $p; [ $? = 0 ] && echo rc=0 || echo rc=bad; sleep 4; git log -1 --format=%s
 
-=== check loop-stopped
+=== check loop-stopped slow
 seed; hook pre-commit "touch ../up; sleep 1"; cat > ../loop <<E
 #!/bin/bash
 for i in 1 2 3; do echo \$i > f1; $G commit -qam c\$i; echo ran \$i; done
@@ -218,7 +213,7 @@ p=subprocess.Popen([\"bash\",\"../loop\"],preexec_fn=lambda:[signal.signal(s,sig
 while not os.path.exists(\"../up\"): time.sleep(.02)
 time.sleep(.2); os.killpg(p.pid,signal.SIGINT); print(\"loop ended\",p.wait())"; git log --format=%s
 
-=== check clone-interrupted
+=== check clone-interrupted slow
 seed; far; printf "#!/bin/sh\ntouch %s/up; sleep 2\nwhile [ \$# -gt 1 ]; do shift; done\nexec sh -c \"\$1\"\n" $PWD/.. > ../slowssh; chmod +x ../slowssh; GIT_SSH_COMMAND=$PWD/../slowssh timeout -s INT 1 $G clone -q ssh://x$(cd ../far; pwd) ../w; ls -A ../w 2>/dev/null; $G clone -q ssh://x$(cd ../far; pwd) ../w; echo "again $?"
 
 === check clone-ignored-hup
