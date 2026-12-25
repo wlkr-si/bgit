@@ -239,12 +239,13 @@ priv fn yours(folder: str) needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } fail
     }
 }
 
-priv fn under(dir: str, folder: str) -> str { if folder == "." || folder.is_empty() { dir.clone() } else if folder.starts_with("/") || dir == "." { folder.clone() } else { "$dir/$folder" } }
+priv fn moved_into(folder: str) needs { bgit.cli.front.Moves } fails { bgit.Refusal } { if folder != "." && !folder.is_empty() { bgit.cli.front.enter(folder)? } }
 
-priv fn run_local(c: Command, dir: str) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.FsSys, std.sys.Process, std.sys.Signals, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn run_local(c: Command) needs { bgit.cli.front.Moves, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.FsSys, std.sys.Process, std.sys.Signals, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     match c {
         .Save { message, folder: named, dry_run, json } => {
-            let folder = under(dir, named)
+            moved_into(named)?
+            let folder = "."
             yours(folder)?
             let s = bgit.cli.save.run(folder, message, dry_run)?
             let quote = quoting(folder)
@@ -254,24 +255,28 @@ priv fn run_local(c: Command, dir: str) needs { http.Client, std.sys.Fs, std.sys
             say(told(s), json, words)?
         },
         .Send { force, folder: named, dry_run, json } => {
-            let folder = under(dir, named)
+            moved_into(named)?
+            let folder = "."
             yours(folder)?
             let s = send(folder, force, dry_run)?
             let words = if !s.changed { "The server already has ${short(s.version)}" } else { "${if dry_run { "Would send" } else { "Sent" }} ${short(s.version)}${if s.kept is .Some(k) { "\nThe server's earlier version is kept as ${legible(k, true)}" } else { "" }}" }
             say(Moved { changed: s.changed, version: s.version.to_hex(), ahead: false, kept: s.kept.clone(), changes: [] }, json, words)?
         },
         .Receive { force, folder: named, dry_run, json } => {
-            let folder = under(dir, named)
+            moved_into(named)?
+            let folder = "."
             yours(folder)?
             landed(receive(folder, force, dry_run)?, dry_run, json, quoting(folder))?
         },
         .Kept { folder: named, offline, json } => {
-            let folder = under(dir, named)
+            moved_into(named)?
+            let folder = "."
             yours(folder)?
             spare(folder, offline, json)?
         },
         .Recover { version, paths, folder: named, dry_run, json } => {
-            let folder = under(dir, named)
+            moved_into(named)?
+            let folder = "."
             yours(folder)?
             let repo = bgit.work.open(folder)?.repo
             let had = bgit.guard.holding(repo.packs_dir())
@@ -288,13 +293,12 @@ priv fn run_local(c: Command, dir: str) needs { http.Client, std.sys.Fs, std.sys
     }
 }
 
-priv fn run(c: Command, dir: str) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.Client, std.sys.FsSys, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError, http.WorkerLimitExceeded } {
+priv fn run(c: Command) -> u8 needs { bgit.cli.front.Moves, std.sys.Host, std.tasks.Tasks, http.Client, std.sys.FsSys, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError, http.WorkerLimitExceeded } {
     match c {
-        .Save { .. } | .Send { .. } | .Receive { .. } | .Kept { .. } | .Recover { .. } => run_local(c, dir)?,
-        .Serve { root, listen } => serve(under(dir, root), read_place(listen)?)?,
-        .Snapshot { root, to: named, json } => {
-            let to = under(dir, named)
-            let n = bgit.snapshot.take(under(dir, root), to)?
+        .Save { .. } | .Send { .. } | .Receive { .. } | .Kept { .. } | .Recover { .. } => run_local(c)?,
+        .Serve { root, listen } => serve(root, read_place(listen)?)?,
+        .Snapshot { root, to, json } => {
+            let n = bgit.snapshot.take(root, to)?
             say(Copied { repositories: n }, json, "Copied $n repositories to $to")?
         },
         .Skill => std.sys.Stdio.write_out("$SKILL\n")?,
@@ -347,7 +351,7 @@ priv fn paged(words: Vec<str>) -> Option<u8> needs { std.sys.Env, std.sys.Fs, st
 priv fn trouble(path: str, kind: std.sys.IoKind) -> str { if path.is_empty() { kind.message() } else { "$path: ${kind.message()}" } }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, bgit.cli.front.Moves, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         std.sys.Process.ignore_sigpipe()
         let seed: Vec<u8> = std.sys.Random.bytes(6) catch { std.os.Errno { .. } => [] }
         let word = ""
@@ -356,9 +360,8 @@ pub fn main() -> u8 {
         let named = std.sys.Env.hostname() ?? "unknown"
         provide { bgit.mark.Mark.At(bgit.mark.told(named, word)) } {
             let words = std.os.args()
-            let given = try { bgit.cli.front.read(mut words)? } catch { bgit.Refusal { code, message } => return sorry(code, message, words.any({ a => a == "--json" })) }
-            try { bgit.cli.front.expand(mut words, given.dir)? } catch { bgit.Refusal { code, message } => return sorry(code, message, words.any({ a => a == "--json" })) }
-            let dir = given.dir.clone()
+            let page = try { bgit.cli.front.read(mut words)? } catch { bgit.Refusal { code, message } => return sorry(code, message, words.any({ a => a == "--json" })) }
+            try { bgit.cli.front.expand(mut words)? } catch { bgit.Refusal { code, message } => return sorry(code, message, words.any({ a => a == "--json" })) }
             if words.len() == 0 || words[0] == "help" || words[0] == "--help" || words[0] == "-h" {
                 std.sys.Stdio.write_out("$HELP\n") ?? ()
                 return 0
@@ -368,12 +371,12 @@ pub fn main() -> u8 {
                 return 0
             }
             let json = words.any({ a => a == "--json" })
-            if given.page && dir == "." && paged(words) is .Some(code) { return code }
-            if locked_in(words, dir) is .Some(common) { provide { std.sys.Env.Snapshot } { return guarded(common, words, dir, json) } }
-            if as_git(words, dir, json) is .Some(code) { return code }
+            if page && paged(words) is .Some(code) { return code }
+            if locked_in(words) is .Some(common) { provide { std.sys.Env.Snapshot } { return guarded(common, words, json) } }
+            if as_git(words, json) is .Some(code) { return code }
             match try cli.parse<Command>(words) {
                 .Err(usage) => if json && usage.code != 0 { sorry("usage", usage.message.trim(), true) } else { cli.report(usage) },
-                .Ok(c) => try { run(c, dir)? } catch {
+                .Ok(c) => try { run(c)? } catch {
                     bgit.Refusal { code, message } => sorry(code, message, json),
                     std.sys.IoError { kind, path } => sorry("failed", trouble(path, kind), json),
                     http.WorkerLimitExceeded { .. } => sorry("failed", "this machine cannot run that many workers", json),
@@ -384,8 +387,8 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn as_git(words: Vec<str>, dir: str, json: bool) -> Option<u8> needs { std.os.Libc, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } {
-    let done = try { bgit.cli.look.run(words[0], words[1..words.len()], dir)? } catch {
+priv fn as_git(words: Vec<str>, json: bool) -> Option<u8> needs { bgit.cli.front.Moves, std.os.Libc, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } {
+    let done = try { bgit.cli.look.run(words[0], words[1..words.len()])? } catch {
         bgit.Refusal { code, message } => .Some(sorry(code, message, json)),
         std.sys.IoError { kind, path } => .Some(sorry("failed", trouble(path, kind), json)),
         e => .Some(failure(bgit.wrong(e), json)),
@@ -397,12 +400,12 @@ priv fn as_git(words: Vec<str>, dir: str, json: bool) -> Option<u8> needs { std.
     .None
 }
 
-priv fn writing(words: Vec<str>, dir: str, json: bool) -> u8 needs { std.os.Libc, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } {
-    if as_git(words, dir, json) is .Some(code) { return code }
+priv fn writing(words: Vec<str>, json: bool) -> u8 needs { bgit.cli.front.Moves, std.os.Libc, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } {
+    if as_git(words, json) is .Some(code) { return code }
     match try cli.parse<Command>(words) {
         .Err(usage) => if json && usage.code != 0 { sorry("usage", usage.message.trim(), true) } else { cli.report(usage) },
         .Ok(c) => try {
-            run_local(c, dir)?
+            run_local(c)?
             0
         } catch {
             bgit.Refusal { code, message } => sorry(code, message, json),
@@ -412,31 +415,32 @@ priv fn writing(words: Vec<str>, dir: str, json: bool) -> u8 needs { std.os.Libc
     }
 }
 
-priv fn locked_in(words: Vec<str>, dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+priv fn locked_in(words: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let verb = words[0].clone()
     if !["add", "fetch", "push", "pull", "switch", "checkout", "restore", "branch", "gc", "init", "save", "send", "receive", "recover"].any({ w => w == verb }) { return .None }
-    let at = dir.clone()
+    let at = "."
     for i in 1..words.len() {
         let w = words[i].clone()
         if (verb == "gc" || verb == "init") && !w.starts_with("-") { at = w }
-        else if (verb == "save" || verb == "send" || verb == "receive" || verb == "recover") && (w == "-C" || w == "--folder") && i + 1 < words.len() { at = under(dir, words[i + 1]) }
+        else if (verb == "save" || verb == "send" || verb == "receive" || verb == "recover") && (w == "-C" || w == "--folder") && i + 1 < words.len() { at = words[i + 1].clone() }
+        else if (verb == "save" || verb == "send" || verb == "receive" || verb == "recover") && w.starts_with("--folder=") { at = w[9..w.len()].clone() }
     }
     let found: Option<git.Repo> = try bgit.house.find(at)
     let .Some(repo) = found else { return .None }
     .Some(repo.common_dir.clone())
 }
 
-priv fn guarded(common: str, words: Vec<str>, dir: str, json: bool) -> u8 needs { std.os.Libc, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } {
-    let watch = std.sys.Signals.open([.Int, .Term, .Hup, .Quit, .Usr1]) catch { std.sys.IoError { .. } => return writing(words, dir, json) }
+priv fn guarded(common: str, words: Vec<str>, json: bool) -> u8 needs { bgit.cli.front.Moves, std.os.Libc, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } {
+    let watch = std.sys.Signals.open([.Int, .Term, .Hup, .Quit, .Usr1]) catch { std.sys.IoError { .. } => return writing(words, json) }
     let late = std.sys.Signals.open([.Usr1]) catch { std.sys.IoError { .. } => {
         std.sys.SignalWatcher.close(move watch) ?? ()
-        return writing(words, dir, json)
+        return writing(words, json)
     } }
     let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let code: u8 = 0
     scope {
         let job = fork {
-            let c = writing(words, dir, json)
+            let c = writing(words, json)
             done.store(true, std.sync.Ordering.Release)
             bgit.cli.stop.wake()
             c
