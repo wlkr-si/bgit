@@ -100,6 +100,10 @@ Refusals are bgit's own words and exit codes. A few have the wrong words: `:/tex
 - With a path, an excluded version and commit dates that run backwards, `log` and `rev-list` can list a commit more or fewer: 4 of 12,800 random ranges.
 - In color, a blank line added at the end of a file can be marked as a mistake where Git leaves it alone, and a hunk heading that ends in a carriage return and a vertical tab is colored one byte further.
 - C# hunk headings can differ on rare characters, such as superscript digits.
+- bgit speaks English, as Git does in the C locale. In another language Git on Linux translates its words, month and day names and relative dates, and bgit does not, so `%a`, `%A`, `%b`, `%B`, `%h`, `%p` and `%r` in a date can differ too. Apple's Git is always English. `%c`, `%x` and `%X` are refused outside the C locale.
+- A rename of a file that `.gitattributes` marks `-diff` or `binary` is scored as text: where only CRLF became LF, bgit can show a rename that Git does not.
+- A damaged commit, with a date before 1970 or a broken author line, can be printed with other dates.
+- In color, a hunk heading that starts with a no-break space can get a color code that Git leaves out.
 - `status -z --long` answers, where Git refuses the pair.
 - On a terminal, the code that clears the line comes after a server's words, not before.
 - On a Mac, on a branch that holds two names the disk takes for one, `switch` can list the changed files differently.

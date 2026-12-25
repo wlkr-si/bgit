@@ -109,7 +109,7 @@ bgit stops at all of these, says so and touches nothing. Use `git` for them.
 - **In the middle of a merge or a rebase:** `diff` while a conflict is open, `blame` on uncommitted lines, the long `status` during a rebase or `git am`, committing a cherry-pick, a merged annotated tag or a merge with `--autostash` or `rerere`, and changing branch.
 - **Changing branch over ignored files** the other version would replace, or over a staged file that would have to make way. Git goes on in some of these.
 - **Patterns Git reads differently from one system to another,** in `--grep`, `--author` and `-G`: `\d`, `\w`, `\s`, `\b`, back references, a backslash inside `[ ]`, `[[:alpha:]]` and the other named groups (`[[:digit:]]` and `[[:xdigit:]]` work on Linux), and letters outside ASCII with `-i`. `[0-9]` and `[A-Za-z_]` work everywhere.
-- **Dates and formats it does not know in full,** such as `--since="last friday"`, `"a week ago"` or `%G?`. `today`, `"3 days ago"` and `"2020-07-01 12:00"` work.
+- **Dates and formats it does not know in full,** such as `--since="last friday"`, `"a week ago"` or `%G?`. `today`, `"3 days ago"` and `"2020-07-01 12:00"` work. `%c`, `%x` and `%X` work only in the C locale.
 - **Aliases that run a shell command** or start with an option such as `-c`. Your other aliases work.
 
 **Kinds of repository**
