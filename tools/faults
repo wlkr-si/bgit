@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+import argparse
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'proof')
+sys.path.insert(0, HERE)
+import sandbox
+
+PARTS = {
+    'steps': ('fault.c', ['-ldl'], 'every-step.py', 'kill each writing command at every single file change'),
+    'signals': ('signal.c', ['-ldl'], 'interrupt-steps.py', 'send Ctrl-C, TERM and HUP around every file change; no lock may stay'),
+    'power': ('record.c', ['-lpthread'], 'power.py', 'record every write and flush, then build what a power cut could leave'),
+}
+
+
+def compile_part(box, part, source, libs):
+    shared = part != 'power'
+    out = os.path.join(box.root, part + ('.so' if shared else ''))
+    flags = ['-shared', '-fPIC'] if shared else []
+    if not shared:
+        code, text, _ = box.run(['pkg-config', '--cflags', '--libs', 'fuse3'])
+        if code != 0:
+            return None
+        libs = text.decode().split() + libs
+    code, text, _ = box.run(['cc', '-O1', '-w', *flags, '-o', out, os.path.join(HERE, 'faults', source), *libs])
+    if code != 0:
+        print(text.decode(errors='replace')[-2000:])
+        return None
+    return out
+
+
+def missing(part):
+    if platform.system() != 'Linux':
+        return 'Linux'
+    if not shutil.which('cc'):
+        return 'a C compiler'
+    if part == 'power':
+        if not shutil.which('pkg-config') or subprocess.run(['pkg-config', '--exists', 'fuse3']).returncode != 0:
+            return 'the libfuse 3 headers and pkg-config'
+        if not os.path.exists('/dev/fuse') or not shutil.which('fusermount3'):
+            return '/dev/fuse and fusermount3'
+    return ''
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog='tools/faults',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description='Break bgit on purpose, on made-up repositories, and check what is left. Run by hand, on Linux, without root.\nEach part takes a while; tools/kill is the quick one.',
+        epilog='parts:\n' + ''.join(f'  {name:8} {about[3]}\n' for name, about in PARTS.items()) + '\nsteps and signals need a C compiler. power also needs libfuse 3 (headers, fusermount3 and /dev/fuse).',
+    )
+    ap.add_argument('part', choices=PARTS)
+    ap.add_argument('only', nargs='*', help='names of single commands, as the part prints them (default: all)')
+    ap.add_argument('--bgit', help='the program to check (default: $BGIT, or build/bgit)')
+    ap.add_argument('--keep', action='store_true', help='keep the temporary folder')
+    a = ap.parse_args()
+    need = missing(a.part)
+    if need:
+        print(f'NOT PROVEN: tools/faults {a.part} needs {need}; nothing was run')
+        return 1
+    box = sandbox.Sandbox('faults', a.bgit, 6.0, a.keep)
+    source, libs, script, about = PARTS[a.part]
+    built = compile_part(box, a.part, source, libs)
+    if not built:
+        print(f'NOT PROVEN: {source} did not compile; nothing was run')
+        return 1
+    env = dict(box.env, PROOF_DIR=os.path.join(box.root, 'tmp'), BGIT=box.bgit)
+    log = os.path.join(box.root, 'said')
+    with open(log, 'wb') as said:
+        p = box.spawn([sys.executable, os.path.join(HERE, 'faults', script), box.bgit, *([built] if a.part != 'signals' else []), *a.only], box.root, env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        bad = lines = 0
+        try:
+            for line in p.stdout:
+                said.write(line)
+                text = line.decode(errors='replace').rstrip()
+                print(text, flush=True)
+                lines += 1
+                tally = re.search(r'(\d+) of (\d+) steps safe', text)
+                bad += text.startswith(('FAIL', 'WRONG')) or bool(tally and tally[1] != tally[2]) or bool(re.match(r'wrong: [1-9]', text))
+            code = p.wait()
+        finally:
+            box.finish(p)
+    if code != 0 or bad or not lines:
+        print(f'NOT PROVEN: tools/faults {a.part} exited {code} with {bad} bad lines')
+        return 1
+    print(f'PROVEN: {about}: nothing bad found by {box.git_version()}, on made-up repositories.')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
