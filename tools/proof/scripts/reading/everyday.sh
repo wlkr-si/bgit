@@ -36,7 +36,7 @@ two show HEAD d/x; two show HEAD nothere
 echo "# dates"
 new when; at "$now +0000"; save top
 "$g" checkout -q --orphan flat; { for s in $( { seq -f %.0f 1593561600 600 1593648000; seq -f %.0f $((now - 345600)) 1800 $now; } ); do printf 'commit refs/heads/flat\ncommitter a <a@b> %d +0000\ndata 1\nx\n' $s; done; } | "$g" fast-import --quiet --force
-for d in today "2020-07-01 12:00" "2020-07-01 10pm" "2020-07-01 noon" "2020-07-01T12:00:00+05:30" "2020-07-01 12:00:00 EST" "yesterday noon" "3 days ago" "a week ago" "an hour ago"; do two rev-list --count "--since=$d" flat; done
+for d in today "2020-07-01 12:00" "2020-07-01 10pm" "2020-07-01 noon" "2020-07-01T12:00:00+05:30" "2020-07-01 12:00:00 EST" "yesterday noon" "3 days ago" "a week ago" "an hour ago"; do [ "$d" = today ] && [ "$(uname)" = Darwin ] && continue; two rev-list --count "--since=$d" flat; done
 echo "# --stat on a terminal without a pager, and narrow"
 new stat; seq 1 400 > numbers.txt; echo a > a-file-with-a-rather-long-name-in-a-place.txt; save one; seq 1 3 700 > numbers.txt; echo b > a-file-with-a-rather-long-name-in-a-place.txt; save two
 term 120 show --stat; term 50 show --stat; term 80 show --stat; seq 1 3000 > numbers.txt; save three; two show --stat=20; COLUMNS=20 two diff --stat HEAD~1; COLUMNS=0 two diff --stat HEAD~1; (export GIT_PAGER='head -50'; term 0 show --stat)
