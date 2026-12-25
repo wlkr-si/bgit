@@ -106,3 +106,15 @@ done
 story
 --- then
 $G log --date=format:%Q
+
+=== check colours-chosen state
+story; git update-ref refs/remotes/origin/main HEAD~1; git update-ref refs/stash HEAD; printf 'seven  \n\n' >> README; echo u > new
+printf '[color "diff"]\n meta = 11\n frag = magenta bold\n func = 146 bold\n commit = yellow bold\n old = red bold\n new = green bold\n context = blue\n whitespace = red reverse\n[color "diff-highlight"]\n oldNormal = red\n[color "decorate"]\n branch = cyan\n remoteBranch = blue reverse\n tag = black yellow\n stash = dim\n HEAD = white blue bold\n[color "grep"]\n match = black green\n[color "status"]\n added = blue\n changed = magenta\n untracked = cyan\n[color "branch"]\n current = yellow\n' >> .git/config
+all 'log --color=always -p --stat -4' 'log --color=always --oneline --decorate' 'log --color=always --grep=e -3' "log --color=always --format='%C(auto)%h%d %s'" 'show --color=always v1' 'diff --color=always' 'diff --color=always HEAD~3 --stat' '-c color.ui=always status' '-c color.ui=always status -sb' '-c color.ui=always branch -v'
+printf '[color "diff"]\n new = ""\n old = normal\n whitespace = ""\n meta = ""\n' >> .git/config
+all 'log --color=always -p -3' 'diff --color=always'
+
+=== refuse colour-unreadable
+story; git config color.diff.old nosuchcolour
+--- then
+$G log --color=always -p

@@ -100,7 +100,8 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 - `textconv`, other diff drivers and external diff programs. Where Git would use one, bgit stops.
 - Settings it cannot carry out. Where Git would stop on a settings file, bgit stops too. A command that writes or sends also stops when a settings file cannot be read, a setting bgit reads is not UTF-8 text, an `includeIf` condition is one bgit does not know, `core.sharedRepository` is set, or hooks are named with `hook.NAME.event`.
 - Settings that would change what is printed in a way bgit does not draw, such as `diff.orderFile` or `status.displayCommentPrefix`. The command stops and names the setting.
-- A few settings are ignored, so the output differs from Git's: `fetch.output=compact`, `merge.stat=compact`, `color.advice`, and your own colors in `color.status.*` and `color.branch.*`.
+- A few settings are ignored, so the output differs from Git's: `fetch.output=compact`, `merge.stat=compact` and `color.advice`.
+- Your own colors in `color.diff`, `color.decorate`, `color.grep`, `color.status` and `color.branch` are used. Coloring the status headings (`color.status.header`, `color.status.branch`), `color.branch.plain`, `diff.colorMoved` and `diff.wsErrorHighlight` stops instead.
 - Git filters, such as large file storage, and `working-tree-encoding`. Where Git would run one, `switch`, `restore`, `pull`, `add`, `status`, `diff` and `blame` stop and touch nothing. `clone` writes those files exactly as they are stored and says how many.
 - SHA-256 repositories, partial clones, and split or sparse indexes.
 - History with replaced versions (`git replace`) or grafts. Every command but `fetch` and `push` stops; `pull` goes on with a graft that only changes history behind where you are.
