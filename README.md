@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Do not use bgit on work you care about yet.** A review on 2026-12-24 found that versions 0.2.0 to 0.2.3 can lose data: `gc` can delete commits when a repository has a pack marked `.keep`, and `restore`, `switch`, `add` and `commit` can overwrite unsaved work in some situations. The downloads are withdrawn until it is fixed and checked again.
 
-bgit runs Git's everyday commands on every core of your machine. It takes `git`'s own flags, prints `git`'s own output and works in the repositories you already have, so for those commands it can stand in for `git`, on the command line and in tools that call it. It is written in [Blood](https://github.com/anomalyco/blood) and never calls `git`.
+bgit runs Git's everyday commands on every core of your machine. It takes `git`'s own flags, prints `git`'s own output and works in the repositories you already have. It does not have every command or flag yet, `log --graph` and `diff -w` among them. For those [it stops and says so](#what-it-leaves-out), and you use `git` in the same folder. It is written in [Blood](https://github.com/anomalyco/blood) and never calls `git`.
 
 ```sh
 bgit log --stat -- drivers/net        # history, one path at a time
@@ -45,7 +45,9 @@ Git does most of this work on one core. bgit reads the pack through memory, spli
 
 ## The same answers
 
-`tools/compare REPOSITORY` runs 59 commands through `git` and `bgit` and compares every byte. On git/git and Blood all 59 are the same, down to `log -p` over 83,337 commits in full colour, and so is the whole `log` of the Linux kernel, 30 million lines. Commands that change things are checked step by step in twin repositories: the same commit ids, index, branches, reflog and files, with `git fsck` clean after each step. They were also killed partway hundreds of times, and no commit was lost. [docs/proof.md](docs/proof.md) has what was run, what it showed and what has not been tried.
+`tools/compare REPOSITORY` runs 59 commands through `git` and `bgit` and compares every byte. On git/git all 59 are the same. `tools/twins` runs more than 1,300 steps and checks through both and compares the files, the index, the branches and the reflog. `tools/kill` kills commands partway and checks that nothing is lost.
+
+Versions 0.2.0 to 0.2.3 lost work all the same. [docs/proof.md](docs/proof.md) has what was wrong, how it was tested since, where the output still differs and what has not been tried.
 
 ## Install
 
@@ -92,35 +94,42 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 
 ### What it leaves out
 
-- Merging, rebasing, stashing, making tags, submodule updates, worktree commands, `log --graph`, `--follow` and word diffs.
-- Aliases that start with `!`, which run a shell command, and aliases that start with an option of `git` itself, such as `-c`. Your other aliases work.
-- Of the options before the command, `-C`, `-c`, `--git-dir`, `--work-tree`, `--no-pager` and `--no-optional-locks` work. `--git-dir` and `--work-tree` must name the repository bgit would find from that folder, or a bare one.
-- Commit signing. If `commit.gpgsign` is on, `bgit commit` stops and says so.
-- `textconv`, other diff drivers and external diff programs. Where Git would use one, bgit stops.
-- Settings it cannot carry out. Where Git would stop on a settings file, bgit stops too. A command that writes or sends also stops when a settings file cannot be read, a setting bgit reads is not UTF-8 text, an `includeIf` condition is one bgit does not know, `core.sharedRepository` is set, or hooks are named with `hook.NAME.event`.
-- Settings that would change what is printed in a way bgit does not draw, such as `diff.orderFile` or `status.displayCommentPrefix`. The command stops and names the setting.
-- A few settings are ignored, so the output differs from Git's: `fetch.output=compact`, `merge.stat=compact` and `color.advice`.
-- Your own colors in `color.diff`, `color.decorate`, `color.grep`, `color.status` and `color.branch` are used, and moved lines are colored as Git colors them with `diff.colorMoved`, `diff.colorMovedWS` and their flags. Coloring the status headings (`color.status.header`, `color.status.branch`), `color.branch.plain` and `diff.wsErrorHighlight` stops instead.
-- Git filters, such as large file storage, and `working-tree-encoding`. Where Git would run one, `switch`, `restore`, `pull`, `add`, `status`, `diff` and `blame` stop and touch nothing. `clone` writes those files exactly as they are stored and says how many.
-- SHA-256 repositories, partial clones, and split or sparse indexes.
-- History with replaced versions (`git replace`) or grafts. Every command but `fetch` and `push` stops; `pull` goes on with a graft that only changes history behind where you are.
-- `branch.sort`, `column.ui` and `column.branch` only change how a list looks, and `bgit branch` does not follow them: one branch a line, by name.
-- The commit editor opens without Git's list of what is staged and what is not.
-- `fetch.all` with more than one remote, `fetch.pruneTags` when pruning, and `pull` with `pull.rebase` set while there are changes not committed. bgit stops.
-- `log -m` and `show -m` without `--first-parent`, the combined diff of a merge with more than 63 parents, and `blame` on uncommitted lines while a merge is not finished.
-- A date or a format letter bgit does not know in full. It takes `today`, `yesterday`, counts such as `3 days ago` and dates such as `2020-07-01 12:00`, and stops at words it would have to guess, such as `a week ago` or `last friday`.
-- Commits written in an encoding other than UTF-8, Latin-1, Latin-2 and Latin-9. `log`, `show`, `rev-list` and `blame` stop where they would print one.
-- In a sparse checkout, `switch`, `pull`, the long `status` and adding a new file.
-- The long `status` during a rebase or `git am`.
-- `branch` can list, make, delete and rename with `-m` and `-M`. Its other flags, such as `-u` and `--contains`, stop.
-- Changing branch during a merge, rebase, cherry-pick or revert.
-- Changing branch when a staged file would have to make way, when the other version would overwrite an ignored file, or when ignored files would have to be deleted to put a file where their folder is. Git carries on in some of these.
+bgit stops at all of these, says so and touches nothing. Use `git` for them.
+
+**What people meet first**
+
+- **`log --graph`.**
+- **`diff -w` and `-b`,** and every other way to ignore spaces.
+- **`merge`, `rebase`, `stash`, `tag`, `reset`, `cherry-pick`, `revert`, `rm`, `mv`, `remote`, `config`, `reflog`, `worktree`, `submodule`** and every other command that is not in the table above. `bgit describe` is a command of bgit's own, not `git describe`.
+- **Looking:** `log --follow`, `log -L`, `log -g`, word diffs, `diff -R`, `diff --no-index`, `blame -w`, `blame -C`, `status --ignored`, and `-m` without `--first-parent`.
+- **Changing:** `add -p`, `add -N`, `commit FILE`, `commit -v`, `commit --fixup`, `checkout --ours`, `branch -u`, `branch --contains`, `branch --list NAME`.
+- **Sharing:** `push --all`, `push --follow-tags`, `fetch --all`, `fetch --depth`, `pull --rebase`, `clone --recurse-submodules`, `clone --mirror`, and pushing to a folder on the same machine.
+- **Signing.** With `commit.gpgsign` on, `commit` stops.
+- **Large file storage and other filters,** and `working-tree-encoding`. `clone` is the exception: it writes those files as they are stored and says how many.
+- **In the middle of a merge or a rebase:** `diff` while a conflict is open, `blame` on uncommitted lines, the long `status` during a rebase or `git am`, committing a cherry-pick, a merged annotated tag or a merge with `--autostash` or `rerere`, and changing branch.
+- **Changing branch over ignored files** the other version would replace, or over a staged file that would have to make way. Git goes on in some of these.
+- **Dates and formats it does not know in full,** such as `--since="last friday"`, `"a week ago"` or `%G?`. `today`, `"3 days ago"` and `"2020-07-01 12:00"` work.
+- **Aliases that run a shell command** or start with an option such as `-c`. Your other aliases work.
+
+**Kinds of repository**
+
+- SHA-256 names, the `reftable` format, and split or sparse indexes.
+- Fetching into a partial clone. In a sparse checkout, `switch`, `pull`, the long `status` and adding new files.
+- Replaced versions (`git replace`) and grafts. `fetch` and `push` work, and `pull` when a graft only changes older history.
 - `status` and `diff` when a submodule holds changes of its own.
-- Folders more than 200 deep.
-- File names that are not UTF-8, and new names spelled with separate accent marks on a Mac.
-- Files over 2 GiB.
-- Git's check for forged SHA-1 collisions. bgit uses plain SHA-1.
-- Windows. It has not been tried.
+- File, branch and tag names that are not UTF-8, commits in an encoding other than UTF-8, Latin-1, Latin-2 or Latin-9, and on a Mac new names spelled with separate accent marks.
+- Files over 2 GiB, folders more than 200 deep, and the combined diff of a merge with more than 63 parents.
+
+**Settings**
+
+- `textconv`, your own diff drivers and external diff programs.
+- Proxies, `fsckObjects`, `core.sharedRepository`, hooks named with `hook.NAME.event`, and `fetch.all` with more than one remote.
+- Settings that change the output in a way bgit does not draw, such as `diff.orderFile`. bgit names the setting it stopped at.
+- A settings file it cannot read the way Git would. Commands that write or send stop.
+
+A few settings are ignored instead. They are in the [known differences](docs/proof.md#known-differences).
+
+bgit does not check for forged SHA-1 collisions, as Git does. It has not been tried on Windows.
 
 ## Sync a folder through your own server
 
