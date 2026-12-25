@@ -17,6 +17,7 @@ What was run, and what it showed. Standard `git` 2.56 worked beside bgit to chec
 - **Random flags.** A throwaway script put several thousand random combinations of flags, versions and paths through both programs on three repositories. Each difference they turned up was fixed and the script run again. In the last round, 2,400 commands got 1,055 answers and 1,345 refusals of a flag bgit does not know. Three answers differed. What is still open from them is under known differences.
 - **A second round on the reading commands.** Random flags and settings, piped and on a terminal, from subfolders and linked working folders, on nine repositories: a shallow one, ones with octopus merges, submodules, odd encodings and dates, one with a commit-graph, git/git, OpenSSL and the Linux kernel. Each difference was fixed or is now refused. The later rounds still turned up one or two in every few thousand commands: the last, of 2,700, found one, since fixed.
 - **Ranges and dates.** 12,800 random ranges with paths on made-up repositories, some with commit dates running backwards. 4 differ, all of those with dates backwards.
+- **Moved lines.** With every mode of `diff.colorMoved` and `diff.colorMovedWS`, 104,000 commit diffs from flask, redis, django, git and the Linux kernel are the same, with 900,000 lines marked as moved. So are release diffs up to Linux v6.0 to v6.1, where Git takes three minutes and bgit two seconds, and 370,000 diffs of made-up files with repeated, moved and re-indented blocks, CRLF and no last newline, except where the same diff without moved colors also differs, listed under known differences.
 - **Blame.** 190 files of git/git picked at random, through all their renames: the same.
 - **Uncommitted work.** `diff` between a folder with uncommitted changes and 29 older versions, six ways each: 174 of 174 the same.
 - **An older Git.** On a Mac with Apple's Git 2.54, 57 of 59 match on Blood. Both differences are `blame`, where older versions of Git print one more digit of each commit id.
@@ -205,7 +206,8 @@ The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already
 
 - With a path and an excluded version, on history whose commit dates run backwards, `log` and `rev-list` can list a commit more or fewer than Git: 4 of 12,800 random ranges.
 - On Linux with btrfs, changing branch is slower than Git, about twice on a busy machine. bgit writes each new file inside `.git` and then moves it into place, so a killed switch leaves no half-written or stray file, and btrfs does such a move slowly. It has not been timed on a quiet disk.
-- With `-U0` and colour together, a blank line added at the end of a file can be marked as a mistake where Git leaves it alone: one line in the last 20,000 commits of git/git.
+- In color, a blank line added at the end of a file can be marked as a mistake where Git leaves it alone: with `-U0`, one line in the last 20,000 commits of git/git, and in made-up files that end up holding nothing but blank lines.
+- In color, a heading line of a hunk that ends in a carriage return and a vertical tab is colored one byte further than Git colors it. Seen only in made-up files.
 - `status -z --long` answers, where Git refuses the pair.
 - On a terminal, the code that clears the line comes after a server's words, as in Git 2.54. Git 2.56 puts it first.
 - Refusals are bgit's own words and exit codes, not Git's.

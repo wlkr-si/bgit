@@ -128,7 +128,7 @@ all "$P -c format.pretty=nosuch diff HEAD~2" "-c log.date=relative log -2 --pret
 
 === check settings-that-do-not-matter
 story
-for s in grep.patternType=perl diff.algorithm=histogram diff.colorMoved=zebra diff.wsErrorHighlight=all; do
+for s in grep.patternType=perl diff.algorithm=histogram diff.wsErrorHighlight=all; do
 all "-c $s log -3" "-c $s log --oneline -3" "-c $s log --name-status -3" "-c $s show -s" "-c $s show --name-only" "-c $s diff --name-only HEAD~2" "-c $s rev-list -3 HEAD"
 done
 all '-c grep.patternType=perl diff HEAD~2' '-c grep.patternType=perl log -p -2' '-c grep.patternType=perl log --grep=first -E' '-c log.showSignature=false show' '-c log.showSignature=true log -2 --no-show-signature' '-c diff.algorithm=histogram log -S five --oneline'
@@ -138,7 +138,3 @@ story
 --- then
 $G -c diff.algorithm=histogram log -p
 
-=== refuse moved-colours
-story
---- then
-$G -c diff.colorMoved=zebra log -p --color=always

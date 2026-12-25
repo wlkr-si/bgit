@@ -1,0 +1,422 @@
+namespace bgit.moved
+
+pub const NONE: u8 = 0
+pub const PLAIN: u8 = 1
+pub const BLOCKS: u8 = 2
+pub const ZEBRA: u8 = 3
+pub const DIMMED: u8 = 4
+
+pub const EXACT: u8 = 0
+pub const AT_END: u8 = 1
+pub const AMOUNT: u8 = 2
+pub const ALL: u8 = 3
+pub const INDENT: u8 = 4
+
+priv const LEAST: u64 = 20
+
+pub struct Line {
+    pub at: u64
+    pub from: u64
+    pub to: u64
+    pub sign: u8
+    pub rule: u32
+    pub last: bool
+}
+
+pub struct Held {
+    pub lines: Vec<Line>
+    pub text: Vec<u8>
+}
+
+pub fn Held.new() -> Held { Held { lines: [], text: [] } }
+
+pub fn Held.add(mut h: Held, at: u64, sign: u8, body: [u8], rule: u32, last: bool) {
+    let from = h.text.len()
+    h.text.push_bytes(body)
+    h.lines.push(Line { at, from, to: h.text.len(), sign, rule, last })
+}
+
+pub fn Held.join(mut h: Held, other: Held, shift: u64) {
+    let base = h.text.len()
+    h.text.push_bytes(other.text)
+    for l in other.lines { h.lines.push(Line { at: l.at + shift, from: l.from + base, to: l.to + base, sign: l.sign, rule: l.rule, last: l.last }) }
+}
+
+priv fn refused(message: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: message.clone() } }
+
+pub fn mode(value: str) -> Option<u8> {
+    let low = std.text.ascii_lower_str(value)
+    if low == "true" || low == "yes" || low == "on" { return .Some(ZEBRA) }
+    if low == "false" || low == "no" || low == "off" || low.is_empty() { return .Some(NONE) }
+    match value {
+        "plain" => return .Some(PLAIN),
+        "blocks" => return .Some(BLOCKS),
+        "zebra" | "default" => return .Some(ZEBRA),
+        "dimmed-zebra" | "dimmed_zebra" => return .Some(DIMMED),
+        _ => {},
+    }
+    let digits: str = if low.starts_with("-") { low[1..low.len()].clone() } else { low.clone() }
+    let b: [u8] = digits
+    if b.len() == 0 || !b.all({ c => c >= '0' && c <= '9' }) { return .None }
+    .Some(if b.all({ c => c == '0' }) { NONE } else { ZEBRA })
+}
+
+pub fn spaces(value: str) -> Option<u8> {
+    let end = false
+    let amount = false
+    let all = false
+    let indent = false
+    for part in value.split(",") {
+        match part.trim() {
+            "no" => {
+                end = false
+                amount = false
+                all = false
+                indent = false
+            },
+            "ignore-space-at-eol" => end = true,
+            "ignore-space-change" => amount = true,
+            "ignore-all-space" => all = true,
+            "allow-indentation-change" => indent = true,
+            _ => return .None,
+        }
+    }
+    if indent { return if end || amount || all { .None } else { .Some(INDENT) } }
+    .Some(if all { ALL } else if amount { AMOUNT } else if end { AT_END } else { EXACT })
+}
+
+pub fn settings(text: str) -> (u8, u8) fails { bgit.Refusal } {
+    let how = NONE
+    let ws = EXACT
+    for l in bgit.config.entries(text) {
+        if l.section != "diff" { continue }
+        if l.key == "colormoved" {
+            let got: Option<u8> = if l.bare { .Some(ZEBRA) } else { mode(l.value) }
+            let .Some(m) = got else { fail refused("diff.colorMoved is '${l.value}', which Git does not accept") }
+            how = m
+        } else if l.key == "colormovedws" {
+            let got: Option<u8> = if l.bare { .None } else { spaces(l.value) }
+            let .Some(w) = got else { fail refused("diff.colorMovedWS is '${l.value}', which Git does not accept") }
+            ws = w
+        }
+    }
+    (how, ws)
+}
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+priv struct Shape {
+    key: Vec<u8>
+    indent: i64
+    empty: bool
+}
+
+priv fn shape(line: [u8], ws: u8, rule: u32) -> Shape {
+    let key: Vec<u8> = []
+    let n = line.len()
+    if ws == INDENT {
+        let i: u64 = 0
+        while i < n && (line[i] == 12 || line[i] == 11 || line[i] == '\r') { i += 1 }
+        let wide = std.num.max((rule >> 8).to_u64(), 1)
+        let column: u64 = 0
+        while i < n && (line[i] == ' ' || line[i] == '\t') {
+            column = if line[i] == '\t' { (column / wide + 1) * wide } else { column + 1 }
+            i += 1
+        }
+        let empty = line[i..n].all({ c => blank(c) })
+        if !empty { key.push_bytes(line[i..n]) }
+        return Shape { key, indent: column.to_i64(), empty }
+    }
+    let end = n
+    if ws == AT_END || ws == AMOUNT { while end > 0 && blank(line[end - 1]) { end -= 1 } }
+    if ws == AMOUNT || ws == ALL {
+        let gap = false
+        for i in 0..end {
+            if blank(line[i]) {
+                gap = true
+                continue
+            }
+            if gap && ws == AMOUNT { key.push(' ') }
+            gap = false
+            key.push(line[i])
+        }
+    } else {
+        key.push_bytes(line[0..end])
+    }
+    Shape { key, indent: 0, empty: false }
+}
+
+priv fn order(seq: Vec<u32>, symbols: u64) -> (Vec<u32>, Vec<u32>) {
+    let n = seq.len()
+    let sorted: Vec<u32> = Vec.with_capacity(n)
+    let rank: Vec<u32> = Vec.with_capacity(n)
+    let spare: Vec<u32> = Vec.with_capacity(n)
+    let count: Vec<u32> = []
+    for _ in 0..std.num.max(symbols, n) + 1 { count.push(0) }
+    for i in 0..n {
+        sorted.push(0)
+        spare.push(0)
+        count[seq[i].to_u64()] += 1
+    }
+    for i in 1..count.len() { count[i] += count[i - 1] }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let c = seq[i].to_u64()
+        count[c] -= 1
+        sorted[count[c].to_u64()] = i.to_u32()
+    }
+    for _ in 0..n { rank.push(0) }
+    let classes: u64 = 0
+    for k in 0..n {
+        if k > 0 && seq[sorted[k].to_u64()] != seq[sorted[k - 1].to_u64()] { classes += 1 }
+        rank[sorted[k].to_u64()] = classes.to_u32()
+    }
+    let step: u64 = 1
+    while classes + 1 < n {
+        let at: u64 = 0
+        for p in std.num.max(n, step) - step..n {
+            spare[at] = p.to_u32()
+            at += 1
+        }
+        for k in 0..n {
+            let p = sorted[k].to_u64()
+            if p >= step {
+                spare[at] = (p - step).to_u32()
+                at += 1
+            }
+        }
+        for k in 0..count.len() { count[k] = 0 }
+        for k in 0..n { count[rank[k].to_u64()] += 1 }
+        for k in 1..count.len() { count[k] += count[k - 1] }
+        let k = n
+        while k > 0 {
+            k -= 1
+            let p = spare[k]
+            let c = rank[p.to_u64()].to_u64()
+            count[c] -= 1
+            sorted[count[c].to_u64()] = p
+        }
+        let fresh: u64 = 0
+        spare[sorted[0].to_u64()] = 0
+        for j in 1..n {
+            let a = sorted[j - 1].to_u64()
+            let b = sorted[j].to_u64()
+            let apart = rank[a] != rank[b] || a + step >= n || b + step >= n || rank[a + step] != rank[b + step]
+            if apart { fresh += 1 }
+            spare[b] = fresh.to_u32()
+        }
+        classes = fresh
+        for j in 0..n { rank[j] = spare[j] }
+        step *= 2
+    }
+    (sorted, rank)
+}
+
+priv struct Least {
+    half: u64
+    at: Vec<u32>
+}
+
+priv fn Least.of(seq: Vec<u32>, sorted: Vec<u32>, rank: Vec<u32>) -> Least {
+    let n = seq.len()
+    let half: u64 = 1
+    while half < n { half *= 2 }
+    let at: Vec<u32> = Vec.with_capacity(2 * half)
+    for _ in 0..2 * half { at.push(0) }
+    let same: u64 = 0
+    for i in 0..n {
+        let r = rank[i].to_u64()
+        if r == 0 {
+            same = 0
+            continue
+        }
+        let j = sorted[r - 1].to_u64()
+        while i + same < n && j + same < n && seq[i + same] == seq[j + same] { same += 1 }
+        at[half + r] = same.to_u32()
+        if same > 0 { same -= 1 }
+    }
+    let k = half
+    while k > 1 {
+        k -= 1
+        at[k] = std.num.min(at[2 * k], at[2 * k + 1])
+    }
+    Least { half, at }
+}
+
+priv fn Least.between(l: Least, from: u64, to: u64) -> u64 {
+    let low = from + l.half
+    let high = to + l.half
+    let best = std.u32.MAX
+    while low < high {
+        if (low & 1) == 1 {
+            best = std.num.min(best, l.at[low])
+            low += 1
+        }
+        if (high & 1) == 1 {
+            high -= 1
+            best = std.num.min(best, l.at[high])
+        }
+        low >>= 1
+        high >>= 1
+    }
+    best.to_u64()
+}
+
+priv fn alnum(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in d { if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { n += 1 } }
+    n
+}
+
+priv fn joined(h: Held, i: u64) -> bool { i > 0 && h.lines[i].at == h.lines[i - 1].at }
+
+priv fn side(sign: u8) -> u64 { if sign == '-' { 0 } else { 1 } }
+
+priv fn runs(h: Held, keys: Vec<u32>, indents: Vec<i64>, empty: Vec<bool>) -> Vec<u32> {
+    let n = h.lines.len()
+    let seq: Vec<u32> = []
+    let at: Vec<u32> = []
+    let marks: Map<u64, u32> = Map.new()
+    let symbols: u64 = 0
+    let separators: Vec<u64> = []
+    let before: Option<i64> = .None
+    for i in 0..n {
+        if i > 0 && !(joined(h, i) && h.lines[i].sign == h.lines[i - 1].sign) {
+            separators.push(seq.len())
+            seq.push(0)
+            before = .None
+        }
+        let step: i64 = 0
+        if !empty[i] {
+            if before is .Some(b) { step = indents[i] - b }
+            before = .Some(indents[i])
+        }
+        let pair = (keys[i].to_u64() << 32) | (step + 2_000_000_000).to_u64()
+        let symbol = marks.lookup(pair) ?? {
+            symbols += 1
+            let _ = marks.insert(pair, symbols.to_u32())
+            symbols.to_u32()
+        }
+        at.push(seq.len().to_u32())
+        seq.push(symbol)
+    }
+    separators.push(seq.len())
+    seq.push(0)
+    for p in separators {
+        symbols += 1
+        seq[p] = symbols.to_u32()
+    }
+    let (sorted, rank) = order(seq, symbols + 1)
+    let least = Least.of(seq, sorted, rank)
+
+    let ahead: Vec<u32> = []
+    for _ in 0..n { ahead.push(0) }
+    let longest: [u64; 2] = [0, 0]
+    let i = n
+    while i > 0 {
+        i -= 1
+        if !empty[i] { continue }
+        let more: u64 = if i + 1 < n && joined(h, i + 1) && h.lines[i + 1].sign == h.lines[i].sign { ahead[i + 1].to_u64() } else { 0 }
+        ahead[i] = (more + 1).to_u32()
+        longest[side(h.lines[i].sign)] = std.num.max(longest[side(h.lines[i].sign)], more + 1)
+    }
+
+    let groups: Map<(u64, u64), u64> = Map.new()
+    let found: Vec<Vec<u32>> = []
+    for p in 0..n {
+        let skip = ahead[p].to_u64()
+        let q = p + skip
+        if q >= n || (skip > 0 && !(joined(h, q) && h.lines[q].sign == h.lines[p].sign)) { continue }
+        let name = ((skip << 1) | side(h.lines[p].sign), keys[q].to_u64())
+        let g = groups.lookup(name) ?? {
+            found.push([])
+            let _ = groups.insert(name, found.len() - 1)
+            found.len() - 1
+        }
+        found[g].push(rank[at[q].to_u64() + 1])
+    }
+    for g in 0..found.len() { found[g].sort_unstable() }
+
+    let out: Vec<u32> = []
+    for s in 0..n {
+        let skip = ahead[s].to_u64()
+        let other = 1 - side(h.lines[s].sign)
+        let best = std.num.min(skip, longest[other])
+        let q = s + skip
+        if q < n && (skip == 0 || joined(h, q) && h.lines[q].sign == h.lines[s].sign) {
+            if groups.lookup(((skip << 1) | other, keys[q].to_u64())) is .Some(g) {
+                let mine = rank[at[q].to_u64() + 1].to_u64()
+                let low: u64 = 0
+                let high = found[g].len()
+                while low < high {
+                    let middle = (low + high) / 2
+                    if found[g][middle].to_u64() < mine { low = middle + 1 } else { high = middle }
+                }
+                let same: u64 = 0
+                if low < found[g].len() {
+                    let there = found[g][low].to_u64()
+                    same = if there == mine { seq.len() } else { least.between(mine + 1, there + 1) }
+                }
+                if low > 0 { same = std.num.max(same, least.between(found[g][low - 1].to_u64() + 1, mine + 1)) }
+                best = std.num.max(best, skip + 1 + same)
+            }
+        }
+        out.push(best.to_u32())
+    }
+    out
+}
+
+pub fn marks(h: Held, how: u8, ws: u8) -> Vec<u8> {
+    let n = h.lines.len()
+    let known: Map<Vec<u8>, u32> = Map.new()
+    let keys: Vec<u32> = []
+    let indents: Vec<i64> = []
+    let empty: Vec<bool> = []
+    let seen: Vec<u8> = []
+    for i in 0..n {
+        let l = h.lines[i]
+        let s = shape(h.text.view_range(l.from, l.to), ws, l.rule)
+        let id = known.lookup(s.key) ?? {
+            let fresh = seen.len().to_u32()
+            seen.push(0)
+            let _ = known.insert(s.key.clone(), fresh)
+            fresh
+        }
+        seen[id.to_u64()] |= 1 << side(l.sign).to_u8()
+        keys.push(id)
+        indents.push(s.indent)
+        empty.push(s.empty)
+    }
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push(0) }
+    if how == PLAIN {
+        for i in 0..n { if (seen[keys[i].to_u64()] & (1 << (1 - side(h.lines[i].sign)).to_u8())) != 0 { out[i] = 1 } }
+        return out
+    }
+    let long = runs(h, keys, indents, empty)
+    let sums: Vec<u64> = [0]
+    for i in 0..n { sums.push(sums[i] + alnum(h.text.view_range(h.lines[i].from, h.lines[i].to))) }
+    let s: u64 = 0
+    while s < n {
+        let many = long[s].to_u64()
+        if many == 0 || sums[s + many] - sums[s] < LEAST {
+            s += 1
+            continue
+        }
+        let mark: u8 = 1
+        if how != BLOCKS && s > 0 && out[s - 1] == 1 && joined(h, s) && h.lines[s - 1].sign == h.lines[s].sign { mark = 2 }
+        for i in s..s + many { out[i] = mark }
+        s += many
+    }
+    if how == DIMMED {
+        let plain = out.clone()
+        for i in 0..n {
+            if plain[i] == 0 { continue }
+            let edge = i > 0 && joined(h, i) && plain[i - 1] != 0 && plain[i - 1] != plain[i]
+            let next = i + 1 < n && joined(h, i + 1) && plain[i + 1] != 0 && plain[i + 1] != plain[i]
+            if !edge && !next { out[i] = plain[i] + 2 }
+        }
+    }
+    out
+}

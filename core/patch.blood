@@ -31,12 +31,14 @@ pub struct Show {
     pub stat_name: u64
     pub stat_graph: u64
     pub tint: bgit.tint.Tint
+    pub moved: u8
+    pub moved_ws: u8
 }
 
 pub fn Show.new() -> Show {
     Show {
         patch: false, stat: false, short_stat: false, numbers: false, names: false, states: false, raw: false, summary: false, quiet: false,
-        context: 3, between: 0, usual: 0, bare_blank: false, color: false, digits: 7, renames: true, limit: 1000, whole_ids: false, space: bgit.attrs.USUAL, width: 0, needle: "", grep: .None, nul: false, filter: "", quote: true, before: "a/", after: "b/", stat_name: 0, stat_graph: 0, tint: bgit.tint.Tint.usual(),
+        context: 3, between: 0, usual: 0, bare_blank: false, color: false, digits: 7, renames: true, limit: 1000, whole_ids: false, space: bgit.attrs.USUAL, width: 0, needle: "", grep: .None, nul: false, filter: "", quote: true, before: "a/", after: "b/", stat_name: 0, stat_graph: 0, tint: bgit.tint.Tint.usual(), moved: bgit.moved.NONE, moved_ws: bgit.moved.EXACT,
     }
 }
 
@@ -53,12 +55,15 @@ pub fn Show.quiet(mut s: Show) {
     s.summary = false
 }
 
+pub fn Show.moving(s: Show) -> bool { s.patch && s.color && s.moved != bgit.moved.NONE }
+
 pub fn Show.both(s: Show) -> bool { s.patch && s.stat }
 
 pub struct Press {
     pub walk: bgit.compare.Walker
     pub root: str
     pub attrs: bgit.attrs.Attrs
+    pub held: bgit.moved.Held
     priv work: bgit.lines.Work
     priv a: Vec<u8>
     priv b: Vec<u8>
@@ -69,7 +74,7 @@ pub struct Press {
 pub fn Press.under(paths: Vec<str>, root: str, habits: bgit.attrs.Habits) -> Press needs { std.sys.Fs } {
     let settings = habits.config.clone()
     let wide = habits.wide
-    Press { walk: bgit.compare.Walker.new(paths), root: root.clone(), attrs: bgit.attrs.Attrs.under(root, habits), work: bgit.lines.Work.new(), a: [], b: [], settings, wide }
+    Press { walk: bgit.compare.Walker.new(paths), root: root.clone(), attrs: bgit.attrs.Attrs.under(root, habits), held: bgit.moved.Held.new(), work: bgit.lines.Work.new(), a: [], b: [], settings, wide }
 }
 
 priv fn link(mode: u32) -> bool { (mode >> 12) == 14 }
@@ -571,6 +576,10 @@ priv fn push_added(mut out: Vec<u8>, show: Show, whole: [u8], rule: u32, last: b
     let back = (rule & bgit.attrs.RETURNS) != 0 && line.len() > 0 && line[line.len() - 1] == '\r'
     if back { line = line[0..line.len() - 1] }
     if last && !line.any({ c => !bgit.blank(c) }) {
+        if !back && line.len() > 0 && line[line.len() - 1] == '\r' {
+            line = line[0..line.len() - 1]
+            back = true
+        }
         out.push_str(show.tint.space)
         out.push('+')
         out.push_bytes(line)
@@ -623,9 +632,7 @@ priv fn push_added(mut out: Vec<u8>, show: Show, whole: [u8], rule: u32, last: b
     if back { out.push('\r') }
 }
 
-priv fn push_line(mut out: Vec<u8>, show: Show, sign: u8, line: [u8], rule: u32, last: bool) {
-    let whole = line.len() > 0 && line[line.len() - 1] == '\n'
-    let body = if whole { line[0..line.len() - 1] } else { line }
+priv fn drawn(mut out: Vec<u8>, show: Show, sign: u8, body: [u8], rule: u32, last: bool) {
     if show.color && sign == '+' {
         push_added(mut out, show, body, rule, last)
     } else {
@@ -639,12 +646,54 @@ priv fn push_line(mut out: Vec<u8>, show: Show, sign: u8, line: [u8], rule: u32,
         if back { out.push('\r') }
     }
     out.push('\n')
+}
+
+priv fn push_line(mut out: Vec<u8>, mut held: bgit.moved.Held, show: Show, sign: u8, line: [u8], rule: u32, last: bool) {
+    let whole = line.len() > 0 && line[line.len() - 1] == '\n'
+    let body = if whole { line[0..line.len() - 1] } else { line }
+    if sign != ' ' && show.moving() {
+        held.add(out.len(), sign, body, rule, last)
+    } else {
+        drawn(mut out, show, sign, body, rule, last)
+    }
     if !whole {
         if show.color { out.push_str(if sign == '+' && (rule & bgit.attrs.UNFINISHED) != 0 { show.tint.space } else { show.tint.context }) }
         out.push_str("\\ No newline at end of file")
         if show.color { out.push_str(PLAIN) }
         out.push('\n')
     }
+}
+
+pub fn Press.paint(mut p: Press, mut out: Vec<u8>, show: Show) {
+    if p.held.lines.len() == 0 { return }
+    paint(mut out, p.held, show)
+    p.held.lines.clear()
+    p.held.text.clear()
+}
+
+pub fn paint(mut out: Vec<u8>, held: bgit.moved.Held, show: Show) {
+    if held.lines.len() == 0 { return }
+    let marks = bgit.moved.marks(held, show.moved, show.moved_ws)
+    let from = held.lines[0].at
+    let rest: Vec<u8> = Vec.with_capacity(out.len() - from)
+    rest.push_bytes(out.view_range(from, out.len()))
+    out.truncate(from)
+    let done: u64 = 0
+    let marked = show.clone()
+    let used: u8 = 255
+    for i in 0..held.lines.len() {
+        let l = held.lines[i]
+        out.push_bytes(rest.view_range(done, l.at - from))
+        done = l.at - from
+        let mark = marks[i]
+        if mark != used {
+            used = mark
+            marked.tint.old = if mark == 0 { show.tint.old.clone() } else { show.tint.moved[(mark - 1).to_u64()].clone() }
+            marked.tint.new = if mark == 0 { show.tint.new.clone() } else { show.tint.moved[(mark + 3).to_u64()].clone() }
+        }
+        drawn(mut out, marked, l.sign, held.text.view_range(l.from, l.to), l.rule, l.last)
+    }
+    out.push_bytes(rest.view_range(done, rest.len()))
 }
 
 priv fn hollow(d: [u8], starts: Vec<u32>) -> u64 {
@@ -658,12 +707,12 @@ priv fn hollow(d: [u8], starts: Vec<u32>) -> u64 {
     n - k
 }
 
-priv fn hunks(mut out: Vec<u8>, w: bgit.lines.Work, a: [u8], b: [u8], show: Show, driver: bgit.attrs.Driver, wide: bool, rule: u32) {
+priv fn hunks(mut out: Vec<u8>, mut held: bgit.moved.Held, w: bgit.lines.Work, a: [u8], b: [u8], show: Show, driver: bgit.attrs.Driver, wide: bool, rule: u32) {
     let many_a = w.a.len() - 1
     let many_b = w.b.len() - 1
     let tail_a = std.u64.MAX
     let tail_b = std.u64.MAX
-    if show.color && (rule & bgit.attrs.AT_LAST) != 0 {
+    if show.color && (rule & bgit.attrs.AT_LAST) != 0 && many_a > 0 {
         let x = hollow(a, w.a)
         let y = hollow(b, w.b)
         if y > x {
@@ -712,21 +761,27 @@ priv fn hunks(mut out: Vec<u8>, w: bgit.lines.Work, a: [u8], b: [u8], show: Show
         for k in i..j + 1 {
             let e = w.edits[k]
             while at < e.a {
-                push_line(mut out, show, ' ', a[w.a[at].to_u64()..w.a[at + 1].to_u64()], rule, false)
+                push_line(mut out, mut held, show, ' ', a[w.a[at].to_u64()..w.a[at + 1].to_u64()], rule, false)
                 at += 1
             }
             while at < e.a_end {
-                push_line(mut out, show, '-', a[w.a[at].to_u64()..w.a[at + 1].to_u64()], rule, false)
+                push_line(mut out, mut held, show, '-', a[w.a[at].to_u64()..w.a[at + 1].to_u64()], rule, false)
                 at += 1
             }
-            for n in e.b..e.b_end { push_line(mut out, show, '+', b[w.b[n].to_u64()..w.b[n + 1].to_u64()], rule, !bare && at >= tail_a && n >= tail_b || bare && at > tail_a && n >= tail_b) }
+            for n in e.b..e.b_end { push_line(mut out, mut held, show, '+', b[w.b[n].to_u64()..w.b[n + 1].to_u64()], rule, !bare && at >= tail_a && n >= tail_b || bare && at > tail_a && n >= tail_b) }
         }
         while at < last.a_end + trail {
-            push_line(mut out, show, ' ', a[w.a[at].to_u64()..w.a[at + 1].to_u64()], rule, false)
+            push_line(mut out, mut held, show, ' ', a[w.a[at].to_u64()..w.a[at + 1].to_u64()], rule, false)
             at += 1
         }
         i = j + 1
     }
+}
+
+priv fn ruled(said: u32, usual: u32) -> u32 {
+    if said == bgit.attrs.UNSAID { return usual }
+    if (said >> 8) == 0 { return said | (usual & 0xFFFF_FF00) }
+    said
 }
 
 priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Show, c: bgit.compare.Change) needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -822,7 +877,7 @@ priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Sho
         let was = p.attrs.of(c.old_path).driver
         if !(was is .Plain) { driver = was }
     }
-    hunks(mut out, p.work, p.a, p.b, show, driver, p.wide, if kind.space == bgit.attrs.UNSAID { show.space } else { kind.space })
+    hunks(mut out, mut p.held, p.work, p.a, p.b, show, driver, p.wide, ruled(kind.space, show.space))
 }
 
 pub fn Press.fetch(mut p: Press, v: bgit.vault.Vault, path: [u8], mode: u32, id: bgit.Id) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -847,6 +902,7 @@ pub fn Press.write(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Sh
     if show.patch {
         if apart { out.push(if show.nul { 0 } else { '\n' }) }
         p.patches(mut out, v, show, list)?
+        p.paint(mut out, show)
     }
 }
 
