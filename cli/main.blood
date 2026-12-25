@@ -209,7 +209,7 @@ priv fn yours(folder: str) needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } fail
     }
 }
 
-priv fn run_local(c: Command) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.FsSys, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn run_local(c: Command) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.FsSys, std.sys.Process, std.sys.Signals, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     match c {
         .Save { message, folder, dry_run, json } => {
             yours(folder)?
@@ -250,7 +250,7 @@ priv fn run_local(c: Command) needs { http.Client, std.sys.Fs, std.sys.Env, std.
     }
 }
 
-priv fn run(c: Command) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.Client, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError, http.WorkerLimitExceeded } {
+priv fn run(c: Command) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.Client, std.sys.FsSys, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError, http.WorkerLimitExceeded } {
     match c {
         .Save { .. } | .Send { .. } | .Receive { .. } | .Kept { .. } | .Recover { .. } => run_local(c)?,
         .Serve { root, listen } => serve(root, read_place(listen)?)?,
@@ -301,45 +301,52 @@ priv fn trouble(path: str, kind: std.sys.IoKind) -> str { if path.is_empty() { k
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         std.sys.Process.ignore_sigpipe()
-        let words = std.os.args()
-        let dir = "."
-        let page = true
-        while words.len() > 0 {
-            if words[0] == "-C" && words.len() > 1 {
-                dir = if words[1].starts_with("/") || dir == "." { words[1].clone() } else { "$dir/${words[1]}" }
-                words.drop_front(2)
-            } else if words[0] == "--no-pager" || words[0] == "-P" {
-                page = false
-                words.drop_front(1)
-            } else {
-                break
+        let seed: Vec<u8> = std.sys.Random.bytes(6) catch { std.os.Errno { .. } => [] }
+        let word = ""
+        for b in seed { word.push("${b % 10}${b / 10 % 10}") }
+        if word.is_empty() { word = "${std.sys.Fs.temp_seed("run").1}" }
+        let named = std.sys.Env.hostname() ?? "unknown"
+        provide { bgit.mark.Mark.At(bgit.mark.told(named, word)) } {
+            let words = std.os.args()
+            let dir = "."
+            let page = true
+            while words.len() > 0 {
+                if words[0] == "-C" && words.len() > 1 {
+                    dir = if words[1].starts_with("/") || dir == "." { words[1].clone() } else { "$dir/${words[1]}" }
+                    words.drop_front(2)
+                } else if words[0] == "--no-pager" || words[0] == "-P" {
+                    page = false
+                    words.drop_front(1)
+                } else {
+                    break
+                }
             }
-        }
-        if words.len() == 0 || words[0] == "help" || words[0] == "--help" || words[0] == "-h" {
-            std.sys.Stdio.write_out("$HELP\n") ?? ()
-            return 0
-        }
-        if words[0] == "version" || words[0] == "--version" || words[0] == "-V" {
-            std.sys.Stdio.write_out("bgit ${bgit.VERSION}\n") ?? ()
-            return 0
-        }
-        let json = words.any({ a => a == "--json" })
-        if page && dir == "." && paged(words) is .Some(code) { return code }
-        if locked_in(words, dir) is .Some(common) { provide { std.sys.Env.Snapshot } { return guarded(common, words, dir, json) } }
-        if as_git(words, dir, json) is .Some(code) { return code }
-        match try cli.parse<Command>(words) {
-            .Err(usage) => if json && usage.code != 0 { sorry("usage", usage.message.trim(), true) } else { cli.report(usage) },
-            .Ok(c) => try { run(c)? } catch {
-                bgit.Refusal { code, message } => sorry(code, message, json),
-                std.sys.IoError { kind, path } => sorry("failed", trouble(path, kind), json),
-                http.WorkerLimitExceeded { .. } => sorry("failed", "this machine cannot run that many workers", json),
-                e => failure(bgit.wrong(e), json),
-            },
+            if words.len() == 0 || words[0] == "help" || words[0] == "--help" || words[0] == "-h" {
+                std.sys.Stdio.write_out("$HELP\n") ?? ()
+                return 0
+            }
+            if words[0] == "version" || words[0] == "--version" || words[0] == "-V" {
+                std.sys.Stdio.write_out("bgit ${bgit.VERSION}\n") ?? ()
+                return 0
+            }
+            let json = words.any({ a => a == "--json" })
+            if page && dir == "." && paged(words) is .Some(code) { return code }
+            if locked_in(words, dir) is .Some(common) { provide { std.sys.Env.Snapshot } { return guarded(common, words, dir, json) } }
+            if as_git(words, dir, json) is .Some(code) { return code }
+            match try cli.parse<Command>(words) {
+                .Err(usage) => if json && usage.code != 0 { sorry("usage", usage.message.trim(), true) } else { cli.report(usage) },
+                .Ok(c) => try { run(c)? } catch {
+                    bgit.Refusal { code, message } => sorry(code, message, json),
+                    std.sys.IoError { kind, path } => sorry("failed", trouble(path, kind), json),
+                    http.WorkerLimitExceeded { .. } => sorry("failed", "this machine cannot run that many workers", json),
+                    e => failure(bgit.wrong(e), json),
+                },
+            }
         }
     }
 }
 
-priv fn as_git(words: Vec<str>, dir: str, json: bool) -> Option<u8> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks } {
+priv fn as_git(words: Vec<str>, dir: str, json: bool) -> Option<u8> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } {
     let done = try { bgit.cli.look.run(words[0], words[1..words.len()], dir)? } catch {
         bgit.Refusal { code, message } => .Some(sorry(code, message, json)),
         std.sys.IoError { kind, path } => .Some(sorry("failed", trouble(path, kind), json)),
@@ -352,7 +359,7 @@ priv fn as_git(words: Vec<str>, dir: str, json: bool) -> Option<u8> needs { http
     .None
 }
 
-priv fn writing(words: Vec<str>, dir: str, json: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks } {
+priv fn writing(words: Vec<str>, dir: str, json: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } {
     if as_git(words, dir, json) is .Some(code) { return code }
     match try cli.parse<Command>(words) {
         .Err(usage) => if json && usage.code != 0 { sorry("usage", usage.message.trim(), true) } else { cli.report(usage) },
@@ -381,7 +388,7 @@ priv fn locked_in(words: Vec<str>, dir: str) -> Option<str> needs { std.sys.Fs, 
     .Some(repo.common_dir.clone())
 }
 
-priv fn guarded(common: str, words: Vec<str>, dir: str, json: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks } {
+priv fn guarded(common: str, words: Vec<str>, dir: str, json: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } {
     let watch = std.sys.Signals.open([.Int, .Term, .Hup, .Quit, .Usr1]) catch { std.sys.IoError { .. } => return writing(words, dir, json) }
     let late = std.sys.Signals.open([.Usr1]) catch { std.sys.IoError { .. } => {
         std.sys.SignalWatcher.close(move watch) ?? ()
