@@ -89,6 +89,8 @@ Where Git carries on and bgit stops instead, touching nothing:
 
 `switch`, `checkout`, `restore`, `add`, `status` and `branch` were also run through more than 400 made-up situations and every line they print was compared, on both output and error, with the exit code and what they left behind: the same as git 2.56.1, or a refusal that touched nothing. That run uses no settings of its own beyond the ones a situation names.
 
+On a Mac, a saved file, link, folder or submodule was replaced by a file, link, folder or repository whose name differs only in capitals or accents, or not at all, and `status`, the kinds of `add`, `commit -a`, `restore` and `switch` were run on each: 640 cases. bgit did the same as Git or refused and touched nothing, apart from the two spelling differences listed under known differences.
+
 A kill between writing the list of tracked files and moving `HEAD` leaves the new list beside the old `HEAD`, as a killed `git switch` does, and `status` then shows the difference as staged. Running the same command again finishes it.
 
 ## Repositories and servers made by somebody else
@@ -207,6 +209,9 @@ The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already
 - `status -z --long` answers, where Git refuses the pair.
 - On a terminal, the code that clears the line comes after a server's words, as in Git 2.54. Git 2.56 puts it first.
 - Refusals are bgit's own words and exit codes, not Git's.
+- On a Mac, `restore` puts a file's saved text into the file as the folder now spells it, `Foo` for a saved `foo`. Git also gives it the saved spelling.
+- On a Mac, on a branch that holds two names the disk takes for one, `switch` can list the changed files differently.
+- Where a link stands in a submodule's place, Git stops and `status` in bgit reports it.
 - Against Git 2.98, `tools/twins` finds six differences: `status` during a merge tells you to `git commit` where Git now says `git merge --continue`, and `clone --single-branch` or `--depth` of a folder brings tags that Git no longer does.
 - What bgit does not do at all is listed in the [README](../README.md#what-it-leaves-out).
 
