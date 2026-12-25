@@ -31,12 +31,12 @@ git init -q -b main .
 c commit -qam done; git ls-tree HEAD
 after
 
-=== refuse conflict-dir-now
+=== check conflict-dir-now
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; git switch -qc o; echo o > f; git commit -qam o; git switch -q main; echo b > f; git commit -qam m; git merge o; rm -f f; mkdir f; echo in > f/in
 } >/dev/null 2>&1
---- then
-"$G" add -A
+c add -A
+after
 
 === check conflict-dir-now-u
 git init -q -b main .
