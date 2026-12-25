@@ -8,6 +8,11 @@ priv fn unsound(repo: git.Repo) needs { std.sys.Fs, std.sys.Env } fails { bgit.R
     let _ = bgit.cli.commit.person_or(repo, "COMMITTER", true)?
 }
 
+priv fn inode(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if found is .Some(st) { .Some(st.inode) } else { .None }
+}
+
 priv fn listing(dir: str, mut seen: Map<str, Vec<str>>) -> Vec<str> needs { std.sys.Fs } {
     if seen.get_cloned(dir) is .Some(names) { return names }
     let names: Vec<str> = []
@@ -16,43 +21,66 @@ priv fn listing(dir: str, mut seen: Map<str, Vec<str>>) -> Vec<str> needs { std.
     names
 }
 
-priv fn spelt(root: str, path: str, mut seen: Map<str, Vec<str>>) -> Option<str> needs { std.sys.Fs } {
+priv fn on_disk(dir: str, part: str, mut seen: Map<str, Vec<str>>) -> Option<str> needs { std.sys.Fs } {
+    let names = listing(dir, mut seen)
+    if names.any({ n => n == part }) { return .Some(part.clone()) }
+    let .Some(want) = inode("$dir/$part") else { return .None }
+    for n in names { if inode("$dir/$n") == .Some(want) { return .Some(n.clone()) } }
+    .None
+}
+
+priv fn spelt(root: str, path: str, compose: bool, mut seen: Map<str, Vec<str>>) -> str needs { std.sys.Fs } {
     let out = ""
     let dir = root.clone()
     for part in path.split("/") {
-        let names = listing(dir, mut seen)
-        let found = if names.any({ n => n == part }) { part.clone() } else {
-            let other = ""
-            for n in names { if std.text.lower(n) == std.text.lower(part) { other = n.clone() } }
-            other
-        }
-        if found.is_empty() { return .None }
-        out = if out.is_empty() { found.clone() } else { "$out/$found" }
-        dir = "$dir/$found"
+        let .Some(found) = on_disk(dir, part, mut seen) else { return path.clone() }
+        let name = if compose && bgit.state.apart(found) { part.clone() } else { found }
+        dir = "$dir/$name"
+        out = if out.is_empty() { name } else { "$out/$name" }
     }
-    .Some(out)
+    out
 }
 
-priv fn renamed(root: str, x: bgit.index.Index, mut paths: Vec<Vec<u8>>, mut gone: Vec<Vec<u8>>, mut had: Set<Vec<u8>>) needs { std.sys.Fs } {
-    if !bgit.plant.folds(root) { return }
+priv struct Moved {
+    index: bgit.index.Index
+    from: Vec<Vec<u8>>
+    to: Vec<Vec<u8>>
+}
+
+priv fn respelled(root: str, x: bgit.index.Index, compose: bool) -> Moved needs { std.sys.Fs } {
     let seen: Map<str, Vec<str>> = Map.new()
+    let rows: Vec<(Vec<u8>, bgit.index.Entry)> = []
+    let from: Vec<Vec<u8>> = []
+    let to: Vec<Vec<u8>> = []
+    let folds = bgit.plant.folds(root)
     for i in 0..x.entries.len() {
-        if x.entries[i].mode == bgit.index.LINK { continue }
-        let name = std.text.from_utf8_lossy(x.path(i))
-        let .Some(now) = spelt(root, name, mut seen) else { continue }
-        if now == name { continue }
-        let old: Vec<u8> = []
-        old.push_bytes(x.path(i))
-        let new: Vec<u8> = []
-        new.push_str(now)
-        if !gone.any({ g => g.view_of().eq(old) }) {
-            let kept: Vec<Vec<u8>> = []
-            for p in paths { if !p.view_of().eq(old) { kept.push(p.clone()) } }
-            paths = kept
-            gone.push(old)
+        let e = x.entries[i]
+        let path: Vec<u8> = []
+        path.push_bytes(x.path(i))
+        if folds && e.stage() == 0 && e.mode != bgit.index.LINK && !e.skipped() {
+            let name = std.text.from_utf8_lossy(x.path(i))
+            let now = spelt(root, name, compose, mut seen)
+            if now != name {
+                from.push(path.clone())
+                path = []
+                path.push_str(now)
+                to.push(path.clone())
+                if x.find(path).is_some() { continue }
+            }
         }
-        if had.insert(new.clone()) { paths.push(new) }
+        rows.push((path, e))
     }
+    rows.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    let out = bgit.index.Index { entries: Vec.with_capacity(rows.len()), paths: Vec.with_capacity(x.paths.len()), stamp: x.stamp, cache: [], version: x.version }
+    for row in rows {
+        if out.entries.len() > 0 && out.path(out.entries.len() - 1).eq(row.0) { continue }
+        let e = row.1
+        e.at = out.paths.len().to_u32()
+        e.len = row.0.len().to_u32()
+        out.paths.push_bytes(row.0)
+        out.entries.push(e)
+    }
+    Moved { index: out, from, to }
 }
 
 priv fn files_in(x: bgit.index.Index, gone: Vec<Vec<u8>>, fresh: Vec<bgit.stage.Fresh>, modes: bool) -> Vec<bgit.folder.File> {
@@ -129,6 +157,13 @@ priv fn stage(p: bgit.work.Place, dry: bool) -> Staged needs { std.sys.Fs, std.s
     let old = bgit.folder.flatten(mut store, p.head)?
     let shared = bgit.state.shared(repo)
     shared.habits.spare = bgit.plant.books(v, d.index, [])?
+    let Moved { index, from, to } = respelled(repo.root, d.index, shared.compose)
+    let moved = from.len() > 0
+    if moved {
+        d.index = index
+        for path in from { d.cache.spoil(path) }
+        for path in to { d.cache.spoil(path) }
+    }
     let every = bgit.spec.Specs.new()
     every.every = true
     let bgit.cli.add.Swept { paths, gone, had, inner: _, nested, odd } = bgit.cli.add.sweep(repo, d.index, shared, false, every)?
@@ -139,13 +174,14 @@ priv fn stage(p: bgit.work.Place, dry: bool) -> Staged needs { std.sys.Fs, std.s
         if nested.contains(path) { skipped.push("${std.text.from_utf8_lossy(path)}/") } else if d.index.find(path).is_none() && !storable(repo.root, path) { skipped.push(std.text.from_utf8_lossy(path)) } else { wanted.push(path.clone()) }
     }
     if unmade {
+        let seen: Map<str, Vec<str>> = Map.new()
         for f in old {
+            let name = if bgit.plant.folds(repo.root) { spelt(repo.root, f.path, shared.compose, mut seen) } else { f.path.clone() }
             let path: Vec<u8> = []
-            path.push_str(f.path)
-            if std.sys.Fs.exists(bgit.join(repo.root, f.path))? && had.insert(path.clone()) { wanted.push(path) }
+            path.push_str(name)
+            if std.sys.Fs.exists(bgit.join(repo.root, name))? && had.insert(path.clone()) { wanted.push(path) }
         }
     }
-    renamed(repo.root, d.index, mut wanted, mut gone, mut had)
     fits(repo.root, wanted)?
     let modes = bgit.config.yes(bgit.config.all(repo), "core", "filemode", true)
     if dry {
@@ -154,7 +190,7 @@ priv fn stage(p: bgit.work.Place, dry: bool) -> Staged needs { std.sys.Fs, std.s
     }
     if wanted.len() > 0 || gone.len() > 0 { bgit.cli.add.put(repo, v, mut d, wanted, gone)? }
     let changes = bgit.folder.compare(old, files_in(d.index, [], [], modes))
-    if wanted.len() > 0 || gone.len() > 0 { bgit.cli.add.give(repo, held, mut d)? }
+    if moved || wanted.len() > 0 || gone.len() > 0 { bgit.cli.add.give(repo, held, mut d)? }
     bgit.refs.finish(held)?
     Staged { changes, skipped }
 }
