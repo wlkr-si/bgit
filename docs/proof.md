@@ -212,7 +212,7 @@ The Linux kernel, 1,530,967 commits in a 6.7 GB pack. The repository was already
 - On a Mac, `restore` puts a file's saved text into the file as the folder now spells it, `Foo` for a saved `foo`. Git also gives it the saved spelling.
 - On a Mac, on a branch that holds two names the disk takes for one, `switch` can list the changed files differently.
 - Where a link stands in a submodule's place, Git stops and `status` in bgit reports it.
-- On ExFAT and FAT, a run killed outright as it takes a lock can leave the lock behind, as Git does, and the next run names the file to remove: 3 of 150 runs stopped at random on ExFAT, 1 on FAT. On other disks bgit clears its own.
+- On ExFAT and FAT, a run killed outright as it takes a lock can leave the lock behind, as Git does, and the next run names the file to remove: 1 to 3 of 150 runs stopped at random on either, each of them by `kill -9`. On other disks bgit clears its own.
 - Against Git 2.98, `tools/twins` finds six differences: `status` during a merge tells you to `git commit` where Git now says `git merge --continue`, and `clone --single-branch` or `--depth` of a folder brings tags that Git no longer does.
 - What bgit does not do at all is listed in the [README](../README.md#what-it-leaves-out).
 
