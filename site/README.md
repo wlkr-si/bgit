@@ -1,6 +1,6 @@
 # bgit.wlkr.si
 
-One static page. Git and bgit replay the same recorded command, and bgit's line splits into a strand for each core. The look follows [Prism](https://board.wlkr.si/guide.md).
+One static page. Git and bgit replay the same recorded command, and bgit's line splits into a strand for each core. The look is in [DESIGN.md](../DESIGN.md).
 
 ## Change it
 
@@ -9,6 +9,8 @@ One static page. Git and bgit replay the same recorded command, and bgit's line 
 ```sh
 node site/page.mjs
 ```
+
+`theme.css` is wlkr/ui's own colours and type, copied by `node site/theme.mjs`. Don't edit it.
 
 To preview it with its real headers, run this from a [`wlkr-si/website`](https://github.com/wlkr-si/website) checkout:
 

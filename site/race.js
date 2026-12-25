@@ -98,10 +98,8 @@ const compared = (git, bgit) => {
 
 const lanes = document.querySelector('.race')
 const settle = () => { canvas.hidden = true; document.querySelector('.bgit picture').hidden = false }
-const numbers = { two: 2, four: 4, six: 6, eight: 8 }
 const race = await fetch('/race.json').then((answer) => answer.json()).catch((error) => { settle(); lanes.classList.add('ready', 'told'); throw error })
-const [cores] = race.machine.split(' ')
-const paint = light(numbers[cores] ?? Number(cores))
+const paint = light(Number(/(\d+) cores/.exec(race.machine)[1]))
 if (!paint) settle()
 canvas.addEventListener('webglcontextlost', settle)
 

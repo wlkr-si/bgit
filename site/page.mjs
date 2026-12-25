@@ -2,7 +2,8 @@ import { readFileSync, writeFileSync } from 'node:fs'
 
 const here = (name) => new URL(name, import.meta.url)
 const race = JSON.parse(readFileSync(here('race.json'), 'utf8'))
-const [cores] = race.machine.split(' ')
+const cores = Number(/(\d+) cores/.exec(race.machine)[1])
+const words = { 2: 'two', 4: 'four', 6: 'six', 8: 'eight' }
 const number = new Intl.NumberFormat('en-US')
 const chosen = { log: 'log', 'diff v6.0 v6.1': 'diff', 'blame MAINTAINERS': 'blame', 'add -A': 'add', 'log -20': 'log -20' }
 
@@ -25,7 +26,7 @@ const parts = {
   'git-time': time(first.git.ms, Math.max(first.git.ms, first.bgit.ms)),
   'bgit-time': time(first.bgit.ms, Math.max(first.git.ms, first.bgit.ms)),
   faster: compared(first.git.ms, first.bgit.ms),
-  measured: `The Linux kernel, ${number.format(race.commits)} commits, already in memory, with no commit-graph file. ${race.draft ? 'A draft, recorded while the machine was busy. These times will change.' : `Each is the middle of ${count} runs.`}`,
+  measured: `The Linux kernel, ${number.format(race.commits)} commits, already in memory${race.commit_graph ? '' : ', with no commit-graph file'}. ${race.draft ? 'A draft, recorded while the machine was busy. These times will change.' : `Each is the middle of ${count} runs.`}`,
   times: race.runs.map(({ command, git, bgit }) => `\n<li><div class="what"><code>${command}</code>${command === 'add -A' ? ' new repository' : ''}</div><div class="bars">${bar('bgit', bgit.ms, Math.max(git.ms, bgit.ms))}${bar('git', git.ms, Math.max(git.ms, bgit.ms))}</div><span class="than">${compared(git.ms, bgit.ms)}</span></li>`).join('') + '\n',
 }
 
@@ -37,5 +38,5 @@ const fill = (find, text) => {
 for (const [id, text] of Object.entries(parts)) fill(new RegExp(`( id="${id}"[^>]*>)[\\s\\S]*?(${id === 'times' ? '</ul>' : '</'})`), text)
 fill(/(<div class="pick"[^>]*>)[\s\S]*?(<\/div>)/, race.runs.filter(({ name }) => chosen[name]).map(({ name }) => `<button type="button" value="${name}" aria-pressed="${name === first.name}">${chosen[name]}</button>`).join('') + '<button type="button" class="again"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8a5 5 0 1 0 1.6-3.7L3 5.8M3 2.6v3.2h3.2"/></svg><span>Run again</span></button>')
 fill(/(<p class="note">)[^<]*(<\/p>)/, `${race.draft ? 'Draft replays of real runs on the Linux kernel, recorded while the machine was busy' : 'Replays of real runs on the Linux kernel'}, one program at a time, with everything they print written to a file. ${machine}, with Git ${race.git} and bgit ${race.bgit}.`)
-fill(/(aria-label="One line splits into )[^"]*( and comes back together as one line")/, `${cores} coloured strands, one for each core,`)
+fill(/(aria-label="One line splits into )[^"]*( and comes back together as one line")/, `${words[cores] ?? cores} coloured strands, one for each core,`)
 writeFileSync(here('index.html'), page)
