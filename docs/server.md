@@ -39,6 +39,16 @@ The first send makes the repository on the server. Plain `git` can use the same 
 
 If a machine inside Tailscale should not reach bgit, such as one that faces the internet, run `/srv/bgit/keep-out ADDRESS` on the server. It stays in force through later deploys.
 
+## Tidy it
+
+`bgit gc` run inside a repository on the server packs it into less space. While it runs:
+
+- Pushes to that repository wait 30 seconds and are then refused. Other repositories take pushes.
+- `bgit snapshot` fails, since it cannot copy that repository.
+- Clone, fetch and receive go on working, and the server can be restarted.
+
+It can take minutes. 400 MB of files that do not compress took 2 minutes to tidy the first time and 2 seconds the next, on a busy machine with 16 threads. Run it by hand when nothing is syncing and no backup is due. Nothing runs it for you.
+
 ## Back it up
 
 `bgit snapshot --root FOLDER --to COPY` makes a copy that is safe to back up while people are sending. To bring everything back, stop the service, copy the `.git` folders into the root and start it again. Each one is an ordinary Git repository.
