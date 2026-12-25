@@ -123,6 +123,7 @@ $G log --color=always -p
 story
 P="-c 'pretty.lg=format:%h %s (%an)' -c pretty.a1=lg -c pretty.a2=a1 -c pretty.ref=reference -c pretty.short=%h -c 'pretty.on=oneline'"
 for f in lg a2 ref on short o one me fu ra ONELINE; do all "$P log -3 --pretty=$f" "$P -c format.pretty=$f show"; done
+git notes add -m noted HEAD; all 'log -2 --pretty' '-c format.pretty=oneline log -2 --pretty' 'show --pretty'
 all "$P -c format.pretty=nosuch diff HEAD~2" "-c log.date=relative log -2 --pretty=reference" "-c log.date=local log -2 --pretty=reference" "-c log.date=iso show -s --pretty=ref"
 
 === check settings-that-do-not-matter
