@@ -61,10 +61,37 @@ pub fn now() -> i64 needs { std.sys.Clock } {
 
 pub fn offset() -> i64 needs { std.sys.Clock } { std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0 }
 
-pub fn zone() -> i64 needs { std.sys.Clock } {
-    let off = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
-    let m = off / 60
+priv fn written(seconds: i64) -> i64 {
+    let m = seconds / 60
     if m < 0 { -((-m) / 60 * 100 + (-m) % 60) } else { m / 60 * 100 + m % 60 }
+}
+
+pub fn zone() -> i64 needs { std.sys.Clock } { written(std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0) }
+
+priv fn east(time: i64) -> i64 needs { std.sys.Clock } { written(std.sys.Clock.zone_offset(std.time.Timestamp { ns: time * 1_000_000_000 }) ?? 0) }
+
+priv fn zones() -> Vec<(i64, i64)> needs { std.sys.Clock } {
+    let step: i64 = 345_600
+    let have = east(0)
+    let out: Vec<(i64, i64)> = [(0, have)]
+    let at: i64 = 0
+    while at < 4_102_444_800 {
+        let next = at + step
+        let there = east(next)
+        if there != have {
+            let low = at
+            let high = next
+            while high - low > 1 {
+                let middle = low + (high - low) / 2
+                if east(middle) == have { low = middle } else { high = middle }
+            }
+            have = east(high)
+            out.push((high, have))
+            next = high
+        }
+        at = next
+    }
+    out
 }
 
 priv fn after(a: str, name: str) -> Option<str> {
@@ -130,7 +157,7 @@ pub fn read_args(args: [str], tty: bool, set: bgit.settings.Settings) -> Asked n
     q.look.color = tty
     q.look.decorate = set.decorate ?? tty
     q.look.short_ids = set.short_ids
-    if set.date is .Some(d) { q.look.date = d }
+    if !set.date.is_empty() { if bgit.when.mode_of(set.date, set.seen) is .Some(m) { q.look.date = m } }
     if set.abbrev is .Some(n) {
         q.look.digits = n
         q.counted = true
@@ -211,7 +238,7 @@ pub fn read_args(args: [str], tty: bool, set: bgit.settings.Settings) -> Asked n
             q.look.noted_line = false
             shape(mut q.look, f)?
         } else if after(a, "--date=") is .Some(d) {
-            let .Some(s) = bgit.when.style_of(d) else { fail usage("there is no date style called '$d'") }
+            let .Some(s) = bgit.when.mode_of(d, set.seen) else { fail usage("bgit does not know the date style '$d'; use git for this one") }
             q.look.date = s
             dated = true
         } else if a.starts_with("-S") && a.len() > 2 {
@@ -347,6 +374,7 @@ pub fn read_args(args: [str], tty: bool, set: bgit.settings.Settings) -> Asked n
     }
     if asked_form && !asked_marks && q.look.kind is .Raw { q.look.decorate = false }
     q.formed = asked_form
+    q.look.here = bgit.when.Here { zones: if q.look.date.local { zones() } else { [] }, now: q.look.now, zone: zone() }
     if !q.show.filter.is_empty() { q.show.filter = narrowed(q.show.filter)? }
     if asked_form { q.unnoted = true }
     if dated { if q.look.kind is .Custom { format, ends } { if format == REFERENCE { q.look.kind = .Custom { format: "%C(auto)%h (%s, %ad)", ends } } } }
@@ -536,7 +564,7 @@ priv fn unfollowed(verb: str, args: [str], text: str, color: bool) fails { bgit.
         set.push(("log", "initialDecorationSet", !setting(text, "log", "initialdecorationset").is_empty()))
         set.push(("notes", "displayRef", !setting(text, "notes", "displayref").is_empty()))
         set.push(("core", "notesRef", !setting(text, "core", "notesref").is_empty()))
-        set.push(("log", "date", !setting(text, "log", "date").is_empty() && bgit.when.style_of(bgit.config.get(text, "log", "date") ?? "").is_none() && !flags.any({ a => a.starts_with("--date") })))
+        set.push(("log", "date", !setting(text, "log", "date").is_empty() && bgit.when.mode_of(bgit.config.get(text, "log", "date") ?? "", false).is_none() && !flags.any({ a => a.starts_with("--date") })))
     }
     if verb != "diff" && verb != "rev-list" { set.push(("i18n", "logOutputEncoding", !["", "utf-8", "utf8"].any({ w => w == setting(text, "i18n", "logoutputencoding") }))) }
     for one in set { if one.2 { fail bgit.Refusal { code: "unsupported", message: "${one.0}.${one.1} is set, which bgit does not follow; use git for this one" } } }
@@ -841,7 +869,7 @@ pub fn mapped(kind: bgit.pretty.Kind, asked: bool) -> bool {
 }
 
 pub fn log(at: Where, args: [str], plain: bool, tty: bool, showing: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
-    let q = read_args(args, tty, if plain { bgit.settings.Settings { pretty: "", short_ids: false, date: .None, decorate: .Some(false), ..at.set.clone() } } else { at.set.clone() })?
+    let q = read_args(args, tty, if plain { bgit.settings.Settings { pretty: "", short_ids: false, date: "", decorate: .Some(false), ..at.set.clone() } } else { at.set.clone() })?
     if showing {
         q.joined = true
         if q.quiet { q.silent = true }
@@ -961,6 +989,7 @@ pub fn run(verb: str, args: [str], dir: str) -> Option<u8> needs { http.Client, 
         if at.set.decorate.is_none() { at.set.decorate = .Some(seen) }
     }
     if verb == "rev-list" { at.set.color = .None }
+    at.set.seen = seen
     if verb == "status" || verb == "commit" || verb == "branch" {
         if bgit.config.get(at.set.text, "color", if verb == "branch" { "branch" } else { "status" }) is .Some(c) { at.set.color = bgit.settings.colored(c) }
     }

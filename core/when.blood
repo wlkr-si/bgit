@@ -1,7 +1,21 @@
 namespace bgit.when
 
 @derive(Copy, Eq)
-pub enum Style { Default, Iso, Strict, Short, Rfc, Unix, Raw, Relative, Human }
+pub enum Style { Default, Iso, Strict, Short, Rfc, Unix, Raw, Relative, Human, Format }
+
+pub struct Mode {
+    pub style: Style
+    pub local: bool
+    pub format: str
+}
+
+pub struct Here {
+    pub zones: Vec<(i64, i64)>
+    pub now: i64
+    pub zone: i64
+}
+
+pub fn Mode.of(style: Style) -> Mode { Mode { style, local: false, format: "" } }
 
 @derive(Copy)
 pub struct Moment {
@@ -174,6 +188,7 @@ pub fn push(mut out: Vec<u8>, m: Moment, style: Style, now: i64) {
             zone(mut out, m.zone, false)
         },
         .Relative | .Human => relative(mut out, m.time, now),
+        .Format => {},
     }
 }
 
@@ -182,7 +197,7 @@ pub fn impossible(m: Moment, style: Style) -> bool {
     m.time < (-m.zone / 100 * 60 + -m.zone % 100) * 60
 }
 
-pub fn style_of(name: str) -> Option<Style> {
+priv fn style_of(name: str) -> Option<Style> {
     match name {
         "default" => .Some(.Default),
         "iso" | "iso8601" => .Some(.Iso),
@@ -192,7 +207,213 @@ pub fn style_of(name: str) -> Option<Style> {
         "unix" => .Some(.Unix),
         "raw" => .Some(.Raw),
         "relative" => .Some(.Relative),
+        "human" => .Some(.Human),
         _ => .None,
+    }
+}
+
+pub fn mode_of(name: str, seen: bool) -> Option<Mode> {
+    let want = name.clone()
+    if want.starts_with("auto:") { want = if seen { want[5..want.len()].clone() } else { "default" } }
+    if want == "local" { want = "default-local" }
+    let colon = want.find(":") ?? want.len()
+    let kind: str = want[0..colon].clone()
+    let local = kind.ends_with("-local")
+    if local { kind = kind[0..kind.len() - 6].clone() }
+    if kind == "format" {
+        if colon == want.len() { return .None }
+        let format: str = want[colon + 1..want.len()].clone()
+        if !known(format, local) { return .None }
+        return .Some(Mode { style: .Format, local, format })
+    }
+    if colon != want.len() { return .None }
+    let .Some(style) = style_of(kind) else { return .None }
+    .Some(Mode { style, local, format: "" })
+}
+
+priv fn known(format: str, local: bool) -> bool {
+    let f: [u8] = format
+    let every: [u8] = "aAbBhcCdDeFgGHIjklmMnprRtTuUVwWxXyYzZs%"
+    let i: u64 = 0
+    while i < f.len() {
+        if f[i] != '%' {
+            i += 1
+            continue
+        }
+        i += 1
+        if i < f.len() && f[i] == '-' && i + 1 < f.len() && std.bytes.find_byte("deHIjklmMSUVWy", 0, 14, f[i + 1]) < 14 { i += 1 }
+        if i >= f.len() { return false }
+        let c = f[i]
+        if c != 'S' && c != 'P' && std.bytes.find_byte(every, 0, every.len(), c) == every.len() { return false }
+        if c == 'P' && std.os.target() is .MacOs { return false }
+        if c == 'Z' && local { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn filled(mut out: Vec<u8>, n: i64, wide: u64, with: u8) {
+    let text = "$n"
+    for _ in text.len()..wide { out.push(with) }
+    out.push_str(text)
+}
+
+priv fn long_day(n: u64) -> str {
+    let names: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    names[n].clone()
+}
+
+priv fn long_month(n: i64) -> str {
+    let names: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    names[(n - 1).to_u64()].clone()
+}
+
+priv fn weeks_in(year: i64) -> i64 {
+    let first = (days_of(year, 1, 1) + 4) - floor_div(days_of(year, 1, 1) + 4, 7) * 7
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    if first == 4 || (leap && first == 3) { 53 } else { 52 }
+}
+
+priv fn strf(mut out: Vec<u8>, m: Moment, format: str, local: bool) {
+    let c = civil(m)
+    let f: [u8] = format
+    let day_of_year = days_of(c.year, c.month, c.day) - days_of(c.year, 1, 1) + 1
+    let weekday = c.weekday.to_i64()
+    let iso_day = if weekday == 0 { 7 } else { weekday }
+    let week = (day_of_year - iso_day + 10) / 7
+    let year = c.year
+    if week < 1 {
+        year -= 1
+        week = weeks_in(year)
+    } else if week > weeks_in(year) {
+        year += 1
+        week = 1
+    }
+    let half = if c.hour % 12 == 0 { 12 } else { c.hour % 12 }
+    let i: u64 = 0
+    while i < f.len() {
+        if f[i] != '%' {
+            out.push(f[i])
+            i += 1
+            continue
+        }
+        i += 1
+        let bare = f[i] == '-'
+        if bare { i += 1 }
+        let x = f[i]
+        i += 1
+        let two: u64 = if bare { 0 } else { 2 }
+        match x {
+            '%' => out.push('%'),
+            'a' => out.push_str(DAYS[c.weekday]),
+            'A' => out.push_str(long_day(c.weekday)),
+            'b' | 'h' => out.push_str(MONTHS[(c.month - 1).to_u64()]),
+            'B' => out.push_str(long_month(c.month)),
+            'c' => strf(mut out, m, "%a %b %e %H:%M:%S %Y", local),
+            'C' => filled(mut out, c.year / 100, 2, '0'),
+            'd' => filled(mut out, c.day, two, '0'),
+            'D' | 'x' => strf(mut out, m, "%m/%d/%y", local),
+            'e' => filled(mut out, c.day, two, ' '),
+            'F' => strf(mut out, m, "%Y-%m-%d", local),
+            'g' => filled(mut out, year % 100, 2, '0'),
+            'G' => out.push_i64(year),
+            'H' => filled(mut out, c.hour, two, '0'),
+            'I' => filled(mut out, half, two, '0'),
+            'j' => filled(mut out, day_of_year, if bare { 0 } else { 3 }, '0'),
+            'k' => filled(mut out, c.hour, two, ' '),
+            'l' => filled(mut out, half, two, ' '),
+            'm' => filled(mut out, c.month, two, '0'),
+            'M' => filled(mut out, c.minute, two, '0'),
+            'n' => out.push('\n'),
+            'p' => out.push_str(if c.hour < 12 { "AM" } else { "PM" }),
+            'P' => out.push_str(if c.hour < 12 { "am" } else { "pm" }),
+            'r' => strf(mut out, m, "%I:%M:%S %p", local),
+            'R' => strf(mut out, m, "%H:%M", local),
+            's' => out.push_i64(m.time),
+            'S' => filled(mut out, c.second, two, '0'),
+            't' => out.push('\t'),
+            'T' | 'X' => strf(mut out, m, "%H:%M:%S", local),
+            'u' => out.push_i64(iso_day),
+            'U' => filled(mut out, (day_of_year + 6 - weekday) / 7, two, '0'),
+            'V' => filled(mut out, week, two, '0'),
+            'w' => out.push_i64(weekday),
+            'W' => filled(mut out, (day_of_year + 6 - (weekday + 6) % 7) / 7, two, '0'),
+            'y' => filled(mut out, c.year % 100, two, '0'),
+            'Y' => out.push_i64(c.year),
+            'z' => zone(mut out, m.zone, false),
+            _ => {},
+        }
+    }
+}
+
+priv fn human(mut out: Vec<u8>, m: Moment, local: bool, here: Here) {
+    let c = civil(m)
+    let now = civil(Moment { time: here.now, zone: here.zone })
+    let same_year = c.year == now.year
+    let no_date = false
+    let no_day = false
+    if same_year && c.month == now.month {
+        if c.day > now.day {} else if c.day == now.day {
+            no_date = true
+            no_day = true
+        } else if c.day + 5 > now.day {
+            no_date = true
+        }
+    }
+    if no_date && no_day { return relative(mut out, m.time, here.now) }
+    let no_zone = local || m.zone == here.zone || !no_date
+    let no_time = !same_year
+    if !same_year { no_day = true }
+    if !no_day {
+        out.push_str(DAYS[c.weekday])
+        out.push(' ')
+    }
+    if !no_date {
+        out.push_str(MONTHS[(c.month - 1).to_u64()])
+        out.push(' ')
+        out.push_i64(c.day)
+        out.push(' ')
+    }
+    if !no_time {
+        two(mut out, c.hour)
+        out.push(':')
+        two(mut out, c.minute)
+    } else {
+        out.truncate(out.len() - 1)
+    }
+    if !same_year {
+        out.push(' ')
+        out.push_i64(c.year)
+    }
+    if !no_zone {
+        out.push(' ')
+        zone(mut out, m.zone, false)
+    }
+}
+
+pub fn offset_at(zones: Vec<(i64, i64)>, time: i64) -> i64 {
+    let low: u64 = 0
+    let high = zones.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if zones[middle].0 <= time { low = middle + 1 } else { high = middle }
+    }
+    if zones.len() == 0 { 0 } else { zones[if low == 0 { 0 } else { low - 1 }].1 }
+}
+
+pub fn shown(mut out: Vec<u8>, m: Moment, how: Mode, here: Here) {
+    let at = if how.local { Moment { time: m.time, zone: offset_at(here.zones, m.time) } } else { m }
+    match how.style {
+        .Human => human(mut out, at, how.local, here),
+        .Format => strf(mut out, at, how.format, how.local),
+        .Default => {
+            push(mut out, at, .Default, here.now)
+            if how.local {
+                while out.len() > 0 && out[out.len() - 1] != ' ' { out.truncate(out.len() - 1) }
+                out.truncate(out.len() - 1)
+            }
+        },
+        _ => push(mut out, at, how.style, here.now),
     }
 }
 

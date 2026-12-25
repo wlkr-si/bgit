@@ -91,3 +91,18 @@ for d in yesterday '2020-09-15' '2020-09-16' '2020-09-17' '2020-09-18' '2 weeks 
 for n in '' main HEAD side; do all "log -1 --oneline '$n@{$d}'"; done
 all "show -s --oneline '@{$d}'" "log --oneline '@{$d}..'" "diff --stat '@{$d}'" "show 'main@{$d}:docs/f1'"
 done
+
+=== check dates
+dated() { git init -q -b main .; i=0; for d in '1000000 +0000' '951782399 -0800' '1193500000 +0100' '1301187600 +0545' '1414285200 -0500' '1672531200 +1400' '2524608000 -1200'; do i=$((i+1)); echo $i > f; git add f; GIT_AUTHOR_DATE="@$d" GIT_COMMITTER_DATE="@$d" git commit -qm c$i; done; git tag -a -m t t1 HEAD~2; }
+dated
+for z in UTC0 America/Chicago Europe/Paris Australia/Lord_Howe; do export TZ=$z
+for d in local default-local iso-local iso-strict-local rfc-local short-local raw-local human human-local 'format:%Y-%m-%d %H:%M:%S %z' 'format:%a %b %e %l:%M %p %j %V %G' 'format-local:%F %T %z' 'format:%c|%x|%X|%s|%%' 'format:%-d/%-m/%y %A %B'; do
+all "log --date='$d' --format='%h %ad|%cd'" "log -2 --date='$d'"
+done
+all "log --format='%h %ah %ch'" "-c log.date=local log -2" "-c 'log.date=format:%Y' log -2" "show --date=local t1"
+done
+
+=== refuse date-unknown
+story
+--- then
+$G log --date=format:%Q
