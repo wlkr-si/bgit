@@ -108,6 +108,8 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 - `branch.sort`, `column.ui` and `column.branch` only change how a list looks, and `bgit branch` does not follow them: one branch a line, by name.
 - The commit editor opens without Git's list of what is staged and what is not.
 - `fetch.all` with more than one remote, `fetch.pruneTags` when pruning, and `pull` with `pull.rebase` set while there are changes not committed. bgit stops.
+- `log -m` and `show -m` without `--first-parent`, the combined diff of a merge with more than 63 parents, and `blame` on uncommitted lines while a merge is not finished.
+- A date or a format letter bgit does not know in full. It takes `today`, `yesterday`, counts such as `3 days ago` and dates such as `2020-07-01 12:00`, and stops at words it would have to guess, such as `a week ago` or `last friday`.
 - Commits written in an encoding other than UTF-8, Latin-1, Latin-2 and Latin-9. `log`, `show`, `rev-list` and `blame` stop where they would print one.
 - In a sparse checkout, `switch`, `pull`, the long `status` and adding a new file.
 - The long `status` during a rebase or `git am`.
