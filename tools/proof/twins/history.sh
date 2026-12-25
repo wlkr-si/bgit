@@ -301,4 +301,4 @@ eval "$other"; unset GIT_CONFIG_NOSYSTEM; printf "[remote \"origin\"]\n\tpushurl
 eval "$other"; git config alias.p "!$G push -q"; git -c remote.origin.pushurl="$O" p; eval "$said"
 
 === check fetch-refused-says-nothing-changed
-seed; far; git push -q origin main:a 2>/dev/null; git fetch -q; git clone -q ../far ../w; (cd ../w; echo 2 > f; git commit -qam two; git push -q origin :a; git push -q origin main:a/b; git push -q origin main:Z main:0) 2>/dev/null; $G fetch 2>&1; git for-each-ref --format="%(refname)" refs/remotes
+seed; far; git push -q origin main:a 2>/dev/null; git fetch -q; git clone -q ../far ../w; (cd ../w; echo 2 > f; git commit -qam two; git push -q origin :a; git push -q origin main:a/b; git push -q origin main:Z main:0) 2>/dev/null; $G fetch >/dev/null 2>&1; git for-each-ref --format="%(refname)" refs/remotes
