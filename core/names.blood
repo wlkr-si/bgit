@@ -16,55 +16,78 @@ pub fn branch(repo: git.Repo) -> Option<str> needs { std.sys.Fs } {
     git.refs.head_branch(repo) ?? nowhere
 }
 
-priv fn pointed(dir: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
-    if bgit.disk.text("$dir/HEAD") is .Some(text) { if text.starts_with("ref: refs/heads/") { out.push((text[16..text.len()].trim().clone(), dir.clone())) } }
+priv fn pointed(dir: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if bgit.disk.text("$dir/HEAD")? is .Some(text) { if text.starts_with("ref: refs/heads/") { out.push((text[16..text.len()].trim().clone(), dir.clone())) } }
     for file in ["rebase-merge/head-name", "rebase-apply/head-name"] {
-        if bgit.disk.text("$dir/$file") is .Some(text) { if text.starts_with("refs/heads/") { out.push((text[11..text.len()].trim().clone(), dir.clone())) } }
+        if bgit.disk.text("$dir/$file")? is .Some(text) { if text.starts_with("refs/heads/") { out.push((text[11..text.len()].trim().clone(), dir.clone())) } }
     }
-    if bgit.disk.text("$dir/BISECT_START") is .Some(text) { out.push((text.trim().clone(), dir.clone())) }
-    if bgit.disk.text("$dir/rebase-merge/update-refs") is .Some(text) {
+    if bgit.disk.text("$dir/BISECT_START")? is .Some(text) { out.push((text.trim().clone(), dir.clone())) }
+    if bgit.disk.text("$dir/rebase-merge/update-refs")? is .Some(text) {
         for line in text.lines() { if line.starts_with("refs/heads/") { out.push((line[11..line.len()].trim().clone(), dir.clone())) } }
     }
 }
 
-pub fn in_use(repo: git.Repo) -> Vec<(str, str)> needs { std.sys.Fs } {
+pub fn in_use(repo: git.Repo) -> Vec<(str, str)> needs { std.sys.Fs } fails { bgit.Refusal } {
     let out: Vec<(str, str)> = []
-    if !bgit.config.yes(bgit.config.local(repo), "core", "bare", false) { pointed(repo.common_dir, mut out) }
-    for e in std.sys.Fs.list("${repo.common_dir}/worktrees") ?? [] { pointed("${repo.common_dir}/worktrees/${e.name}", mut out) }
+    if !bgit.config.yes(bgit.config.local(repo), "core", "bare", false) { pointed(repo.common_dir, mut out)? }
+    for e in bgit.disk.list("${repo.common_dir}/worktrees")? { pointed("${repo.common_dir}/worktrees/${e.name}", mut out)? }
     out
 }
 
-pub fn elsewhere(repo: git.Repo, name: str) -> bool needs { std.sys.Fs } { in_use(repo).any({ one => one.0 == name && one.1 != repo.git_dir }) }
+pub fn elsewhere(repo: git.Repo, name: str) -> bool needs { std.sys.Fs } fails { bgit.Refusal } { in_use(repo)?.any({ one => one.0 == name && one.1 != repo.git_dir }) }
 
-pub fn read(repo: git.Repo, name: str) -> Option<bgit.Id> needs { std.sys.Fs } {
+priv fn understood(repo: git.Repo, name: str) needs { std.sys.Fs } fails { bgit.Refusal } {
+    spellable(repo)?
+    if name == "HEAD" { fail unread("HEAD cannot be understood; use git for this one") }
+    let packed = bgit.join(repo.common_dir, "packed-refs")
+    if !bgit.disk.there(packed)? { return }
+    let raw = try { std.sys.Fs.read(packed)? } catch { std.sys.IoError { kind, .. } => fail unread("$packed cannot be read (${kind.message()}), so nothing was changed") }
+    try { let _ = git.refs.parse_packed_refs(.Sha1, raw)? } catch { _ => fail unread("packed-refs cannot be understood; use git for this one") }
+}
+
+priv fn fetched(repo: git.Repo) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let .Some(text) = bgit.disk.text(bgit.join(repo.git_dir, "FETCH_HEAD"))? else { return .None }
+    if text.len() < 40 { return .None }
+    bgit.Id.from_hex(text[0..40])
+}
+
+pub fn read(repo: git.Repo, name: str) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
     if !git.refs.is_safe_ref_name(name) && name != "HEAD" && !name.ends_with("_HEAD") { return .None }
-    let at: Option<git.Oid> = try git.refs.resolve_ref_fmt(repo, .Sha1, name)
+    if name == "FETCH_HEAD" { return fetched(repo)? }
+    let at: Option<git.Oid> = try { .Some(git.refs.resolve_ref_fmt(repo, .Sha1, name)?) } catch {
+        git.Error.RefNotFound => .None,
+        std.sys.IoError { kind, path } => fail unread("$path cannot be read (${kind.message()}), so nothing was changed"),
+        _ => {
+            understood(repo, name)?
+            .None
+        },
+    }
     let .Some(oid) = at else { return .None }
     .Some(bgit.Id.of(oid))
 }
 
-pub fn full(repo: git.Repo, short: str) -> Option<str> needs { std.sys.Fs } {
+pub fn full(repo: git.Repo, short: str) -> Option<str> needs { std.sys.Fs } fails { bgit.Refusal } {
     if short == "@" { return .Some("HEAD") }
     for i in 0u64..5u64 {
         let name = "${RULES[i]}$short"
         if i == 0 && !name.starts_with("refs/") && name != "HEAD" && !name.ends_with("_HEAD") { continue }
-        if read(repo, name) is .Some(_) { return .Some(name) }
+        if read(repo, name)? is .Some(_) { return .Some(name) }
     }
     let name = "refs/remotes/$short/HEAD"
-    if read(repo, name) is .Some(_) { return .Some(name) }
+    if read(repo, name)? is .Some(_) { return .Some(name) }
     .None
 }
 
-pub fn other_heads(repo: git.Repo) -> Vec<bgit.Id> needs { std.sys.Fs } {
+pub fn other_heads(repo: git.Repo) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
     let dirs: Vec<str> = [repo.common_dir.clone()]
-    for e in std.sys.Fs.list("${repo.common_dir}/worktrees") ?? [] { dirs.push("${repo.common_dir}/worktrees/${e.name}") }
+    for e in bgit.disk.list("${repo.common_dir}/worktrees")? { dirs.push("${repo.common_dir}/worktrees/${e.name}") }
     let out: Vec<bgit.Id> = []
     for dir in dirs {
         if dir == repo.git_dir { continue }
-        let .Some(text) = bgit.disk.text("$dir/HEAD") else { continue }
+        let .Some(text) = bgit.disk.text("$dir/HEAD")? else { continue }
         let held: str = text.trim().clone()
         if held.starts_with("ref: ") {
-            if read(repo, held[5..held.len()]) is .Some(id) { out.push(id) }
+            if read(repo, held[5..held.len()])? is .Some(id) { out.push(id) }
         } else if bgit.Id.from_hex(held) is .Some(id) {
             out.push(id)
         }
@@ -102,7 +125,7 @@ pub fn all(repo: git.Repo, prefix: str) -> Vec<Ref> needs { std.sys.Fs } fails {
     for r in list {
         let id = match r.target {
             .Direct(oid) => bgit.Id.of(oid),
-            _ => match read(repo, r.name) {
+            _ => match read(repo, r.name)? {
                 .Some(id) => id,
                 .None => continue,
             },
@@ -222,11 +245,11 @@ priv fn base(repo: git.Repo, v: bgit.vault.Vault, text: str) -> bgit.Id needs { 
         let inner: str = text[brace + 2..text.len() - 1].clone()
         let name: str = text[0..brace].clone()
         if name.is_empty() { name = branch(repo) ?? "HEAD" }
-        let whole = full(repo, name) ?? "refs/heads/$name"
+        let whole = full(repo, name)? ?? "refs/heads/$name"
         if inner == "u" || inner == "upstream" {
             let short = if whole.starts_with("refs/heads/") { whole[11..whole.len()].clone() } else { name }
             let .Some(to) = upstream(repo, short) else { fail bgit.Refusal { code: "not-found", message: "'$short' follows no other branch" } }
-            let .Some(id) = read(repo, to) else { fail unknown(text) }
+            let .Some(id) = read(repo, to)? else { fail unknown(text) }
             return id
         }
         let back = std.num.parse_u64(inner) catch { _ => fail unknown(text) }
@@ -234,7 +257,7 @@ priv fn base(repo: git.Repo, v: bgit.vault.Vault, text: str) -> bgit.Id needs { 
         return id
     }
     if text.len() == 40 && all_hex(text) && bgit.Id.from_hex(text) is .Some(id) { return id }
-    if full(repo, text) is .Some(name) && read(repo, name) is .Some(id) { return id }
+    if full(repo, text)? is .Some(name) && read(repo, name)? is .Some(id) { return id }
     if text.len() >= 4 && text.len() < 40 && all_hex(text) {
         let hits = v.starting(text)
         if hits.len() == 1 { return hits[0] }
@@ -261,7 +284,7 @@ priv fn base(repo: git.Repo, v: bgit.vault.Vault, text: str) -> bgit.Id needs { 
     fail unknown(text)
 }
 
-pub fn loose(repo: git.Repo, v: bgit.vault.Vault, text: str) -> bool needs { std.sys.Fs } {
+pub fn loose(repo: git.Repo, v: bgit.vault.Vault, text: str) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     let colon = text.find(":") ?? text.len()
     let head: str = text[0..colon].clone()
     let stop: u64 = 0
@@ -270,7 +293,7 @@ pub fn loose(repo: git.Repo, v: bgit.vault.Vault, text: str) -> bool needs { std
     let name: str = head[0..stop].clone()
     if !tail.is_empty() && !tail.starts_with("^{tree}") && !tail.starts_with("^{}") && !tail.starts_with("^{object}") { return false }
     if name.len() < 4 || name.len() >= 40 || !all_hex(name) { return false }
-    if full(repo, name) is .Some(known) && read(repo, known).is_some() { return false }
+    if full(repo, name)? is .Some(known) && read(repo, known)?.is_some() { return false }
     v.starting(name).len() > 1
 }
 

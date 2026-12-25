@@ -64,8 +64,8 @@ pub fn spelled_in(repo: git.Repo, name: str, mut seen: Listed) -> bool needs { s
     true
 }
 
-priv fn alias(repo: git.Repo, path: str) -> bool needs { std.sys.Fs } {
-    let text = bgit.disk.text(path) ?? ""
+priv fn alias(repo: git.Repo, path: str) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    let text = bgit.disk.text(path)? ?? ""
     text.starts_with("ref:")
 }
 
@@ -95,7 +95,20 @@ pub fn hold(repo: git.Repo) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fai
         if !(e.kind is .WouldBlock) || std.sys.Clock.now() > until { break .Some(e) }
         std.sys.Clock.sleep(std.time.millis(2))
     }
-    if problem is .None { problem = try { mend(repo, fd)?; abandoned(repo)?; bgit.guard.left_behind(repo.packs_dir())?; .None } catch { e => .Some(e) } }
+    let refused: Option<bgit.Refusal> = .None
+    if problem is .None {
+        problem = try { mend(repo, fd)?; abandoned(repo)?; bgit.guard.left_behind(repo.packs_dir())?; .None } catch {
+            bgit.Refusal { code, message } => {
+                refused = .Some(bgit.Refusal { code, message })
+                .None
+            },
+            std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+        }
+    }
+    if refused is .Some(why) {
+        std.sys.Fs.close_quiet(move fd)
+        fail why
+    }
     if problem is .Some(e) {
         std.sys.Fs.close_quiet(move fd)
         if e.kind is .WouldBlock { fail bgit.Refusal { code: "busy", message: "another bgit has been busy here for 30 seconds" } }
@@ -127,7 +140,7 @@ priv fn abandoned(repo: git.Repo) needs { std.sys.Fs } fails { std.sys.IoError }
     }
 }
 
-priv fn mend(repo: git.Repo, held: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn mend(repo: git.Repo, held: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, bgit.Refusal } {
     let n = std.sys.Fs.size(held)?
     if n == 0 { return }
     let lines = here(repo.common_dir, noted(held, 0)?)
@@ -269,15 +282,16 @@ priv fn cut(held: std.os.Fd, to: u64) needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.Fs.truncate(held, to)?
 }
 
-priv fn unpark(repo: git.Repo, names: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn unpark(repo: git.Repo, names: str) needs { std.sys.Fs } fails { std.sys.IoError, bgit.Refusal } {
     let parts = names.split(" ")
     if parts.len() != 3 || names.contains("..") || !parts[0].starts_with(".bgit-moving-") || parts[0].contains("/") { return }
     let logs = bgit.join(repo.common_dir, "logs/refs/heads")
     let parked = bgit.join(logs, parts[0])
     if !std.sys.Fs.exists(parked)? { return }
-    let moved = std.sys.Fs.exists(bgit.join(repo.common_dir, "refs/heads/${parts[2]}")) ?? false
+    let moved = std.sys.Fs.exists(bgit.join(repo.common_dir, "refs/heads/${parts[2]}"))?
     let back = bgit.join(logs, if moved { parts[2] } else { parts[1] })
-    if moved && std.sys.Fs.exists(back)? && bgit.names.read(repo, "refs/heads/${parts[1]}").is_some() { back = bgit.join(logs, parts[1]) }
+    let old: Option<git.Oid> = try git.refs.resolve_ref_fmt(repo, .Sha1, "refs/heads/${parts[1]}")
+    if moved && std.sys.Fs.exists(back)? && old.is_some() { back = bgit.join(logs, parts[1]) }
     std.sys.Fs.make_dir_all(std.path.parent(back) ?? logs)?
     let _ = clear_empty(back)?
     if std.sys.Fs.exists(back)? { return }
@@ -318,7 +332,7 @@ pub fn pause(held: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.lock(held, .Unlock)?
 }
 
-pub fn try_resume(repo: git.Repo, held: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn try_resume(repo: git.Repo, held: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError, bgit.Refusal } {
     let got: Option<std.sys.IoError> = try {
         std.sys.Fs.lock(held, .ExclusiveNonBlocking)?
         .None
@@ -544,7 +558,7 @@ priv fn place_ref(repo: git.Repo, held: std.os.Fd, name: str, old: Option<git.Oi
     let dir = std.path.parent(path) ?? repo.common_dir.clone()
     if new is .Some(_) && !sound(name) { fail bgit.Refusal { code: "usage", message: "'$name' is not a name Git allows" } }
     if !spelled(repo, name)? { fail bgit.Refusal { code: "conflict", message: "$name differs only in spelling from a name that is already here, and this disk cannot tell them apart; use git for this one" } }
-    if new is .Some(_) && alias(repo, path) { fail bgit.Refusal { code: "unsupported", message: "$name is a symbolic ref, which bgit does not write through; use git for this one" } }
+    if new is .Some(_) && alias(repo, path)? { fail bgit.Refusal { code: "unsupported", message: "$name is a symbolic ref, which bgit does not write through; use git for this one" } }
     let n = std.sys.Fs.size(held)?
     note(held, "moving")?
     std.sys.Fs.make_dir_all(dir)?
