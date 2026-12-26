@@ -42,6 +42,7 @@ pub struct Trip {
     pub shown: str
     pub verb: str = "checkout"
     pub force: bool = false
+    pub guard: bool = false
     pub keep: bool = false
     pub orphan: bool = false
     pub bare: bool = false
@@ -77,7 +78,8 @@ pub fn go(repo: git.Repo, v: bgit.vault.Vault, t: Trip, route: Route) -> Set<Vec
     if !t.keep {
         let from = if old is .Some(o) && !o.is_none() { bgit.names.peel(v, mut r, o, bgit.vault.TREE)? } else { bgit.NONE }
         let to = if t.orphan && t.bare { bgit.NONE } else { bgit.names.peel(v, mut r, t.commit, bgit.vault.TREE)? }
-        plan = bgit.turn.between(repo, v, d.index, from, to, t.force)?
+        plan = if t.guard { bgit.turn.discarding(repo, v, d.index, from, to)? } else { bgit.turn.between(repo, v, d.index, from, to, t.force)? }
+        if t.force && plan.blocked.any() { fail bgit.Refusal { code: "fatal", message: plan.blocked.once() } }
         if plan.blocked.any() { fail stopped(plan.blocked.told(t.verb)) }
         plan.ready(repo, v)?
     }
@@ -255,6 +257,7 @@ priv struct Ask {
     orphan: bool
     detach: bool
     force: bool
+    guard: bool
     quiet: bool
     track: str
     guess: Option<bool>
@@ -312,7 +315,7 @@ priv fn asked_of(said: bgit.cli.words.Read, args: [str], old_style: bool) -> Ask
     let orphan = said.value("--orphan")
     let create = orphan ?? (said.first(["-c", "-C", "-b", "-B"]) ?? "")
     Ask {
-        old_style, create, orphan: said.has("--orphan"), reset: said.has("-C") || said.has("-B"), detach: said.has("-d"), force: said.has("-f"), quiet: said.has("-q"),
+        old_style, create, orphan: said.has("--orphan"), reset: said.has("-C") || said.has("-B"), detach: said.has("-d"), force: said.has("-f") || said.has("--discard-changes"), guard: said.has("--discard-changes") && !said.has("-f"), quiet: said.has("-q"),
         track: if said.has("--no-track") { "no" } else if said.has("-t") { if said.value("-t") == .Some("inherit") { "inherit" } else { "direct" } } else { "" },
         guess: if said.has("--no-guess") { .Some(false) } else if said.has("--guess") { .Some(true) } else { .None }, logged: said.has("-l"), anywhere: said.has("--ignore-other-worktrees"),
         alone: !old_style || (args.len() == 2 && args[0] == "-b"),
@@ -396,7 +399,7 @@ priv fn move_to(at: bgit.cli.look.Where, args: [str], old_style: bool, mut out: 
         if readings(repo, name)?.len() > 1 && bgit.config.yes(bgit.config.all(repo), "core", "warnambiguousrefs", true) { std.sys.Stdio.eprintln("warning: refname '$name' is ambiguous.") }
         let parting = leaving(repo, v, before, id, a.quiet)?
         let same = current == .Some(name.clone())
-        let wrote = go(repo, v, Trip { commit: id, branch: name.clone(), shown: name.clone(), force: a.force, anywhere: a.anywhere || same }, Route.none())?
+        let wrote = go(repo, v, Trip { commit: id, branch: name.clone(), shown: name.clone(), force: a.force, guard: a.guard, anywhere: a.anywhere || same }, Route.none())?
         if !a.quiet {
             if !a.force { out.before = carried(repo, v, id, wrote)? }
             out.note = "${if parting.is_empty() { "" } else { "$parting\n" }}${if same { "Already on '$name'" } else { "Switched to branch '$name'" }}"
@@ -429,7 +432,7 @@ priv fn move_to(at: bgit.cli.look.Where, args: [str], old_style: bool, mut out: 
     let id = bgit.names.peel(v, mut r, known ?? bgit.NONE, bgit.vault.COMMIT)?
     if !a.detach && !old_style { fail bad("$name is not a branch; add --detach to look at it anyway") }
     let parting = leaving(repo, v, before, id, a.quiet)?
-    let wrote = go(repo, v, Trip { commit: id, shown: if a.typed.is_empty() { name.clone() } else { a.typed.clone() }, force: a.force, keep: bare }, Route.none())?
+    let wrote = go(repo, v, Trip { commit: id, shown: if a.typed.is_empty() { name.clone() } else { a.typed.clone() }, force: a.force, guard: a.guard, keep: bare }, Route.none())?
     if !a.quiet {
         if !a.force && !bare { out.before = carried(repo, v, id, wrote)? }
         let lines: Vec<str> = []
@@ -477,6 +480,7 @@ priv fn stay(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id, a: Ask, mut out: 
     let messy = bgit.turn.calm(d.index)
     if messy.len() > 0 && !a.force { fail bgit.Refusal { code: "conflict", message: "${messy[0]} still has a conflict; settle it first" } }
     let plan = bgit.turn.between(repo, v, d.index, tree, tree, a.force)?
+    if a.force && plan.blocked.any() { fail bgit.Refusal { code: "fatal", message: plan.blocked.once() } }
     if plan.blocked.any() { fail stopped(plan.blocked.told("checkout")) }
     plan.ready(repo, v)?
     let fresh = plan.carry(repo, v, d.index)?
@@ -484,6 +488,7 @@ priv fn stay(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id, a: Ask, mut out: 
         d.index = plan.entered(repo.root, d.index, move fresh, mut d.cache)
         bgit.cli.add.give(repo, mut d, true)?
     } else { d.leave() }
+    if !plan.unlike().is_empty() { std.sys.Stdio.eprintln(plan.unlike()) }
     if a.force { over_with(repo) }
     if a.quiet { return }
     if !a.force { out.before = carried(repo, v, id, Set.new())? }
@@ -513,7 +518,7 @@ priv fn begun(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, a: 
     if a.orphan {
         if !a.old_style && !word.is_empty() { fail bad("bgit switch --orphan takes no starting point") }
         if !a.track.is_empty() { fail bad("a branch with no commit cannot follow another one") }
-        let wrote = go(repo, v, Trip { commit: id, branch: name.clone(), shown: name.clone(), force: a.force, orphan: true, bare: !a.old_style }, Route.none())?
+        let wrote = go(repo, v, Trip { commit: id, branch: name.clone(), shown: name.clone(), force: a.force, guard: a.guard, orphan: true, bare: !a.old_style }, Route.none())?
         if a.logged { bgit.refs.append(bgit.refs.log_of(repo, whole), "")? }
         if !a.quiet {
             if a.old_style && !a.force { out.before = carried(repo, v, id, wrote)? }
@@ -529,7 +534,7 @@ priv fn begun(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, a: 
     let keep = word.is_empty() && a.alone && !a.force && std.sys.Fs.exists(repo.index_path())?
     let shown = if a.typed.is_empty() { from.clone() } else { a.typed.clone() }
     let wrote = go(repo, v, Trip {
-        commit: id, branch: name.clone(), shown: name.clone(), force: a.force, keep, birth: .Some(Birth { had, about: "branch: ${if had.is_some() { "Reset to" } else { "Created from" }} $shown", logged: a.logged }),
+        commit: id, branch: name.clone(), shown: name.clone(), force: a.force, guard: a.guard, keep, birth: .Some(Birth { had, about: "branch: ${if had.is_some() { "Reset to" } else { "Created from" }} $shown", logged: a.logged }),
     }, route)?
     if !route.warning().is_empty() { std.sys.Stdio.eprintln(route.warning()) }
     if a.quiet { return }
@@ -746,10 +751,10 @@ priv fn restore_some(at: bgit.cli.look.Where, t: Taking, counting: bool, mut out
         let (list, _) = bgit.plant.leaves(v, mut r, tree)?
         let there: Set<Vec<u8>> = Set.new()
         for one in list {
-            if !specs.has(one.path) { continue }
-            for w in 0..each.len() { if !met[w] && each[w].has(one.path) { met[w] = true } }
+            if !specs.fits(one.path, one.mode == bgit.index.LINK) { continue }
             let _ = there.insert(one.path.clone())
             if d.index.find(one.path) is .Some(k) && bgit.state.away(d.index.entries[k], "${repo.root}/${std.text.from_utf8_lossy(one.path)}", sparse) && !hidden && d.index.entries[k].id == one.id && d.index.entries[k].mode == one.mode { continue }
+            for w in 0..each.len() { if !met[w] && each[w].fits(one.path, one.mode == bgit.index.LINK) { met[w] = true } }
             if files && !(d.index.find(one.path) is .Some(k) && untouched(d.index.entries[k], one, changed)) { writes.push(bgit.plant.Leaf { path: one.path.clone(), mode: one.mode, id: one.id }) }
             if staged && !files {
                 let same = if d.index.find(one.path) is .Some(k) { d.index.entries[k].stage() == 0 && d.index.entries[k].id == one.id && d.index.entries[k].mode == one.mode && !d.index.entries[k].promised() } else { false }
@@ -762,8 +767,8 @@ priv fn restore_some(at: bgit.cli.look.Where, t: Taking, counting: bool, mut out
             if !specs.has(path) || path.view_of().eq(last) { continue }
             last = path.clone()
             if !hidden && bgit.state.away(d.index.entries[k], "${repo.root}/${std.text.from_utf8_lossy(path)}", sparse) { continue }
-            for w in 0..each.len() { if !met[w] && each[w].has(path) { met[w] = true } }
             if overlay || there.contains(path) { continue }
+            for w in 0..each.len() { if !met[w] && each[w].has(path) { met[w] = true } }
             if d.index.entries[k].stage() != 0 && !staged { fail bgit.Refusal { code: "conflict", message: "${std.text.from_utf8_lossy(path)} has a conflict that is not settled, and that version does not have it, so nothing was touched; settle it first" } }
             if files { gone.push(path.clone()) }
             if staged { edits.push(.Cut { path }) }
