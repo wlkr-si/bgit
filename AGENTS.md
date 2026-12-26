@@ -15,7 +15,7 @@ Git's everyday commands in Blood, on every core, with Git's own flags and output
 - Try anything that writes on a made-up repository first.
 - Never commit addresses, machine names or anyone's data.
 
-Blood is pinned to 0.0.21. `core/` is the library, `view/` the six reading commands, `cli/` the full command and the server, and `reader/` the program that only reads.
+Blood is pinned to 0.0.21. `core/` is the library, `view/` the reading commands, `cli/` the full command and the server, and `reader/` the program that only reads.
 
 ```sh
 tools/check                  # check, lint and build into build/bgit; run before a commit

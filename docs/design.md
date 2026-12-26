@@ -1,6 +1,6 @@
 # How bgit works
 
-bgit is a library in `core/`, six reading commands in `view/` and the full command in `cli/`. `reader/` is a second, smaller command. Everything is Blood. It never runs `git`. It starts other programs only where Git does too: `ssh`, `curl`, your editor, your pager and your hooks.
+bgit is a library in `core/`, the reading commands in `view/` and the full command in `cli/`. Six of those show history and changes: `log`, `show`, `diff`, `status`, `blame` and `rev-list`. The others are [the ones that scripts and editors ask](#asking). `reader/` is a second, smaller command. Everything is Blood. It never runs `git`. It starts other programs only where Git does too: `ssh`, `curl`, your editor, your pager and your hooks.
 
 ## Reading
 
@@ -18,7 +18,21 @@ bgit is a library in `core/`, six reading commands in `view/` and the full comma
 
 **A reading command takes only what a table says.** `view/words` lists every flag of `log`, `show`, `diff`, `blame`, `status` and `rev-list`: the values it takes, whether the value may be the next word, whether it may come twice, and which flags exclude each other. The rest is refused before a repository is opened, and so is an empty value. A flag or a pair goes into the table once it has been compared with Git. A name that is neither a version nor clearly a file is refused too, since it may be a way of naming a version that bgit does not know.
 
-**Settings are checked first, against one table.** `settings` lists every setting of Git 2.56 and every `GIT_` variable in its program, and says for each whether it is followed, has no effect on these commands or is refused, for which output, and what it may hold. A setting of one of Git's own sections that is not listed is refused. Git stops at a value it does not accept, such as `push.default=bad`, and so do these commands and `branch`, before they print anything. A setting that belongs to another program is left alone. The lists were made by running Git with and without each one. Any command can ask with `settings.checked(text, scopes)`: `text` is what `config.all` gives, and `scopes` are the words in the third column that apply to this run, with `always` among them. **"nothing" was proved for the six reading commands only.** A command that writes adds a row for each setting that matters to it, with its own scope, before it relies on the table.
+**Settings are checked first, against one table.** `settings` lists every setting of Git 2.56 and every `GIT_` variable in its program, and says for each whether it is followed, has no effect on these commands or is refused, for which output, and what it may hold. A setting of one of Git's own sections that is not listed is refused. Git stops at a value it does not accept, such as `push.default=bad`, and so do these commands and `branch`, before they print anything. A setting that belongs to another program is left alone. The lists were made by running Git with and without each one. Any command can ask with `settings.checked(text, scopes)`: `text` is what `config.all` gives, and `scopes` are the words in the third column that apply to this run, with `always` among them. **"nothing" was proved for the reading commands only.** The asking commands were swept the same way: every setting `git help --config` lists, with several values, and every `GIT_` variable, over fifty command lines. A command that writes adds a row for each setting that matters to it, with its own scope, before it relies on the table.
+
+## Asking
+
+`grep`, `rev-parse`, `symbolic-ref`, `for-each-ref`, `show-ref`, `tag` as a list, `ls-files`, `ls-tree`, `cat-file`, `describe`, `name-rev`, `shortlog`, `reflog`, `whatchanged`, `diff-tree`, `diff-index`, `diff-files`, `count-objects`, `check-ignore`, `check-attr`, `check-ref-format`, `check-mailmap`, `var`, `config` when it only reads, `remote` when it only lists, and `ls-remote` for a repository on this disk. Scripts run these many times and read what they print, so a wrong byte does harm and a slow start is felt.
+
+- **`view/ask` has the list and hands each name to its file.** `desk` checks the folder, its owner, the settings and the variables once for all of them. `home` finds the repository as Git does, with the same words when there is none.
+- **Names have one reader.** `revs` turns every way of naming a version into an id, with Git's warnings and errors, and `tips` reads branches and tags without listing them all. `paths` reads path patterns with their magic.
+- **Two kinds of ending.** Where Git itself says no, these print Git's own words and end with Git's code. Inside the program that is the code `git N`, which `view/run` prints as it stands. Where bgit does not know, it refuses with its own words and 2 or 3, as everywhere, before it reads standard input or prints anything.
+- **`config`, `remote`, `tag`, `reflog` and `symbolic-ref` have a half that writes.** `setting.reads`, `far.reads`, `refs.lists` and `flog.reads` say which half a command line belongs to. The half that writes is refused here.
+- **`grep` runs on every core.** Files, or the pieces of a version, go out to workers and `crew` puts the answers back in order. `pattern` turns Git's three pattern languages into the ones Blood's engine reads, finds the letters a match must hold, and looks only at files that have them. What it cannot translate exactly it refuses. Git drops the first line of its output when it uses threads and shows context, and so does this.
+- **`plumb` compares without tidying.** `diff-files` and `diff-index` go by the times and sizes in the index, as Git does, and list a file whose time has moved even if it holds the same text.
+- **The pager comes only where Git starts one**: for `grep`, `shortlog`, `reflog`, `whatchanged`, a list of tags and a list of settings, and for the rest when `pager.NAME` asks for it.
+
+## What every reading command keeps to
 
 **A warning is output too.** Where Git warns, bgit prints the same words or refuses. Lines in `.gitattributes` that Git complains about are looked for before anything is printed, which means reading the index and every folder's attributes for commands that show changes. Where Git would write in another language, bgit refuses what is translated.
 
@@ -32,7 +46,7 @@ bgit is a library in `core/`, six reading commands in `view/` and the full comma
 
 ## A program that only reads
 
-`tools/check` also builds `build/bgit-read`: the six reading commands with help and version, from the same code, in its own package `reader/`. It is built from `core/` and `view/` alone, so it lists no network rights.
+`tools/check` also builds `build/bgit-read`: all the reading commands with help and version, from the same code, in its own package `reader/`. It is built from `core/` and `view/` alone, so it lists no network rights.
 
 - Blood hands the file system to a program as a service. This one gets it through a layer in which every call that writes, makes, renames, links, locks, flushes, dates or removes fails, and a file can be opened only for reading.
 - Seven calls go past that service, and each is declared by name: `lstat` for who owns a file, `ioctl` for how wide the terminal is, `chdir` for `-C`, and `pipe`, `dup2`, `close` and `fcntl` to connect the pager. It never starts itself again: `-c`, `--git-dir` and `--work-tree` are laid over the environment.
@@ -90,3 +104,8 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `shape` | Whether the commit-graph and the multi-pack-index are whole |
 | `out` `crew` | Standard output, and many workers writing to it in order |
 | `view/pager` `view/words` `view/guard` | The pager, the options, and what kind of repository this is |
+| `view/ask` `view/home` `view/revs` `view/tips` `view/paths` `view/opts` | The asking commands: which there are, where the repository is, names of versions, branches, path patterns, options |
+| `view/grep` `view/pattern` | Searching files |
+| `view/parse` `view/shell` `view/refs` `view/format` `view/trail` `view/files` `view/cat` | `rev-parse` and its `--parseopt`, branches and tags and their formats, trailers, listing and showing pieces |
+| `view/setting` `view/urls` `view/far` `view/small` `view/shun` `view/traits` | Settings, addresses, remotes, and the small ones |
+| `view/describe` `view/short` `view/flog` `view/plumb` | `describe`, `shortlog`, `reflog`, and the diffs for scripts |
