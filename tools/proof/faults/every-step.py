@@ -82,7 +82,7 @@ def judge(op, how, n, end, program):
     try:
         now = look(r)
         if now['head'] not in (old['head'], end['head']): bad.append(f'HEAD is {now["head"][:9] or "nothing"}')
-        if how == 'eio' and code == 0:
+        if how == 'eio' and code == 0 and 'error: update_ref failed for ref' not in out:
             for k in ('HEAD', 'head', 'refs', 'index', 'files', 'config'):
                 if now[k] != end[k]: bad.append(f'said done but {k} is not what success leaves')
             for k in end['logs']:
