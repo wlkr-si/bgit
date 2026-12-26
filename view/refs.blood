@@ -1,0 +1,462 @@
+namespace bgit.view.refs
+
+priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
+
+priv fn usage(text: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: text.clone() } }
+
+pub fn symbolic(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let g = bgit.view.opts.read("symbolic-ref", args, ["-q --quiet", "--short", "--recurse"], false)?
+    if g.words.len() != 1 { fail usage(if g.words.len() == 0 { "bgit symbolic-ref needs a name" } else { "bgit symbolic-ref only reads; use git to change one" }) }
+    let d = bgit.view.ask.opened(["asking"])?
+    let name = g.words[0].clone()
+    if !bgit.view.tips.formed(name, true, false) || !(bgit.view.tips.safe(name) || !name.starts_with("refs/")) { fail die("No such ref: $name") }
+    let deep = !g.flags.any({ f => f.name == "--recurse" && f.off })
+    if !(d.find.store.raw(name)? is .Link { .. }) {
+        if g.has("-q") { return 1 }
+        fail die("ref $name is not a symbolic ref")
+    }
+    let to = if deep { d.find.store.follow(name)?.name } else { d.find.store.follow(name)?.link }
+    if g.has("--short") { to = bgit.view.parse.short_name(mut d.find, to, false)? }
+    out.push_str("$to\n")
+    0
+}
+
+priv struct Mode {
+    bare: bool
+    digits: Option<u64>
+    peel: bool
+    quiet: bool
+}
+
+priv fn put(mut out: Vec<u8>, v: bgit.vault.Vault, mut r: bgit.vault.Reader, m: Mode, id: bgit.Id, name: str) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if !v.has(id) { fail die("git show-ref: bad ref $name (${id.hex()})") }
+    if m.quiet { return }
+    let size = if m.digits is .Some(n) { v.digits(id, if n == 0 { v.short() } else { n }) } else { 40 }
+    id.push_hex(mut out, size)
+    if !m.bare {
+        out.push(' ')
+        out.push_str(name)
+    }
+    out.push('\n')
+    if !m.peel { return }
+    if v.find(id) is .Some(spot) && bgit.vault.kind_at(v.pack(spot.pack).bytes(), spot.offset) is 1 | 2 | 3 { return }
+    if r.load(v, id)? != bgit.vault.TAG { return }
+    let end = bgit.names.peel(v, mut r, id, 0)?
+    end.push_hex(mut out, if m.digits is .Some(n) { v.digits(end, if n == 0 { v.short() } else { n }) } else { 40 })
+    out.push_str(" $name^{}\n")
+}
+
+pub fn show(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let g = bgit.view.opts.read("show-ref", args, ["--branches --heads", "--tags", "--exists", "--verify", "--head", "-d --dereference", "-s --hash?", "--abbrev?", "-q --quiet"], false)?
+    for f in g.flags { if (f.name == "-s" || f.name == "--abbrev") && f.given && (f.value.is_empty() || !std.bytes.of_str(f.value).all({ c => c >= '0' && c <= '9' })) { fail usage("bgit show-ref does not take '${f.value}' as a number") } }
+    if g.has("--verify") && g.has("--exists") { fail die("options '--verify' and '--exists' cannot be used together") }
+    let d = bgit.view.ask.opened(["asking"])?
+    let usual = bgit.config.abbrev(d.home.text)?
+    let m = Mode { bare: g.has("-s"), digits: .None, peel: g.has("-d"), quiet: g.has("-q") }
+    for f in g.flags {
+        if f.name != "-s" && f.name != "--abbrev" { continue }
+        if f.off {
+            m.digits = .None
+            continue
+        }
+        if f.name == "-s" && !f.given { continue }
+        let n = if f.given { bgit.count(f.value, 0) } else { usual }
+        m.digits = if f.given && n == 0 { .None } else if !f.given && usual == 0 { .Some(0) } else { .Some(std.num.clamp(n, 4, 40)) }
+    }
+    if g.has("--exists") {
+        if g.words.len() != 1 { fail die("--exists requires exactly one reference") }
+        match d.find.store.raw(g.words[0])? {
+            .None => fail bgit.view.home.stop(2, "error: reference does not exist\n"),
+            .Broken => fail bgit.view.home.no("${g.words[0]} is broken"),
+            _ => return 0,
+        }
+    }
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    if g.has("--verify") {
+        if g.words.len() == 0 { fail die("--verify requires a reference") }
+        for name in g.words {
+            let whole = name.starts_with("refs/") || bgit.view.tips.rooted(name)
+            let id = if whole && bgit.view.tips.formed(name, true, false) { d.find.store.id(name)? } else { Option<bgit.Id>.None }
+            let .Some(at) = id else {
+                if m.quiet { return 1 }
+                fail die("'$name' - not a valid ref")
+            }
+            put(mut out, v, mut d.find.r, m, at, name)?
+        }
+        return 0
+    }
+    let heads = g.has("--branches")
+    let tags = g.has("--tags")
+    let found = false
+    if g.has("--head") && d.find.store.id("HEAD")? is .Some(id) {
+        if g.words.len() == 0 || g.words.any({ w => w == "HEAD" }) || true {
+            found = true
+            put(mut out, v, mut d.find.r, m, id, "HEAD")?
+        }
+    }
+    for t in d.find.store.list("refs/")? {
+        if t.state is .Dangling { continue }
+        if t.state is .Broken {
+            bgit.view.revs.warn("ignoring broken ref ${t.name}")
+            continue
+        }
+        if (heads || tags) && !(heads && t.name.starts_with("refs/heads/")) && !(tags && t.name.starts_with("refs/tags/")) { continue }
+        if g.words.len() > 0 && !g.words.any({ w => t.name.ends_with(w) && (t.name.len() == w.len() || (t.name.len() > w.len() && t.name.byte(t.name.len() - w.len() - 1) == '/')) }) { continue }
+        found = true
+        put(mut out, v, mut d.find.r, m, t.id, t.name)?
+        if m.quiet { return 0 }
+        bgit.view.ask.brim(mut out)?
+    }
+    if found { 0 } else { 1 }
+}
+
+priv struct Key {
+    atom: bgit.view.format.Atom
+    down: bool
+    version: bool
+    number: bool
+}
+
+priv struct Sift {
+    lead: str
+    words: Vec<str>
+    names: u8
+    fold: bool
+    points: Vec<bgit.Id>
+    holds: Vec<bgit.Id>
+    lacks: Vec<bgit.Id>
+    merged: Vec<bgit.Id>
+    apart: Vec<bgit.Id>
+    out: Vec<str>
+    asked: bool
+}
+
+priv fn key(text: str) -> Key fails { bgit.Refusal } {
+    let down = text.starts_with("-")
+    let rest: str = if down { text[1..text.len()].clone() } else { text.clone() }
+    let version = false
+    for lead in ["version:", "v:"] {
+        if rest.starts_with(lead) && !version {
+            version = true
+            rest = rest[lead.len()..rest.len()].clone()
+        }
+    }
+    let a = bgit.view.format.atom(rest)?
+    let dated = a.name.ends_with("date") && a.arg.is_none()
+    let number = dated || a.name == "objectsize" || a.name == "numparent" || (a.name == "raw" && a.arg == .Some("size")) || (a.name == "contents" && a.arg == .Some("size"))
+    if a.name == "ahead-behind" { fail usage("bgit does not sort by %(ahead-behind) yet; use git for this one") }
+    if dated { a = bgit.view.format.Atom { arg: .Some("unix"), text: a.text.clone(), name: a.name.clone(), deep: a.deep } }
+    Key { atom: a, down, version, number }
+}
+
+priv fn matched(s: Sift, name: str) -> bool {
+    if s.words.len() == 0 { return true }
+    let d: [u8] = name
+    if s.names == 't' {
+        let short = d[s.lead.len()..d.len()]
+        return s.words.any({ w => bgit.wild.matches(w, short, false, s.fold) })
+    }
+    s.words.any({ w => {
+        let p: [u8] = w
+        let fits = if s.fold { std.text.ascii_lower_str(name).starts_with(std.text.ascii_lower_str(w)) } else { d.starts_with(p) }
+        (fits && (d.len() == p.len() || p.len() == 0 || d[p.len()] == '/' || p[p.len() - 1] == '/')) || bgit.wild.matches(p, d, true, s.fold)
+    } })
+}
+
+priv fn under(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, from: [bgit.Id]) -> Set<bgit.Id> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let h = bgit.history.History.new()
+    h.shallow(v, f.home.repo.common_dir)?
+    let w = bgit.history.Walk.new()
+    for id in from {
+        let n = h.number(v, id)
+        w.start(mut h, v, mut f.r, n)?
+    }
+    let out: Set<bgit.Id> = Set.new()
+    while w.next(mut h, v, mut f.r)? is .Some(n) { let _ = out.insert(h.id(v, n)) }
+    out
+}
+
+priv fn over(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, tips: [bgit.Id], sought: [bgit.Id]) -> Set<bgit.Id> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let h = bgit.history.History.new()
+    h.shallow(v, f.home.repo.common_dir)?
+    h.patience = 5000
+    let state: Map<u32, u8> = Map.new()
+    for id in sought { state.insert(h.number(v, id), 2) }
+    let out: Set<bgit.Id> = Set.new()
+    for id in tips {
+        let first = h.number(v, id)
+        let stack: Vec<(u32, u64)> = [(first, 0)]
+        while stack.len() > 0 {
+            let (n, k) = stack[stack.len() - 1]
+            let had = state.get_cloned(n) ?? 0
+            if k == 0 {
+                if had > 0 {
+                    stack.truncate(stack.len() - 1)
+                    continue
+                }
+                h.load(v, mut f.r, n)?
+            }
+            let good = false
+            if k > 0 { good = (state.get_cloned(h.parent(n, k - 1)) ?? 0) == 2 }
+            if good || k == h.parents(n) {
+                state.insert(n, if good { 2 } else { 1 })
+                stack.truncate(stack.len() - 1)
+                continue
+            }
+            let at = stack.len() - 1
+            stack[at] = (n, k + 1)
+            let q = h.parent(n, k)
+            if (state.get_cloned(q) ?? 0) == 0 { stack.push((q, 0)) }
+        }
+        if (state.get_cloned(first) ?? 0) == 2 { let _ = out.insert(id) }
+    }
+    out
+}
+
+priv fn commit_of(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, id: bgit.Id) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    if v.find(id) is .Some(spot) && bgit.vault.kind_at(v.pack(spot.pack).bytes(), spot.offset) == bgit.vault.COMMIT { return .Some(id) }
+    let .Some((at, kind)) = f.deref(v, id)? else { return .None }
+    if kind == bgit.vault.COMMIT { .Some(at) } else { .None }
+}
+
+priv fn sifted(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, s: Sift, list: Vec<bgit.view.tips.Tip>) -> Vec<bgit.view.tips.Tip> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let kept: Vec<bgit.view.tips.Tip> = []
+    let history = s.holds.len() > 0 || s.lacks.len() > 0 || s.merged.len() > 0 || s.apart.len() > 0
+    let ids: Vec<bgit.Id> = []
+    for t in list {
+        if t.state is .Dangling { continue }
+        if !matched(s, t.name) { continue }
+        if s.out.any({ w => { let p: [u8] = w; let d: [u8] = t.name; (d.starts_with(p) && (d.len() == p.len() || d[p.len()] == '/' || (p.len() > 0 && p[p.len() - 1] == '/'))) || bgit.wild.matches(p, d, true, s.fold) } }) { continue }
+        if t.state is .Broken {
+            bgit.view.revs.warn("ignoring broken ref ${t.name}")
+            continue
+        }
+        if s.points.len() > 0 && !s.points.contains(t.id) {
+            let id = t.id
+            let hit = false
+            if v.find(id) is .Some(spot) && bgit.vault.kind_at(v.pack(spot.pack).bytes(), spot.offset) is 1 | 2 | 3 { continue }
+            while f.r.load(v, id)? == bgit.vault.TAG {
+                let .Some(next) = bgit.names.target(f.r.data) else { break }
+                id = next.0
+                if s.points.contains(id) {
+                    hit = true
+                    break
+                }
+            }
+            if !hit { continue }
+        }
+        if history {
+            let .Some(c) = commit_of(mut f, v, t.id)? else { continue }
+            ids.push(c)
+        }
+        kept.push(bgit.view.tips.Tip { name: t.name.clone(), id: t.id, link: t.link.clone(), state: t.state })
+    }
+    if !history { return kept }
+    let good: Vec<bool> = []
+    for _ in ids { good.push(true) }
+    if s.holds.len() > 0 {
+        let set = over(mut f, v, ids, s.holds)?
+        for i in 0..ids.len() { if !set.contains(ids[i]) { good[i] = false } }
+    }
+    if s.lacks.len() > 0 {
+        let set = over(mut f, v, ids, s.lacks)?
+        for i in 0..ids.len() { if set.contains(ids[i]) { good[i] = false } }
+    }
+    if s.merged.len() > 0 {
+        let set = under(mut f, v, s.merged)?
+        for i in 0..ids.len() { if !set.contains(ids[i]) { good[i] = false } }
+    }
+    if s.apart.len() > 0 {
+        let set = under(mut f, v, s.apart)?
+        for i in 0..ids.len() { if set.contains(ids[i]) { good[i] = false } }
+    }
+    let out: Vec<bgit.view.tips.Tip> = []
+    for i in 0..kept.len() { if good[i] { out.push(bgit.view.tips.Tip { name: kept[i].name.clone(), id: kept[i].id, link: kept[i].link.clone(), state: kept[i].state }) } }
+    out
+}
+
+priv fn places(d: bgit.view.ask.Desk) -> Vec<(str, str)> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Vec<(str, str)> = []
+    let common = d.home.repo.common_dir.clone()
+    let read = bgit.disk.maybe("$common/HEAD") ?? ""
+    if read.starts_with("ref: ") {
+        let top = if common.ends_with("/.git") { common[0..common.len() - 5].clone() } else { common.clone() }
+        if common != d.home.repo.git_dir || !d.home.naked { out.push((read[5..read.len()].trim().clone(), if d.home.repo.git_dir == common && !d.home.repo.root.is_empty() { d.home.repo.root.clone() } else { top })) } else { out.push((read[5..read.len()].trim().clone(), top)) }
+    }
+    for e in bgit.disk.list("$common/worktrees")? {
+        let head = bgit.disk.maybe("$common/worktrees/${e.name}/HEAD") ?? ""
+        let to = bgit.disk.maybe("$common/worktrees/${e.name}/gitdir") ?? ""
+        if !head.starts_with("ref: ") || to.is_empty() { continue }
+        let at: str = to.trim().clone()
+        if !at.starts_with("/") { at = std.path.normalize("$common/worktrees/${e.name}/$at") }
+        if at.ends_with("/.git") { at = at[0..at.len() - 5].clone() }
+        out.push((head[5..head.len()].trim().clone(), at))
+    }
+    out
+}
+
+priv const SHARED: [str; 13] = ["--sort=", "--format=", "--color?", "--points-at%", "--contains --with%", "--no-contains --without%", "--merged%", "--no-merged%", "--ignore-case", "--omit-empty", "--count#", "--exclude=", "--stdin"]
+
+priv fn order(k: Key, a: [u8], b: [u8], fold: bool) -> std.Ordering {
+    let way = if k.version { bgit.view.format.versions(a, b) } else if k.number {
+        let x = std.num.parse_i64(std.text.from_utf8_lossy(a)) catch { _ => 0 }
+        let y = std.num.parse_i64(std.text.from_utf8_lossy(b)) catch { _ => 0 }
+        if x < y { std.Ordering.Less } else if x > y { std.Ordering.Greater } else { std.Ordering.Equal }
+    } else if fold {
+        let x: Vec<u8> = []
+        for c in a { x.push(std.text.ascii_lower(c)) }
+        let y: Vec<u8> = []
+        for c in b { y.push(std.text.ascii_lower(c)) }
+        std.bytes.cmp(x, y)
+    } else { std.bytes.cmp(a, b) }
+    if !k.down { return way }
+    match way {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let verb = if tagging { "tag" } else { "for-each-ref" }
+    let table: Vec<str> = []
+    for one in SHARED { if !(tagging && (one == "--count#" || one == "--exclude=" || one == "--stdin")) { table.push(one.clone()) } }
+    for one in if tagging { ["-l --list", "-n?", "--column?", "-i"] } else { ["-s --shell", "-p --perl", "--python", "--tcl"] } { table.push(one.clone()) }
+    let g = bgit.view.opts.read(verb, args, table, false)?
+    if g.has("--stdin") { fail usage("bgit for-each-ref does not read patterns from standard input yet; use git for this one") }
+    for f in g.flags { if f.name == "--column" && !f.off && f.value != "never" { fail usage("bgit tag does not write columns yet; use git for this one") } }
+    if tagging && g.words.len() > 0 && !["-l", "-n", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"].any({ one => g.has(one) }) { fail usage("bgit tag only lists tags; use git to make one") }
+    let lines: Option<str> = .None
+    for f in g.flags {
+        if f.name != "-n" { continue }
+        if f.given && (f.value.is_empty() || !std.bytes.of_str(f.value).all({ c => c >= '0' && c <= '9' })) { fail usage("bgit tag does not take '${f.value}' for -n") }
+        lines = if f.off { .None } else if f.given && f.value == "0" { .None } else if f.given { .Some(f.value.clone()) } else { .Some("1") }
+    }
+    let quotes: u64 = 0
+    let quote: u8 = 0
+    let kinds: [(str, u8); 4] = [("-s", 's'), ("-p", 'p'), ("--python", 'y'), ("--tcl", 't')]
+    for one in kinds { if g.has(one.0) {
+        quotes += 1
+        quote = one.1
+    } }
+    if quotes > 1 { fail usage("only one of --shell, --perl, --python and --tcl makes sense") }
+    let d = bgit.view.ask.opened(["asking", if tagging { "tag" } else { "for-each-ref" }])?
+    let format = g.last("--format") ?? (if !tagging { "%(objectname) %(objecttype)\t%(refname)" } else if lines is .Some(n) { "%(align:15)%(refname:strip=2)%(end) %(contents:lines=$n)" } else { "%(refname:strip=2)" })
+    let pieces = bgit.view.format.compile(format)?
+    let keys: Vec<Key> = []
+    let said: Vec<str> = []
+    for f in g.flags { if f.name == "--sort" { if f.off { said.clear() } else { said.push(f.value.clone()) } } }
+    if said.len() == 0 && tagging && !g.flags.any({ f => f.name == "--sort" }) { said = bgit.config.every(d.home.text, "tag", "sort") }
+    for one in said { keys.push(key(one)?) }
+    keys.reverse()
+    if keys.len() == 0 && (g.has("--ignore-case") || g.has("-i")) { keys.push(key("refname")?) }
+    if keys.any({ k => k.version }) && d.find.lines.any({ l => l.section == "versionsort" }) { fail bgit.view.home.no("versionsort.suffix changes the order here, which bgit does not follow") }
+    let atoms: Vec<bgit.view.format.Atom> = []
+    for p in pieces { if p.atom is .Some(a) { atoms.push(a.clone()) } }
+    for k in keys { atoms.push(k.atom.clone()) }
+    let (own, end) = bgit.view.format.weight(atoms)
+    let s = Sift { lead: if tagging { "refs/tags/" } else { "refs/" }, words: g.words.clone(), names: if tagging { 't' } else { 0 }, fold: g.has("--ignore-case") || g.has("-i"), points: [], holds: [], lacks: [], merged: [], apart: [], out: [], asked: false }
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    for f in g.flags {
+        if f.name == "--exclude" && !f.off { s.out.push(f.value.clone()) }
+        if !["--points-at", "--contains", "--no-contains", "--merged", "--no-merged"].any({ one => one == f.name }) { continue }
+        let .Some(hit) = d.find.find(v, f.value, .Any, false)? else { fail usage("'${f.value}' is not something ${f.name} can look for") }
+        if f.name == "--points-at" {
+            s.points.push(hit.id)
+            continue
+        }
+        let .Some(c) = commit_of(mut d.find, v, hit.id)? else { fail usage("'${f.value}' is not a commit") }
+        match f.name {
+            "--contains" => s.holds.push(c),
+            "--no-contains" => s.lacks.push(c),
+            "--merged" => s.merged.push(c),
+            _ => s.apart.push(c),
+        }
+    }
+    let lead = s.lead.clone()
+    if !tagging && s.words.len() > 0 {
+        let same = ""
+        for i in 0..s.words.len() {
+            let w: [u8] = s.words[i]
+            let n = bgit.view.paths.special(w, 0)
+            let head: str = s.words[i][0..n].clone()
+            if i == 0 { same = head } else {
+                let k: u64 = 0
+                while k < same.len() && k < head.len() && same.byte(k) == head.byte(k) { k += 1 }
+                same = same[0..same.floor_char_boundary(k)].clone()
+            }
+        }
+        if same.starts_with("refs/") && !s.fold { lead = same }
+    }
+    let list = sifted(mut d.find, v, s, d.find.store.list(lead)?)?
+    let most = g.number("--count") ?? 0
+    if keys.len() == 0 && most > 0 { list.truncate(most) }
+    let rows: Vec<bgit.view.format.Row> = []
+    for t in list { rows.push(bgit.view.format.Row { tip: bgit.view.tips.Tip { name: t.name.clone(), id: t.id, link: t.link.clone(), state: t.state }, own: .None, end: .None }) }
+    if own > 0 || end > 0 { fill(v, mut rows, own, end)? }
+    let local = atoms.any({ a => (a.arg ?? "").contains("local") })
+    let shown = bgit.view.format.Setting {
+        color: if atoms.any({ a => a.name == "color" }) { bgit.view.grep.colored(d.home.text, "", g.last("--color"))? } else { false }, quote, strict: d.find.warns, people: .None, short: v.short(),
+        here: bgit.when.Here { zones: if local { bgit.view.look.zones() } else { [] }, now: d.find.now, zone: bgit.view.look.zone() }, head: d.find.store.follow("HEAD")?.name, places: if atoms.any({ a => a.name == "worktreepath" }) { places(d)? } else { [] }, find: d.find,
+    }
+    if atoms.any({ a => (a.name.ends_with("date") && ((a.arg ?? "").contains("relative") || (a.arg ?? "").contains("human"))) }) { bgit.tongue.plain("dates such as '3 days ago'")? }
+    let turn: Vec<u64> = []
+    for i in 0..rows.len() { turn.push(i) }
+    if keys.len() > 0 {
+        let held: Vec<Vec<Vec<u8>>> = []
+        for w in rows {
+            let one: Vec<Vec<u8>> = []
+            for k in keys { one.push(shown.value(v, k.atom, w)?) }
+            held.push(one)
+        }
+        turn.sort_by({ a, b => {
+            let way: std.Ordering = .Equal
+            for i in 0..keys.len() { if way is .Equal { way = order(keys[i], held[a][i], held[b][i], s.fold) } }
+            if way is .Equal { std.bytes.cmp(rows[a].tip.name, rows[b].tip.name) } else { way }
+        } })
+        if most > 0 { turn.truncate(most) }
+    }
+    let omits = g.has("--omit-empty")
+    for i in turn {
+        let from = out.len()
+        shown.show(v, pieces, rows[i], mut out)?
+        if out.len() > from || !omits { out.push('\n') }
+        bgit.view.ask.brim(mut out)?
+    }
+    0
+}
+
+priv fn fill(v: bgit.vault.Vault, mut rows: Vec<bgit.view.format.Row>, own: u8, end: u8) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if rows.len() < 64 {
+        let r = bgit.vault.Reader.new()
+        for i in 0..rows.len() { rows[i].fill(v, mut r, own, end)? }
+        return
+    }
+    let hands = std.num.clamp(rows.len() / 32, 1, std.tasks.Tasks.width())
+    let ids: Vec<bgit.view.tips.Tip> = []
+    for w in rows { ids.push(bgit.view.tips.Tip { name: w.tip.name.clone(), id: w.tip.id, link: "", state: .Fine }) }
+    let hauls = std.tasks.run_workers(hands) { n =>
+        let r = bgit.vault.Reader.new()
+        let got: Vec<bgit.view.format.Row> = []
+        let trouble: Option<bgit.Refusal> = .None
+        for i in ids.len() * n / hands..ids.len() * (n + 1) / hands {
+            if trouble.is_some() { break }
+            let w = bgit.view.format.Row { tip: bgit.view.tips.Tip { name: ids[i].name.clone(), id: ids[i].id, link: "", state: .Fine }, own: .None, end: .None }
+            try { w.fill(v, mut r, own, end)? } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
+            got.push(move w)
+        }
+        (got, trouble)
+    }
+    let i: u64 = 0
+    for haul in move hauls {
+        let (got, trouble) = move haul
+        if trouble is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } }
+        for w in move got {
+            rows[i].own = w.own.clone()
+            rows[i].end = w.end.clone()
+            i += 1
+        }
+    }
+}

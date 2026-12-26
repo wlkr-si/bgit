@@ -1,0 +1,660 @@
+namespace bgit.view.format
+
+pub struct Piece {
+    pub plain: Vec<u8>
+    pub atom: Option<Atom>
+}
+
+pub struct Atom {
+    pub text: str
+    pub name: str
+    pub arg: Option<str>
+    pub deep: bool
+}
+
+pub struct Body {
+    pub id: bgit.Id
+    pub kind: u8
+    pub size: u64
+    pub data: Vec<u8>
+}
+
+pub struct Row {
+    pub tip: bgit.view.tips.Tip
+    pub own: Option<Body>
+    pub end: Option<Body>
+}
+
+pub struct Setting {
+    pub find: bgit.view.revs.Finder
+    pub color: bool
+    pub quote: u8
+    pub here: bgit.when.Here
+    pub people: Option<bgit.mailmap.Mailmap>
+    pub head: str
+    pub places: Vec<(str, str)>
+    pub short: u64
+    pub strict: bool
+}
+
+priv struct Frame {
+    out: Vec<u8>
+    kind: u8
+    wide: u64
+    side: u8
+    want: str
+    how: u8
+    good: bool
+    kept: Vec<u8>
+    met: bool
+}
+
+priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
+
+priv fn no(what: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: "bgit does not know %($what) in a format yet; use git for this one" } }
+
+priv const FIELDS: str = " refname objecttype objectsize objectname deltabase tree parent numparent object type tag author authorname authoremail authordate committer committername committeremail committerdate tagger taggername taggeremail taggerdate creator creatordate subject body contents raw upstream push symref HEAD color worktreepath align end if then else ahead-behind "
+priv const LATER: str = " describe signature flag trailers is-base rest "
+
+pub fn atom(text: str) -> Atom fails { bgit.Refusal } {
+    if text.is_empty() || text == "*" { fail die("malformed field name: $text") }
+    let deep = text.starts_with("*")
+    let whole: str = if deep { text[1..text.len()].clone() } else { text.clone() }
+    let cut = whole.find(":") ?? whole.len()
+    let name: str = whole[0..cut].clone()
+    let arg: Option<str> = if cut < whole.len() { .Some(whole[cut + 1..whole.len()].clone()) } else { .None }
+    if LATER.contains(" $name ") || name.starts_with("signature") { fail no(text) }
+    if name.contains(" ") || !FIELDS.contains(" $name ") { fail die("unknown field name: $text") }
+    if arg is .Some(a) && a.is_empty() { arg = .None }
+    let a = Atom { text: text.clone(), name, arg, deep }
+    a.judge()?
+    a
+}
+
+priv fn number(text: str) -> Option<i64> {
+    let plain: str = if text.starts_with("-") { text[1..text.len()].clone() } else { text.clone() }
+    let d: [u8] = plain
+    if d.len() == 0 || d.len() > 9 || !d.all({ c => c >= '0' && c <= '9' }) { return .None }
+    let n = bgit.count(plain, 0).to_i64()
+    .Some(if text.starts_with("-") { -n } else { n })
+}
+
+priv fn Atom.judge(a: Atom) fails { bgit.Refusal } {
+    let given = a.arg ?? ""
+    let wrong = die("unrecognized %(${a.name}) argument: $given")
+    match a.name {
+        "refname" | "symref" => if a.arg.is_some() && !shape(given) { fail named_wrong(a.name, given) },
+        "upstream" | "push" => if a.arg.is_some() {
+            for one in given.split(",") { if !shape(one) && !["track", "trackshort", "nobracket", "remotename", "remoteref"].any({ w => w == one }) { fail named_wrong(a.name, one) } }
+        },
+        "objectname" | "tree" | "parent" => if a.arg.is_some() && given != "short" {
+            if !given.starts_with("short=") { fail wrong }
+            let n = number(given[6..given.len()])
+            if n is .None || n == .Some(0) || (n ?? 0) < 0 { fail die("positive value expected '${given[6..given.len()]}' in %(${a.text})") }
+        },
+        "objectsize" => if a.arg.is_some() && given != "disk" { fail wrong },
+        "raw" => if a.arg.is_some() && given != "size" { fail wrong },
+        "subject" => if a.arg.is_some() && given != "sanitize" { fail wrong },
+        "authoremail" | "committeremail" | "taggeremail" => if a.arg.is_some() { for one in given.split(",") { if one != "trim" && one != "localpart" && one != "mailmap" { fail die("unrecognized %(${a.name}) argument: $one") } } },
+        "authorname" | "committername" | "taggername" => if a.arg.is_some() && given != "mailmap" { fail wrong },
+        "contents" => if a.arg.is_some() {
+            if given.starts_with("trailers") { fail no(a.text) }
+            if given.starts_with("lines=") {
+                if number(given[6..given.len()]).is_none() { fail die("positive value expected contents:lines=${given[6..given.len()]}") }
+            } else if !["body", "size", "signature", "subject", "subject:sanitize"].any({ one => one == given }) { fail wrong }
+        },
+        "color" => {
+            if a.arg.is_none() { fail die("expected format: %(color:<color>)") }
+            if bgit.pretty.paint(given).is_none() { fail die("unrecognized color: %(color:$given)") }
+        },
+        "if" => if a.arg.is_some() && !given.starts_with("equals=") && !given.starts_with("notequals=") { fail wrong },
+        "ahead-behind" => if a.arg.is_none() { fail die("expected format: %(ahead-behind:<committish>)") },
+        "authordate" | "committerdate" | "taggerdate" | "creatordate" => if a.arg.is_some() && bgit.when.mode_of(given, false).is_none() { fail bgit.Refusal { code: "usage", message: "bgit does not know the date style '$given'; use git for this one" } },
+        "align" => { let _ = a.aligned()? },
+        "objecttype" | "deltabase" | "numparent" | "object" | "type" | "tag" | "author" | "committer" | "tagger" | "creator" | "HEAD" | "worktreepath" | "end" | "then" | "else" | "body" => if a.arg.is_some() { fail if a.name == "body" { die("%(body) does not take arguments") } else { die("%(${a.name}) does not take arguments") } },
+        _ => {},
+    }
+}
+
+priv fn named_wrong(name: str, given: str) -> bgit.Refusal {
+    for lead in ["lstrip=", "strip=", "rstrip="] { if given.starts_with(lead) { return die("Integer value expected refname:$given") } }
+    die("unrecognized %($name) argument: $given")
+}
+
+priv fn shape(given: str) -> bool {
+    if given == "short" { return true }
+    for lead in ["lstrip=", "strip=", "rstrip="] { if given.starts_with(lead) { return number(given[lead.len()..given.len()]).is_some() } }
+    false
+}
+
+priv fn Atom.aligned(a: Atom) -> (u64, u8) fails { bgit.Refusal } {
+    let .Some(given) = a.arg else { fail die("expected format: %(align:<width>,<position>)") }
+    let wide: Option<u64> = .None
+    let side: u8 = 'l'
+    for one in given.split(",") {
+        let plain: str = if one.starts_with("position=") { one[9..one.len()].clone() } else if one.starts_with("width=") { one[6..one.len()].clone() } else { one.clone() }
+        if plain == "left" { side = 'l' } else if plain == "right" { side = 'r' } else if plain == "middle" { side = 'm' } else if number(plain) is .Some(n) && n >= 0 && !one.starts_with("position=") { wide = .Some(n.to_u64()) } else if one.starts_with("position=") { fail die("unrecognized position:$plain") } else if one.starts_with("width=") { fail die("unrecognized width:$plain") } else { fail die("unrecognized %(align) argument: $one") }
+    }
+    let .Some(w) = wide else { fail die("positive width expected with the %(align) atom") }
+    (w, side)
+}
+
+priv fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+pub fn compile(format: str) -> Vec<Piece> fails { bgit.Refusal } {
+    let d: [u8] = format
+    let out: Vec<Piece> = []
+    let plain: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '%' {
+            plain.push(d[i])
+            i += 1
+            continue
+        }
+        if i + 1 < d.len() && d[i + 1] == '%' {
+            plain.push('%')
+            i += 2
+            continue
+        }
+        if i + 1 < d.len() && d[i + 1] == '(' {
+            let end = std.bytes.find_byte(d, i, d.len(), ')')
+            if end == d.len() { fail bgit.Refusal { code: "usage", message: "the format ends inside ${format[i..format.len()]}" } }
+            if plain.len() > 0 {
+                out.push(Piece { plain: std.mem.take(mut plain), atom: .None })
+                plain = []
+            }
+            let inner: str = format[i + 2..end].clone()
+            out.push(Piece { plain: [], atom: .Some(atom(inner)?) })
+            i = end + 1
+            continue
+        }
+        if i + 2 < d.len() && hex(d[i + 1]) is .Some(a) && hex(d[i + 2]) is .Some(b) {
+            plain.push(a * 16 + b)
+            i += 3
+            continue
+        }
+        plain.push('%')
+        i += 1
+    }
+    if plain.len() > 0 { out.push(Piece { plain, atom: .None }) }
+    out
+}
+
+pub fn weight(list: [Atom]) -> (u8, u8) {
+    let own: u8 = 0
+    let end: u8 = 0
+    for a in list {
+        let need: u8 = match a.name {
+            "objecttype" | "objectsize" | "deltabase" => if a.name == "objecttype" { 1 } else { 2 },
+            "refname" | "objectname" | "upstream" | "push" | "symref" | "HEAD" | "color" | "worktreepath" | "align" | "end" | "if" | "then" | "else" => 0,
+            _ => 3,
+        }
+        if a.deep { end = std.num.max(end, std.num.max(need, 1)) } else { own = std.num.max(own, need) }
+    }
+    (own, end)
+}
+
+pub fn read(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id, level: u8, name: str) -> Body needs { std.sys.Fs } fails { bgit.Refusal } {
+    if level < 3 && v.find(id) is .Some(spot) {
+        let kind = bgit.vault.kind_at(v.pack(spot.pack).bytes(), spot.offset)
+        if kind > 0 && kind < 5 { return Body { id, kind, size: if level == 2 { r.size(v, id)? } else { 0 }, data: [] } }
+    }
+    if v.find(id).is_none() && !v.has(id) { fail die("missing object ${id.hex()} for $name") }
+    let kind = r.load(v, id)?
+    let size = r.data.len()
+    Body { id, kind, size, data: if level < 3 { [] } else { r.data.clone() } }
+}
+
+pub fn Row.fill(mut w: Row, v: bgit.vault.Vault, mut r: bgit.vault.Reader, own: u8, end: u8) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if own > 0 || end > 0 { w.own = .Some(read(v, mut r, w.tip.id, std.num.max(own, if end > 0 { 1 } else { 0 }), w.tip.name)?) }
+    if end == 0 { return }
+    let at = w.tip.id
+    let kind: u8 = if w.own is .Some(b) { b.kind } else { 0 }
+    if kind != bgit.vault.TAG { return }
+    for _ in 0u64..64u64 {
+        r.expect(v, at, bgit.vault.TAG)?
+        let .Some(t) = bgit.names.target(r.data) else { fail die("parse_object_buffer failed on ${at.hex()} for ${w.tip.name}") }
+        at = t.0
+        if t.1 != bgit.vault.TAG { break }
+    }
+    w.end = .Some(read(v, mut r, at, end, w.tip.name)?)
+}
+
+priv fn line_of(data: [u8], name: str) -> Option<(u64, u64)> {
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        if end == at { return .None }
+        if data[at..end].starts_with(name) && data.len() > at + name.len() && data[at + name.len()] == ' ' { return .Some((at + name.len() + 1, end)) }
+        at = end + 1
+    }
+    .None
+}
+
+priv struct Text {
+    subject: u64
+    subject_end: u64
+    body: u64
+    seal: u64
+}
+
+pub fn sealed(data: [u8], from: u64) -> u64 {
+    let at = from
+    let seal = data.len()
+    while at < data.len() {
+        let line = data[at..data.len()]
+        if ["-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE-----", "-----BEGIN SIGNED MESSAGE-----", "-----BEGIN SSH SIGNATURE-----"].any({ one => line.starts_with(one) }) { seal = at }
+        at = std.bytes.find_byte(data, at, data.len(), '\n') + 1
+    }
+    seal
+}
+
+priv fn texts(data: [u8], kind: u8) -> Text {
+    let at: u64 = 0
+    while at < data.len() && data[at] != '\n' { at = std.bytes.find_byte(data, at, data.len(), '\n') + 1 }
+    while at < data.len() && data[at] == '\n' { at += 1 }
+    let start = std.num.min(at, data.len())
+    let seal = sealed(data, start)
+    let end = start
+    while end < seal {
+        let stop = std.bytes.find_byte(data, end, data.len(), '\n')
+        if stop == end || (stop > end && data[end] == '\r' && stop == end + 1) { break }
+        end = std.num.min(stop + 1, data.len())
+    }
+    end = std.num.min(end, std.num.max(seal, start))
+    let to = end
+    while to > start && (data[to - 1] == '\n' || data[to - 1] == '\r') { to -= 1 }
+    let body = end
+    while body < data.len() && (data[body] == '\n' || data[body] == '\r') { body += 1 }
+    Text { subject: start, subject_end: to, body, seal }
+}
+
+priv fn flat(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() {
+        if data[i] == '\r' && i + 1 < data.len() && data[i + 1] == '\n' { continue }
+        out.push(if data[i] == '\n' { ' ' } else { data[i] })
+    }
+    out
+}
+
+priv fn clean(line: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let gap: u8 = 2
+    for i in 0..line.len() {
+        let c = line[i]
+        let good = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_'
+        if good {
+            if gap == 1 { out.push('-') }
+            gap = 0
+            out.push(c)
+            if c == '.' { while i + 1 < line.len() && line[i + 1] == '.' { break } }
+        } else { gap = gap | 1 }
+    }
+    let tidy: Vec<u8> = []
+    for c in out { if !(c == '.' && tidy.len() > 0 && tidy[tidy.len() - 1] == '.') { tidy.push(c) } }
+    while tidy.len() > 0 && (tidy[tidy.len() - 1] == '.' || tidy[tidy.len() - 1] == '-') { tidy.truncate(tidy.len() - 1) }
+    tidy
+}
+
+pub fn first_lines(mut out: Vec<u8>, data: [u8], from: u64, to: u64, most: u64) {
+    let at = from
+    for i in 0..most {
+        if at >= to { break }
+        if i > 0 { out.push_str("\n    ") }
+        let end = std.bytes.find_byte(data, at, to, '\n')
+        out.push_bytes(data[at..end])
+        at = end + 1
+    }
+}
+
+pub fn shaped(mut f: bgit.view.revs.Finder, name: str, given: str, strict: bool) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    if name.is_empty() { return "" }
+    if given == "short" { return bgit.view.parse.short_name(mut f, name, strict)? }
+    for lead in ["lstrip=", "strip=", "rstrip="] {
+        if !given.starts_with(lead) { continue }
+        let n = number(given[lead.len()..given.len()]) ?? 0
+        let parts = name.split("/")
+        let many = parts.len().to_i64()
+        let drop = if n < 0 { std.num.max(many + n, 0) } else { n }
+        if drop >= many { return "" }
+        let k = drop.to_u64()
+        return std.text.join(if lead == "rstrip=" { parts.slice(0, parts.len() - k) } else { parts.slice(k, parts.len()) }, "/")
+    }
+    name.clone()
+}
+
+pub fn apart(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, x: bgit.Id, y: bgit.Id) -> (u64, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if x == y { return (0, 0) }
+    let out: Vec<u64> = []
+    for pair in [(x, y), (y, x)] {
+        let h = bgit.history.History.new()
+        h.shallow(v, f.home.repo.common_dir)?
+        let c = bgit.choose.Choice.new()
+        c.tips.push(pair.0)
+        c.hide.push(pair.1)
+        let s = bgit.choose.Stream.open(c, mut h, v, mut f.r)?
+        let n: u64 = 0
+        while s.next(c, mut h, v, mut f.r)?.is_some() { n += 1 }
+        out.push(n)
+    }
+    (out[0], out[1])
+}
+
+priv fn Setting.follow(mut s: Setting, v: bgit.vault.Vault, a: Atom, w: Row) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    if !w.tip.name.starts_with("refs/heads/") { return "" }
+    let branch: str = w.tip.name[11..w.tip.name.len()].clone()
+    let t = if a.name == "push" { s.find.push(branch)? } else { s.find.upstream(branch)? }
+    let given = a.arg ?? ""
+    let ways = given.split(",")
+    if ways.any({ one => one == "remotename" }) { return if a.name == "push" { if s.find.remote_for(branch, true) == "origin" && s.find.set("remote.origin", "url").is_none() && s.find.set("branch.$branch", "remote").is_none() { "" } else { s.find.remote_for(branch, true) } } else { t.remote } }
+    if ways.any({ one => one == "remoteref" }) { return t.merge }
+    let .Ok(name) = t.name else { return "" }
+    if ways.any({ one => one == "track" || one == "trackshort" }) {
+        let short = ways.any({ one => one == "trackshort" })
+        let bare = ways.any({ one => one == "nobracket" })
+        let far = s.find.store.id(name)?
+        let words = ""
+        if far is .Some(id) {
+            let (.Some((x, _)), .Some((y, _))) = (s.find.kin(v, w.tip.id)?, s.find.kin(v, id)?) else { return "" }
+            let (ahead, behind) = apart(mut s.find, v, x, y)?
+            if short { return if ahead > 0 && behind > 0 { "<>" } else if ahead > 0 { ">" } else if behind > 0 { "<" } else { "=" } }
+            words = if ahead > 0 && behind > 0 { "ahead $ahead, behind $behind" } else if ahead > 0 { "ahead $ahead" } else if behind > 0 { "behind $behind" } else { "" }
+        } else {
+            if short { return "" }
+            words = "gone"
+        }
+        return if words.is_empty() || bare { words } else { "[$words]" }
+    }
+    let how = ""
+    for one in ways { if shape(one) { how = one.clone() } }
+    shaped(mut s.find, name, how, s.strict)?
+}
+
+priv fn Setting.person(mut s: Setting, v: bgit.vault.Vault, mut out: Vec<u8>, a: Atom, data: [u8], from: u64, to: u64, what: str) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let p = bgit.pretty.person(data, from, to)
+    let given = a.arg ?? ""
+    let name = data[p.name.a..p.name.b].to_vec()
+    let mail = data[p.mail.a..p.mail.b].to_vec()
+    if given.contains("mailmap") {
+        if s.people.is_none() { s.people = .Some(bgit.mailmap.load(s.find.home.repo, v, mut s.find.r)) }
+        if s.people is .Some(m) && m.find(name, mail) is .Some(new) {
+            if !new.0.is_empty() { name = std.bytes.of_str(new.0) }
+            if !new.1.is_empty() { mail = std.bytes.of_str(new.1) }
+        }
+    }
+    match what {
+        "name" => out.push_bytes(name),
+        "email" => {
+            let trim = given.contains("trim")
+            let part = given.contains("localpart")
+            if part {
+                out.push_bytes(mail.view_range(0, std.bytes.find_byte(mail, 0, mail.len(), '@')))
+            } else {
+                if !trim { out.push('<') }
+                out.push_bytes(mail)
+                if !trim { out.push('>') }
+            }
+        },
+        _ => {
+            if !p.dated || p.late { return }
+            let how = if given.is_empty() { bgit.when.Mode.of(.Default) } else { bgit.when.mode_of(given, false) ?? bgit.when.Mode.of(.Default) }
+            if how.local && s.here.zones.len() == 0 { fail bgit.Refusal { code: "failed", message: "the time zone was not read" } }
+            bgit.when.shown(mut out, p.when, how, s.here)
+        },
+    }
+}
+
+pub fn Setting.value(mut s: Setting, v: bgit.vault.Vault, a: Atom, w: Row) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let out: Vec<u8> = []
+    let given = a.arg ?? ""
+    match a.name {
+        "refname" => {
+            out.push_str(shaped(mut s.find, w.tip.name, given, s.strict)?)
+            if a.deep { out.push_str("^{}") }
+            return out
+        },
+        "symref" => return std.bytes.of_str(shaped(mut s.find, w.tip.link, given, s.strict)?),
+        "HEAD" => return std.bytes.of_str(if w.tip.name == s.head { "*" } else { " " }),
+        "color" => return std.bytes.of_str(if s.color { bgit.pretty.paint(given) ?? "" } else { "" }),
+        "worktreepath" => {
+            for one in s.places { if one.0 == w.tip.name { return std.bytes.of_str(one.1) } }
+            return out
+        },
+        "upstream" | "push" => return std.bytes.of_str(s.follow(v, a, w)?),
+        "objectname" => if !a.deep {
+            if given.is_empty() { w.tip.id.push_hex(mut out, 40) } else { w.tip.id.push_hex(mut out, v.digits(w.tip.id, if given == "short" { s.short } else { std.num.clamp(bgit.count(given[6..given.len()], 7), 4, 40) })) }
+            return out
+        },
+        "ahead-behind" => {
+            let .Some(hit) = s.find.find(v, given, .Committish, false)? else { fail die("failed to find '$given'") }
+            let .Some((x, _)) = s.find.kin(v, w.tip.id)? else {
+                if s.find.deref(v, w.tip.id)? is .Some((id, kind)) { std.sys.Stdio.eprintln("error: object ${id.hex()} is a ${bgit.view.revs.kind_name(kind)}, not a commit") }
+                return out
+            }
+            let .Some((y, _)) = s.find.kin(v, hit.id)? else { return out }
+            let (ahead, behind) = apart(mut s.find, v, x, y)?
+            return std.bytes.of_str("$ahead $behind")
+        },
+        _ => {},
+    }
+    let b = match if a.deep { w.end } else { w.own } {
+        .Some(one) => one.clone(),
+        .None => return out,
+    }
+    let data = b.data.view_of()
+    match a.name {
+        "objecttype" => out.push_str(bgit.view.revs.kind_name(b.kind)),
+        "objectsize" => if given == "disk" { out.push_u64(disk(v, b.id)) } else { out.push_u64(b.size) },
+        "deltabase" => base(v, b.id).push_hex(mut out, 40),
+        "objectname" => b.id.push_hex(mut out, if given.is_empty() { 40 } else { v.digits(b.id, if given == "short" { s.short } else { std.num.clamp(bgit.count(given[6..given.len()], 7), 4, 40) }) }),
+        "raw" => if given == "size" { out.push_u64(b.size) } else { out.push_bytes(data) },
+        "tree" | "parent" | "numparent" => if b.kind == bgit.vault.COMMIT {
+            let kin: Vec<bgit.Id> = []
+            let f = bgit.history.facts(data, mut kin)?
+            if a.name == "numparent" { out.push_u64(kin.len()) } else {
+                let list: Vec<bgit.Id> = if a.name == "tree" { [f.tree] } else { kin }
+                for i in 0..list.len() {
+                    if i > 0 { out.push(' ') }
+                    list[i].push_hex(mut out, if given.is_empty() { 40 } else { v.digits(list[i], if given == "short" { s.short } else { std.num.clamp(bgit.count(given[6..given.len()], 7), 4, 40) }) })
+                }
+            }
+        },
+        "object" | "type" | "tag" => if b.kind == bgit.vault.TAG && line_of(data, a.name) is .Some((x, y)) { out.push_bytes(data[x..y]) },
+        "contents" | "subject" | "body" => {
+            if b.kind != bgit.vault.TAG && b.kind != bgit.vault.COMMIT { return out }
+            let t = texts(data, b.kind)
+            if a.name == "body" { out.push_bytes(data[t.body..data.len()]) } else if a.name == "subject" || given.starts_with("subject") {
+                let line = flat(data[t.subject..t.subject_end])
+                out.push_bytes(if given.ends_with("sanitize") { clean(line) } else { line })
+            } else if given == "body" { out.push_bytes(data[t.body..std.num.max(t.seal, t.body)]) } else if given == "size" { out.push_u64(data.len() - t.subject) } else if given == "signature" { out.push_bytes(data[t.seal..data.len()]) } else if given.starts_with("lines=") {
+                let n = number(given[6..given.len()]) ?? 0
+                first_lines(mut out, data, t.subject, t.seal, if n < 0 { std.u64.MAX } else { n.to_u64() })
+            } else { out.push_bytes(data[t.subject..data.len()]) }
+        },
+        _ => {
+            for who in ["author", "committer", "tagger", "creator"] {
+                if !a.name.starts_with(who) { continue }
+                let what: str = a.name[who.len()..a.name.len()].clone()
+                let field = if who == "creator" { if b.kind == bgit.vault.TAG { "tagger" } else { "committer" } } else { who.clone() }
+                if (field == "tagger") != (b.kind == bgit.vault.TAG) || (b.kind != bgit.vault.TAG && b.kind != bgit.vault.COMMIT) { return out }
+                let .Some((x, y)) = line_of(data, field) else { return out }
+                if what.is_empty() { out.push_bytes(data[x..y]) } else { s.person(v, mut out, a, data, x, y, what)? }
+            }
+        },
+    }
+    out
+}
+
+pub fn disk(v: bgit.vault.Vault, id: bgit.Id) -> u64 needs { std.sys.Fs } {
+    if v.find(id) is .Some(spot) { return v.span(spot.pack, spot.offset) }
+    let hex = id.hex()
+    for dir in v.homes() {
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat("$dir/${hex[0..2]}/${hex[2..40]}")
+        if st is .Some(one) { return one.len }
+    }
+    0
+}
+
+pub fn base(v: bgit.vault.Vault, id: bgit.Id) -> bgit.Id {
+    let .Some(spot) = v.find(id) else { return bgit.NONE }
+    let h = bgit.vault.head(v.pack(spot.pack).bytes(), spot.offset) catch { bgit.Refusal { .. } => return bgit.NONE }
+    if h.code == 7 { return h.base }
+    if h.code == 6 { return v.named(spot.pack, spot.offset - h.back) ?? bgit.NONE }
+    bgit.NONE
+}
+
+priv fn quote(how: u8, mut out: Vec<u8>, text: [u8]) {
+    match how {
+        's' => bgit.view.ask.quoted(mut out, text),
+        'p' | 'y' => {
+            out.push('\'')
+            for c in text {
+                if c == '\\' || c == '\'' { out.push('\\') }
+                if c == '\n' && how == 'y' { out.push_str("\\n") } else { out.push(c) }
+            }
+            out.push('\'')
+        },
+        't' => {
+            out.push('"')
+            for c in text {
+                match c {
+                    '[' | ']' | '{' | '}' | '$' | '\\' | '"' => {
+                        out.push('\\')
+                        out.push(c)
+                    },
+                    12 => out.push_str("\\f"),
+                    '\r' => out.push_str("\\r"),
+                    '\n' => out.push_str("\\n"),
+                    '\t' => out.push_str("\\t"),
+                    11 => out.push_str("\\v"),
+                    _ => out.push(c),
+                }
+            }
+            out.push('"')
+        },
+        _ => out.push_bytes(text),
+    }
+}
+
+pub fn wide(text: [u8]) -> u64 {
+    let n: u64 = 0
+    let plain = true
+    for c in text { if c >= 128 || c == 27 { plain = false } }
+    if plain { return text.len() }
+    let at: u64 = 0
+    let bare: Vec<u8> = []
+    while at < text.len() {
+        if text[at] == 27 {
+            while at < text.len() && text[at] != 'm' { at += 1 }
+            at += 1
+            continue
+        }
+        bare.push(text[at])
+        at += 1
+    }
+    let seen = std.text.from_utf8_lossy(bare)
+    for c in seen.chars() { n += std.text.char_width(c) }
+    n
+}
+
+priv fn blankish(text: [u8]) -> bool { text.all({ c => bgit.blank(c) || c == 11 || c == 12 }) }
+
+priv fn framed(kind: u8) -> Frame { Frame { out: [], kind, wide: 0, side: 'l', want: "", how: 0, good: false, kept: [], met: false } }
+
+pub fn Setting.show(mut s: Setting, v: bgit.vault.Vault, pieces: [Piece], w: Row, mut out: Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let frames: Vec<Frame> = []
+    frames.push(framed(0))
+    let tinted = false
+    for piece in pieces {
+        let top = frames.len() - 1
+        let .Some(a) = piece.atom else {
+            frames[top].out.push_bytes(piece.plain)
+            continue
+        }
+        match a.name {
+            "align" => {
+                let (n, side) = a.aligned()?
+                frames.push(Frame { wide: n, side, ..framed('a') })
+            },
+            "if" => {
+                let given = a.arg ?? ""
+                let how: u8 = if given.starts_with("equals=") { '=' } else if given.starts_with("notequals=") { '!' } else { 0 }
+                let want: str = if how == '=' { given[7..given.len()].clone() } else if how == '!' { given[10..given.len()].clone() } else { "" }
+                frames.push(Frame { want, how, ..framed('i') })
+            },
+            "then" => {
+                if frames[top].kind == 't' { fail die("format: %(then) atom used more than once") }
+                if frames[top].kind == 'e' { fail die("format: %(then) atom used after %(else)") }
+                if frames[top].kind != 'i' { fail die("format: %(then) atom used without a %(if) atom") }
+                let had = std.mem.take(mut frames[top].out)
+                let want: [u8] = frames[top].want
+                frames[top].met = if frames[top].how == '=' { had.view_of().eq(want) } else if frames[top].how == '!' { !had.view_of().eq(want) } else { !blankish(had) }
+                frames[top].kind = 't'
+            },
+            "else" => {
+                if frames[top].kind == 'e' { fail die("format: %(else) atom used more than once") }
+                if frames[top].kind == 'i' { fail die("format: %(else) atom used without a %(then) atom") }
+                if frames[top].kind != 't' { fail die("format: %(else) atom used without a %(if) atom") }
+                frames[top].kept = std.mem.take(mut frames[top].out)
+                frames[top].kind = 'e'
+                frames[top].good = true
+            },
+            "end" => {
+                if top == 0 { fail die("format: %(end) atom used without corresponding atom") }
+                if frames[top].kind == 'i' { fail die("format: %(if) atom used without a %(then) atom") }
+                let f = frames.try_pop() ?? { fail die("format: %(end) atom used without corresponding atom") }
+                let text: Vec<u8> = []
+                if f.kind == 'a' {
+                    let n = wide(f.out)
+                    let gap = if f.wide > n { f.wide - n } else { 0 }
+                    let left = if f.side == 'r' { gap } else if f.side == 'm' { gap / 2 } else { 0 }
+                    for _ in 0..left { text.push(' ') }
+                    text.push_bytes(f.out)
+                    for _ in left..gap { text.push(' ') }
+                } else if f.kind == 't' {
+                    if f.met { text.push_bytes(f.out) }
+                } else { text.push_bytes(if f.met { f.kept.view_of() } else { f.out.view_of() }) }
+                if frames.len() == 1 { quote(s.quote, mut frames[0].out, text) } else { frames[frames.len() - 1].out.push_bytes(text) }
+            },
+            _ => {
+                if a.name == "color" { tinted = a.arg != .Some("reset") }
+                let got = s.value(v, a, w)?
+                if frames.len() == 1 { quote(s.quote, mut frames[0].out, got) } else { frames[top].out.push_bytes(got) }
+            },
+        }
+    }
+    if frames.len() > 1 { fail die("format: %(end) atom missing") }
+    out.push_bytes(frames[0].out)
+    if tinted && s.color { quote(s.quote, mut out, "\x1b[m") }
+}
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+pub fn versions(a: [u8], b: [u8]) -> std.Ordering {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 }
+    if i == a.len() && i == b.len() { return .Equal }
+    let j = i
+    while j > 0 && digit(a[j - 1]) { j -= 1 }
+    let x = j
+    while x < a.len() && digit(a[x]) { x += 1 }
+    let y = j
+    while y < b.len() && digit(b[y]) { y += 1 }
+    let plain = if i == a.len() { std.Ordering.Less } else if i == b.len() { std.Ordering.Greater } else if a[i] < b[i] { std.Ordering.Less } else { std.Ordering.Greater }
+    if x == j || y == j { return plain }
+    if a[j] == '0' || b[j] == '0' {
+        let zeros = true
+        for k in j..i { if a[k] != '0' { zeros = false } }
+        if i > j && zeros && (x == i || y == i) { return if x == i && y != i { .Greater } else if y == i && x != i { .Less } else { plain } }
+        return plain
+    }
+    if x - j != y - j { return if x < y { .Less } else { .Greater } }
+    plain
+}
