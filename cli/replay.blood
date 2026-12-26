@@ -119,7 +119,8 @@ priv fn person_file(author: str) -> str {
     "GIT_AUTHOR_NAME=${quoted(author[0..open])}\nGIT_AUTHOR_EMAIL=${quoted(author[std.num.min(open + 2, shut)..shut])}\nGIT_AUTHOR_DATE='@${author[std.num.min(shut + 2, author.len())..author.len()]}'\n"
 }
 
-priv fn unquoted(text: str) -> str {
+priv fn unquoted(text: str) -> Option<str> {
+    if !text.starts_with("'") { return .None }
     let out = ""
     let inside = false
     let i: u64 = 0
@@ -130,28 +131,42 @@ priv fn unquoted(text: str) -> str {
             out.push(text[from..i])
             inside = !inside
             from = i + 1
-        } else if c == '\\' && !inside {
-            out.push(text[from..i])
+        } else if c == '\\' && !inside && i + 1 < text.len() && (text.byte(i + 1) == '\'' || text.byte(i + 1) == '!') {
             from = i + 1
             i += 1
-        }
+        } else if !inside { return .None }
         i += 1
     }
+    if inside { return .None }
     out.push(text[std.num.min(from, text.len())..text.len()])
-    out
+    .Some(out)
 }
 
-pub fn author_kept(repo: git.Repo) -> Option<str> needs { std.sys.Fs } fails { bgit.Refusal } {
-    let name = ""
-    let mail = ""
-    let date = ""
-    for line in said(repo, "author-script")?.lines() {
+pub struct Kept {
+    pub line: str
+    pub wrong: str
+}
+
+pub fn author_kept(repo: git.Repo) -> Kept needs { std.sys.Fs } fails { bgit.Refusal } {
+    let keys: Vec<str> = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE"]
+    let got: Vec<Option<str>> = [.None, .None, .None]
+    if !has(repo, "author-script")? { return Kept { line: "", wrong: "error: could not open '${if repo.git_dir == "${repo.root}/.git" { ".git" } else { repo.git_dir }}/rebase-merge/author-script' for reading: No such file or directory" } }
+    for line in said(repo, "author-script")?.split("\n") {
+        if line.is_empty() { continue }
         let cut = line.find("=") ?? line.len()
-        let rest = unquoted(line[std.num.min(cut + 1, line.len())..line.len()])
-        if line.starts_with("GIT_AUTHOR_NAME=") { name = rest } else if line.starts_with("GIT_AUTHOR_EMAIL=") { mail = rest } else if line.starts_with("GIT_AUTHOR_DATE=") { date = rest }
+        if cut == line.len() { return Kept { line: "", wrong: "error: no key present in '$line'" } }
+        let key: str = line[0..cut].clone()
+        let .Some(value) = unquoted(line[cut + 1..line.len()]) else { return Kept { line: "", wrong: "error: unable to dequote value of '$key'" } }
+        let i: u64 = 0
+        while i < keys.len() && keys[i] != key { i += 1 }
+        if i == keys.len() { return Kept { line: "", wrong: "error: unknown variable '$key'" } }
+        if got[i].is_some() { return Kept { line: "", wrong: "error: '$key' already given" } }
+        got[i] = .Some(value)
     }
-    if date.is_empty() { return .None }
-    .Some("$name <$mail> ${if date.starts_with("@") { date[1..date.len()].clone() } else { date }}")
+    for i in 0..keys.len() { if got[i].is_none() { return Kept { line: "", wrong: "error: missing '${keys[i]}'" } } }
+    let words: Vec<str> = got.map { one => one.clone() ?? "" }
+    let date = words[2].clone()
+    Kept { line: "${words[0]} <${words[1]}> ${if date.starts_with("@") { date[1..date.len()].clone() } else { date }}", wrong: "" }
 }
 
 pub fn advise(set: str) needs { std.sys.Env, std.sys.Stdio } {
@@ -248,7 +263,7 @@ priv fn melted(repo: git.Repo, mark: str, s: bgit.cli.steps.Step, top: [u8], min
 
 pub fn unmelted(repo: git.Repo) needs { std.sys.Fs } { for name in ["message-squash", "message-fixup", "current-fixups"] { gone(repo, name) } }
 
-priv fn dated(author: str, now: str) -> str { "${author[0..(author.find("> ") ?? author.len() - 1) + 1]} $now" }
+pub fn dated(author: str, now: str) -> str { "${author[0..(author.find("> ") ?? author.len() - 1) + 1]} $now" }
 
 pub fn date_in(author: str) -> str { author[std.num.min((author.find("> ") ?? author.len()) + 2, author.len())..author.len()].clone() }
 
@@ -310,7 +325,14 @@ priv fn worded(j: Job, s: bgit.cli.steps.Step, args: Vec<str>, by: str) -> u8 ne
 }
 
 priv fn spoken_for(j: Job, s: bgit.cli.steps.Step, args: Vec<str>, by: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    bgit.cli.commit.run_for(j.at, args, false, "${action()} (${s.verb.name()})", by, if j.p.author_date { date_in(by) } else { "" }) catch {
+    let when = ""
+    if j.p.author_date {
+        let v = bgit.cli.weave.opened(j.at.repo, j.set)?
+        defer bgit.vault.close(move v)
+        let r = bgit.vault.Reader.new()
+        when = date_in(if by.is_empty() { bgit.cli.pick.opened(v, mut r, bgit.names.read(j.at.repo, "HEAD")? ?? bgit.NONE)?.author.clone() } else { by.clone() })
+    }
+    bgit.cli.commit.run_for(j.at, args, false, "${action()} (${s.verb.name()})", by, when) catch {
         bgit.Refusal { code, message } => {
             if code != "stopped" && code != "fatal" { fail bgit.Refusal { code, message } }
             bgit.view.sorry(code, message, false)
@@ -343,7 +365,7 @@ priv fn picked(j: Job, s: bgit.cli.steps.Step, steps: Vec<bgit.cli.steps.Step>, 
         }
         advanced(repo, v, steps, i, false)?
         if s.verb == .Reword {
-            let code = worded(j, s, ["--amend", "-n", "-e"], "")?
+            let code = worded(j, s, ["--amend", "-e"], "")?
             if code != 0 { return halted(j, v, c, code)? }
         }
         if s.verb == .Edit { return edited(j, v, s, c)? }
@@ -378,9 +400,9 @@ priv fn picked(j: Job, s: bgit.cli.steps.Step, steps: Vec<bgit.cli.steps.Step>, 
         rescheduled(set, s, v)
         return .Again
     }
-    let mine = if melds && s.mode != 0 { trailers_on(j.p, message_of(c.said)?, set, repo)? } else { message_of(c.said)? }
+    let mine = if melds && s.mode != 0 && !said(repo, "current-fixups")?.lines().any({ one => one.starts_with("squash") }) { trailers_on(j.p, message_of(c.said)?, set, repo)? } else { message_of(c.said)? }
     let melt = if melds { melted(repo, j.mark, s, message_of(top.said)?, mine, !more)? } else { Melt { big: "", text: "", edits: false } }
-    let text: Vec<u8> = if melds { std.bytes.of_str(melt.text) } else { trailers_on(j.p, message_of(c.said)?, set, repo)? }
+    let text: Vec<u8> = if melds { std.bytes.of_str(melt.text) } else if j.p.signoff || j.p.trailers.len() > 0 { trailers_on(j.p, std.bytes.of_str(bgit.cli.commit.cleaned(as_text(message_of(c.said)?)?, "whitespace", j.mark, false)), set, repo)? } else { message_of(c.said)? }
     if !a.clean {
         ready.carry(repo, set, mut d)?
         bgit.cli.add.give(repo, mut d, true)?
@@ -427,7 +449,7 @@ priv fn picked(j: Job, s: bgit.cli.steps.Step, steps: Vec<bgit.cli.steps.Step>, 
         bgit.cli.add.give(repo, mut d, true)?
         bgit.out.put(notes)?
         bgit.disk.lay("${repo.git_dir}/MERGE_MSG", text)?
-        bgit.lock.replace("${repo.git_dir}/CHERRY_PICK_HEAD", "${c.id.hex()}\n")?
+        for name in ["CHERRY_PICK_HEAD", "REBASE_HEAD"] { bgit.lock.replace("${repo.git_dir}/$name", "${c.id.hex()}\n")? }
         advanced(repo, v, steps, i, false)?
         let code = bgit.cli.commit.run_for(j.at, ["-n", "-F", "${repo.git_dir}/MERGE_MSG", "--no-edit", "--cleanup=verbatim"], false, "$act (${s.verb.name()})")?
         stopped_files(j.at, v, c, .Some(text), true)?
@@ -442,7 +464,6 @@ priv fn picked(j: Job, s: bgit.cli.steps.Step, steps: Vec<bgit.cli.steps.Step>, 
     if j.p.author_date { stamp = date_in(author) }
     let parents: Vec<bgit.Id> = if melds { top.parents.clone() } else if j.p.root == .Some(head) { [] } else { [head] }
     let base_tree = if parents.len() == 0 { bgit.NONE } else { bgit.names.peel(v, mut r, parents[0], bgit.vault.TREE)? }
-    if (j.p.signoff || j.p.trailers.len() > 0) && !melds { text = std.bytes.of_str(bgit.cli.commit.cleaned(as_text(text)?, "whitespace", j.mark, false)) }
     if edits {
         ready.carry(repo, set, mut d)?
         bgit.cli.add.give(repo, mut d, true)?
@@ -464,16 +485,17 @@ priv fn picked(j: Job, s: bgit.cli.steps.Step, steps: Vec<bgit.cli.steps.Step>, 
         recorded(repo, s.id, more)?
         return .Fine
     }
-    let x = Seal { tree: a.tree, parents, base_tree, head, text: text.clone(), author, stamp, about: "$act (${s.verb.name()}): ", loud: j.p.verbose }
+    let x = Seal { tree: a.tree, parents, base_tree, head, text: text.clone(), author, stamp, about: "$act (${s.verb.name()}): ", loud: j.p.verbose, amends: melds }
     if !sealed(j, v, mut d, ready, a, notes, x, steps, .Some(i))? {
         bgit.disk.lay("${repo.git_dir}/MERGE_MSG", text)?
+        if !melds { bgit.lock.replace("${repo.git_dir}/CHERRY_PICK_HEAD", "${c.id.hex()}\n")? }
         stopped_files(j.at, v, c, .Some(text), true)?
         tell("Could not apply ${c.short}... ${s.rest}")
         return .Halt { code: 1 }
     }
     if melds && !more { unmelted(repo) }
     if s.verb == .Reword {
-        let code = worded(j, s, ["--amend", "-n", "-e"], "")?
+        let code = worded(j, s, ["--amend", "-e"], "")?
         if code != 0 {
             stopped_files(j.at, v, c, .Some(text), true)?
             tell("Could not apply ${c.short}... ${s.rest}")
@@ -495,6 +517,8 @@ priv struct Seal {
     stamp: str
     about: str
     loud: bool
+    amends: bool = false
+    bare: bool = false
 }
 
 priv fn sealed(j: Job, v: bgit.vault.Vault, mut d: bgit.cli.add.Desk, ready: bgit.cli.weave.Ready, a: bgit.merge.Answer, notes: Vec<u8>, x: Seal, steps: Vec<bgit.cli.steps.Step>, i: Option<u64>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -504,7 +528,7 @@ priv fn sealed(j: Job, v: bgit.vault.Vault, mut d: bgit.cli.add.Desk, ready: bgi
     let who = bgit.cli.commit.teller(repo)?
     let text = x.text.clone()
     let draft = bgit.cli.made.Draft { tree: x.tree, parents: x.parents.clone(), author: x.author.clone(), committer: "$me ${x.stamp}", text: text.clone(), key: bgit.cli.sign.asked(set, j.p.sign.clone(), j.p.unsigned) }
-    let hooked = bgit.cli.made.hooked(repo, "prepare-commit-msg")
+    let hooked = !x.bare && bgit.cli.made.hooked(repo, "prepare-commit-msg")
     if !hooked {
         let raw = bgit.cli.made.raw_of(repo, set, draft) catch {
             bgit.Refusal { code, message } => {
@@ -548,7 +572,9 @@ priv fn sealed(j: Job, v: bgit.vault.Vault, mut d: bgit.cli.add.Desk, ready: bgi
     }
     for name in ["MERGE_MSG", "CHERRY_PICK_HEAD"] { bgit.cli.made.gone(repo, name) }
     if bgit.disk.there(bgit.cli.pick.dir(repo))? { bgit.cli.pick.kept_safe(repo)? }
+    if x.bare { return true }
     let _ = bgit.cli.hook.run_on(repo, "post-commit", [], bgit.cli.hook.near(repo, "${repo.git_dir}/index"), ["GIT_EDITOR=:"])?
+    if x.amends { let _ = bgit.cli.hook.told(repo, "post-rewrite", ["amend"], "${x.head.hex()} ${(bgit.names.read(repo, "HEAD")? ?? bgit.NONE).hex()}\n", [])? }
     true
 }
 
@@ -570,6 +596,8 @@ priv fn edited(j: Job, v: bgit.vault.Vault, s: bgit.cli.steps.Step, c: bgit.cli.
 
 priv fn amendable(j: Job) -> str { "You can amend the commit now, with\n\n  git commit --amend ${if j.p.sign is .Some(key) { quoted("-S$key") } else { "" }}\n\nOnce you are satisfied with your changes, run\n\n  git rebase --continue" }
 
+priv const MODULE: u32 = 0o160000
+
 pub fn dirty(at: bgit.view.look.Where, set: str) -> (bool, bool) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
     let v = bgit.cli.weave.opened(repo, set)?
@@ -582,7 +610,10 @@ pub fn dirty(at: bgit.view.look.Where, set: str) -> (bool, bool) needs { std.sys
     found.sound()?
     let head = bgit.names.read(repo, "HEAD")?
     let tree = if head is .Some(id) { bgit.names.peel(v, mut r, id, bgit.vault.TREE)? } else { bgit.NONE }
-    (found.local.len() > 0 || bgit.turn.calm(x).len() > 0, bgit.turn.calm(x).len() > 0 || bgit.cli.merging.changed_in(at, v, x, tree)?.len() > 0)
+    let torn = bgit.turn.calm(x).len() > 0
+    let loose = found.local.any({ one => x.entries[one.entry.to_u64()].mode != MODULE })
+    let staged = x.entries.any({ one => one.promised() }) || bgit.state.staged(v, x, tree)?.any({ one => one.old_mode != MODULE && one.new_mode != MODULE })
+    (torn || loose, torn || staged)
 }
 
 pub fn unclean(at: bgit.view.look.Where, set: str, hint: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -619,6 +650,7 @@ priv fn executed(j: Job, s: bgit.cli.steps.Step, steps: Vec<bgit.cli.steps.Step>
         tell("warning: execution failed: ${s.rest}\n${if messy { "and made changes to the index and/or the working tree.\n" } else { "" }}You can fix the problem, and then run\n\n  git rebase --continue\n\n")
         if j.p.again {
             put(repo, "git-rebase-todo", "${s.text(v, false, false)}\n${said(repo, "git-rebase-todo")?}")?
+            rescheduled(j.set, s, v)
         }
         return .Halt { code: if code == 127 { 1 } else { code } }
     }
@@ -637,7 +669,13 @@ priv fn found(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, nam
     if bgit.names.read(repo, "refs/rewritten/$name")? is .Some(id) { return .Some(id) }
     let first: Option<bgit.Id> = try bgit.names.parse(repo, v, mut r, name)
     let got: Option<bgit.Id> = if first is .Some(id) { try bgit.names.peel(v, mut r, id, bgit.vault.COMMIT) } else { .None }
-    if got.is_none() { tell("error: could not resolve '$name'") }
+    if got.is_none() {
+        if first is .Some(id) {
+            let kind = r.load(v, id) ?? 0u8
+            if kind != 0 { tell("error: object ${id.hex()} is a ${bgit.stow.name_of(kind)}, not a commit") }
+        }
+        tell("error: could not resolve '$name'")
+    }
     got
 }
 
@@ -766,13 +804,14 @@ pub fn walk(at: bgit.view.look.Where, set: str, p: Plan, given: Vec<bgit.cli.ste
                 },
                 .Label => labelled(j, s)?,
                 .Reset => turned(mut j, s)?,
-                .Merge => joined(j, s)?,
+                .Merge => joined(j, s, more)?,
                 .UpdateRef => pointed(j, s)?,
                 .Drop | .Noop => Went.Fine,
                 _ => fail bgit.Refusal { code: "unsupported", message: "bgit does not do ${s.verb.name()} inside a rebase; use git for this one" },
             }
         }
         if went is .Halt { code } { return code }
+        let rest = noted(steps.slice(std.num.min(i + 1, steps.len()), steps.len()), v)
         if went is .Again {
             if !picks {
                 put(repo, "git-rebase-todo", noted(steps.slice(i, steps.len()), v))?
@@ -781,7 +820,7 @@ pub fn walk(at: bgit.view.look.Where, set: str, p: Plan, given: Vec<bgit.cli.ste
             return 1
         }
         i += 1
-        if s.verb == .Exec {
+        if (s.verb == .Exec || s.verb == .Reword || s.verb == .Merge || s.verb.melds()) && said(repo, "git-rebase-todo")? != rest {
             let r = bgit.vault.Reader.new()
             let w = bgit.cli.weave.opened(repo, set)?
             defer bgit.vault.close(move w)
@@ -805,7 +844,7 @@ priv struct Head {
     id: bgit.Id
 }
 
-priv fn joined(j: Job, s: bgit.cli.steps.Step) -> Went needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn joined(j: Job, s: bgit.cli.steps.Step, more: bool) -> Went needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = j.at.repo
     let set = j.set
     let v = bgit.cli.weave.opened(repo, set)?
@@ -832,7 +871,7 @@ priv fn joined(j: Job, s: bgit.cli.steps.Step) -> Went needs { std.sys.Fs, std.s
     let c: Option<bgit.cli.pick.Read> = if s.id.is_none() { .None } else { .Some(bgit.cli.pick.opened(v, mut r, s.id)?) }
     let act = action()
     let text: Vec<u8> = std.bytes.of_str(if !line.is_empty() { line } else { "Merge ${if heads.len() > 1 { "branches" } else { "branch" }} '$names'" })
-    let author = bgit.cli.made.person(repo, "AUTHOR")?.line()
+    let author = if c.is_none() { bgit.cli.made.person(repo, "AUTHOR")?.line() } else { "" }
     let stamp = bgit.cli.commit.moment(repo, "COMMITTER")?
     if c is .Some(one) {
         text = message_of(one.said)?
@@ -847,10 +886,10 @@ priv fn joined(j: Job, s: bgit.cli.steps.Step) -> Went needs { std.sys.Fs, std.s
                 return .Again
             }
             if s.mode == 'c' {
-                let code = worded(j, s, ["--amend", "-n", "-e"], "")?
+                let code = worded(j, s, ["--amend", "-e"], "")?
                 if code != 0 { return halted(j, v, one, code)? }
             }
-            recorded(repo, s.id, false)?
+            recorded(repo, s.id, more)?
             return .Fine
         }
         put(repo, "author-script", person_file(author))?
@@ -869,7 +908,7 @@ priv fn joined(j: Job, s: bgit.cli.steps.Step) -> Went needs { std.sys.Fs, std.s
         if j.p.unsigned { args.push("--no-gpg-sign") }
         for one in heads { args.push(one.id.hex()) }
         let code = bgit.cli.merging.run_by(j.at, args, author)?
-        if c.is_some() { recorded(repo, s.id, false)? }
+        if c.is_some() { recorded(repo, s.id, more)? }
         if code == 0 { return .Fine }
         return stuck_merge(j, v, s, c, text)?
     }
@@ -877,7 +916,10 @@ priv fn joined(j: Job, s: bgit.cli.steps.Step) -> Went needs { std.sys.Fs, std.s
     h.shallow(v, repo.common_dir)?
     let (ours, theirs) = (h.number(v, head), h.number(v, heads[0].id))
     let bases = bgit.merge.base.common(mut h, v, mut r, ours, [theirs])?
-    if bases.len() == 1 && h.id(v, bases[0]) == heads[0].id { return .Fine }
+    if bases.len() == 1 && h.id(v, bases[0]) == heads[0].id {
+        if c.is_some() { recorded(repo, s.id, more)? }
+        return .Fine
+    }
     let d = bgit.cli.add.take(repo)?
     defer d.leave()
     let k = bgit.cli.weave.kit(repo, set, "", "HEAD", heads[0].name, j.p.options)?
@@ -897,20 +939,20 @@ priv fn joined(j: Job, s: bgit.cli.steps.Step) -> Went needs { std.sys.Fs, std.s
         bgit.disk.lay("${repo.git_dir}/MERGE_HEAD", heads[0].id.hex())?
         bgit.disk.lay("${repo.git_dir}/MERGE_MODE", "no-ff")?
         bgit.cli.rerere.noticed(repo, set, j.p.rerere)?
-        if c.is_some() { recorded(repo, s.id, false)? }
+        if c.is_some() { recorded(repo, s.id, more)? }
         return stuck_merge(j, v, s, c, text)?
     }
     bgit.disk.lay("${repo.git_dir}/COMMIT_EDITMSG", text)?
-    let x = Seal { tree: a.tree, parents: [head, heads[0].id], base_tree: top, head, text: text.clone(), author, stamp, about: "$act (merge): ", loud: true }
+    let x = Seal { tree: a.tree, parents: [head, heads[0].id], base_tree: top, head, text: text.clone(), author, stamp, about: "$act (merge): ", loud: true, bare: true }
     if !sealed(j, v, mut d, ready, a, notes, x, [], .None)? { return stuck_merge(j, v, s, c, text)? }
     bgit.cli.made.gone(repo, "MERGE_MSG")
     bgit.cli.rerere.noticed(repo, set, .None)?
     bgit.cli.switch.settled(repo)
     if asks {
-        let code = worded(j, s, ["--amend", "-n", "-e"], "")?
+        let code = worded(j, s, ["--amend", "-e"], "")?
         if code != 0 { return stuck_merge(j, v, s, c, text)? }
     }
-    if c.is_some() { recorded(repo, s.id, false)? }
+    if c.is_some() { recorded(repo, s.id, more)? }
     .Fine
 }
 
