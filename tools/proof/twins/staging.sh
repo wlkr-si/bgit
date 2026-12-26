@@ -396,3 +396,12 @@ seed; echo one > one; git add one; git commit -qm one; touch -d 2020-01-01 one; 
 
 === check nothing-to-commit state
 seed; "$G" commit -m none 2>&1; rc; cat .git/COMMIT_EDITMSG; "$G" commit -m again f 2>&1; rc; cat .git/COMMIT_EDITMSG; echo n > n; "$G" commit -m third -- f 2>&1; rc; ls .git
+
+=== check form-of-index state
+seed; mkdir -p left/deep right; echo a > left/a; echo b > left/deep/b; echo c > right/c; rm .git/index; "$G" -c index.version=4 add -A; rc; head -c 8 .git/index | od -c; git fsck; git ls-files -s; echo d > left/deep/d; "$G" add left; head -c 8 .git/index | od -c; git ls-files -s; rm .git/index; "$G" -c feature.manyFiles=true add -A; head -c 8 .git/index | od -c; tail -c 20 .git/index | od -c; git ls-files -s; "$G" commit -qm x; git ls-files -s; git fsck
+
+=== check shut-objects state
+seed; echo new > new; chmod -R a-w .git/objects; "$G" add new 2>&1; echo $?; echo f >> f; "$G" add f 2>&1; echo $?; chmod -R u+w .git/objects; git add f; chmod -R a-w .git/objects; "$G" commit -m w 2>&1; echo $?; chmod -R u+w .git/objects
+
+=== check empty-submodule state
+seed; git init -q sub; (cd sub; echo z > z; git add z; git commit -qm z); git add sub 2>/dev/null; git commit -qm sub; rm -rf sub/.git sub/z; (cd sub; "$G" add . 2>&1; echo $?; "$G" add ../f 2>&1; echo $?)
