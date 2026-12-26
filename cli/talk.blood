@@ -90,11 +90,18 @@ priv fn server(repo: git.Repo, sending: bool) -> str needs { std.sys.Fs, std.sys
 
 priv fn reachable(settings: str, url: str, sending: bool) needs { std.sys.Env } fails { bgit.Refusal } { bgit.cli.guard.reach(settings, "origin", url, sending, false)? }
 
-priv fn note_server(p: bgit.work.Place, at: git.Oid) needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn copied(p: bgit.work.Place) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let to = bgit.names.copy(bgit.config.all(p.repo), "origin", p.ref_name())?
+    if to is .Some(name) { if !name.starts_with("refs/remotes/") { fail bgit.Refusal { code: "unsupported", message: "the fetch setting of origin keeps the server's ${p.branch} as $name, which is not a refs/remotes copy, so nothing was changed; use git for this one" } } }
+    to
+}
+
+priv fn note_server(p: bgit.work.Place, copy: Option<str>, at: git.Oid) needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let .Some(name) = copy else { return }
     let held = bgit.refs.hold(p.repo)?
     defer std.sys.Fs.close_quiet(move held)
-    let old = bgit.refs.read(p.repo, p.server_name())?
-    if old != .Some(at) { bgit.refs.put(p.repo, held, p.server_name(), old, .Some(at))? }
+    let old = bgit.refs.read(p.repo, name)?
+    if old != .Some(at) { bgit.refs.put(p.repo, held, name, old, .Some(at))? }
 }
 
 priv fn called(mut store: git.object.Store, tree: git.Oid, want: git.Oid, under: str, depth: u64) -> Option<str> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -114,7 +121,7 @@ priv fn called(mut store: git.object.Store, tree: git.Oid, want: git.Oid, under:
     .None
 }
 
-priv fn sendable(mut store: git.object.Store, branch: str, mine: git.Oid, need: Vec<git.Oid>) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn sendable(mut store: git.object.Store, last: str, mine: git.Oid, need: Vec<git.Oid>) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     for id in need {
         let big: bool = try {
             let head = store.read_header(id)?
@@ -135,18 +142,19 @@ priv fn sendable(mut store: git.object.Store, branch: str, mine: git.Oid, need: 
             seen += 1
         }
         let what = if name.is_empty() { "a file in a saved version" } else { "$name in a saved version" }
-        fail bgit.Refusal { code: "too-large", message: "$what is over the ${bgit.MAX_OBJECT} byte limit, so nothing was sent; take it out of the versions not yet sent with git reset --soft origin/$branch and git rm --cached on it, leave it out with .gitignore, then bgit save and bgit send" }
+        fail bgit.Refusal { code: "too-large", message: "$what is over the ${bgit.MAX_OBJECT} byte limit, so nothing was sent; take it out of the versions not yet sent with git reset --soft $last and git rm --cached on it, leave it out with .gitignore, then bgit save and bgit send" }
     }
 }
 
 priv fn send(dir: str, force: bool, dry: bool) -> Sent needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let p = bgit.work.open(dir)?
+    let copy = copied(p)?
     let url = server(p.repo, true)?
     let .Some(mine) = p.head else { fail bgit.Refusal { code: "not-found", message: "nothing is saved here yet; run bgit save first" } }
     let there = refs_at(url, bgit.upload.PUSH)?
     let theirs = there.find(p.ref_name())
     if theirs == .Some(mine) {
-        if !dry { note_server(p, mine)? }
+        if !dry { note_server(p, copy, mine)? }
         return Sent { version: mine, changed: false, kept: .None }
     }
     let store = git.object.Store.open(p.repo)?
@@ -159,7 +167,7 @@ priv fn send(dir: str, force: bool, dry: bool) -> Sent needs { http.Client, std.
     let known: Vec<git.Oid> = []
     for r in there.refs { known.push(r.oid) }
     let need = bgit.graph.missing(p.repo, [mine], known)?
-    sendable(mut store, p.branch, mine, need)?
+    sendable(mut store, if copy is .Some(name) { name[13..name.len()].clone() } else { "the last version sent" }, mine, need)?
     let pack = bgit.shelf.bundle(p.repo, need, 4)?
     let words: Vec<u8> = []
     let answer = bgit.ask.bands(post(url, bgit.upload.PUSH, bgit.ask.send(p.ref_name(), theirs, mine, pack.bytes))?, mut words)?
@@ -167,7 +175,7 @@ priv fn send(dir: str, force: bool, dry: bool) -> Sent needs { http.Client, std.
         if why.starts_with("changed since") { fail bgit.Refusal { code: "behind", message: "another machine sent first; run bgit receive, then send again" } }
         fail bgit.Refusal { code: "failed", message: "the server did not take it: $why" }
     }
-    note_server(p, mine)?
+    note_server(p, copy, mine)?
     let kept: Option<str> = .None
     for line in std.text.from_utf8_lossy(bgit.wire.clean(words)).lines() { if line.starts_with(KEPT_WORDS) { kept = .Some(line[KEPT_WORDS.len()..line.len()].clone()) } }
     Sent { version: mine, changed: true, kept }
@@ -177,15 +185,16 @@ priv fn receive(dir: str, force: bool, dry: bool) -> Taken needs { http.Client, 
     let p = bgit.work.open(dir)?
     let had = bgit.guard.holding(p.repo.packs_dir())
     defer bgit.guard.release(p.repo.packs_dir(), had)
+    let copy = copied(p)?
     let url = server(p.repo, false)?
     let there = refs_at(url, bgit.upload.FETCH)?
     let .Some(theirs) = there.find(p.ref_name()) else { fail bgit.Refusal { code: "not-found", message: "the server has no ${p.branch} yet; run bgit send first" } }
     if p.head == .Some(theirs) {
-        if !dry { note_server(p, theirs)? }
+        if !dry { note_server(p, copy, theirs)? }
         return Taken { version: theirs, changed: false, ahead: false, kept: .None, changes: [] }
     }
     bring(p.repo, p.head, url, theirs)?
-    note_server(p, theirs)?
+    note_server(p, copy, theirs)?
     let held = bgit.refs.hold(p.repo)?
     defer std.sys.Fs.close_quiet(move held)
     let now = bgit.work.open(dir)?
