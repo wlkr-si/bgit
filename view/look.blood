@@ -44,6 +44,11 @@ pub struct Asked {
     pub indents: bool = true
     pub within: bool = false
     pub tinted: bool = false
+    pub follow: bool = false
+    priv roads: Vec<Road> = []
+    priv lies: Vec<u32> = []
+    priv road_now: u32 = 0
+    pub led: Map<u32, bgit.compare.Change> = Map.new()
     pub parted: str = ""
     pub ordered: str = ""
     pub through: Vec<str> = []
@@ -280,6 +285,7 @@ priv fn Asked.chosen(mut q: Asked, name: str, value: str) -> bool needs { std.sy
         "--dense" => {},
         "--simplify-merges" => q.choice.simpler = true,
         "--show-pulls" => q.choice.pulls = true,
+        "--follow" => q.follow = true,
         "--ancestry-path" => {
             q.choice.along = true
             if !value.is_empty() { q.through.push(value.clone()) }
@@ -766,6 +772,78 @@ priv fn suited(q: Asked, words: [Word], id: bgit.Id, raw: [u8], p: bgit.pretty.P
     (!authors || author_hit) && (!committers || committer_hit) && (!texts || text_hit)
 }
 
+priv struct Road {
+    name: str
+    same: bgit.same.Same
+    size: u64
+}
+
+priv fn Asked.road(mut q: Asked, name: str) -> u32 {
+    for i in 0..q.roads.len() { if q.roads[i].name == name { return i.to_u32() } }
+    q.roads.push(Road { name: name.clone(), same: bgit.same.Same.new([name.clone()], false), size: 256 })
+    (q.roads.len() - 1).to_u32()
+}
+
+priv fn trace(v: bgit.vault.Vault, h: bgit.history.History, mut r: bgit.vault.Reader, mut q: Asked, list: Vec<u32>, root: str) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    while q.lies.len() < h.len() { q.lies.push(0) }
+    for i in 0..list.len() {
+        let n = list[i]
+        let k = if q.lies[n.to_u64()] == 0 { q.road_now } else { q.lies[n.to_u64()] - 1 }
+        q.road_now = k
+        let many = h.parents(n)
+        if q.choice.first { many = std.num.min(many, 1) }
+        let missing = !q.roads[k.to_u64()].same.knows(n)
+        for j in 0..many { if !q.roads[k.to_u64()].same.knows(h.parent(n, j)) { missing = true } }
+        if missing {
+            let need: Vec<u32> = []
+            for m in list.view_of()[i..std.num.min(i + q.roads[k.to_u64()].size, list.len())] {
+                need.push(m)
+                for j in 0..if q.choice.first { std.num.min(h.parents(m), 1) } else { h.parents(m) } { need.push(h.parent(m, j)) }
+            }
+            q.roads[k.to_u64()].size *= 4
+            q.roads[k.to_u64()].same.learn(v, h, need)?
+        }
+        let here = q.roads[k.to_u64()].same.mark(n)
+        let name = q.roads[k.to_u64()].name.clone()
+        if many == 0 && !here.is_none() { if passed(v, h, mut r, mut q, n, .None, name, false, root)? is .Some(c) { q.led.insert(n, c) } }
+        for j in 0..many {
+            let p = h.parent(n, j)
+            let there = q.roads[k.to_u64()].same.mark(p)
+            let next = k
+            if here != there && (many == 1 || there.is_none()) {
+                if passed(v, h, mut r, mut q, n, .Some(p), name, there.is_none(), root)? is .Some(c) {
+                    if c.renamed { next = q.road(std.text.from_utf8_lossy(c.old_path)) }
+                    if many == 1 { q.led.insert(n, c) }
+                }
+            }
+            q.lies[p.to_u64()] = next + 1
+            if many == 1 { q.road_now = next }
+        }
+    }
+}
+
+priv fn passed(
+    v: bgit.vault.Vault, h: bgit.history.History, mut r: bgit.vault.Reader, mut q: Asked, n: u32, above: Option<u32>, name: str, come: bool, root: str,
+) -> Option<bgit.compare.Change> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let show = q.show.clone()
+    show.renames = come
+    show.copies = come
+    show.harder = come
+    show.only = name.clone()
+    if h.parents(n) > 1 && !q.choice.first { show.least = bgit.renames.LEAST }
+    show.order = []
+    show.from = ""
+    let press = bgit.patch.Press.under(if come { [] } else { [name.clone()] }, root, q.habits)
+    let want: [u8] = name
+    let some = changed(v, h, mut r, mut press, n, above, show)?
+    q.lacks(if press.short == 0 && press.lesser > 0 { press.lesser + bgit.renames.LESS } else { press.short })
+    for c in some {
+        if c.path.view_of().eq(want) { return .Some(c.clone()) }
+        if !come && c.path.view_of().starts_with("$name/") { fail usage("'$name' is a folder, and bgit log --follow follows one file; use git for this one") }
+    }
+    .None
+}
+
 priv fn sift(
     v: bgit.vault.Vault, h: bgit.history.History, q: Asked, list: [u32], root: str, picky: bool,
 ) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
@@ -812,6 +890,7 @@ priv fn sift(
 priv fn diffs_of(
     v: bgit.vault.Vault, h: bgit.history.History, q: Asked, mut r: bgit.vault.Reader, mut press: bgit.patch.Press, n: u32,
 ) -> Vec<bgit.compare.Change> needs { std.sys.Fs } fails { bgit.Refusal } {
+    if q.follow { return if q.led.lookup(n) is .Some(c) { [c] } else { [] } }
     let above = q.above(h, n)
     if above.len() > 1 && !q.choice.first { return [] }
     changed(v, h, mut r, mut press, n, if above.len() > 0 { .Some(above[0]) } else { .None }, q.show)?
@@ -1109,7 +1188,7 @@ priv fn drawn(
     belt.close(crew)?
 }
 
-priv fn Asked.picky(q: Asked) -> bool { q.show.needle != "" || q.show.filter != "" || q.show.grep.is_some() }
+priv fn Asked.picky(q: Asked) -> bool { q.follow || q.show.needle != "" || q.show.filter != "" || q.show.grep.is_some() }
 
 priv fn ending(look: bgit.pretty.Look) -> bool {
     look.listed || (match look.kind {
@@ -1418,7 +1497,7 @@ pub fn heeded(v: bgit.vault.Vault, h: bgit.history.History, q: Asked, list: Vec<
             try {
                 let above = q.above(h, list[i])
                 for k in 0..std.num.max(if q.joined && !q.choice.first { above.len() } else { 1 }, 1) {
-                    for c in changed(v, h, mut r, mut press, list[i], if k < above.len() { .Some(above[k]) } else { .None }, q.show)? { for path in [c.path.view_of(), c.old_path.view_of()] { if path.len() > 0 { press.attrs.heeded(path, q.habits.driven, true)? } } }
+                    for c in if q.follow { diffs_of(v, h, q, mut r, mut press, list[i])? } else { changed(v, h, mut r, mut press, list[i], if k < above.len() { .Some(above[k]) } else { .None }, q.show)? } { for path in [c.path.view_of(), c.old_path.view_of()] { if path.len() > 0 { press.attrs.heeded(path, q.habits.driven, true)? } } }
                 }
             } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
         }
@@ -1447,6 +1526,14 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
         for w in q.words { q.look.bright.push(bgit.pretty.Bright { color: q.look.tint.matched.clone(), kind: w.0, pattern: bgit.seek.Pattern.new(w.1, q.fold, q.wide, q.fixed, q.narrow, false)? }) }
     }
     gather(at.repo, v, mut r, mut q)?
+    if q.follow {
+        if q.choice.paths.len() != 1 { fail usage("--follow needs exactly one file") }
+        if plain || showing || bgit.compare.patterned(q.choice.paths[0]) || q.choice.paths[0].is_empty() || q.choice.paths[0].ends_with("/") { fail usage("bgit log --follow follows one file named in full; use git for this one") }
+        if q.joined || q.choice.reverse || q.choice.whole || q.choice.simpler || q.choice.pulls || q.choice.along || q.show.turned || q.show.strip != "" || q.show.needle != "" || q.show.filter != "" || q.show.grep.is_some() || q.show.lenient() { fail usage("bgit does not know --follow together with these options yet; use git for this one") }
+        if q.choice.first && q.choice.starts.len() > 1 { fail usage("bgit does not know --follow and --first-parent from more than one version; use git for this one") }
+        let _ = q.road(q.choice.paths[0])
+        q.choice.paths.clear()
+    }
     if q.choice.edges && q.choice.paths.len() > 0 { fail usage("bgit does not know --boundary with a path yet; use git for this one") }
     if !plain && !showing && q.choice.paths.len() > 0 { bgit.settings.heeded(at.set.text, ["paths"])? }
     if !showing && q.choice.paths.len() > 0 && bgit.config.yes(at.set.text, "core", "commitgraph", true) && bgit.config.yes(at.set.text, "commitgraph", "readchangedpaths", true) && !v.sieved() { fail bgit.Refusal { code: "unsupported", message: "the commit-graph file holds filters that do not fit together, which Git warns about and bgit does not; use git for this one" } }
@@ -1487,12 +1574,12 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
         if m > 20_000 { h.patience = 5000 } else if q.choice.paths.len() > 0 { h.patience = 32_768 }
     }
     h.keep = !bare
-    let picky = q.show.needle != "" || q.show.filter != "" || q.show.grep.is_some()
+    let picky = q.follow || q.show.needle != "" || q.show.filter != "" || q.show.grep.is_some()
     h.keep_titles = !bare && q.look.kind is .Oneline && !q.look.show_parents && !q.show.any() && !picky && q.words.is_empty()
     let most = q.choice.most
     let skip = q.choice.skip
     let choosy = if q.show.grep is .Some(g) { g.choosy() } else { false }
-    let sifts = q.words.len() > 0 || (picky && (most.is_some() || skip > 0 || q.count)) || choosy
+    let sifts = q.follow || q.words.len() > 0 || (picky && (most.is_some() || skip > 0 || q.count)) || choosy
     if sifts {
         q.choice.modest = most.is_some()
         q.choice.most = .None
@@ -1543,6 +1630,7 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
             let drop = std.num.min(skip, list.len())
             skip -= drop
             list.drop_front(drop)
+            if q.follow { trace(v, h, mut r, mut q, list, at.repo.root)? }
             if picky { q.prepare(v, h, s, list) }
             let some = if picky { sift(v, h, q, list, at.repo.root, true)? } else { list.clone() }
             if most is .Some(m) {
