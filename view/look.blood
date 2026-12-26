@@ -39,6 +39,10 @@ pub struct Asked {
     pub cached: bool
     pub verdict: bool
     pub quiet: bool
+    pub graph: bool = false
+    pub indents: bool = true
+    pub through: Vec<str> = []
+    pub ups: Map<u32, Vec<u32>> = Map.new()
     pub habits: bgit.attrs.Habits = bgit.attrs.Habits {}
 }
 
@@ -244,7 +248,10 @@ priv fn refers(l: bgit.pretty.Look) -> bool {
 
 priv fn Asked.chosen(mut q: Asked, name: str, value: str) -> bool needs { std.sys.Clock } fails { bgit.Refusal } {
     match name {
-        "-n" => q.choice.most = .Some(number(value)?),
+        "-n" => {
+            q.choice.most = .Some(number(value)?)
+            q.choice.still = 0
+        },
         "--skip" => q.choice.skip = number(value)?,
         "--since" => q.choice.since = .Some(when(value)?),
         "--until" => q.choice.until = .Some(when(value)?),
@@ -254,6 +261,34 @@ priv fn Asked.chosen(mut q: Asked, name: str, value: str) -> bool needs { std.sy
         "--no-merges" => q.choice.merges = .Some(false),
         "--reverse" => q.choice.reverse = true,
         "--parents" => q.look.show_parents = true,
+        "--graph" => q.graph = true,
+        "--no-graph" => q.graph = false,
+        "--graph-indent" => q.indents = true,
+        "--no-graph-indent" => q.indents = false,
+        "--topo-order" => q.choice.order = bgit.choose.TOPO,
+        "--date-order" => q.choice.order = bgit.choose.DATED,
+        "--author-date-order" => q.choice.order = bgit.choose.AUTHORED,
+        "--full-history" => q.choice.whole = true,
+        "--dense" => {},
+        "--simplify-merges" => q.choice.simpler = true,
+        "--show-pulls" => q.choice.pulls = true,
+        "--ancestry-path" => {
+            q.choice.along = true
+            if !value.is_empty() { q.through.push(value.clone()) }
+        },
+        "--boundary" => q.choice.edges = true,
+        "--left-right" => q.choice.sided = true,
+        "--left-only" => q.choice.left_only = true,
+        "--right-only" => q.choice.right_only = true,
+        "--cherry-pick" => q.choice.paired = bgit.choose.DROP,
+        "--cherry-mark" => q.choice.paired = bgit.choose.MARK,
+        "--cherry" => {
+            q.choice.paired = bgit.choose.MARK
+            q.choice.right_only = true
+            q.choice.merges = .Some(false)
+        },
+        "--no-walk" => q.choice.still = if value == "unsorted" { bgit.choose.AS_GIVEN } else { bgit.choose.SORTED },
+        "--do-walk" => q.choice.still = 0,
         "--author" => q.words.push(('a', value.clone())),
         "--committer" => q.words.push(('c', value.clone())),
         "--grep" => q.words.push(('m', value.clone())),
@@ -407,6 +442,7 @@ pub fn read_args(verb: str, said: bgit.view.words.Read, tty: bool, set: bgit.set
         q.look.noted_line = q.look.kind is .Oneline
     }
     let heeds = verb != "rev-list"
+    q.indents = !heeds || bgit.config.yes(set.text, "log", "graphindent", true)
     let manner = if heeds { bgit.config.get(set.text, "grep", "patterntype") ?? "default" } else { "default" }
     q.fixed = manner == "fixed"
     q.wide = manner == "extended" || (heeds && manner == "default" && bgit.config.yes(set.text, "grep", "extendedregexp", false))
@@ -432,6 +468,10 @@ pub fn read_args(verb: str, said: bgit.view.words.Read, tty: bool, set: bgit.set
         if ["--all", "--branches", "--tags", "--remotes"].any({ one => one == name }) { q.groups.push((name.clone(), said.spots[k])) }
         if !q.chosen(name, value)? && !q.worded(name, value, set)? && !q.compared(name, value)? { fail usage("bgit $verb does not know $name yet; use git for this one") }
     }
+    if q.graph && q.choice.order == bgit.choose.BY_DATE { q.choice.order = bgit.choose.TOPO }
+    q.choice.kin = q.graph || q.look.show_parents
+    if !q.graph && (said.has("--graph-indent") || said.has("--no-graph-indent")) { fail usage("--graph-indent and --no-graph-indent need --graph") }
+    if q.graph && q.choice.first && (q.choice.whole || q.choice.simpler || q.choice.along || q.choice.pulls) { fail usage("bgit does not draw --graph with --first-parent and a fuller history together yet; use git for this one") }
     if q.referred && !refers(q.look) { fail usage("the reference format changes how dates are written in the format that comes after it, which bgit does not do; use git for this one") }
     let dated = said.has("--date")
     let asked_form = q.formed
@@ -444,6 +484,8 @@ pub fn read_args(verb: str, said: bgit.view.words.Read, tty: bool, set: bgit.set
         q.look.color = shade == "always"
         q.show.color = q.look.color
     }
+    if q.choice.edges && said.files.len() > 0 { fail usage("bgit does not know --boundary with a path yet; use git for this one") }
+    if q.look.show_parents && q.choice.first && said.files.len() > 0 { fail usage("bgit does not know --parents with --first-parent and a path yet; use git for this one") }
     if q.look.color || q.show.color {
         let tint = bgit.tint.read(set.text)?
         q.show.tint = tint.clone()
@@ -580,18 +622,28 @@ priv fn sift(
 priv fn diffs_of(
     v: bgit.vault.Vault, h: bgit.history.History, q: Asked, mut r: bgit.vault.Reader, mut press: bgit.patch.Press, n: u32,
 ) -> Vec<bgit.compare.Change> needs { std.sys.Fs } fails { bgit.Refusal } {
-    if h.parents(n) > 1 && !q.choice.first { return [] }
-    changed(v, h, mut r, mut press, n, 0, q.show)?
+    let above = q.above(h, n)
+    if above.len() > 1 && !q.choice.first { return [] }
+    changed(v, h, mut r, mut press, n, if above.len() > 0 { .Some(above[0]) } else { .None }, q.show)?
+}
+
+priv fn Asked.above(q: Asked, h: bgit.history.History, n: u32) -> Vec<u32> {
+    if q.ups.get_view(n) is .Some(own) { return own.to_owned() }
+    let out: Vec<u32> = []
+    for k in 0..h.parents(n) { out.push(h.parent(n, k)) }
+    out
 }
 
 priv fn changed(
-    v: bgit.vault.Vault, h: bgit.history.History, mut r: bgit.vault.Reader, mut press: bgit.patch.Press, n: u32, k: u64, show: bgit.patch.Show,
+    v: bgit.vault.Vault, h: bgit.history.History, mut r: bgit.vault.Reader, mut press: bgit.patch.Press, n: u32, above: Option<u32>, show: bgit.patch.Show,
 ) -> Vec<bgit.compare.Change> needs { std.sys.Fs } fails { bgit.Refusal } {
-    let many = h.parents(n)
-    let old = if many == 0 { bgit.NONE } else { h.tree(h.parent(n, k)) }
-    if many > 0 && old.is_none() {
-        let parent = h.id(v, h.parent(n, k))
-        old = bgit.names.peel(v, mut r, parent, bgit.vault.TREE)?
+    let old = bgit.NONE
+    if above is .Some(p) {
+        old = h.tree(p)
+        if old.is_none() {
+            let parent = h.id(v, p)
+            old = bgit.names.peel(v, mut r, parent, bgit.vault.TREE)?
+        }
     }
     press.changes(v, show, old, h.tree(n))?
 }
@@ -801,9 +853,9 @@ pub fn gather(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut
 }
 
 pub fn write_log(
-    v: bgit.vault.Vault, h: bgit.history.History, q: Asked, list: [u32], root: str, mut first: bool,
+    v: bgit.vault.Vault, h: bgit.history.History, q: Asked, list: [u32], root: str, mut first: bool, sheet: bgit.lanes.Sheet = bgit.lanes.Sheet.new(),
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
-    let page = drawn(v, h, q, list, root, mut first)?
+    let page = drawn(v, h, q, list, root, mut first, sheet)?
     if page.len() > 0 { bgit.out.put(page)? }
 }
 
@@ -832,21 +884,16 @@ priv fn guarded(v: bgit.vault.Vault, h: bgit.history.History, mut q: Asked, list
 }
 
 priv fn drawn(
-    v: bgit.vault.Vault, h: bgit.history.History, q: Asked, list: [u32], root: str, mut first: bool,
+    v: bgit.vault.Vault, h: bgit.history.History, q: Asked, list: [u32], root: str, mut first: bool, sheet: bgit.lanes.Sheet = bgit.lanes.Sheet.new(),
 ) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
-    let look = q.look
     let show = q.show
-    let ends = look.listed || (match look.kind {
-        .Oneline => true,
-        .Custom { format: _, ends } => ends,
-        _ => false,
-    })
-    let custom = look.kind is .Custom { .. }
+    let ends = ending(q.look)
     let diffs = show.any()
-    let picky = show.needle != "" || show.filter != "" || show.grep.is_some()
+    let picky = q.picky()
+    let framed = sheet.frames.len() > 0
     let size: u64 = if diffs || picky { std.num.clamp(list.len() / 512, 1, 32) } else { 64 }
     let chunks = (list.len() + size - 1) / size
-    let belt = bgit.crew.Belt.new(chunks, first && !ends, q.hold)
+    let belt = bgit.crew.Belt.new(chunks, first && !ends && !framed, q.hold)
     let hands = std.num.clamp(list.len() / (if diffs || picky { 4 } else { 256 }), 1, belt.hands())
     let crew = std.tasks.run_workers(hands) { _n =>
         let r = bgit.vault.Reader.new()
@@ -856,7 +903,7 @@ priv fn drawn(
             let out = belt.sheet()
             for i in c * size..std.num.min(c * size + size, list.len()) {
                 if trouble.is_some() { break }
-                try { write_one(mut out, mut r, mut press, v, h, q, list[i], ends, custom, diffs, picky)? } catch {
+                try { if framed { write_framed(mut out, mut r, mut press, v, h, q, list[i], sheet, i)? } else { write_one(mut out, mut r, mut press, v, h, q, list[i])? } } catch {
                     bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) }
                 }
             }
@@ -871,17 +918,22 @@ priv fn drawn(
     belt.close(crew)?
 }
 
+priv fn Asked.picky(q: Asked) -> bool { q.show.needle != "" || q.show.filter != "" || q.show.grep.is_some() }
+
+priv fn ending(look: bgit.pretty.Look) -> bool {
+    look.listed || (match look.kind {
+        .Oneline => true,
+        .Custom { format: _, ends } => ends,
+        _ => false,
+    })
+}
+
 priv fn empty(kind: bgit.pretty.Kind) -> bool {
     if kind is .Custom { format, ends: _ } { return format.is_empty() }
     false
 }
 
-priv fn write_merge(
-    mut out: Vec<u8>, mut r: bgit.vault.Reader, mut press: bgit.patch.Press, v: bgit.vault.Vault, h: bgit.history.History, q: Asked, n: u32, ends: bool, custom: bool, diffs: bool,
-) needs { std.sys.Fs } fails { bgit.Refusal } {
-    let stop: u8 = if q.show.nul { 0 } else { '\n' }
-    let blank = empty(q.look.kind)
-    if !ends { out.push(stop) }
+priv fn write_text(mut out: Vec<u8>, mut r: bgit.vault.Reader, v: bgit.vault.Vault, h: bgit.history.History, q: Asked, n: u32) needs { std.sys.Fs } fails { bgit.Refusal } {
     let id = h.id(v, n)
     if q.look.kind is .Oneline && !q.look.show_parents && !q.look.listed {
         let (pk, pl) = h.location(n)
@@ -899,15 +951,30 @@ priv fn write_merge(
         out.truncate(out.len() - 1)
         out.push(0)
     }
-    if custom && ends && !blank { out.push(stop) }
-    if !diffs { return }
-    if !blank { out.push(stop) }
-    let trees: Vec<bgit.Id> = []
-    for k in 0..h.parents(n) {
-        let t = h.tree(h.parent(n, k))
-        trees.push(if t.is_none() { bgit.names.peel(v, mut r, h.id(v, h.parent(n, k)), bgit.vault.TREE)? } else { t })
+}
+
+priv fn closed(look: bgit.pretty.Look) -> bool { ending(look) && !empty(look.kind) && (if look.kind is .Custom { .. } { !look.listed } else { look.listed && !(look.kind is .Oneline) }) }
+
+priv fn write_diff(
+    mut out: Vec<u8>, mut r: bgit.vault.Reader, mut press: bgit.patch.Press, v: bgit.vault.Vault, h: bgit.history.History, q: Asked, n: u32, list: Vec<bgit.compare.Change>,
+) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let stop: u8 = if q.show.nul { 0 } else { '\n' }
+    let above = q.above(h, n)
+    if !(q.joined && above.len() > 1 && !q.choice.first) {
+        if list.len() == 0 { return }
+        if !(q.look.kind is .Oneline) && !empty(q.look.kind) {
+            if q.show.both() { out.push_str("---") }
+            out.push('\n')
+        }
+        return press.write(mut out, v, q.show, list)?
     }
-    let list = bgit.combine.paths(v, mut press, q.show, h.tree(n), trees)?
+    if !empty(q.look.kind) { out.push(stop) }
+    let trees: Vec<bgit.Id> = []
+    for p in above {
+        let t = h.tree(p)
+        trees.push(if t.is_none() { bgit.names.peel(v, mut r, h.id(v, p), bgit.vault.TREE)? } else { t })
+    }
+    let paths = bgit.combine.paths(v, mut press, q.show, h.tree(n), trees)?
     let apart = false
     if q.show.stat || q.show.numbers || q.show.short_stat || q.show.summary {
         let some = q.show.clone()
@@ -919,64 +986,225 @@ priv fn write_merge(
         apart = true
     }
     if q.show.raw || q.show.names || q.show.states {
-        for one in list { bgit.combine.raw(mut out, v, q.show, one) }
+        for one in paths { bgit.combine.raw(mut out, v, q.show, one) }
         apart = true
     }
-    if !q.show.patch || list.len() == 0 { return }
+    if !q.show.patch || paths.len() == 0 { return }
     if apart { out.push(stop) }
-    for one in list { bgit.combine.write(mut out, mut press, v, q.show, one)? }
+    for one in paths { bgit.combine.write(mut out, mut press, v, q.show, one)? }
 }
 
-priv fn write_one(
-    mut out: Vec<u8>, mut r: bgit.vault.Reader, mut press: bgit.patch.Press, v: bgit.vault.Vault, h: bgit.history.History, q: Asked, n: u32,
-    ends: bool, custom: bool, diffs: bool, picky: bool,
-) needs { std.sys.Fs } fails { bgit.Refusal } {
-    if q.joined && h.parents(n) > 1 && !q.choice.first { return write_merge(mut out, mut r, mut press, v, h, q, n, ends, custom, diffs)? }
-    let list: Vec<bgit.compare.Change> = if diffs || picky { diffs_of(v, h, q, mut r, mut press, n)? } else { [] }
-    if picky && list.len() == 0 { return }
+priv fn write_one(mut out: Vec<u8>, mut r: bgit.vault.Reader, mut press: bgit.patch.Press, v: bgit.vault.Vault, h: bgit.history.History, q: Asked, n: u32) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let diffs = q.show.any()
+    let list: Vec<bgit.compare.Change> = if diffs || q.picky() { diffs_of(v, h, q, mut r, mut press, n)? } else { [] }
+    if q.picky() && list.len() == 0 { return }
     let stop: u8 = if q.show.nul { 0 } else { '\n' }
-    let blank = empty(q.look.kind)
-    if !ends { out.push(stop) }
-    let id = h.id(v, n)
-    if q.look.kind is .Oneline && !q.look.show_parents && !q.look.listed {
-        let (pk, pl) = h.location(n)
-        if h.has_title(n) {
-            bgit.pretty.render_title_at(mut out, q.look, v, h, n, id, pk, pl)
-        } else {
-            h.read_oneline(v, mut r, n)?
-            bgit.pretty.render_oneline_at(mut out, q.look, v, id, r.data, pk, pl)?
-        }
-    } else {
-        h.read(v, mut r, n)?
-        bgit.pretty.render(mut out, q.look, v, id, r.data)?
-    }
-    if q.show.nul && q.look.kind is .Oneline {
-        out.truncate(out.len() - 1)
-        out.push(0)
-    }
-    if ends && !blank && (if q.look.listed { !custom && !(q.look.kind is .Oneline) } else { custom }) { out.push(stop) }
-    if diffs && list.len() > 0 {
-            if !(q.look.kind is .Oneline) && !blank {
-            if q.show.both() { out.push_str("---") }
-            out.push('\n')
-        }
-        press.write(mut out, v, q.show, list)?
-    }
+    if !ending(q.look) { out.push(stop) }
+    write_text(mut out, mut r, v, h, q, n)?
+    if closed(q.look) { out.push(stop) }
+    if diffs { write_diff(mut out, mut r, mut press, v, h, q, n, list)? }
 }
 
-priv fn ids_only(v: bgit.vault.Vault, h: bgit.history.History, look: bgit.pretty.Look, list: [u32]) needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+priv fn write_framed(
+    mut out: Vec<u8>, mut r: bgit.vault.Reader, mut press: bgit.patch.Press, v: bgit.vault.Vault, h: bgit.history.History, q: Asked, n: u32, sheet: bgit.lanes.Sheet, i: u64,
+) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let page: Vec<u8> = []
+    write_text(mut page, mut r, v, h, q, n)?
+    let shut = closed(q.look)
+    if q.look.listed && q.look.kind is .Custom { .. } && page.len() > 0 {
+        page.truncate(page.len() - 1)
+        shut = true
+    }
+    sheet.message(i, mut out, page)
+    if shut {
+        if page.len() > 0 && page[page.len() - 1] == '\n' { out.push_bytes(sheet.pad(i)) }
+        out.push(if q.show.nul { 0 } else { '\n' })
+    }
+    if !q.show.any() { return }
+    page.clear()
+    press.bare.clear()
+    press.aside = sheet.frames[i].wide
+    let list = diffs_of(v, h, q, mut r, mut press, n)?
+    write_diff(mut page, mut r, mut press, v, h, q, n, list)?
+    sheet.beside(i, mut out, page, press.bare)
+}
+
+priv fn ids_only(v: bgit.vault.Vault, h: bgit.history.History, look: bgit.pretty.Look, list: [u32], sheet: bgit.lanes.Sheet = bgit.lanes.Sheet.new()) needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
     let out: Vec<u8> = Vec.with_capacity(list.len() * 41)
-    for n in list {
-        bgit.pretty.push_id(mut out, v, h.id(v, n), look.short_ids, look.digits)
+    let row: Vec<u8> = []
+    for i in 0..list.len() {
+        let n = list[i]
+        let id = h.id(v, n)
+        row.clear()
+        bgit.pretty.push_sign(mut row, look, id)
+        bgit.pretty.push_id(mut row, v, id, look.short_ids, look.digits)
         if look.show_parents {
-            for k in 0..h.parents(n) {
-                out.push(' ')
-                h.id(v, h.parent(n, k)).push_hex(mut out, 40)
+            if look.kin.get_view(id) is .Some(own) {
+                for k in 0..own.len() {
+                    let p = own[k]
+                    row.push(' ')
+                    p.push_hex(mut row, 40)
+                }
+            } else {
+                for k in 0..h.parents(n) {
+                    row.push(' ')
+                    h.id(v, h.parent(n, k)).push_hex(mut row, 40)
+                }
             }
         }
-        out.push('\n')
+        row.push('\n')
+        if sheet.frames.len() > 0 { sheet.message(i, mut out, row) } else { out.push_bytes(row) }
     }
     bgit.out.put(out)?
+}
+
+priv struct Trail {
+    lanes: bgit.lanes.Lanes
+    wait: Vec<u32>
+    pass: Vec<u8>
+    open: Vec<u8>
+    broken: bool
+    left: Option<u64>
+    past: Set<u32>
+    tied: Set<u32>
+}
+
+priv fn Trail.judge(mut t: Trail, v: bgit.vault.Vault, h: bgit.history.History, q: Asked, list: Vec<u32>, root: str) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if t.pass.len() < h.len() { t.pass.resize_u8(h.len(), 0) }
+    let new: Vec<u32> = []
+    for n in list { if t.pass[n.to_u64()] == 0 { new.push(n) } }
+    if new.len() == 0 { return }
+    for n in new { t.pass[n.to_u64()] = 2 }
+    for n in sift(v, h, q, new, root, false)? { t.pass[n.to_u64()] = 1 }
+}
+
+priv fn opens(format: str) -> bool { format.contains("\n") || ["%n", "%b", "%B", "%N", "%G", "%(", "%w", "%+", "%-", "%x"].any({ one => format.contains(one) }) }
+
+priv fn Trail.unended(v: bgit.vault.Vault, h: bgit.history.History, q: Asked, n: u32, mut r: bgit.vault.Reader) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    if q.look.kind is .Custom { format, ends: _ } {
+        if !opens(format) { return true }
+        let page: Vec<u8> = []
+        write_text(mut page, mut r, v, h, q, n)?
+        return page.len() == 0 || page[page.len() - 1] != '\n'
+    }
+    false
+}
+
+priv fn Trail.kin(mut t: Trail, s: bgit.choose.Stream, v: bgit.vault.Vault, h: bgit.history.History, q: Asked, n: u32, root: str) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let all = s.kin(h, n)
+    if q.choice.first {
+        if !q.choice.edges && all.len() > 0 {
+            let lost = t.past.contains(all[0])
+            if (lost || !s.fits(q.choice, h, all[0])) && all.any({ p => !t.past.contains(p) && s.fits(q.choice, h, p) }) { let _ = t.tied.insert(n) }
+            if lost { return [] }
+        }
+        all.truncate(1)
+    }
+    if q.choice.edges {
+        if t.open.len() < h.len() { t.open.resize_u8(h.len(), 0) }
+        if (s.mark(n) & bgit.choose.EDGE) != 0 {
+            all.retain { p => t.open[p.to_u64()] != 0 || s.fits(q.choice, h, p) }
+        } else {
+            for p in all { t.open[p.to_u64()] = 1 }
+        }
+        return all
+    }
+    all.retain { p => s.fits(q.choice, h, p) }
+    if q.words.len() > 0 {
+        t.judge(v, h, q, all, root)?
+        all.retain { p => t.pass[p.to_u64()] == 1 }
+    }
+    all
+}
+
+priv fn Trail.frames(
+    mut t: Trail, s: bgit.choose.Stream, v: bgit.vault.Vault, h: bgit.history.History, q: Asked, list: Vec<u32>, shown: Vec<u32>, last: bool, root: str, mut first: bool,
+) -> bgit.lanes.Sheet needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let sheet = bgit.lanes.Sheet.new()
+    let r = bgit.vault.Reader.new()
+    let ends = ending(q.look)
+    let kins: Vec<Vec<u32>> = []
+    for n in list {
+        kins.push(t.kin(s, v, h, q, n, root)?)
+        if q.choice.first { let _ = t.past.insert(n) }
+    }
+    let k: u64 = 0
+    let many = if last { list.len() } else { std.num.max(list.len(), 2) - 2 }
+    for i in many..list.len() { let _ = t.past.remove(list[i]) }
+    for i in 0..many {
+        let n = list[i]
+        let edge = (s.mark(n) & bgit.choose.EDGE) != 0 || t.tied.contains(n)
+        let ahead = std.num.min(list.len() - i, t.left ?? std.u64.MAX)
+        let after: Option<(u32, bool)> = if ahead > 1 { .Some((list[i + 1], kins[i + 1].len() == 0 && (s.mark(list[i + 1]) & bgit.choose.EDGE) == 0 && !t.tied.contains(list[i + 1]) && ahead > 2)) } else { .None }
+        t.lanes.step(n, kins[i], edge, after)
+        if k == shown.len() || shown[k] != n { continue }
+        k += 1
+        if t.left is .Some(m) { t.left = .Some(std.num.max(m, 1) - 1) }
+        let sep: Option<u8> = if ends || first { .None } else if q.show.nul { .Some(0) } else { .Some('\n') }
+        let mark: str = if (s.mark(n) & bgit.choose.EDGE) != 0 { "o" } else { signed(s, q, n, "*") }
+        t.lanes.draw(mut sheet, mark, sep, !t.broken)
+        first = false
+        t.broken = !ends && Trail.unended(v, h, q, n, mut r)?
+    }
+    sheet
+}
+
+priv fn signed(s: bgit.choose.Stream, q: Asked, n: u32, plain: str) -> str {
+    let f = s.mark(n)
+    if (f & bgit.choose.EDGE) != 0 { return "-" }
+    if (f & bgit.choose.ALIKE) != 0 { return "=" }
+    if q.choice.sided { return if (f & bgit.choose.LEFT) != 0 { "<" } else { ">" } }
+    if !q.graph && q.choice.paired == bgit.choose.MARK { return "+" }
+    plain.clone()
+}
+
+priv fn telling(look: bgit.pretty.Look) -> bool { if look.kind is .Custom { format, ends: _ } { format.contains("%m") } else { false } }
+
+priv fn Asked.prepare(mut q: Asked, v: bgit.vault.Vault, h: bgit.history.History, s: bgit.choose.Stream, list: Vec<u32>) {
+    q.look.kin.clear()
+    q.look.signs.clear()
+    q.look.sides.clear()
+    q.ups.clear()
+    if s.weave.is_some() {
+        for n in list {
+            let own: Vec<bgit.Id> = []
+            let up = s.kin(h, n)
+            for p in up { own.push(h.id(v, p)) }
+            q.look.kin.insert(h.id(v, n), move own)
+            q.ups.insert(n, move up)
+        }
+        if telling(q.look) { for n in list {
+            let f = s.mark(n)
+            let one: u8 = if (f & bgit.choose.EDGE) != 0 { '-' } else if (f & bgit.choose.ALIKE) != 0 { '=' } else if (f & bgit.choose.LEFT) != 0 { '<' } else { '>' }
+            if one != '>' { q.look.sides.insert(h.id(v, n), one) }
+        } }
+        if !q.graph && (q.choice.edges || q.choice.sided || q.choice.paired == bgit.choose.MARK) { for n in list {
+            let one = signed(s, q, n, "")
+            if !one.is_empty() { q.look.signs.insert(h.id(v, n), one.byte(0)) }
+        } }
+    }
+}
+
+priv fn print(
+    v: bgit.vault.Vault, h: bgit.history.History, s: bgit.choose.Stream, mut q: Asked, move list: Vec<u32>, last: bool, bare: bool, root: str, mut first: bool, mut trail: Option<Trail>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    if std.mem.replace(mut trail, .None) is .Some(t) {
+        for n in std.mem.take(mut list) { t.wait.push(n) }
+        let all = std.mem.take(mut t.wait)
+        let many = if last { all.len() } else { std.num.max(all.len(), 2) - 2 }
+        let due: Vec<u32> = []
+        for i in 0..many { due.push(all[i]) }
+        q.prepare(v, h, s, due)
+        let shown = if q.picky() { sift(v, h, q, due, root, true)? } else { due.clone() }
+        let sheet = t.frames(s, v, h, q, all, shown, last, root, mut first)?
+        for i in many..all.len() { t.wait.push(all[i]) }
+        trail = .Some(move t)
+        if shown.len() == 0 { return }
+        if bare { ids_only(v, h, q.look, shown, sheet)? } else { write_log(v, h, q, shown, root, mut first, sheet)? }
+        return
+    }
+    q.prepare(v, h, s, list)
+    if bare { ids_only(v, h, q.look, list)? } else { write_log(v, h, q, list, root, mut first)? }
 }
 
 pub fn mapped(kind: bgit.pretty.Kind, asked: bool) -> bool {
@@ -995,8 +1223,9 @@ pub fn heeded(v: bgit.vault.Vault, h: bgit.history.History, q: Asked, list: Vec<
             let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
             if i >= list.len() { break }
             try {
-                for k in 0..std.num.max(if q.joined && !q.choice.first { h.parents(list[i]) } else { 1 }, 1) {
-                    for c in changed(v, h, mut r, mut press, list[i], k, q.show)? { for path in [c.path.view_of(), c.old_path.view_of()] { if path.len() > 0 { press.attrs.heeded(path, q.habits.driven, true)? } } }
+                let above = q.above(h, list[i])
+                for k in 0..std.num.max(if q.joined && !q.choice.first { above.len() } else { 1 }, 1) {
+                    for c in changed(v, h, mut r, mut press, list[i], if k < above.len() { .Some(above[k]) } else { .None }, q.show)? { for path in [c.path.view_of(), c.old_path.view_of()] { if path.len() > 0 { press.attrs.heeded(path, q.habits.driven, true)? } } }
                 }
             } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
         }
@@ -1024,6 +1253,7 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
         for w in q.words { q.look.bright.push(bgit.pretty.Bright { color: q.look.tint.matched.clone(), kind: w.0, pattern: bgit.seek.Pattern.new(w.1, q.fold, q.wide, q.fixed, q.narrow, false)? }) }
     }
     gather(at.repo, v, mut r, mut q)?
+    if q.choice.edges && q.choice.paths.len() > 0 { fail usage("bgit does not know --boundary with a path yet; use git for this one") }
     if !plain && !showing && q.choice.paths.len() > 0 { bgit.settings.heeded(at.set.text, ["paths"])? }
     if !showing && q.choice.paths.len() > 0 && bgit.config.yes(at.set.text, "core", "commitgraph", true) && bgit.config.yes(at.set.text, "commitgraph", "readchangedpaths", true) && !v.sieved() { fail bgit.Refusal { code: "unsupported", message: "the commit-graph file holds filters that do not fit together, which Git warns about and bgit does not; use git for this one" } }
     if showing {
@@ -1041,8 +1271,8 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
         q.habits.driven = if q.show.patch || q.show.grep.is_some() || q.show.needle != "" { bgit.attrs.DRIVES } else if q.show.stat || q.show.numbers || q.show.short_stat { bgit.attrs.COUNTS } else { "" }
         sure = false
     }
-    if q.look.show_parents && q.choice.paths.len() > 0 { fail usage("bgit does not know --parents together with a path yet; use git for this one") }
     if q.joined && !q.choice.first && (q.show.needle != "" || q.show.filter != "" || q.show.grep.is_some()) { fail usage("bgit log does not know --cc together with -S, -G or --diff-filter yet; use git for this one") }
+    if q.choice.edges && (q.choice.most.is_some() || q.choice.skip > 0) && (q.show.needle != "" || q.show.filter != "" || q.show.grep.is_some()) { fail usage("bgit does not know --boundary with a count and -S, -G or --diff-filter together yet; use git for this one") }
     if q.choice.reverse && (q.choice.most.is_some() || q.choice.skip > 0) && (q.show.needle != "" || q.show.filter != "" || q.show.grep.is_some()) { fail usage("Git counts before it filters here, which bgit does not; use git for --reverse with a count and -S, -G or --diff-filter") }
     q.show.digits = q.look.digits
     q.show.usual = at.set.abbrev ?? v.short()
@@ -1075,6 +1305,17 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
         q.choice.skip = 0
         h.patience = 5000
     }
+    if q.choice.paired != 0 {
+        q.choice.habits = bgit.attrs.habits(at.repo)
+        q.choice.habits.careful = true
+        q.choice.habits.driven = bgit.attrs.DRIVES
+        q.choice.root = at.repo.root.clone()
+    }
+    for name in q.through {
+        let id = version(at.repo, v, mut r, name)?
+        q.choice.through.push(bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)?)
+    }
+    q.choice.marked = telling(q.look) && q.choice.starts.any({ one => one.how == bgit.choose.SIDE })
     let s = bgit.choose.Stream.open(q.choice, mut h, v, mut r)?
     let given: u64 = 0
     let round: u64 = if q.count || q.choice.reverse { std.u64.MAX } else { 64 }
@@ -1082,6 +1323,13 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
     let first = true
     let waiting: Vec<u32> = []
     let total: u64 = 0
+    let told: Vec<u32> = []
+    let trail: Option<Trail> = if q.graph {
+        let tones: Vec<str> = if q.look.color { bgit.lanes.tones(at.set.text)? } else { [] }
+        let lanes = bgit.lanes.Lanes.new(tones)
+        lanes.indents = q.indents
+        .Some(Trail { lanes: move lanes, wait: [], pass: [], open: [], broken: false, left: if picky { most } else { .None }, past: Set.new(), tied: Set.new() })
+    } else { .None }
     while true {
         let list: Vec<u32> = []
         while list.len() < round {
@@ -1096,14 +1344,17 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
             let drop = std.num.min(skip, list.len())
             skip -= drop
             list.drop_front(drop)
-            if picky { list = sift(v, h, q, list, at.repo.root, true)? }
+            if picky { q.prepare(v, h, s, list) }
+            let some = if picky { sift(v, h, q, list, at.repo.root, true)? } else { list.clone() }
             if most is .Some(m) {
-                if given + list.len() >= m {
-                    list.truncate(m - given)
+                if given + some.len() >= m {
+                    some.truncate(m - given)
+                    if q.graph { list.truncate(if some.len() == 0 { 0 } else { (list.find_index { n => n == some[some.len() - 1] } ?? list.len() - 1) + 1 }) }
                     done = true
                 }
             }
-            given += list.len()
+            given += some.len()
+            if !q.graph { list = move some }
         }
         if waiting.len() > 0 {
             for n in list { waiting.push(n) }
@@ -1111,6 +1362,7 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
             heeded(v, h, q, list, at.repo.root)?
         }
         total += list.len()
+        if q.choice.edges || q.count { for n in list { told.push(n) } }
         if list.len() == 0 {
             if short || done { break }
             round = std.num.min(round * 4, 262_144)
@@ -1120,7 +1372,7 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
         if !sure {
             sure = true
             let whole = short || done
-            let mute = q.joined && !q.show.any()
+            let mute = (q.joined && !q.show.any()) || s.weave.is_some()
             let calm = if whole && list.len() <= 64 && !mute {
                 q.hold = true
                 true
@@ -1136,6 +1388,7 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
             if !calm && whole { heeded(v, h, q, list, at.repo.root)? }
             if !calm && !whole {
                 total -= list.len()
+                told.clear()
                 waiting = move list
                 round = std.u64.MAX
                 continue
@@ -1146,19 +1399,33 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
             round = std.num.min(round * 8, 262_144)
             continue
         }
-        if q.choice.reverse { list.reverse() }
-        if choosy {
+        if q.choice.reverse && !q.choice.edges { list.reverse() }
+        if choosy || (q.choice.reverse && q.choice.edges) {
             for n in list { held.push(n) }
             if short || done { break }
             round = std.num.min(round * 4, 262_144)
             continue
         }
-        if bare { ids_only(v, h, q.look, list)? } else { write_log(v, h, q, list, at.repo.root, mut first)? }
+        print(v, h, s, mut q, move list, false, bare, at.repo.root, mut first, mut trail)?
         if short || done { break }
         round = std.num.min(round * (if sifts { 4 } else { 8 }), 262_144)
     }
-    if held.len() > 0 && !q.count { if bare { ids_only(v, h, q.look, held)? } else { write_log(v, h, q, held, at.repo.root, mut first)? } }
-    if q.count { bgit.out.put("$total\n")? }
+    if q.choice.edges {
+        for n in s.edges(h, v, q.choice.order, told)? {
+            held.push(n)
+            if q.count { told.push(n) }
+        }
+        if q.choice.reverse { held.reverse() }
+    }
+    if q.count {
+        let (left, right, same) = (0u64, 0u64, 0u64)
+        for n in told { if (s.mark(n) & bgit.choose.ALIKE) != 0 { same += 1 } else if (s.mark(n) & bgit.choose.LEFT) != 0 { left += 1 } else { right += 1 } }
+        let marked = q.choice.paired == bgit.choose.MARK
+        bgit.out.put(if q.choice.sided && marked { "$left\t$right\t$same\n" } else if q.choice.sided { "$left\t$right\n" } else if marked { "${left + right}\t$same\n" } else { "${left + right + same}\n" })?
+        q.told()?
+        return 0
+    }
+    if held.len() > 0 || trail.is_some() { print(v, h, s, mut q, move held, true, bare, at.repo.root, mut first, mut trail)? }
     q.told()?
     0
 }

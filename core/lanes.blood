@@ -1,0 +1,472 @@
+namespace bgit.lanes
+
+priv const NONE: u32 = 4_294_967_295
+
+@derive(Copy)
+priv enum Stage { Rest, Cut, Room, Bend, Dot, Fan, Slide }
+
+@derive(Copy)
+priv struct Rail {
+    node: u32
+    tone: u64
+    side: bool
+}
+
+@derive(Copy)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+}
+
+@derive(Copy)
+pub struct Frame {
+    pub open: Span
+    pub below: Span
+    pub pad: Span
+    pub wide: u64
+}
+
+pub struct Sheet {
+    pub ink: Vec<u8>
+    pub rows: Vec<Span>
+    pub frames: Vec<Frame>
+}
+
+pub struct Lanes {
+    tones: Vec<str>
+    tone: u64
+    now: Vec<Rail>
+    next: Vec<Rail>
+    seat: Vec<u32>
+    seat_next: Vec<u32>
+    goal: Vec<u32>
+    was: Vec<u32>
+    node: u32
+    kin: Vec<u32>
+    at: u64
+    at_before: u64
+    lean: i64
+    grown: i64
+    grown_before: i64
+    room: u64
+    wide: u64
+    aside: u64
+    turns: u64
+    pub indents: bool
+    stage: Stage
+    past: Stage
+}
+
+pub fn Sheet.new() -> Sheet { Sheet { ink: [], rows: [], frames: [] } }
+
+pub fn Lanes.new(tones: Vec<str>) -> Lanes {
+    Lanes {
+        tone: if tones.len() == 0 { 0 } else { tones.len() - 1 }, tones: tones.clone(), now: [], next: [], seat: [], seat_next: [], goal: [], was: [], node: NONE, kin: [],
+        at: 0, at_before: 0, lean: -1, grown: 0, grown_before: 0, room: 0, wide: 0, aside: 0, turns: 0, indents: true, stage: .Rest, past: .Rest,
+    }
+}
+
+pub fn tones(text: str) -> Vec<str> fails { bgit.Refusal } {
+    let .Some(said) = bgit.config.get(text, "log", "graphcolors") else { return usual() }
+    let out: Vec<str> = []
+    for one in said.split(",") {
+        let .Some(code) = bgit.pretty.paint(one.trim()) else { fail bgit.Refusal { code: "unsupported", message: "log.graphColors names a color bgit does not read, which Git warns about; use git for this one" } }
+        out.push(code)
+    }
+    out
+}
+
+pub fn usual() -> Vec<str> {
+    let out: Vec<str> = []
+    for lead in ["", "1;"] { for code in 31..37 { out.push("\x1b[$lead${code}m") } }
+    out
+}
+
+priv fn stroke(mut out: Vec<u8>, l: Lanes, tone: u64, c: u8) {
+    if tone >= l.tones.len() || l.tones[tone].is_empty() {
+        out.push(c)
+        return
+    }
+    out.push_str(l.tones[tone])
+    out.push(c)
+    out.push_str("\x1b[m")
+}
+
+priv fn seated(seat: Vec<u32>, node: u32) -> Option<u64> {
+    let i = node.to_u64()
+    if i < seat.len() && seat[i] != 0 { .Some((seat[i] - 1).to_u64()) } else { .None }
+}
+
+priv fn Lanes.lead(mut l: Lanes, node: u32, child: bool, side: bool) {
+    let i = node.to_u64()
+    let held = seated(l.seat_next, node)
+    let to = held ?? l.next.len()
+    if held.is_none() {
+        let tone = if seated(l.seat, node) is .Some(k) { l.now[k].tone } else { l.tone }
+        l.next.push(Rail { node, tone, side })
+        while l.seat_next.len() <= i { l.seat_next.push(0) }
+        l.seat_next[i] = l.next.len().to_u32()
+    }
+    if held.is_some() && side { l.next[to].side = true }
+    let column = l.wide
+    if child && l.kin.len() > 1 && l.lean < 0 {
+        let left = l.at > to
+        let back: u64 = if l.at > to + 1 { (l.at - to) * 2 - 3 } else { 1 }
+        l.lean = if left { 0 } else { 1 }
+        l.grown = l.kin.len().to_i64() + l.lean - 2
+        if left { column -= back } else { l.wide += 2 }
+    } else if l.grown > 0 && l.wide >= 2 && l.goal[l.wide - 2] == to.to_u32() {
+        column = l.wide - 2
+        l.grown = -1
+    } else {
+        l.wide += 2
+    }
+    l.goal[column] = to.to_u32()
+}
+
+priv fn Lanes.straight(l: Lanes) -> bool {
+    for i in 0..l.goal.len() { if l.goal[i] != NONE && l.goal[i].to_u64() != i / 2 { return false } }
+    true
+}
+
+priv fn Lanes.dashes(l: Lanes) -> i64 { l.kin.len().to_i64() + l.lean - 3 }
+
+priv fn Lanes.cramped(l: Lanes) -> bool { l.kin.len() >= 3 && l.at + 1 < l.now.len() && l.room.to_i64() < l.dashes() * 2 }
+
+priv fn Lanes.settle(mut l: Lanes, held: bool, edge: bool, after: Option<(u32, bool)>) {
+    l.aside = 0
+    let turns = l.turns
+    l.turns = 0
+    if !l.indents || edge || l.kin.len() > 0 { return }
+    let .Some((next, root)) = after else { return }
+    if (turns == 0 && seated(l.seat_next, next).is_some()) || (held && l.now[l.at].side) { return }
+    l.aside = turns % 4
+    l.turns = turns + 1
+    if l.aside == 0 && !root {
+        l.aside = 1
+        l.turns += 1
+    }
+    l.wide += l.aside * 2
+    if l.aside > 0 && held && turns == 0 && l.stage is .Dot { l.stage = .Bend }
+}
+
+pub fn Lanes.step(mut l: Lanes, node: u32, kin: Vec<u32>, edge: bool, after: Option<(u32, bool)>) {
+    let swept = std.mem.take(mut l.now)
+    for one in swept { l.seat[one.node.to_u64()] = 0 }
+    l.now = std.mem.take(mut l.next)
+    std.mem.swap(mut l.seat, mut l.seat_next)
+    l.node = node
+    l.kin = kin.clone()
+    l.at_before = l.at
+    l.grown_before = l.grown
+    l.grown = 0
+    l.wide = 0
+    l.room = 0
+    l.goal.clear()
+    for _ in 0..(l.now.len() + kin.len() + 1) * 2 { l.goal.push(NONE) }
+    let met = false
+    for i in 0..l.now.len() + 1 {
+        if i == l.now.len() && met { break }
+        if i < l.now.len() && l.now[i].node != node {
+            l.lead(l.now[i].node, false, l.now[i].side)
+            continue
+        }
+        met = true
+        l.at = i
+        l.lean = -1
+        for k in 0..kin.len() {
+            if (kin.len() > 1 || i == l.now.len()) && l.tones.len() > 0 { l.tone = (l.tone + 1) % l.tones.len() }
+            l.lead(kin[k], true, k > 0)
+        }
+        if kin.len() == 0 { l.wide += 2 }
+    }
+    while l.goal.len() > 1 && l.goal[l.goal.len() - 1] == NONE { l.goal.truncate(l.goal.len() - 1) }
+    l.stage = if !(l.stage is .Rest) { .Cut } else if l.cramped() { .Room } else { .Dot }
+    l.settle(l.at < l.now.len(), edge, after)
+}
+
+priv fn Lanes.bent(mut l: Lanes, mut out: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    for r in l.now {
+        if r.node == l.node {
+            out.push(' ')
+            stroke(mut out, l, r.tone, '\\')
+            n += 3
+        } else {
+            stroke(mut out, l, r.tone, '|')
+            n += 2
+        }
+        out.push(' ')
+    }
+    l.turn(.Dot)
+    std.num.max(n, l.wide)
+}
+
+priv fn Lanes.turn(mut l: Lanes, to: Stage) {
+    l.past = l.stage
+    l.stage = to
+}
+
+priv fn Lanes.resting(l: Lanes, mut out: Vec<u8>) -> u64 {
+    for r in l.next {
+        stroke(mut out, l, r.tone, '|')
+        out.push(' ')
+    }
+    l.next.len() * 2
+}
+
+priv fn Lanes.roomy(mut l: Lanes, mut out: Vec<u8>) -> u64 {
+    let met = false
+    let n: u64 = 0
+    for i in 0..l.now.len() {
+        let mine = l.now[i].node == l.node
+        let slant = met && !mine && (l.room > 0 || (l.past is .Fan && l.at_before < i))
+        stroke(mut out, l, l.now[i].tone, if slant { '\\' } else { '|' })
+        if mine {
+            met = true
+            for _ in 0..l.room { out.push(' ') }
+            n += l.room
+        }
+        out.push(' ')
+        n += 2
+    }
+    l.room += 1
+    if !l.cramped() { l.turn(.Dot) }
+    n
+}
+
+priv fn Lanes.dotted(mut l: Lanes, mut out: Vec<u8>, mark: str) -> u64 {
+    let met = false
+    let n: u64 = 0
+    for i in 0..l.now.len() + 1 {
+        if i == l.now.len() && met { break }
+        n += 2
+        if i == l.now.len() || l.now[i].node == l.node {
+            met = true
+            for _ in 0..l.aside { out.push_str("  ") }
+            n += l.aside * 2
+            out.push_str(mark)
+            let many = l.dashes()
+            if l.kin.len() > 2 && many > 0 {
+                for k in 0..many.to_u64() {
+                    let spot = (l.at + k + 2) * 2
+                    let tone = if spot < l.goal.len() && l.goal[spot] != NONE { l.next[l.goal[spot].to_u64()].tone } else { l.tones.len() }
+                    stroke(mut out, l, tone, '-')
+                    stroke(mut out, l, tone, if k + 1 == many.to_u64() { '.' } else { '-' })
+                }
+                n += many.to_u64() * 2
+            }
+        } else {
+            let c: u8 = if met && l.grown > 1 {
+                '\\'
+            } else if met && l.grown == 1 {
+                if l.past is .Fan && l.grown_before > 0 && l.at_before < i { '\\' } else { '|' }
+            } else if l.past is .Slide && i * 2 + 1 < l.was.len() && l.was[i * 2 + 1] == i.to_u32() && i * 2 < l.goal.len() && l.goal[i * 2] < i.to_u32() {
+                '/'
+            } else {
+                '|'
+            }
+            stroke(mut out, l, l.now[i].tone, c)
+        }
+        out.push(' ')
+    }
+    l.turn(if l.kin.len() > 1 { .Fan } else if l.straight() { .Rest } else { .Slide })
+    n
+}
+
+priv fn Lanes.fanned(mut l: Lanes, mut out: Vec<u8>) -> u64 {
+    let shapes: [u8; 3] = ['/', '|', '\\']
+    let met = false
+    let from: Option<u64> = .None
+    let n: u64 = 0
+    for i in 0..l.now.len() + 1 {
+        if i == l.now.len() && met { break }
+        let mine = i == l.now.len() || l.now[i].node == l.node
+        if mine {
+            met = true
+            let way = std.num.max(l.lean, 0).to_u64()
+            for k in 0..l.kin.len() {
+                let tone = if seated(l.seat_next, l.kin[k]) is .Some(to) { l.next[to].tone } else { 0 }
+                stroke(mut out, l, tone, shapes[way])
+                n += 1
+                if way == 2 {
+                    if l.grown > 0 || k + 1 < l.kin.len() {
+                        out.push(' ')
+                        n += 1
+                    }
+                } else {
+                    way += 1
+                }
+            }
+            if l.grown == 0 {
+                out.push(' ')
+                n += 1
+            }
+        } else if met {
+            stroke(mut out, l, l.now[i].tone, if l.grown > 0 { '\\' } else { '|' })
+            out.push(' ')
+            n += 2
+        } else {
+            stroke(mut out, l, l.now[i].tone, '|')
+            n += 1
+            if l.lean != 0 || i + 1 != l.at {
+                if from is .Some(k) { stroke(mut out, l, l.now[k].tone, '_') } else { out.push(' ') }
+                n += 1
+            }
+        }
+        if i < l.now.len() && l.now[i].node == l.kin[0] { from = .Some(i) }
+    }
+    l.turn(if l.straight() { .Rest } else { .Slide })
+    n
+}
+
+priv fn Lanes.slid(mut l: Lanes, mut out: Vec<u8>) -> u64 {
+    std.mem.swap(mut l.goal, mut l.was)
+    let size = l.was.len()
+    l.goal.clear()
+    for _ in 0..size { l.goal.push(NONE) }
+    let level: Option<(u64, u64)> = .None
+    for i in 0..size {
+        if l.was[i] == NONE { continue }
+        let to = l.was[i].to_u64()
+        if to * 2 == i {
+            l.goal[i] = l.was[i]
+            continue
+        }
+        if l.goal[i - 1] == l.was[i] { continue }
+        let step: u64 = if l.goal[i - 1] == NONE { 1 } else { 2 }
+        l.goal[i - step] = l.was[i]
+        if level.is_none() {
+            level = .Some((i + 1 - step, to))
+            let j = to * 2 + 3
+            while j + 2 < i {
+                l.goal[j] = l.was[i]
+                j += 2
+            }
+        }
+    }
+    l.was.clear()
+    for one in l.goal { l.was.push(one) }
+    if l.goal[size - 1] == NONE { l.goal.truncate(size - 1) }
+    let flat = false
+    for i in 0..l.goal.len() {
+        if l.goal[i] == NONE {
+            out.push(' ')
+            continue
+        }
+        let to = l.goal[i].to_u64()
+        let c: u8 = '/'
+        if to * 2 == i {
+            c = '|'
+        } else if level is .Some(one) && to == one.1 && i + 1 != one.0 {
+            if i != to * 2 + 3 { l.goal[i] = NONE }
+            flat = true
+            c = '_'
+        } else if flat && level is .Some(one) && i < one.0 {
+            l.goal[i] = NONE
+        }
+        stroke(mut out, l, l.next[to].tone, c)
+    }
+    let n = l.goal.len()
+    if l.straight() { l.turn(.Rest) }
+    n
+}
+
+priv fn filled(mut out: Vec<u8>, n: u64, wide: u64) { if n < wide { for _ in 0..wide - n { out.push(' ') } } }
+
+priv fn Lanes.row(mut l: Lanes, mut out: Vec<u8>, mark: str) -> bool {
+    let dot = l.stage is .Dot
+    let cut = l.stage is .Cut
+    let n: u64 = match l.stage {
+        .Rest => l.resting(mut out),
+        .Cut => {
+            out.push_str("...")
+            l.turn(if l.cramped() { .Room } else { .Dot })
+            3
+        },
+        .Room => l.roomy(mut out),
+        .Bend => l.bent(mut out),
+        .Dot => l.dotted(mut out, mark),
+        .Fan => l.fanned(mut out),
+        .Slide => l.slid(mut out),
+    }
+    filled(mut out, n, if cut { l.wide - l.aside * 2 } else { l.wide })
+    dot
+}
+
+priv fn Lanes.gap(mut l: Lanes, mut out: Vec<u8>) {
+    if !(l.stage is .Dot) {
+        let _ = l.row(mut out, "")
+        return
+    }
+    let n: u64 = 0
+    for r in l.now {
+        stroke(mut out, l, r.tone, '|')
+        let many: u64 = if r.node == l.node && l.kin.len() > 2 { (l.kin.len() - 2) * 2 } else { 1 }
+        for _ in 0..many { out.push(' ') }
+        n += 1 + many
+    }
+    filled(mut out, n, l.wide - l.aside * 2)
+    l.past = .Rest
+}
+
+pub fn Lanes.draw(mut l: Lanes, mut s: Sheet, mark: str, apart: Option<u8>, spaced: bool) {
+    let from = s.ink.len()
+    if apart is .Some(c) {
+        if c == '\n' && spaced { l.gap(mut s.ink) }
+        s.ink.push(c)
+    }
+    while !l.row(mut s.ink, mark) { s.ink.push('\n') }
+    let open = Span { from, to: s.ink.len() }
+    let first = s.rows.len()
+    while !(l.stage is .Rest) {
+        let at = s.ink.len()
+        let _ = l.row(mut s.ink, mark)
+        s.rows.push(Span { from: at, to: s.ink.len() })
+    }
+    let at = s.ink.len()
+    let _ = l.row(mut s.ink, mark)
+    s.frames.push(Frame { open, below: Span { from: first, to: s.rows.len() }, pad: Span { from: at, to: s.ink.len() }, wide: l.wide })
+}
+
+pub fn Sheet.pad(s: Sheet, i: u64) -> [u8] {
+    let p = s.frames[i].pad
+    s.ink.view_range(p.from, p.to)
+}
+
+pub fn Sheet.message(s: Sheet, i: u64, mut out: Vec<u8>, text: [u8]) {
+    let f = s.frames[i]
+    out.push_bytes(s.ink.view_range(f.open.from, f.open.to))
+    let row = f.below.from
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(std.bytes.find_byte(text, at, text.len(), '\n') + 1, text.len())
+        out.push_bytes(text[at..end])
+        at = end
+        if at == text.len() { break }
+        if row < f.below.to {
+            out.push_bytes(s.ink.view_range(s.rows[row].from, s.rows[row].to))
+            row += 1
+        } else {
+            out.push_bytes(s.pad(i))
+        }
+    }
+    if row == f.below.to { return }
+    let ended = text.len() > 0 && text[text.len() - 1] == '\n'
+    if !ended { out.push('\n') }
+    for k in row..f.below.to {
+        if k > row { out.push('\n') }
+        out.push_bytes(s.ink.view_range(s.rows[k].from, s.rows[k].to))
+    }
+    if ended { out.push('\n') }
+}
+
+pub fn Sheet.beside(s: Sheet, i: u64, mut out: Vec<u8>, text: [u8], bare: Vec<u64>) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(std.bytes.find_byte(text, at, text.len(), '\n') + 1, text.len())
+        if !bare.contains(at) { out.push_bytes(s.pad(i)) }
+        out.push_bytes(text[at..end])
+        at = end
+    }
+}
