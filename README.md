@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > bgit is only days old, and no outside person has reviewed it yet: keep a copy of anything you cannot replace. **Do not use versions 0.2.0 to 0.2.3.** They can lose work.
 
-bgit runs many of Git's commands in the repositories you already have, and splits the big reading jobs between your cores. It prints what `git` prints, or [stops and says so](#what-it-leaves-out). It does not have every command or flag yet, `log --graph` and `diff -w` among them. For those you use `git` in the same folder. It is written in [Blood](https://github.com/anomalyco/blood) and never calls `git`.
+bgit runs many of Git's commands in the repositories you already have, and splits the big reading jobs between your cores. For the commands and options it knows, it prints what Git 2.56 prints, in English and apart from the [known differences](docs/proof.md#known-differences); for the rest it [stops and says so](#what-it-leaves-out). It does not have every command or flag yet, `log --graph` and `diff -w` among them. For those you use `git` in the same folder. It is written in [Blood](https://github.com/anomalyco/blood) and never calls `git`.
 
 ```sh
 bgit log --stat -- drivers/net        # history, one path at a time
