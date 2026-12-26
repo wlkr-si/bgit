@@ -1,0 +1,205 @@
+namespace bgit.view.paths
+
+pub struct Spec {
+    pub said: str
+    pub text: Vec<u8>
+    pub plain: u64
+    pub fold: bool
+    pub glob: bool
+    pub barred: bool
+}
+
+pub struct Paths {
+    pub items: Vec<Spec>
+    pub barred: bool
+}
+
+priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
+
+priv fn switched(name: str) -> bool needs { std.sys.Env } { bgit.config.truth(std.sys.Env.var(name) ?? "") == .Some(true) }
+
+priv fn tidy(path: str) -> Option<Vec<u8>> {
+    let d: [u8] = path
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '/')
+        let part = d[at..end]
+        let closed = end < d.len()
+        if part.eq("..") {
+            if out.len() == 0 { return .None }
+            let to = out.len() - 1
+            while to > 0 && out[to - 1] != '/' { to -= 1 }
+            out.truncate(to)
+        } else if part.len() > 0 && !part.eq(".") {
+            out.push_bytes(part)
+            if closed { out.push('/') }
+        }
+        at = end + 1
+    }
+    .Some(out)
+}
+
+pub fn whole(h: bgit.view.home.Home, said: str, lead: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let top = if h.repo.root.is_empty() { h.repo.git_dir.clone() } else { h.repo.root.clone() }
+    if !path.starts_with("/") { return tidy("$lead$path") ?? fail die("$said'$path' is outside repository at '$top'") }
+    let flat = std.path.normalize(path)
+    let base = if top == "/" { "/" } else { "$top/" }
+    let slash = if path.ends_with("/") && !flat.ends_with("/") { "/" } else { "" }
+    if flat == top { return [] }
+    if flat.starts_with(base) { return std.bytes.of_str("${flat[base.len()..flat.len()]}$slash") }
+    let parts = flat.split("/")
+    for i in 1..parts.len() + 1 {
+        let head = std.text.join(parts.slice(0, i), "/")
+        if head.is_empty() { continue }
+        let real: Option<str> = try std.path.resolve(head)
+        if real is .Some(one) && one == top {
+            let tail = std.text.join(parts.slice(i, parts.len()), "/")
+            return std.bytes.of_str(if tail.is_empty() { "" } else { "$tail$slash" })
+        }
+    }
+    fail die("$said'$path' is outside repository at '$top'")
+}
+
+pub fn special(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && d[i] != '*' && d[i] != '?' && d[i] != '[' && d[i] != '\\' { i += 1 }
+    i
+}
+
+priv fn one(h: bgit.view.home.Home, said: str) -> Spec needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    if said.is_empty() { fail die("empty string is not a valid pathspec. please use . instead if you meant to match all paths") }
+    let literal = switched("GIT_LITERAL_PATHSPECS")
+    let glob = switched("GIT_GLOB_PATHSPECS")
+    let plain = switched("GIT_NOGLOB_PATHSPECS")
+    let fold = switched("GIT_ICASE_PATHSPECS")
+    if glob && plain { fail die("global 'glob' and 'noglob' pathspec settings are incompatible") }
+    if literal && (glob || plain || fold) { fail die("global 'literal' pathspec setting is incompatible with all other global pathspec settings") }
+    let top = false
+    let barred = false
+    let path = said.clone()
+    if !literal && said.starts_with(":(") {
+        let end = said.find(")") ?? fail die("Missing ')' at the end of pathspec magic in '$said'")
+        let magic: str = said[2..end].clone()
+        for word in magic.split(",") {
+            match word {
+                "" => {},
+                "top" => top = true,
+                "literal" => plain = true,
+                "glob" => glob = true,
+                "icase" => fold = true,
+                "exclude" => barred = true,
+                _ => fail if word.starts_with("attr") || word.starts_with("prefix:") { bgit.view.home.no("bgit does not know the path magic '$word' in '$said'") } else { die("Invalid pathspec magic '$word' in '$said'") },
+            }
+        }
+        if plain && glob && said.contains("literal") { fail die("$said: 'literal' and 'glob' are incompatible") }
+        path = said[end + 1..said.len()].clone()
+    } else if !literal && said.starts_with(":") {
+        let d: [u8] = said
+        let at: u64 = 1
+        while at < d.len() && d[at] != ':' {
+            if d[at] == '/' { top = true } else if d[at] == '!' || d[at] == '^' { barred = true } else {
+                let magic: [u8] = "\"#%&',-;<=>@_`~"
+                if std.bytes.find_byte(magic, 0, magic.len(), d[at]) < magic.len() { fail die("Unimplemented pathspec magic '${std.text.from_utf8_lossy([d[at]])}' in '$said'") }
+                break
+            }
+            at += 1
+        }
+        if at < d.len() && d[at] == ':' { at += 1 }
+        path = said[at..said.len()].clone()
+    }
+    let lead = if top { "" } else { h.repo.prefix.clone() }
+    let text = whole(h, "$said: ", lead, path)?
+    let size = if path.starts_with("/") || path.contains("..") { 0 } else { lead.len() }
+    Spec { said: said.clone(), plain: if literal || plain { text.len() } else { std.num.max(special(text, 0), std.num.min(size, text.len())) }, text, fold, glob, barred }
+}
+
+pub fn make(h: bgit.view.home.Home, words: [str], near: bool) -> Paths needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let p = Paths { items: [], barred: false }
+    for w in words {
+        let s = one(h, w)?
+        if s.barred { p.barred = true }
+        p.items.push(s)
+    }
+    if p.items.len() == 0 && near && !h.repo.prefix.is_empty() { p.items.push(Spec { said: "", text: std.bytes.of_str(h.repo.prefix), plain: h.repo.prefix.len(), fold: false, glob: false, barred: false }) }
+    if p.barred && p.items.all({ s => s.barred }) { p.items.push(Spec { said: "", text: if near { std.bytes.of_str(h.repo.prefix) } else { [] }, plain: if near { h.repo.prefix.len() } else { 0 }, fold: false, glob: false, barred: false }) }
+    p
+}
+
+priv fn same(a: [u8], b: [u8], fold: bool) -> bool {
+    if !fold { return a.eq(b) }
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) { return false } }
+    true
+}
+
+pub fn Spec.hits(s: Spec, path: [u8]) -> u8 {
+    let want = s.text.view_of()
+    if want.len() == 0 { return 1 }
+    if path.len() >= want.len() && same(want, path[0..want.len()], s.fold) {
+        if path.len() == want.len() { return 3 }
+        if want[want.len() - 1] == '/' || path[want.len()] == '/' { return 1 }
+    }
+    if s.plain == want.len() || path.len() < s.plain || !same(want[0..s.plain], path[0..s.plain], s.fold) { return 0 }
+    if bgit.wild.matches(want[s.plain..want.len()], path[s.plain..path.len()], s.glob, s.fold) { 2 } else { 0 }
+}
+
+pub fn Paths.has(p: Paths, path: [u8]) -> bool {
+    if p.items.len() == 0 { return true }
+    if !p.items.any({ s => !s.barred && s.hits(path) > 0 }) { return false }
+    !(p.barred && p.items.any({ s => s.barred && s.hits(path) > 0 }))
+}
+
+pub fn Paths.may(p: Paths, dir: [u8]) -> bool {
+    if p.items.len() == 0 { return true }
+    for s in p.items {
+        if s.barred { continue }
+        let want = s.text.view_of()
+        let n = std.num.min(s.plain, dir.len())
+        if !same(want[0..n], dir[0..n], s.fold) { continue }
+        if dir.len() <= s.plain || s.plain < want.len() || s.plain == 0 || want[s.plain - 1] == '/' || dir[s.plain] == '/' { return true }
+    }
+    false
+}
+
+pub fn Paths.lead(p: Paths) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let first = true
+    for s in p.items {
+        if s.barred { continue }
+        let want = s.text.view_range(0, if s.fold { 0 } else { s.plain })
+        if first { out.push_bytes(want) } else {
+            let n: u64 = 0
+            while n < out.len() && n < want.len() && out[n] == want[n] { n += 1 }
+            out.truncate(n)
+        }
+        first = false
+    }
+    let to = out.len()
+    while to > 0 && out[to - 1] != '/' { to -= 1 }
+    out.truncate(to)
+    out
+}
+
+pub fn near(mut out: Vec<u8>, prefix: str, path: [u8]) {
+    let base: [u8] = prefix
+    if base.len() == 0 || path.starts_with(base) {
+        if path.len() == base.len() { out.push_str("./") } else { out.push_bytes(path[base.len()..path.len()]) }
+        return
+    }
+    let same: u64 = 0
+    let i: u64 = 0
+    while i < base.len() && i < path.len() && base[i] == path[i] {
+        if base[i] == '/' { same = i + 1 }
+        i += 1
+    }
+    for k in same..base.len() { if base[k] == '/' { out.push_str("../") } }
+    if path.len() + 1 == same || path.len() == same { return }
+    out.push_bytes(path[same..path.len()])
+}
+
+pub fn named(mut out: Vec<u8>, prefix: str, path: [u8], quote: bool, raw: bool) {
+    let one: Vec<u8> = []
+    near(mut one, prefix, path)
+    if raw { out.push_bytes(one) } else { bgit.patch.push_path(mut out, "", one, quote) }
+}
