@@ -40,6 +40,7 @@ priv struct Job {
     met: u64 = 0
     made: bool = false
     read: bool = false
+    kept: Vec<(Vec<u8>, bgit.Id)> = []
 }
 
 @derive(Copy)
@@ -224,6 +225,7 @@ priv fn climb(path: [u8], routes: Map<Vec<u8>, Vec<u8>>) -> Option<(Vec<u8>, Vec
 priv fn implied_by(path: [u8], way: (Vec<u8>, Vec<u8>)) -> Vec<u8> { under(way.1, path[way.0.len() + 1..path.len()]) }
 
 priv fn Job.blocked(j: Job, path: [u8], side: u64, from: [u8]) -> bool {
+    if j.kept.any({ one => one.0.view_of().eq(path) }) { return true }
     match j.seen(path) {
         .Nothing => false,
         .Row => true,
@@ -258,15 +260,45 @@ priv fn Job.folder(mut j: Job, path: [u8], have: u8) -> u32 {
 
 priv fn dropped(path: [u8]) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "a folder was renamed on one side, and Git would leave out what ${std.text.from_utf8_lossy(path)} holds when it follows that here, so bgit does not; -c merge.directoryRenames=false merges without following it" } }
 
+priv fn Job.lifted(mut j: Job, d: u64, path: [u8]) fails { bgit.Refusal } {
+    let old = std.mem.take(mut j.dirs[d].rows)
+    let at: u64 = 0
+    while at < old.len() {
+        let from = at
+        let x = bgit.compare.row(old, mut at)
+        if old[x.name..x.end].eq(tail(path)) {
+            if !bgit.compare.is_tree(x.mode) { fail dropped(path) }
+            j.kept.push((path.to_vec(), bgit.Id.at(old, x.end + 1)))
+        } else {
+            j.dirs[d].rows.push_bytes(old[from..at])
+        }
+    }
+}
+
+priv fn Job.whole(j: Job) fails { bgit.Refusal } {
+    for one in j.kept {
+        let .Some(i) = j.by_dir.index_of_slice_opt(one.0) else { fail dropped(one.0) }
+        if j.dirs[j.by_dir.values_view()[i].to_u64()].out != one.1 { fail dropped(one.0) }
+    }
+}
+
 priv fn Job.room(mut j: Job, path: [u8]) fails { bgit.Refusal } {
     let at = parent(path)
     while at.len() > 0 {
         match j.seen(at) {
             .Nothing => { at = parent(at) },
-            .Row => fail dropped(at),
+            .Row => {
+                let .Some(d) = j.by_dir.index_of_slice_opt(parent(at)) else { fail dropped(at) }
+                return j.lifted(j.by_dir.values_view()[d].to_u64(), at)?
+            },
             .Spot { n } => {
                 let x = n.to_u64()
-                if j.spots[x].done && j.spots[x].out.mode != 0 { fail dropped(at) }
+                if j.spots[x].done && j.spots[x].out.mode != 0 {
+                    if !bgit.compare.is_tree(j.spots[x].out.mode) { fail dropped(at) }
+                    j.kept.push((at.to_vec(), j.spots[x].out.id))
+                    j.spots[x].out = NOTHING
+                    return
+                }
                 if j.spots[x].mixed { return j.reopened(j.spots[x].inner.to_u64())? }
                 at = parent(at)
             },
@@ -277,7 +309,10 @@ priv fn Job.room(mut j: Job, path: [u8]) fails { bgit.Refusal } {
 
 priv fn Job.reopened(mut j: Job, d: u64) fails { bgit.Refusal } {
     if j.dirs[d].state != TAKEN { return }
-    if !j.dirs[d].out.is_none() { fail dropped(j.dirs[d].path) }
+    if !j.dirs[d].out.is_none() {
+        j.kept.push((j.dirs[d].path.clone(), j.dirs[d].out))
+        j.dirs[d].out = bgit.NONE
+    }
     j.dirs[d].state = OPEN
 }
 
@@ -810,6 +845,7 @@ pub fn trees(mut k: Kit, v: bgit.vault.Vault, base: bgit.Id, ours: bgit.Id, thei
     moved.sort_by { a, b => std.bytes.cmp(a.old, b.old) }
     j.follow(mut k, v, moved)?
     let clashes = j.settle(mut k, v)?
+    j.whole()?
     k.wanted = if depth == 0 { 0 } else { j.wanted }
     if depth == 0 {
         k.fixed = false
