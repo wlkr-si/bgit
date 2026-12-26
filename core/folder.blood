@@ -5,100 +5,13 @@ pub const PROGRAM: u32 = 0x81ED
 pub const SYMLINK: u32 = 0xA000
 pub const NESTED: u32 = 0xE000
 
-@derive(Copy, Eq)
-pub struct Marks {
-    pub ctime_s: u32 = 0
-    pub ctime_ns: u32 = 0
-    pub mtime_s: u32 = 0
-    pub mtime_ns: u32 = 0
-    pub dev: u32 = 0
-    pub ino: u32 = 0
-    pub uid: u32 = 0
-    pub gid: u32 = 0
-    pub size: u32 = 0
-}
-
 pub struct File {
     pub path: str
     pub mode: u32
     pub oid: git.Oid
-    pub marks: Marks = Marks {}
-}
-
-pub struct Known {
-    pub files: Map<str, File>
-    pub dirs: Set<str>
-    pub absent: Set<str>
-    pub written: i64
 }
 
 pub fn File.same(a: File, b: File) -> bool { a.mode == b.mode && a.oid == b.oid }
-
-pub fn index_wrong(_e: git.index.Error) -> bgit.Refusal {
-    bgit.Refusal { code: "damaged", message: "the list of tracked files cannot be read; deleting .git/index and saving again rebuilds it" }
-}
-
-pub fn marks_of(st: std.sys.Stat, uid: u32, gid: u32) -> Marks {
-    Marks {
-        ctime_s: (st.changed.ns / 1_000_000_000).to_u32(),
-        ctime_ns: (st.changed.ns % 1_000_000_000).to_u32(),
-        mtime_s: (st.modified.ns / 1_000_000_000).to_u32(),
-        mtime_ns: (st.modified.ns % 1_000_000_000).to_u32(),
-        dev: st.dev.to_u32(),
-        ino: st.inode.to_u32(),
-        uid,
-        gid,
-        size: st.len.to_u32(),
-    }
-}
-
-pub fn own_marks(st: std.sys.Stat) -> Marks { marks_of(st, std.os.current_euid() ?? 0, std.os.current_egid() ?? 0) }
-
-pub fn Marks.agrees(m: Marks, st: std.sys.Stat, written: i64) -> bool {
-    let now = marks_of(st, m.uid, m.gid)
-    m.size != 0 && m.size == now.size && m.mtime_s == now.mtime_s && m.mtime_ns == now.mtime_ns && m.ctime_s == now.ctime_s && m.ctime_ns == now.ctime_ns
-        && m.ino == now.ino && m.mtime_s != 0 && bgit.state.older(st.modified.ns.to_u64(), written.to_u64())
-}
-
-pub fn known(repo: git.Repo) -> Known needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
-    let k = Known { files: Map.new(), dirs: Set.new(), absent: Set.new(), written: 0 }
-    let path = repo.index_path()
-    if !std.sys.Fs.exists(path)? { return k }
-    k.written = std.sys.Fs.stat(path)?.modified.ns
-    let raw = std.sys.Fs.read(path)?
-    let options = git.index.Options.all_with_oids()
-    let ix = try { git.index.parse_with(raw, options)? } catch { e => fail index_wrong(e) }
-    if ix.has_conflicts() { fail bgit.Refusal { code: "merging", message: "Git is in the middle of a merge here; finish or abort it first" } }
-    let version = if raw.len() >= 8 { std.bytes.load_u32_be(raw, 4) } else { 0 }
-    let at: u64 = 12
-    for i in 0..ix.len() {
-        let .Some(e) = ix.entry(i) else { continue }
-        let .Some(oid) = ix.entry_oid(i) else { continue }
-        let name = e.path(ix)
-        let marks = Marks {}
-        if version < 4 && at + 62 <= raw.len() {
-            marks = Marks {
-                ctime_s: std.bytes.load_u32_be(raw, at),
-                ctime_ns: std.bytes.load_u32_be(raw, at + 4),
-                mtime_s: std.bytes.load_u32_be(raw, at + 8),
-                mtime_ns: std.bytes.load_u32_be(raw, at + 12),
-                dev: std.bytes.load_u32_be(raw, at + 16),
-                ino: std.bytes.load_u32_be(raw, at + 20),
-                uid: std.bytes.load_u32_be(raw, at + 28),
-                gid: std.bytes.load_u32_be(raw, at + 32),
-                size: std.bytes.load_u32_be(raw, at + 36),
-            }
-            let head: u64 = if (e.flags & git.index.FLAG_EXTENDED) != 0 { 64 } else { 62 }
-            at += (head + name.len() + 8) / 8 * 8
-        }
-        let .Some(path) = bgit.text_of(name) else { fail bgit.Refusal { code: "unsupported", message: "a file name here is not readable text" } }
-        for j in 0..path.len() { if path.byte(j) == '/' { let _ = k.dirs.insert(path[0..j].clone()) } }
-        if e.skip_worktree() { let _ = k.absent.insert(path.clone()) }
-        if e.intent_to_add() { marks = Marks {} }
-        k.files.insert(path.clone(), File { path, mode: e.mode, oid, marks })
-    }
-    k
-}
 
 pub fn look_at(abs: str, st: std.sys.Stat) -> Option<(u32, Vec<u8>)> needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
     if st.kind is .Symlink { return .Some((SYMLINK, std.bytes.of_str(std.sys.Fs.read_link(abs)?))) }
@@ -175,34 +88,6 @@ pub fn flatten(mut store: git.object.Store, version: Option<git.Oid>) -> Vec<Fil
     }
     out.sort_by { a, b => a.path.cmp(b.path) }
     out
-}
-
-pub fn index_bytes(files: Vec<File>) -> Vec<u8> {
-    let out: Vec<u8> = b"DIRC"
-    push_u32(mut out, 2)
-    push_u32(mut out, files.len().to_u32())
-    for f in files {
-        let from = out.len()
-        let m = f.marks
-        for n in [m.ctime_s, m.ctime_ns, m.mtime_s, m.mtime_ns, m.dev, m.ino, f.mode, m.uid, m.gid, m.size] { push_u32(mut out, n) }
-        for i in 0u64..20u64 { out.push(f.oid.byte(i)) }
-        let flags = std.num.min(f.path.len(), 0xFFF)
-        out.push((flags >> 8).to_u8())
-        out.push(flags.to_u8())
-        out.push_bytes(f.path)
-        out.push(0)
-        while (out.len() - from) % 8 != 0 { out.push(0) }
-    }
-    let sum = std.crypto.sha1(out)
-    out.push_bytes(sum)
-    out
-}
-
-priv fn push_u32(mut out: Vec<u8>, n: u32) {
-    out.push((n >> 24).to_u8())
-    out.push((n >> 16).to_u8())
-    out.push((n >> 8).to_u8())
-    out.push(n.to_u8())
 }
 
 pub struct Change {

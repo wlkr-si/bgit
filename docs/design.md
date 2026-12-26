@@ -39,6 +39,10 @@ The guess is then proved. The first section starts at a known place, so its chai
 - `switch`, `restore` and `pull` look at every file first and touch nothing if your changes would be lost. Every incoming file is unpacked and compared with its name before the first old one goes.
 - A rename takes the locks of both names, `HEAD`, `packed-refs` and the settings before it writes any of them, and puts everything back if the disk fails partway.
 - The whole command line is checked against one table (`cli/words`) before the repository is opened. Only what is typed is read as a pattern, never the folder it is typed in.
+- `receive` and `recover` change only the index entries of files that differ between the two versions, and refuse if one of those holds a version that is only staged.
+- A dry run takes no lock and writes nothing under `.git`. `receive --dry-run` looks at what the server sends in a folder of its own that it takes away again.
+- Which local name follows which remote branch comes from the fetch settings, read in one place, `names`. A setting bgit cannot follow is refused before anything is fetched, pruned or deleted.
+- A clone that fails takes away only what it laid down itself.
 - A version that holds a file name such as `../x` or `.git/config`, or two names your disk cannot tell apart, is refused before anything is written.
 
 ## Files

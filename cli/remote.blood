@@ -48,15 +48,15 @@ priv fn far(repo: git.Repo, asked: str, pushing: bool) -> Far needs { std.sys.Fs
     let url = rewritten(t, written, "insteadof") ?? written.clone()
     let push_url = if others.len() > 0 { rewritten(t, others[0], "insteadof") ?? others[0].clone() } else { rewritten(t, written, "pushinsteadof") ?? url.clone() }
     if !listed { return Far { name: "", url, push_url, from: "refs/heads/*", to: "" } }
-    let specs = bgit.config.every(text, "remote.$name", "fetch")
-    if specs.len() > 1 { fail unfollowed("$name has more than one fetch setting, which bgit does not handle; use git for this one") }
-    if specs.len() == 0 { return Far { name, url, push_url, from: "refs/heads/*", to: "" } }
-    let spec = specs[0].clone()
-    let plain: str = if spec.starts_with("+") { spec[1..spec.len()].clone() } else { spec.clone() }
-    let cut = plain.find(":") ?? plain.len()
-    if cut == plain.len() || !plain.starts_with("refs/heads/") { fail unfollowed("the fetch setting of $name is one bgit does not know") }
-    if !spec.starts_with("+") || !plain[cut + 1..plain.len()].starts_with("refs/remotes/") { fail unfollowed("the fetch setting of $name writes over something other than its own refs/remotes copies, which bgit does not do; use git for this one") }
-    Far { name, url, push_url, from: plain[0..cut].clone(), to: plain[cut + 1..plain.len()].clone() }
+    let rules = bgit.names.rules(text, name)?
+    if rules.len() > 1 { fail unfollowed("$name has more than one fetch setting, which bgit does not handle; use git for this one") }
+    if rules.len() == 0 { return Far { name, url, push_url, from: "refs/heads/*", to: "" } }
+    let from = rules[0].from.clone()
+    let to = rules[0].to.clone()
+    if to.is_empty() || !from.starts_with("refs/heads/") { fail unfollowed("the fetch setting of $name is one bgit does not know") }
+    if from.contains("*") && !(from.ends_with("*") && to.ends_with("*")) { fail unfollowed("the fetch setting of $name has a * that is not at the end, which bgit does not fetch, prune or push by; nothing was changed, use git for this one") }
+    if !rules[0].forced || !to.starts_with("refs/remotes/") { fail unfollowed("the fetch setting of $name writes over something other than its own refs/remotes copies, which bgit does not do; use git for this one") }
+    Far { name, url, push_url, from, to }
 }
 
 priv fn modules(repo: git.Repo) -> bool needs { std.sys.Fs } {
@@ -103,7 +103,8 @@ priv fn usual(repo: git.Repo, f: Far, b: str, mut follow: bool) -> str needs { s
     let text = bgit.config.all(repo)
     let mode = bgit.config.get(text, "push", "default") ?? "simple"
     let own = "refs/heads/$b"
-    let merge = bgit.config.get(text, "branch.$b", "merge") ?? ""
+    let merges = bgit.config.every(text, "branch.$b", "merge")
+    let merge = if merges.len() > 0 { merges[0].clone() } else { "" }
     let home = f.name == (bgit.config.get(text, "branch.$b", "remote") ?? "origin")
     if mode == "current" { return own }
     if mode == "simple" || mode == "upstream" || mode == "tracking" {
@@ -114,6 +115,7 @@ priv fn usual(repo: git.Repo, f: Far, b: str, mut follow: bool) -> str needs { s
             follow = true
             return own
         }
+        if merges.len() > 1 { fail bad("$b follows more than one branch; say where to push it: bgit push ${f.name} $b:NAME") }
         if mode == "simple" && merge != own { fail bad("$b follows a branch with another name; say where to push it: bgit push ${f.name} $b:NAME") }
         return merge
     }
@@ -122,10 +124,7 @@ priv fn usual(repo: git.Repo, f: Far, b: str, mut follow: bool) -> str needs { s
 
 priv fn mapped(f: Far, name: str) -> Option<str> {
     if f.to.is_empty() { return .None }
-    if !f.from.ends_with("*") { return if name == f.from { .Some(f.to.clone()) } else { .None } }
-    let lead: view str = f.from[0..f.from.len() - 1]
-    if !name.starts_with(lead) { return .None }
-    .Some("${f.to[0..f.to.len() - 1]}${name[lead.len()..name.len()]}")
+    bgit.names.swap(f.from, f.to, name)
 }
 
 pub fn haves(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader) -> Vec<bgit.Id> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
@@ -262,8 +261,6 @@ priv fn forget_log(repo: git.Repo, name: str) needs { std.sys.Fs } {
     }
 }
 
-pub fn copy_of(repo: git.Repo, merge: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } { mapped(far(repo, "", false)?, merge) }
-
 priv fn whole_refs(repo: git.Repo) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
     bgit.names.parsed(repo)?
     let v = bgit.vault.open(repo.objects_dir())?
@@ -273,7 +270,7 @@ priv fn whole_refs(repo: git.Repo) needs { std.sys.Fs, std.sys.Env } fails { bgi
     }
 }
 
-pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, about: str, every_tag: bool, also: str, asked_branch: str) -> bgit.fetch.Offer needs { std.sys.FsSys, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, about: str, every_tag: bool, asked_branch: str) -> bgit.fetch.Offer needs { std.sys.FsSys, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let had = bgit.guard.holding(repo.packs_dir())
     defer bgit.guard.release(repo.packs_dir(), had)
     let f = far(repo, asked, false)?
@@ -292,6 +289,14 @@ pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, a
     if named && (f.name.is_empty() || !bgit.refs.sound(wanted) || asked_branch.starts_with("refs/") || asked_branch == "HEAD" || asked_branch.contains(":") || asked_branch.starts_with("+")) { fail bad("bgit fetches one branch of a remote by its name, such as main; use git for this one") }
     let pruning = !named && (prune || bgit.config.yes(settings, "remote.${f.name}", "prune", bgit.config.yes(settings, "fetch", "prune", false)))
     if pruning && bgit.config.yes(settings, "remote.${f.name}", "prunetags", bgit.config.yes(settings, "fetch", "prunetags", false)) { fail unfollowed("pruneTags asks for tags that are gone there to be deleted here, which bgit does not do; use git for this one") }
+    let gone: Set<str> = Set.new()
+    if pruning && f.to.ends_with("*") {
+        for x in bgit.upload.refs_of(repo)? {
+            if !x.name.starts_with(f.to[0..f.to.len() - 1]) || x.name.ends_with("/HEAD") { continue }
+            if bgit.names.sources(settings, x.name)?.len() > 1 { fail unfollowed("more than one remote keeps its copy as ${x.name}, so bgit cannot tell whether it is gone; nothing was changed, use git for this one") }
+            let _ = gone.insert(x.name.clone())
+        }
+    }
     let before_least = bgit.config.abbrev(bgit.config.all(repo))?
     let before = bgit.vault.open(repo.objects_dir())?
     before.asked = before_least
@@ -309,6 +314,8 @@ pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, a
         .Ok(list) => list,
         .Err(e) => fail e,
     }
+    let current: Vec<str> = if branch_of(repo) is .Some(b) && bgit.config.get(settings, "branch.$b", "remote") == .Some(f.name.clone()) { bgit.config.every(settings, "branch.$b", "merge") } else { [] }
+    let also = if !named && current.len() == 1 && mapped(f, current[0]).is_none() { current[0].clone() } else { "" }
     let single = if named { asked_branch.clone() } else if f.from.ends_with("*") { "" } else { plain(f.from) }
     let cut: Vec<bgit.Id> = []
     for line in (bgit.disk.text("${repo.common_dir}/shallow")? ?? "").lines() { if bgit.Id.from_hex(line) is .Some(id) { cut.push(id) } }
@@ -324,8 +331,6 @@ pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, a
     let g = bgit.history.History.new()
     g.shallow(v, repo.common_dir)?
     let moves: Vec<(Move, str, str)> = []
-    let gone: Set<str> = Set.new()
-    if pruning && f.to.ends_with("*") { for x in bgit.names.all(repo, f.to[0..f.to.len() - 1])? { if !x.name.ends_with("/HEAD") { let _ = gone.insert(x.name.clone()) } } }
     for x in h.offer.refs { if mapped(f, x.0) is .Some(t) { let _ = gone.remove(t) } }
     let held = bgit.refs.hold(repo)?
     defer std.sys.Fs.close_quiet(move held)
@@ -333,7 +338,6 @@ pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, a
     let who = bgit.cli.commit.person(repo, "COMMITTER") catch { bgit.Refusal { .. } => "bgit <bgit>" }
     let when = bgit.cli.commit.moment(repo, "COMMITTER")?
     let note = ""
-    let current = if branch_of(repo) is .Some(b) { bgit.config.get(bgit.config.all(repo), "branch.$b", "merge") ?? "" } else { "" }
     let names: Set<str> = Set.new()
     let folders: Set<str> = Set.new()
     let had: Map<str, bgit.Id> = Map.new()
@@ -350,7 +354,7 @@ pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, a
     for x in h.offer.refs {
         if named && x.0 != wanted { continue }
         if named { note.push("${x.1.hex()}\t\tbranch '$asked_branch' of ${fetched_from(f.url)}\n") }
-        if !named && x.0.starts_with("refs/heads/") && !f.to.is_empty() && (f.from.ends_with("*") || x.0 == f.from || x.0 == also) { note.push("${x.1.hex()}\t${if x.0 == current { "" } else { "not-for-merge" }}\tbranch '${plain(x.0)}' of ${fetched_from(f.url)}\n") }
+        if !named && (mapped(f, x.0).is_some() || x.0 == also) { note.push("${x.1.hex()}\t${if current.contains(x.0) { "" } else { "not-for-merge" }}\t${if x.0.starts_with("refs/tags/") { "tag" } else { "branch" }} '${plain(x.0)}' of ${fetched_from(f.url)}\n") }
         let .Some(to) = mapped(f, x.0) else { continue }
         if !bgit.refs.sound(to) || !bgit.refs.spelled_in(repo, to, mut seen)? || folders.contains(to) || above(to).any({ one => names.contains(one) }) {
             unmade.push(to.clone())
@@ -360,7 +364,7 @@ pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, a
         if !v.has(x.1) { fail bgit.Refusal { code: "failed", message: "the server left out ${plain(x.0)}" } }
         plan.push((x.0.clone(), to.clone(), x.1))
     }
-    if !named && f.to.is_empty() { if h.offer.head_id is .Some(id) { note = "${id.hex()}\t\t${fetched_from(f.url)}\n" } }
+    if !named && f.to.is_empty() && note.is_empty() { if h.offer.head_id is .Some(id) { note = "${id.hex()}\t\t${fetched_from(f.url)}\n" } }
     let tips: Vec<bgit.Id> = []
     for one in plan { tips.push(one.2) }
     let fresh = bgit.fetch.whole(v, repo.common_dir, tips.clone(), known.clone())?
@@ -473,7 +477,7 @@ pub fn run_fetch(at: bgit.cli.look.Where, args: [str], loud: bool) -> u8 needs {
         }
     }
     if tags && !branch.is_empty() { fail bad("bgit fetch does not take --tags beside a branch name; use git for this one") }
-    let _ = fetch(at.repo, name, prune, quiet, loud, "fetch${if args.len() > 0 { " " } else { "" }}${std.text.join(args.to_vec(), " ")}", tags, "", branch)?
+    let _ = fetch(at.repo, name, prune, quiet, loud, "fetch${if args.len() > 0 { " " } else { "" }}${std.text.join(args.to_vec(), " ")}", tags, branch)?
     0
 }
 
@@ -782,9 +786,9 @@ pub fn run_push(at: bgit.cli.look.Where, args: [str]) -> u8 needs { http.Client,
     let who = bgit.cli.commit.person(repo, "COMMITTER") catch { bgit.Refusal { .. } => "bgit <bgit>" }
     let when = bgit.cli.commit.moment(repo, "COMMITTER")?
     if active.len() > 0 && !dry && !answer.any({ l => l == "unpack ok" }) { fail bgit.Refusal { code: "failed", message: "the server could not store it: ${if answer.len() > 0 { answer[0] } else { "no answer" }}" } }
-    let held = bgit.refs.hold(repo)?
+    let held = if dry { std.sys.Fs.open(repo.common_dir, .Read)? } else { bgit.refs.hold(repo)? }
     defer std.sys.Fs.close_quiet(move held)
-    bgit.refs.begin(held)?
+    if !dry { bgit.refs.begin(held)? }
     let k: u64 = 0
     for i in 0..orders.len() {
         if labels[i] == "" {
@@ -832,6 +836,6 @@ pub fn run_push(at: bgit.cli.look.Where, args: [str]) -> u8 needs { http.Client,
             if !quiet { std.sys.Stdio.write_out("branch '$b' set up to track '${f.name}/${plain(one.to)}'${if rebase { " by rebasing" } else { "" }}.\n") ?? () }
         }
     }
-    bgit.refs.finish(held)?
+    if !dry { bgit.refs.finish(held)? }
     if failed { 1 } else { 0 }
 }
