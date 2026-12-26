@@ -16,10 +16,12 @@ priv shareable service House {
     fn park(slot: u32, gen: u32, raw: i32, len: u64) -> Option<i32>;
     fn next(slot: u32, gen: u32, most: u64) -> Option<Piece>;
     fn unpark(slot: u32, gen: u32) -> Option<i32>;
+    fn enter(name: str) -> bool;
+    fn leave(name: str);
 }
 
 priv layer House.At(
-    home: str, around: bgit.rules.World, start: u64, move room: std.sync.Mutex<Map<u32, Held>>, move answers: std.sync.Mutex<Map<u32, Parked>>, memory: std.sync.Semaphore,
+    home: str, around: bgit.rules.World, start: u64, move room: std.sync.Mutex<Map<u32, Held>>, move answers: std.sync.Mutex<Map<u32, Parked>>, memory: std.sync.Semaphore, move pushing: std.sync.Mutex<Map<str, u64>>,
 ): House {
     fn root() -> str { home.clone() }
     fn world() -> bgit.rules.World { around.clone() }
@@ -31,6 +33,8 @@ priv layer House.At(
     fn park(slot: u32, gen: u32, raw: i32, len: u64) -> Option<i32> { answers.with { mut all => parked(mut all, slot, Parked { gen, raw, at: 0, len }) } }
     fn next(slot: u32, gen: u32, most: u64) -> Option<Piece> { answers.with { mut all => piece(mut all, slot, gen, most) } }
     fn unpark(slot: u32, gen: u32) -> Option<i32> { answers.with { mut all => unparked(mut all, slot, gen) } }
+    fn enter(name: str) -> bool { pushing.with { mut all => entered(mut all, name) } }
+    fn leave(name: str) { pushing.with { mut all => left(mut all, name) } }
 }
 
 @derive(Copy)
@@ -46,6 +50,20 @@ priv struct Piece {
     raw: i32
     at: u64
     len: u64
+}
+
+priv fn entered(mut all: Map<str, u64>, name: str) -> bool {
+    let total: u64 = 0
+    all.for_each { _k, n => total += n }
+    let own = all.lookup(name) ?? 0
+    if total >= PUSHERS || own >= PER_NAME { return false }
+    all.insert(name.clone(), own + 1)
+    true
+}
+
+priv fn left(mut all: Map<str, u64>, name: str) {
+    let own = all.lookup(name) ?? 1
+    if own <= 1 { let _ = all.remove(name) } else { all.insert(name.clone(), own - 1) }
 }
 
 priv fn parked(mut all: Map<u32, Parked>, slot: u32, one: Parked) -> Option<i32> {
@@ -377,6 +395,13 @@ priv fn fetched(root: str, name: str, meta: http.RequestMeta, version: u64, body
 
 priv fn act(root: str, name: str, meta: http.RequestMeta, version: u64, body: [u8], began: u64) -> http.Outcome needs { House, bgit.receive.Hooks, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     if meta.route_id == FETCH { return fetched(root, name, meta, version, body, began)? }
+    let until = began + PATIENCE_MS * 1_000_000
+    let busy = bgit.house.stem(name)
+    while !House.enter(busy) {
+        if std.sys.Clock.now() > until { return .Reply(full()) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    defer House.leave(busy)
     let done = bgit.receive.answer(root, name, House.world(), body)?
     if !done.refused.is_empty() { std.sys.Stdio.eprintln("not served ${bgit.house.stem(name)}: ${harmless(done.refused)}") }
     let refused: u64 = 0
@@ -412,6 +437,9 @@ priv const ASKING: u64 = 4_194_304
 priv const BUILDING: u64 = 2_147_483_648
 priv const AT_ONCE: u64 = 262_144
 priv const AT_A_TIME: u64 = 65_536
+priv const PUSHERS: u64 = 24
+priv const PER_NAME: u64 = 8
+priv const PATIENCE_MS: u64 = 1_000
 priv const CALLERS: u64 = 512
 priv const ARRIVING_MS: u64 = 21_600_000
 priv const ANSWER: str = ".bgit-answer-"
@@ -519,10 +547,10 @@ pub fn serve(root: str, place: Place) needs { std.sys.Fs, std.sys.Env, std.sys.P
     }
     let n = bgit.house.sweep(home)?
     let began = std.sys.Clock.now()
-    provide { Runner, House.At(home, bgit.rules.around(), began, std.sync.Mutex.new(Map.new()), std.sync.Mutex.new(Map.new()), std.sync.Semaphore.new(BUILDING)), http.SseHub.None, Work } {
+    provide { Runner, House.At(home, bgit.rules.around(), began, std.sync.Mutex.new(Map.new()), std.sync.Mutex.new(Map.new()), std.sync.Semaphore.new(BUILDING), std.sync.Mutex.new(Map.new())), http.SseHub.None, Work } {
         let pool = http.WorkerPool.new(http.WorkerConfig {
             offload: http.OffloadOptions { max_in_flight: CALLERS, retry_after_secs: .Some(1) },
-            workers: std.num.min(32, http.WorkerPool.max_workers()),
+            workers: std.num.min(PUSHERS + 8, http.WorkerPool.max_workers()),
             max_response_bytes: 4_294_967_296,
         })?
         defer pool.release()
