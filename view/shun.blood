@@ -1,0 +1,136 @@
+namespace bgit.view.shun
+
+pub struct Rule {
+    pub from: str
+    pub line: u64
+    pub text: Vec<u8>
+    pub negative: bool
+    priv base: Vec<u8>
+    priv pattern: bgit.wild.Pattern
+}
+
+pub struct Book {
+    pub rules: Vec<Rule>
+    pub fold: bool
+    priv root: str
+    priv lead: u64
+    priv last: Vec<Rule>
+    priv line: Vec<(str, u64)>
+    priv folders: bool
+    pub warned: Vec<str>
+}
+
+pub fn read(mut out: Vec<Rule>, base: [u8], text: [u8], from: str) {
+    let at: u64 = if text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { 3 } else { 0 }
+    let number: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..end]
+        at = end + 1
+        number += 1
+        if line.len() == 0 || line[0] == '#' { continue }
+        if end < text.len() && line[line.len() - 1] == '\r' { line = line[0..line.len() - 1] }
+        line = line[0..std.bytes.find_byte(line, 0, line.len(), 0)]
+        let stop = line.len()
+        let i: u64 = 0
+        let spaces = false
+        while i < line.len() {
+            if line[i] == ' ' {
+                if !spaces { stop = i }
+                spaces = true
+            } else {
+                spaces = false
+                stop = line.len()
+                if line[i] == '\\' { i += 1 }
+            }
+            i += 1
+        }
+        line = line[0..stop]
+        if line.len() == 0 { continue }
+        add(mut out, base, line, from, number)
+    }
+}
+
+pub fn add(mut out: Vec<Rule>, base: [u8], line: [u8], from: str, number: u64) {
+    let p = bgit.wild.Pattern.read(line)
+    out.push(Rule { from: from.clone(), line: number, text: line.to_vec(), negative: p.negative, base: base.to_vec(), pattern: p })
+}
+
+pub fn Book.new(root: str, fold: bool) -> Book { Book { rules: [], fold, root: root.clone(), lead: 0, last: [], line: [], folders: false, warned: [] } }
+
+pub fn Book.usual(mut b: Book, h: bgit.view.home.Home) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    b.folders = true
+    let home = std.sys.home_dir() ?? ""
+    let base = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
+    let own = bgit.config.get(h.text, "core", "excludesfile") ?? "$base/git/ignore"
+    let said = own.clone()
+    if own.starts_with("~/") {
+        own = bgit.join(home, own[2..own.len()])
+        said = own.clone()
+    }
+    if !own.is_empty() && !own.starts_with("/") && !h.repo.root.is_empty() { own = bgit.join(h.repo.root, own) }
+    let info = bgit.view.parse.git_path(h, "info/exclude")
+    let local = bgit.join(h.repo.common_dir, "info/exclude")
+    for pair in [(own, said), (local, info)] {
+        if pair.0.is_empty() { continue }
+        let (text, why) = bgit.disk.listing(pair.0)
+        if why is .Some(w) { fail bgit.view.home.no("${pair.1} cannot be read ($w), and it says what to leave out") }
+        read(mut b.rules, "", text.view_of(), pair.1)
+    }
+    b.lead = b.rules.len()
+}
+
+pub fn Book.first(mut b: Book, line: [u8], from: str, number: u64) { add(mut b.last, "", line, from, number) }
+
+pub fn Book.listed(mut b: Book, text: [u8], from: str) { read(mut b.last, "", text, from) }
+
+pub fn Book.any(b: Book) -> bool { b.folders || b.last.len() > 0 || b.rules.len() > 0 }
+
+pub fn Book.enter(mut b: Book, dir: str) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if !b.folders { return }
+    while b.line.len() > 0 {
+        let (name, mark) = (b.line[b.line.len() - 1].0.clone(), b.line[b.line.len() - 1].1)
+        if name.is_empty() || dir == name || dir.starts_with("$name/") { break }
+        b.rules.truncate(mark)
+        b.line.truncate(b.line.len() - 1)
+    }
+    let had = if b.line.len() > 0 { b.line[b.line.len() - 1].0.clone() } else { "" }
+    if b.line.len() == 0 { b.load("")? }
+    let i = had.len()
+    while i < dir.len() {
+        i += 1
+        if i < dir.len() && dir.byte(i) != '/' { continue }
+        if i <= had.len() { continue }
+        let one: str = dir[0..i].clone()
+        b.load(one)?
+    }
+}
+
+priv fn Book.load(mut b: Book, dir: str) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let name: str = if dir.is_empty() { ".gitignore" } else { "$dir/.gitignore" }
+    b.line.push((dir.clone(), b.rules.len()))
+    let (text, passed) = bgit.disk.rules("${b.root}/$name")
+    if !passed.is_empty() { fail bgit.view.home.no("Git warns that $name cannot be read ($passed)") }
+    let .Some(bytes) = text else { fail bgit.view.home.no("$name cannot be read, and it says what to leave out") }
+    read(mut b.rules, dir, bytes.view_of(), name)
+}
+
+pub fn Book.verdict(b: Book, path: [u8], folder: bool) -> Option<view Rule> {
+    let name = path.len()
+    while name > 0 && path[name - 1] != '/' { name -= 1 }
+    let i = b.last.len()
+    while i > 0 {
+        i -= 1
+        if b.last[i].pattern.hits(b.last[i].base, path, name, folder, b.fold) { return .Some(b.last[i]) }
+    }
+    i = b.rules.len()
+    while i > 0 {
+        i -= 1
+        if b.rules[i].pattern.hits(b.rules[i].base, path, name, folder, b.fold) { return .Some(b.rules[i]) }
+    }
+    .None
+}
+
+pub fn Book.shuns(b: Book, path: [u8], folder: bool) -> bool {
+    if b.verdict(path, folder) is .Some(r) { !r.negative } else { false }
+}

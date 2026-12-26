@@ -1,0 +1,257 @@
+namespace bgit.cli.tag
+
+priv const TABLE: [str; 29] = [
+    "-l --list", "-n?", "-d --delete", "-v --verify", "-a --annotate", "-m --message=", "-F --file=", "--trailer=", "-e --edit", "-s --sign", "--cleanup=", "-u --local-user=", "-f --force", "--create-reflog",
+    "--column?", "--contains --with%", "--no-contains --without%", "--merged%", "--no-merged%", "--omit-empty", "--sort=", "--points-at%", "--format=", "--color?", "-i --ignore-case", "!--raw", "!--count", "!--stdin", "!--exclude",
+]
+
+priv const LISTS: [str; 6] = ["-n", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"]
+
+priv const MAKES: [str; 8] = ["-a", "-s", "-u", "-m", "-F", "-e", "--trailer", "-f"]
+
+pub fn lists(args: [str]) -> bool {
+    let g = bgit.view.opts.read("tag", args, TABLE, false) catch { bgit.Refusal { .. } => return false }
+    if g.has("-d") || g.has("-v") { return false }
+    if g.has("-l") || LISTS.any({ one => g.has(one) }) { return !MAKES.any({ one => g.has(one) }) }
+    g.words.len() == 0 && !MAKES.any({ one => g.has(one) })
+}
+
+priv fn die(text: str) -> bgit.Refusal { bgit.cli.stand.die(text) }
+
+pub fn named(name: str) -> bool { !name.starts_with("-") && name != "HEAD" && bgit.view.tips.formed("refs/tags/$name", false, false) }
+
+priv struct Words {
+    text: Vec<u8> = []
+    given: bool = false
+}
+
+priv fn worded(g: bgit.view.opts.Given) -> Words needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    let w = Words {}
+    let from: Option<str> = .None
+    for f in g.flags {
+        if f.name == "-m" {
+            if f.off {
+                w = Words {}
+                continue
+            }
+            if w.text.len() > 0 { w.text.push_str("\n\n") }
+            w.text.push_str(f.value)
+            w.given = true
+        }
+        if f.name == "-F" { from = if f.off { .None } else { .Some(f.value.clone()) } }
+    }
+    let .Some(path) = from else { return w }
+    if w.given { fail die("options '-F' and '-m' cannot be used together") }
+    w.given = true
+    w.text = try { if path == "-" { std.sys.Stdio.read_all_bytes(268_435_456)?.into_vec() } else { std.sys.Fs.read(path)? } } catch { std.sys.IoError { kind, .. } => fail die(if path == "-" { "cannot read '-': ${kind.message()}" } else { "could not open or read '$path': ${kind.message()}" }) }
+    w
+}
+
+priv fn body(data: [u8]) -> [u8] from { data } {
+    let start = std.bytes.find(data, 0, data.len(), "\n\n")
+    if start == data.len() { return data[start..start] }
+    data[start + 2..bgit.view.format.sealed(data, start + 2)]
+}
+
+priv fn about(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id, kind: u8) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let out: Vec<u8> = []
+    if std.sys.Env.var("GIT_REFLOG_ACTION") is .Some(said) { out.push_str(said) } else {
+        out.push_str("tag: tagging ")
+        id.push_hex(mut out, v.digits(id, v.short()))
+    }
+    out.push_str(" (")
+    match kind {
+        bgit.vault.COMMIT => {
+            r.expect(v, id, bgit.vault.COMMIT)?
+            let p = bgit.pretty.parts(r.data)?
+            bgit.pretty.title(mut out, r.data, p.message)
+            out.push_str(", ")
+            bgit.when.push(mut out, bgit.when.Moment { time: p.committer.when.time, zone: 0 }, .Short, 0)
+        },
+        bgit.vault.TREE => out.push_str("tree object"),
+        bgit.vault.BLOB => out.push_str("blob object"),
+        _ => out.push_str("other tag object"),
+    }
+    out.push(')')
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn delete(names: Vec<str>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let d = bgit.cli.stand.opened("tag")?
+    let repo = d.home.repo
+    bgit.cli.stand.renames(repo)?
+    let gone: Vec<bgit.refs.Change> = []
+    let said = ""
+    let wrong = false
+    let least = bgit.config.abbrev(d.home.text)?
+    let v = bgit.vault.open(repo.objects_dir())?
+    v.asked = least
+    defer bgit.vault.close(move v)
+    for name in names {
+        let whole = "refs/tags/$name"
+        let found: Option<bgit.Id> = if bgit.view.tips.formed(whole, false, false) { d.find.store.id(whole)? } else { .None }
+        let .Some(id) = found else {
+            bgit.cli.stand.complain("tag '$name' not found.")
+            wrong = true
+            continue
+        }
+        if gone.any({ one => one.name == whole }) { continue }
+        gone.push(bgit.refs.Change { name: whole, old: .Some(.Some(id)), itself: true })
+        said.push("Deleted tag '$name' (was ${bgit.cli.stand.short(v, id)})\n")
+    }
+    if gone.len() > 0 { bgit.refs.move_all(repo, bgit.cli.stand.teller(d.home.text)?, gone)? }
+    bgit.out.put(said)?
+    if wrong { 1 } else { 0 }
+}
+
+priv fn seen(mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, name: str, id: bgit.Id, format: Option<str>, loud: bool, raw: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let r = bgit.vault.Reader.new()
+    let kind = r.load(v, id)?
+    if kind != bgit.vault.TAG {
+        bgit.cli.stand.complain("$name: cannot verify a non-tag object of type ${bgit.view.revs.kind_name(kind)}.")
+        return false
+    }
+    let data = r.data.clone()
+    let end = bgit.view.format.sealed(data, 0)
+    if end == data.len() {
+        if loud { bgit.out.put(data)? }
+        bgit.cli.stand.complain("no signature found")
+        return false
+    }
+    let p = bgit.cli.proof.check(d.home.repo, d.home.text, data, end)?
+    if loud { bgit.out.put(data.view_of()[0..end])? }
+    if format.is_none() { std.sys.Stdio.write_err_bytes(if raw { p.status.clone() } else { p.said.clone() }) ?? () }
+    if !p.good { return false }
+    if format is .Some(f) {
+        let out: Vec<u8> = []
+        bgit.view.refs.one(mut d, v, name, id, f, mut out)?
+        bgit.out.put(out)?
+    }
+    true
+}
+
+priv fn proved(names: Vec<str>, format: Option<str>, loud: bool, raw: bool, tags: bool) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let d = bgit.cli.stand.opened("tag")?
+    let least = bgit.config.abbrev(d.home.text)?
+    let v = d.vault()?
+    v.asked = least
+    defer bgit.vault.close(move v)
+    if format is .Some(f) { let _ = bgit.view.format.compile(f)? }
+    let wrong = false
+    for name in names {
+        let id: Option<bgit.Id> = if tags { d.find.store.id("refs/tags/$name")? } else { d.find.one(v, name, .Any)? }
+        if id is .Some(one) { if !seen(mut d, v, name, one, format, loud, raw)? { wrong = true } } else {
+            bgit.cli.stand.complain("tag '$name' not found.")
+            wrong = true
+        }
+    }
+    if wrong { 1 } else { 0 }
+}
+
+pub fn verify(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = bgit.view.opts.read("verify-tag", args, ["-v --verbose", "--raw", "--format="], false)?
+    if g.words.len() == 0 { fail bgit.cli.stand.usage("bgit verify-tag needs the name of a tag") }
+    proved(g.words, g.last("--format"), g.has("-v"), g.has("--raw"), false)?
+}
+
+pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = bgit.view.opts.read("tag", args, TABLE, false)?
+    let makes = MAKES.any({ one => g.has(one) })
+    if g.has("-d") && g.has("-v") || (g.has("-l") && (g.has("-d") || g.has("-v"))) { fail bgit.cli.stand.usage("bgit tag does one thing at a time: -l, -d or -v") }
+    if (g.has("-d") || g.has("-v") || g.has("-l") || LISTS.any({ one => g.has(one) })) && makes { fail bgit.cli.stand.usage("bgit tag cannot make a tag and list, delete or verify others at once") }
+    if (g.has("-d") || g.has("-v")) && LISTS.any({ one => g.has(one) }) { fail bgit.cli.stand.usage("that option belongs to listing tags") }
+    if g.has("-d") { return delete(g.words)? }
+    if g.has("-v") { return proved(g.words, g.last("--format"), g.last("--format").is_none(), false, true)? }
+    make(g)?
+}
+
+priv fn make(g: bgit.view.opts.Given) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    for one in ["--omit-empty", "--sort", "--format", "--color", "-i", "--column"] { if g.has(one) { fail bgit.cli.stand.usage("bgit tag does not take $one when it makes a tag; use git for this one") } }
+    if g.words.len() == 0 { fail bgit.cli.stand.usage("bgit tag needs the name of the new tag") }
+    let d = bgit.cli.stand.opened("tag")?
+    let set = d.home.text.clone()
+    let repo = d.home.repo
+    let given = worded(g)?
+    let trailers: Vec<str> = []
+    for f in g.flags { if f.name == "--trailer" { if f.off { trailers.clear() } else { trailers.push(f.value.clone()) } } }
+    let edit = g.has("-e")
+    let key = g.last("-u") ?? ""
+    let sign = if g.flags.any({ f => f.name == "-s" }) { g.has("-s") } else { bgit.config.yes(set, "tag", "gpgsign", false) }
+    if !key.is_empty() { sign = true }
+    let whole = sign || g.has("-a") || given.given || edit || trailers.len() > 0
+    if whole && bgit.config.yes(set, "tag", "forcesignannotated", false) && !g.has("-a") { sign = true }
+    let name = g.words[0].clone()
+    if g.words.len() > 2 { fail die("too many arguments") }
+    let from = if g.words.len() == 2 { g.words[1].clone() } else { "HEAD" }
+    let least = bgit.config.abbrev(set)?
+    let v = d.vault()?
+    v.asked = least
+    defer bgit.vault.close(move v)
+    let .Some(hit) = d.find.find(v, from, .Any, false)? else { fail die("Failed to resolve '$from' as a valid ref.") }
+    if !named(name) { fail die("'$name' is not a valid tag name.") }
+    let spot = "refs/tags/$name"
+    let was = d.find.store.id(spot)?
+    if was.is_some() && !g.has("-f") { fail die("tag '$name' already exists") }
+    let how = g.last("--cleanup") ?? "strip"
+    if !["strip", "whitespace", "verbatim"].any({ one => one == how }) { fail die("Invalid cleanup mode $how") }
+    bgit.cli.stand.renames(repo)?
+    let r = bgit.vault.Reader.new()
+    if !v.has(hit.id) { fail die(if whole { "bad object type." } else { "cannot update ref '$spot': trying to write ref '$spot' with nonexistent object ${hit.id.hex()}" }) }
+    let kind = r.load(v, hit.id)?
+    let words = about(v, mut r, hit.id, kind)?
+    let id = hit.id
+    let note = ""
+    if whole {
+        if kind == bgit.vault.TAG { bgit.cli.add.hinted(repo, if bgit.config.yes(set, "advice", "nestedtag", true) { "hint: You have created a nested tag. The object referred to by your new tag is\nhint: already a tag. If you meant to tag the object that it points to, use:\nhint:\nhint: \tgit tag -f $name $from^{}\nhint: Disable this message with \"git config set advice.nestedTag false\"\n" } else { "" }) }
+        let me = bgit.cli.commit.person(repo, "COMMITTER")?
+        let head = "object ${hit.id.hex()}\ntype ${bgit.view.revs.kind_name(kind)}\ntag $name\ntagger $me ${bgit.cli.commit.moment_now("COMMITTER")?}\n\n"
+        let mark = bgit.cli.commit.comment_mark(set)?
+        let text = given.text.clone()
+        if !given.given || edit {
+            note = "${repo.git_dir}/TAG_EDITMSG"
+            if !given.given {
+                if was is .Some(old) && r.load(v, old)? == bgit.vault.TAG { text = body(r.data).to_vec() } else if was.is_none() {
+                    text = std.bytes.of_str("\n${bgit.cli.commit.commented(mark, "\nWrite a message for tag:\n  $name\nLines starting with '$mark' will be ${if how == "strip" { "ignored" } else { "kept; you may remove them yourself if you want to" }}.\n")}")
+                }
+            }
+            if trailers.len() > 0 { text = std.bytes.of_str(trailed(text, trailers, mark, set)?) }
+            if !std.sys.Stdio.is_tty(0) && std.sys.Env.var("GIT_EDITOR").is_none() { fail bgit.cli.stand.usage("there is no message; use -m") }
+            bgit.disk.lay(note, text)?
+            bgit.cli.commit.edited(repo, note, "Please supply the message using either -m or -F option.")?
+            text = bgit.disk.bytes(note)?
+        } else if trailers.len() > 0 { text = std.bytes.of_str(trailed(text, trailers, mark, set)?) }
+        if how != "verbatim" { text = bgit.cli.commit.tidied(text, if how == "strip" { mark } else { "" }) }
+        if !given.given && text.len() == 0 { fail die("no tag message?") }
+        let raw: Vec<u8> = std.bytes.of_str(head)
+        raw.push_bytes(text)
+        let left = if note.is_empty() { "" } else { "\nThe tag message has been left in ${bgit.cli.hook.near(repo, note).replace("./", "")}" }
+        if sign {
+            let seal = bgit.cli.sign.sealed(repo, set, key, me, raw, "error: unable to sign the tag$left") catch {
+                bgit.Refusal { code, message } => fail if code == "fatal" { bgit.cli.stand.stop(128, message.trim()) } else { bgit.Refusal { code, message } },
+                _ => ?,
+            }
+            raw.push_str(seal)
+        }
+        let one = bgit.cli.stand.item(bgit.vault.TAG, raw)
+        id = one.id
+        bgit.cli.stand.keep(repo, v, [one])?
+    }
+    let change = bgit.refs.Change { name: spot, old: .Some(was), new: .Some(id), itself: false, about: words, logged: g.has("--create-reflog") }
+    try { bgit.refs.move_all(repo, bgit.cli.stand.teller(set)?, [change])? } catch {
+        bgit.Refusal { code, message } => {
+            if !note.is_empty() { std.sys.Stdio.eprintln("The tag message has been left in ${bgit.cli.hook.near(repo, note).replace("./", "")}") }
+            fail bgit.Refusal { code, message }
+        },
+        _ => ?,
+    }
+    if !note.is_empty() { std.sys.Fs.remove(note) ?? () }
+    if was is .Some(old) && old != id { bgit.out.put("Updated tag '$name' (was ${bgit.cli.stand.short(v, old)})\n")? }
+    0
+}
+
+priv fn trailed(text: [u8], trailers: Vec<str>, mark: str, set: str) -> str fails { bgit.Refusal } {
+    let .Some(out) = bgit.text_of(text) else { fail bgit.cli.stand.no("the message is not UTF-8 text, and bgit adds trailers only to text that is") }
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    for one in trailers { out = if out.trim().is_empty() { "\n${bgit.cli.commit.trailer_of(one)?}\n" } else { bgit.cli.commit.put_above(out, bgit.cli.commit.trailer_of(one)?, mark, set) } }
+    out
+}

@@ -1,0 +1,345 @@
+namespace bgit.view.setting
+
+priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
+
+priv fn usage(text: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: text.clone() } }
+
+priv const TABLE: [str; 41] = [
+    "--global", "--system", "--local", "--worktree", "-f --file=", "--blob=", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--replace-all", "--add", "--unset", "--unset-all", "--rename-section", "--remove-section", "-l --list", "-e --edit", "--get-color", "--get-colorbool",
+    "-t --type=", "--bool", "--int", "--bool-or-int", "--bool-or-str", "--path", "--expiry-date", "-z --null", "--name-only", "--show-origin", "--show-scope", "--show-names", "--includes", "--default=", "--fixed-value", "--comment=", "--all", "--regexp", "--value=", "--url=", "--append",
+]
+
+pub fn reads(args: [str]) -> bool {
+    if args.any({ a => ["--replace-all", "--add", "--unset", "--unset-all", "--rename-section", "--remove-section", "-e", "--edit", "--comment"].any({ one => one == a }) }) { return false }
+    if args.len() > 0 && ["set", "unset", "rename-section", "remove-section", "edit"].any({ one => one == args[0] }) { return false }
+    if args.len() > 0 && (args[0] == "get" || args[0] == "list") { return true }
+    if args.any({ a => ["--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list", "--get-color", "--get-colorbool"].any({ one => one == a }) }) { return true }
+    let words: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if ["-f", "--file", "--blob", "--type", "--default", "-t"].any({ one => one == a }) { i += 1 } else if !a.starts_with("-") { words += 1 }
+    }
+    words == 1
+}
+
+priv struct Shape {
+    kind: str
+    names: bool
+    only: bool
+    nul: bool
+    origin: bool
+    scope: bool
+    shown: str
+}
+
+priv fn placed(s: Shape, l: bgit.config.Row) -> str { if l.from.is_empty() { if l.line == 0 { "" } else { s.shown.clone() } } else { l.from.clone() } }
+
+priv fn name(l: bgit.config.Row) -> str { "${l.section}.${l.key}" }
+
+priv fn numeric(text: str) -> Option<i64> {
+    if text.is_empty() { return .None }
+    let last = std.text.ascii_lower(text.byte(text.len() - 1))
+    let times: i64 = if last == 'k' { 1024 } else if last == 'm' { 1_048_576 } else if last == 'g' { 1_073_741_824 } else { 1 }
+    let digits: str = if times > 1 { text[0..text.len() - 1].clone() } else { text.clone() }
+    let bare: str = if digits.starts_with("-") || digits.starts_with("+") { digits[1..digits.len()].clone() } else { digits.clone() }
+    let d: [u8] = bare
+    if d.len() == 0 || d.len() > 9 || (d[0] == '0' && d.len() > 1) || !d.all({ c => c >= '0' && c <= '9' }) { return .None }
+    let n = bgit.count(bare, 0).to_i64() * times
+    .Some(if digits.starts_with("-") { -n } else { n })
+}
+
+priv fn oddly(text: str) -> bool {
+    let d: [u8] = text
+    d.len() > 1 && d.any({ c => c >= '0' && c <= '9' }) && (d[0] == '0' || d[0] == ' ' || d.len() > 9)
+}
+
+priv fn Shape.value(s: Shape, l: bgit.config.Row, soft: bool) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let text = bgit.text_of(l.value) ?? ""
+    let where = placed(s, l)
+    let at = if where.is_empty() { "" } else { " in file $where" }
+    match s.kind {
+        "" => return .Some(l.value.clone()),
+        "bool" => {
+            if l.bare { return .Some(std.bytes.of_str("true")) }
+            if bgit.config.truth(text) is .Some(yes) { return .Some(std.bytes.of_str(if yes { "true" } else { "false" })) }
+            if soft { return .None }
+            fail die("bad boolean config value '$text' for '${name(l)}'")
+        },
+        "int" | "bool-or-int" => {
+            if s.kind == "bool-or-int" {
+                if l.bare { return .Some(std.bytes.of_str("true")) }
+                if numeric(text).is_none() && bgit.config.truth(text) is .Some(yes) { return .Some(std.bytes.of_str(if yes { "true" } else { "false" })) }
+            }
+            if numeric(text) is .Some(n) { return .Some(std.bytes.of_str("$n")) }
+            if oddly(text) { fail bgit.view.home.no("the number '$text' is written in a way bgit does not read") }
+            if soft { return .None }
+            if where.is_empty() { fail bgit.view.home.no("a value given on the command line does not fit its type") }
+            fail die("bad numeric config value '$text' for '${name(l)}'$at: invalid unit")
+        },
+        "bool-or-str" => {
+            if l.bare { return .Some(std.bytes.of_str("true")) }
+            if bgit.config.truth(text) is .Some(yes) { return .Some(std.bytes.of_str(if yes { "true" } else { "false" })) }
+            return .Some(l.value.clone())
+        },
+        _ => {},
+    }
+    let bad = bgit.view.home.stop(128, "fatal: bad config line ${l.line} in file $where\n")
+    if where.is_empty() { bad = bgit.view.home.no("a value given on the command line does not fit its type") }
+    if l.bare {
+        if soft && s.kind == "color" { fail bgit.view.home.no("a setting without a value has no colour") }
+        if soft {
+            std.sys.Stdio.eprintln("error: missing value for '${name(l)}'")
+            return .None
+        }
+        fail bgit.Refusal { code: bad.code.clone(), message: if where.is_empty() { bad.message.clone() } else { "error: missing value for '${name(l)}'\n${bad.message}" } }
+    }
+    match s.kind {
+        "path" => {
+            if text == "~" || text.starts_with("~/") {
+                let .Some(home) = std.sys.Env.var("HOME") else { fail bgit.view.home.no("a path starts with ~ and there is no HOME") }
+                return .Some(std.bytes.of_str("$home${text[1..text.len()]}"))
+            }
+            if text.starts_with("~") || text.starts_with("%(prefix)/") || text.starts_with(":(optional)") { fail bgit.view.home.no("the path '$text' is written in a way bgit does not follow") }
+            .Some(l.value.clone())
+        },
+        "color" => {
+            if bgit.pretty.paint(text) is .Some(c) { return .Some(std.bytes.of_str(c)) }
+            if soft { return .None }
+            fail bgit.Refusal { code: bad.code.clone(), message: if where.is_empty() { bad.message.clone() } else { "error: invalid color value: $text\n${bad.message}" } }
+        },
+        _ => {
+            if text == "never" || text == "false" { return .Some(std.bytes.of_str("0")) }
+            if text == "all" || text == "now" { return .Some(std.bytes.of_str("18446744073709551615")) }
+            let .Some(t) = bgit.when.parse(text, bgit.view.look.now()) else { fail bgit.view.home.no("'$text' is not a date bgit reads in full") }
+            .Some(std.bytes.of_str("$t"))
+        },
+    }
+}
+
+priv fn Shape.put(s: Shape, mut out: Vec<u8>, l: bgit.config.Row, soft: bool, list: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let value: Vec<u8> = []
+    if !s.only {
+        let .Some(got) = s.value(l, soft)? else { return }
+        value = got
+    }
+    let end: u8 = if s.nul { 0 } else { '\t' }
+    if s.scope {
+        out.push_str(l.scope)
+        out.push(end)
+    }
+    if s.origin {
+        let from = placed(s, l)
+        out.push_str(if from.is_empty() { "command line:" } else { "file:" })
+        if s.nul { out.push_str(from) } else { bgit.patch.push_path(mut out, "", from, true) }
+        out.push(end)
+    }
+    if s.names || s.only {
+        out.push_str(name(l))
+        if !s.only && !(l.bare && s.kind.is_empty()) { out.push(if s.nul { '\n' } else if list { '=' } else { ' ' }) }
+    }
+    if !s.only { out.push_bytes(value) }
+    out.push(if s.nul { 0 } else { '\n' })
+}
+
+priv fn known(text: str) -> Option<(str, str)> fails { bgit.Refusal } {
+    let last: Option<u64> = .None
+    let first: Option<u64> = .None
+    for i in 0..text.len() { if text.byte(i) == '.' {
+        last = .Some(i)
+        if first.is_none() { first = .Some(i) }
+    } }
+    let .Some(cut) = last else { fail bgit.view.home.stop(1, "error: key does not contain a section: $text\n") }
+    if cut == 0 { fail bgit.view.home.stop(1, "error: key does not contain a section: $text\n") }
+    if cut + 1 == text.len() { fail bgit.view.home.stop(1, "error: key does not contain variable name: $text\n") }
+    let start = first ?? 0
+    let d: [u8] = text
+    for i in 0..d.len() {
+        let c = d[i]
+        if i < start || i > cut {
+            let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+            if !fine || (i == cut + 1 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) { fail bgit.view.home.stop(1, "error: invalid key: $text\n") }
+        } else if c == '\n' { fail bgit.view.home.stop(1, "error: invalid key (newline): $text\n") }
+    }
+    let head = std.text.ascii_lower_str(text[0..start].clone())
+    let key = std.text.ascii_lower_str(text[cut + 1..text.len()].clone())
+    .Some((if start == cut { head } else { "$head${text[start..cut]}" }, key))
+}
+
+pub fn attributes() -> str needs { std.sys.Fs, std.sys.Env } { bgit.config.system_usual().replace("gitconfig", "gitattributes") }
+
+pub fn run(given: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    if !reads(given) { fail usage(if given.len() == 0 { "bgit config needs something to look for" } else { "bgit config only reads settings; use git to change them" }) }
+    let modern = given[0] == "get" || given[0] == "list"
+    let args = if modern { given[1..given.len()] } else { given }
+    let g = bgit.view.opts.read("config", args, TABLE, false)?
+    for one in ["--blob", "--get-urlmatch", "--url", "--append"] { if g.has(one) { fail usage("bgit config does not know $one yet; use git for this one") } }
+    if modern && ["--get", "--get-all", "--get-regexp", "-l", "--get-color", "--get-colorbool"].any({ one => g.has(one) }) { fail usage("bgit config ${given[0]} does not take that option") }
+    if !modern && ["--all", "--regexp", "--value", "--show-names"].any({ one => g.has(one) }) { fail usage("that option belongs to bgit config get") }
+    let ways: u64 = 0
+    for one in ["--get", "--get-all", "--get-regexp", "-l", "--get-color", "--get-colorbool"] { if g.has(one) { ways += 1 } }
+    if ways > 1 { fail usage("only one action at a time") }
+    let places: u64 = 0
+    for one in ["--global", "--system", "--local", "--worktree", "-f"] { if g.has(one) { places += 1 } }
+    if places > 1 { fail usage("only one config file at a time") }
+    if std.sys.Env.var("GIT_CONFIG").is_some() { fail bgit.view.home.no("GIT_CONFIG is set, which bgit does not follow") }
+    let kind = ""
+    let kinds: u64 = 0
+    for f in g.flags {
+        let one = match f.name {
+            "-t" => if f.off { "" } else { f.value.clone() },
+            "--bool" | "--int" | "--bool-or-int" | "--bool-or-str" | "--path" | "--expiry-date" => f.name[2..f.name.len()].clone(),
+            _ => continue,
+        }
+        if f.off && f.name != "-t" { fail usage("bgit config does not take --no-$one") }
+        if (!one.is_empty() || (f.name == "-t" && !f.off)) && !["bool", "int", "bool-or-int", "bool-or-str", "path", "expiry-date", "color"].any({ w => w == one }) { fail die("unrecognized --type argument, $one") }
+        if !kind.is_empty() && !one.is_empty() && kind != one { fail usage("only one type at a time") }
+        kind = one
+    }
+    bgit.view.guard.readable()?
+    bgit.settings.surrounded(["always", "config"])?
+    let found = bgit.view.home.seek()?
+    let home: Option<bgit.view.home.Home> = match found {
+        .Ok(h) => .Some(h.clone()),
+        .Err(_) => .None,
+    }
+    if home is .Some(h) {
+        bgit.view.trusted(h.repo)?
+        h.fit()?
+    }
+    let dir = if home is .Some(h) { h.repo.git_dir.clone() } else { "" }
+    let common = if home is .Some(h) { h.repo.common_dir.clone() } else { "" }
+    let shown = if home is .Some(h) { if h.repo.git_dir == h.repo.common_dir { if h.shown == "." { "config" } else { "${h.shown}/config" } } else { "${h.repo.common_dir}/config" } } else { "" }
+    let s = Shape { kind, names: g.has("--show-names"), only: g.has("--name-only"), nul: g.has("-z"), origin: g.has("--show-origin"), scope: g.has("--show-scope"), shown }
+    let deep = g.has("--includes")
+    let listing = given[0] == "list" || g.has("-l")
+    let from = ""
+    let scope = ""
+    if g.last("-f") is .Some(f) {
+        if f == "-" { fail usage("bgit config does not read standard input yet; use git for this one") }
+        let lead = if home is .Some(h) { h.repo.prefix.clone() } else { "" }
+        from = if f.starts_with("/") { f.clone() } else { "$lead$f" }
+        scope = "command"
+    } else if g.has("--global") {
+        let own = std.sys.Env.var_non_empty("GIT_CONFIG_GLOBAL") ?? {
+            let top = std.sys.Env.var_non_empty("HOME") ?? fail die("$$HOME not set")
+            let base = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$top/.config"
+            if bgit.view.home.seen("$top/.gitconfig").is_none() && bgit.view.home.seen("$base/git/config").is_some() { "$base/git/config" } else { "$top/.gitconfig" }
+        }
+        from = own
+        scope = "global"
+    } else if g.has("--system") {
+        from = bgit.config.system_file()
+        scope = "system"
+    } else if g.has("--local") || g.has("--worktree") {
+        if home.is_none() { fail die("${if g.has("--local") { "--local" } else { "--worktree" }} can only be used inside a git repository") }
+        from = s.shown.clone()
+        scope = if g.has("--local") { "local" } else { "worktree" }
+        let linked = scope == "worktree" && (dir != common || (bgit.disk.list("$common/worktrees")?).len() > 0)
+        if linked && !bgit.config.yes(bgit.config.local(git.Repo { root: "", git_dir: dir.clone(), common_dir: common.clone(), prefix: "", bare: false }), "extensions", "worktreeconfig", false) { fail bgit.view.home.stop(128, "fatal: --worktree cannot be used with multiple working trees unless the config\nextension worktreeConfig is enabled. Please read \"CONFIGURATION FILE\"\nsection in \"git help worktree\" for details\n") }
+        if scope == "worktree" && bgit.config.yes(bgit.config.local(git.Repo { root: "", git_dir: dir.clone(), common_dir: common.clone(), prefix: "", bare: false }), "extensions", "worktreeconfig", false) {
+            from = if s.shown.starts_with("/") || dir != common { "$dir/config.worktree" } else { "${s.shown}.worktree" }
+        }
+    }
+    let (rows, why) = if from.is_empty() { bgit.config.rows(dir, common) } else {
+        let base = if home is .Some(h) && !h.repo.root.is_empty() && !h.outside() { h.repo.root.clone() } else { std.path.resolve(".") catch { std.sys.IoError { .. } => fail die("Unable to read current working directory: No such file or directory") } }
+        let at = if from.starts_with("/") { from.clone() } else { "$base/$from" }
+        if listing && bgit.view.home.seen(at).is_none() && from != "/dev/null" { fail die("unable to read config file '$from': No such file or directory") }
+        s.shown = from.clone()
+        bgit.config.rows_of(at, scope, deep, dir)
+    }
+    if !why.is_empty() { fail bgit.view.home.no("the settings cannot be read the way Git would read them: $why") }
+    if g.flags.any({ f => f.name == "--includes" && f.off }) && from.is_empty() { fail usage("bgit config does not know --no-includes here yet; use git for this one") }
+    if g.has("--get-color") { return colour(g, rows, mut out)? }
+    if g.has("--get-colorbool") { return truth(g, rows, mut out)? }
+    if listing {
+        if g.words.len() > 0 { fail usage("listing the settings takes no names") }
+        s.names = true
+        for l in rows {
+            s.put(mut out, l, true, true)?
+            bgit.view.ask.brim(mut out)?
+        }
+        return 0
+    }
+    let many = g.has("--get-all") || g.has("--all") || g.has("--get-regexp")
+    let wild = g.has("--get-regexp") || g.has("--regexp")
+    if g.words.len() == 0 || g.words.len() > (if modern { 1 } else { 2 }) { fail usage("bgit config needs the name of one setting") }
+    if g.has("--get-regexp") { s.names = true }
+    let trial: Option<bgit.view.pattern.Pattern> = .None
+    let not = false
+    let exact = ""
+    let value: Option<str> = if modern { g.last("--value") } else if g.words.len() == 2 { .Some(g.words[1].clone()) } else { .None }
+    if g.has("--fixed-value") && value.is_none() { fail usage("--fixed-value only applies with 'value-pattern'") }
+    if value is .Some(p) {
+        if g.has("--fixed-value") { exact = p.clone() } else {
+            not = p.starts_with("!")
+            trial = .Some(bgit.view.pattern.Pattern.whole(if not { p[1..p.len()].clone() } else { p })?)
+        }
+    }
+    let hits: Vec<u64> = []
+    let sought: Option<(str, str)> = .None
+    let names: Option<bgit.view.pattern.Pattern> = .None
+    if wild {
+        let text = g.words[0].clone()
+        let low: Vec<u8> = []
+        let d: [u8] = text
+        let first = std.bytes.find_byte(d, 0, d.len(), '.')
+        let last = d.len()
+        while last > 0 && d[last - 1] != '.' { last -= 1 }
+        for i in 0..d.len() { low.push(if i < first || i >= last { std.text.ascii_lower(d[i]) } else { d[i] }) }
+        names = .Some(bgit.view.pattern.Pattern.whole(std.text.from_utf8_lossy(low))?)
+    } else { sought = known(g.words[0])? }
+    for i in 0..rows.len() {
+        let l = rows[i]
+        if names is .Some(p) { if !p.hits(name(l)) { continue } } else if sought is .Some(one) { if l.section != one.0 || l.key != one.1 { continue } }
+        if trial is .Some(p) { if p.hits(l.value) == not { continue } }
+        if g.has("--fixed-value") && !l.value.view_of().eq(exact) { continue }
+        hits.push(i)
+    }
+    if hits.len() == 0 {
+        if g.last("--default") is .Some(d) {
+            let row = bgit.config.Row { section: if sought is .Some(one) { one.0.clone() } else { "" }, key: if sought is .Some(one) { one.1.clone() } else { "" }, value: std.bytes.of_str(d), bare: false, from: "", scope: "command", line: 0 }
+            if s.value(row, true)?.is_none() { fail bgit.view.home.no("the default does not fit its type") }
+            s.put(mut out, row, false, false)?
+            return 0
+        }
+        return 1
+    }
+    if many { for i in hits { s.put(mut out, rows[i], false, false)? } } else { s.put(mut out, rows[hits[hits.len() - 1]], false, false)? }
+    0
+}
+
+priv fn colour(g: bgit.view.opts.Given, rows: Vec<bgit.config.Row>, mut out: Vec<u8>) -> u8 fails { bgit.Refusal } {
+    if g.words.len() == 0 || g.words.len() > 2 { fail usage("bgit config --get-color needs a name, and may have a default") }
+    let text: Option<str> = .None
+    if !g.words[0].is_empty() {
+        let .Some(one) = known(g.words[0])? else { return 1 }
+        for l in rows { if l.section == one.0 && l.key == one.1 { text = .Some(bgit.text_of(l.value) ?? "") } }
+    }
+    let say = text ?? (if g.words.len() == 2 { g.words[1].clone() } else { return 0 })
+    let .Some(code) = bgit.pretty.paint(say) else { fail bgit.view.home.no("'$say' is not a colour bgit reads") }
+    out.push_str(code)
+    0
+}
+
+priv fn truth(g: bgit.view.opts.Given, rows: Vec<bgit.config.Row>, mut out: Vec<u8>) -> u8 needs { std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    if g.words.len() == 0 || g.words.len() > 2 { fail usage("bgit config --get-colorbool needs a name") }
+    let .Some(one) = known(g.words[0])? else { return 1 }
+    let how: Option<Option<bool>> = .None
+    let usual: Option<Option<bool>> = .None
+    for l in rows {
+        let v = if l.bare { "true" } else { bgit.text_of(l.value) ?? "" }
+        if l.section == one.0 && l.key == one.1 { how = .Some(bgit.settings.colored(v)) }
+        if l.section == "color" && l.key == "ui" { usual = .Some(bgit.settings.colored(v)) }
+    }
+    if g.words[0] == "color.diff" && how.is_none() && rows.any({ l => l.section == "diff" && l.key == "color" }) { fail bgit.view.home.no("diff.color is set, which bgit does not follow here") }
+    let tty = if g.words.len() == 2 { bgit.config.truth(g.words[1]) ?? fail usage("'${g.words[1]}' is neither true nor false") } else { std.sys.Stdio.is_tty(1) }
+    let term = std.sys.Env.var("TERM") ?? "dumb"
+    let on = (how ?? (usual ?? .None)) ?? (tty && term != "dumb" && term != "")
+    if g.words.len() == 2 {
+        out.push_str(if on { "true\n" } else { "false\n" })
+        return 0
+    }
+    if on { 0 } else { 1 }
+}

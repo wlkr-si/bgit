@@ -1,0 +1,215 @@
+namespace bgit.view.home
+
+pub struct Home {
+    pub repo: git.Repo
+    pub shown: str
+    pub given: bool
+    pub here: str
+    pub within: bool
+    pub naked: bool
+    pub index: str
+    pub objects: str
+    pub own: str
+    pub text: str
+}
+
+priv struct Spot {
+    dir: str
+    shown: str
+    top: str
+}
+
+pub fn stop(code: u8, text: str) -> bgit.Refusal { bgit.Refusal { code: "git $code", message: text.clone() } }
+
+pub fn die(text: str) -> bgit.Refusal { stop(128, "fatal: $text\n") }
+
+pub fn no(why: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "$why; use git for this one" } }
+
+priv fn real(path: str) -> Option<str> needs { std.sys.Fs } { try std.path.resolve(path) }
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+pub fn seen(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) }
+
+priv fn device(path: str) -> u64 needs { std.sys.Fs } {
+    let .Some(st) = seen(path) else { return 0 }
+    st.dev
+}
+
+priv fn headed(dir: str) -> bool needs { std.sys.Fs } {
+    let link: Option<str> = try std.sys.Fs.read_link("$dir/HEAD")
+    if link is .Some(to) { return to.starts_with("refs/") }
+    let .Some(text) = bgit.disk.maybe("$dir/HEAD") else { return false }
+    if text.starts_with("ref:") { return text[4..text.len()].trim().starts_with("refs/") }
+    bgit.Id.from_hex(text).is_some()
+}
+
+pub fn shared(dir: str) -> str needs { std.sys.Fs } {
+    let .Some(text) = bgit.disk.maybe("$dir/commondir") else { return dir.clone() }
+    let to: str = text.trim_end().clone()
+    if to.starts_with("/") { to } else { real("$dir/$to") ?? "$dir/$to" }
+}
+
+pub fn valid(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !headed(dir) { return false }
+    let common = shared(dir)
+    there(std.sys.Env.var_non_empty("GIT_OBJECT_DIRECTORY") ?? "$common/objects") && there("$common/refs")
+}
+
+priv fn followed(file: str) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let .Some(text) = bgit.disk.maybe(file) else { fail die("error reading $file") }
+    if !text.starts_with("gitdir: ") { fail die("invalid gitfile format: $file") }
+    let end = text.len()
+    while end > 8 && (text.byte(end - 1) == '\n' || text.byte(end - 1) == '\r') { end -= 1 }
+    if end == 8 { fail die("no path in gitfile: $file") }
+    let to: str = text[8..end].clone()
+    if !to.starts_with("/") {
+        let cut = file.len()
+        while cut > 0 && file.byte(cut - 1) != '/' { cut -= 1 }
+        to = "${file[0..cut]}$to"
+    }
+    if !valid(to) { fail die("gitfile does not point to a valid repository: $file") }
+    real(to) ?? to
+}
+
+priv fn entered(at: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let .Some(st) = seen(at) else { return .None }
+    if st.kind is .Dir { return if valid(at) { .Some(at.clone()) } else { .None } }
+    if !(st.kind is .File) { fail die("not a regular file: '$at'") }
+    .Some(followed(at)?)
+}
+
+priv fn search(here: str) -> Result<Spot, str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let roofs: Vec<str> = []
+    let plain = false
+    for one in (std.sys.Env.var("GIT_CEILING_DIRECTORIES") ?? "").split(":") {
+        if one.is_empty() { plain = true } else if one.starts_with("/") { roofs.push(if plain { one.clone() } else { real(one) ?? one.clone() }) }
+    }
+    let across = bgit.config.truth(std.sys.Env.var("GIT_DISCOVERY_ACROSS_FILESYSTEM") ?? "") == .Some(true)
+    let first = if across { 0 } else { device(here) }
+    let up = here.clone()
+    while true {
+        let lead = if up == "/" { "" } else { up.clone() }
+        if entered("$lead/.git")? is .Some(dir) {
+            let plainly = dir == "$lead/.git"
+            return .Ok(Spot { shown: if plainly { ".git" } else { dir.clone() }, dir, top: up })
+        }
+        if valid(up) { return .Ok(Spot { shown: if up == here { "." } else { up.clone() }, dir: up, top: "" }) }
+        if up == "/" { break }
+        let parent = std.path.parent(up) catch { NotFound => break }
+        if parent.is_empty() { parent = "/" }
+        if roofs.contains(parent) { break }
+        if !across && device(parent) != first { return .Err("fatal: not a git repository (or any parent up to mount point $parent)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n") }
+        up = parent
+    }
+    .Err("fatal: not a git repository (or any of the parent directories): .git\n")
+}
+
+priv fn below(top: str, path: str) -> Option<str> {
+    if path == top { return .Some("") }
+    let lead = if top == "/" { "/" } else { "$top/" }
+    if path.starts_with(lead) { .Some("${path[lead.len()..path.len()]}/") } else { .None }
+}
+
+pub fn seek() -> Result<Home, str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let here = std.path.resolve(".") catch { std.sys.IoError { .. } => fail die("Unable to read current working directory: No such file or directory") }
+    let named = std.sys.Env.var_non_empty("GIT_DIR")
+    let spot = if named is .Some(given) {
+        let st = seen(given)
+        let dir = if st is .Some(s) && s.kind is .File { followed(given)? } else { given.clone() }
+        if !valid(dir) { return .Err("fatal: not a git repository: '$given'\n") }
+        Spot { shown: dir.clone(), dir: real(dir) ?? dir, top: "" }
+    } else {
+        match search(here)? {
+            .Ok(s) => s,
+            .Err(why) => return .Err(why),
+        }
+    }
+    let common = shared(spot.dir)
+    let repo = git.Repo { root: "", git_dir: spot.dir.clone(), common_dir: common.clone(), prefix: "", bare: false }
+    if std.sys.Env.var_non_empty("GIT_COMMON_DIR") is .Some(set) && (real(set) ?? set) != common { fail no("GIT_COMMON_DIR is set, and bgit does not follow it") }
+    let own = bgit.config.local(repo)
+    let bare = bgit.config.yes(own, "core", "bare", false)
+    let tree = std.sys.Env.var_non_empty("GIT_WORK_TREE")
+    let set = if tree is .Some(_) || spot.dir != common { Option<str>.None } else { bgit.config.get(own, "core", "worktree") }
+    if set is .Some(w) { tree = .Some(if w.starts_with("/") { w } else { "${spot.dir}/$w" }) }
+    let top = ""
+    let explicit = named.is_some() || tree.is_some()
+    if tree is .Some(w) {
+        top = std.path.resolve(w) catch { std.sys.IoError { .. } => w.clone() }
+        let up = std.path.parent(top) ?? "/"
+        if !there(top) && !up.is_empty() && !there(up) {
+            while !there(std.path.parent(up) ?? "/") { up = std.path.parent(up) ?? "/" }
+            fail die("Invalid path '$up': No such file or directory")
+        }
+    } else if explicit {
+        if !bare { top = here.clone() }
+    } else if !bare {
+        top = spot.top.clone()
+    }
+    let prefix = if top.is_empty() { "" } else { below(top, here) ?? "" }
+    let shown = spot.shown.clone()
+    if explicit && (!prefix.is_empty() || (named.is_none() && here != spot.top && !spot.top.is_empty())) { shown = spot.dir.clone() }
+    if shown == ".git" && top.is_empty() && here != spot.top { shown = spot.dir.clone() }
+    let index = std.sys.Env.var_non_empty("GIT_INDEX_FILE") ?? "${spot.dir}/index"
+    if !index.starts_with("/") { index = if top.is_empty() { "$here/$index" } else { "$top/$index" } }
+    let objects = std.sys.Env.var_non_empty("GIT_OBJECT_DIRECTORY") ?? "$common/objects"
+    if !objects.starts_with("/") { objects = if top.is_empty() { "$here/$objects" } else { "$top/$objects" } }
+    .Ok(Home {
+        repo: git.Repo { root: top.clone(), prefix, bare: bare && top.is_empty(), ..repo }, shown, given: named.is_some(), here: here.clone(), within: below(spot.dir, if !top.is_empty() && below(top, here).is_some() { top.clone() } else { here }).is_some(),
+        naked: top.is_empty() && bgit.config.yes(own, "core", "bare", true), index, objects, own, text: "",
+    })
+}
+
+pub fn find() -> Home needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    match seek()? {
+        .Ok(h) => h,
+        .Err(why) => fail stop(128, why),
+    }
+}
+
+pub fn Home.outside(h: Home) -> bool { !h.repo.root.is_empty() && below(h.repo.root, h.here).is_none() }
+
+pub fn Home.climb(h: Home) -> str {
+    let out = ""
+    for i in 0..h.repo.prefix.len() { if h.repo.prefix.byte(i) == '/' { out.push("../") } }
+    out
+}
+
+pub fn Home.settle(mut h: Home) needs { std.sys.Fs, std.sys.Env } {
+    h.text = bgit.config.all(h.repo)
+}
+
+priv const NEWER: [str; 6] = ["noop-v1", "objectformat", "compatobjectformat", "refstorage", "relativeworktrees", "submodulepathconfig"]
+
+pub fn Home.fit(h: Home) needs { std.sys.Env } fails { bgit.Refusal } {
+    let level = bgit.config.get(h.own, "core", "repositoryformatversion") ?? "0"
+    if level != "0" && level != "1" { fail no("this repository has format $level, which bgit does not know") }
+    for l in bgit.config.entries(h.own) {
+        if l.section != "extensions" { continue }
+        if level == "0" && NEWER.any({ one => one == l.key }) { fail no("extensions.${l.key} needs a newer core.repositoryformatversion than this repository has, and Git stops there") }
+        let fine = match l.key {
+            "objectformat" => l.value == "sha1",
+            "refstorage" => l.value == "files",
+            "noop" | "noop-v1" | "preciousobjects" | "partialclone" | "worktreeconfig" | "relativeworktrees" | "submodulepathconfig" => true,
+            _ => level == "0",
+        }
+        if !fine { fail no(if l.key == "objectformat" { "this repository names its pieces with ${l.value}, which bgit does not read" } else { "this repository uses extensions.${l.key}, which bgit does not know" }) }
+    }
+    for name in ["GIT_NAMESPACE", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_ATTR_SOURCE"] { if std.sys.Env.var_non_empty(name).is_some() { fail no("$name is set, which bgit does not follow") } }
+}
+
+pub fn resolved(at: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let .Some(st) = seen(at) else { return .None }
+    if st.kind is .Dir { return if valid(at) { .Some(at.clone()) } else { .None } }
+    let .Some(text) = bgit.disk.maybe(at) else { return .None }
+    if !text.starts_with("gitdir: ") { return .None }
+    .Some(followed(at)?)
+}
+
+pub fn over(at: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    match search(at)? {
+        .Ok(s) => .Some((s.top.clone(), s.dir.clone())),
+        .Err(_) => .None,
+    }
+}

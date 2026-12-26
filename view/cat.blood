@@ -1,0 +1,324 @@
+namespace bgit.view.cat
+
+priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
+
+priv fn usage(text: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: text.clone() } }
+
+priv const FIELDS: [str; 7] = ["objectname", "objecttype", "objectsize", "objectsize:disk", "deltabase", "rest", "objectmode"]
+priv const USUAL: str = "%(objectname) %(objecttype) %(objectsize)"
+
+priv struct Batch {
+    pieces: Vec<bgit.view.format.Piece>
+    whole: bool
+    split: bool
+    level: u8
+    cut: u8
+    stop: u8
+    plain: bool
+}
+
+priv fn Batch.put(b: Batch, mut out: Vec<u8>, v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id, mode: u32, rest: [u8]) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let kind: u8 = 0
+    let size: u64 = 0
+    let ready = false
+    if !b.whole && b.level < 2 {
+        if v.find(id) is .Some(spot) {
+            kind = bgit.vault.kind_at(v.pack(spot.pack).bytes(), spot.offset)
+            ready = b.level == 0 || (kind > 0 && kind < 5)
+        } else if b.level == 0 { ready = true }
+    } else if !b.whole && v.find(id) is .Some(spot) {
+        kind = bgit.vault.kind_at(v.pack(spot.pack).bytes(), spot.offset)
+        if kind > 0 && kind < 5 {
+            size = r.size(v, id)?
+            ready = true
+        }
+    }
+    if !ready {
+        kind = r.load(v, id)?
+        size = r.data.len()
+    }
+    if b.plain {
+        id.push_hex(mut out, 40)
+        out.push(' ')
+        out.push_str(bgit.view.revs.kind_name(kind))
+        out.push(' ')
+        out.push_u64(size)
+    } else {
+        for p in b.pieces {
+            let .Some(a) = p.atom else {
+                out.push_bytes(p.plain)
+                continue
+            }
+            match a.name {
+                "objectname" => id.push_hex(mut out, 40),
+                "objecttype" => out.push_str(bgit.view.revs.kind_name(kind)),
+                "objectsize" => out.push_u64(size),
+                "objectsize:disk" => out.push_u64(bgit.view.format.disk(v, id)),
+                "deltabase" => bgit.view.format.base(v, id).push_hex(mut out, 40),
+                "objectmode" => if mode > 0 { bgit.view.files.octal(mut out, mode) },
+                _ => out.push_bytes(rest),
+            }
+        }
+    }
+    out.push(b.stop)
+    if b.whole {
+        out.push_bytes(r.data)
+        out.push(b.stop)
+    }
+}
+
+priv fn Batch.line(b: Batch, mut out: Vec<u8>, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut f: bgit.view.revs.Finder, given: [u8]) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let line = given
+    let rest: [u8] = ""
+    if b.split {
+        let cut: u64 = 0
+        while cut < line.len() && line[cut] != ' ' && line[cut] != '\t' { cut += 1 }
+        let from = cut
+        while from < line.len() && (line[from] == ' ' || line[from] == '\t') { from += 1 }
+        rest = line[from..line.len()]
+        line = line[0..cut]
+    }
+    let id: Option<bgit.Id> = if line.len() == 40 { bgit.Id.from_hex(line) } else { .None }
+    let mode: u32 = 0
+    if id is .None {
+        let .Some(name) = bgit.text_of(line) else { fail bgit.view.home.no("a name on standard input is not UTF-8 text") }
+        f.told = false
+        if f.find(v, name, .Any, false)? is .Some(hit) {
+            id = .Some(hit.id)
+            mode = hit.mode
+        } else if f.told {
+            out.push_bytes(line)
+            out.push_str(" ambiguous")
+            out.push(b.stop)
+            return
+        }
+    }
+    let .Some(one) = id else {
+        out.push_bytes(line)
+        out.push_str(" missing")
+        out.push(b.stop)
+        return
+    }
+    if !f.has(v, one)? {
+        if mode == bgit.index.LINK {
+            one.push_hex(mut out, 40)
+            out.push_str(" submodule")
+        } else {
+            out.push_bytes(line)
+            out.push_str(" missing")
+        }
+        out.push(b.stop)
+        return
+    }
+    b.put(mut out, v, mut r, one, mode, rest)?
+}
+
+priv fn Batch.every(b: Batch, v: bgit.vault.Vault) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let ids: Vec<bgit.Id> = Vec.with_capacity(v.objects())
+    for i in 0..v.count() {
+        let p = v.pack(i)
+        for n in 0..p.count { ids.push(p.id(n)) }
+    }
+    for dir in v.homes() {
+        for a in 0u64..256u64 {
+            let hex: Vec<u8> = []
+            let digits: [u8] = "0123456789abcdef"
+            hex.push(digits[a / 16])
+            hex.push(digits[a % 16])
+            let lead = std.text.from_utf8_lossy(hex)
+            let names = try { std.sys.Fs.list("$dir/$lead")? } catch { std.sys.IoError { .. } => continue }
+            for e in names { if e.name.len() == 38 && bgit.Id.from_hex("$lead${e.name}") is .Some(id) { ids.push(id) } }
+        }
+    }
+    ids.sort_unstable_by { x, y => x.cmp(y) }
+    ids.dedup()
+    let size: u64 = if b.whole { 64 } else { 1024 }
+    let belt = bgit.crew.Belt.new((ids.len() + size - 1) / size, false)
+    let crew = std.tasks.run_workers(belt.hands()) { _n =>
+        let r = bgit.vault.Reader.new()
+        let trouble: Option<bgit.Refusal> = .None
+        while belt.take() is .Some(c) {
+            let out = belt.sheet()
+            for i in c * size..std.num.min(c * size + size, ids.len()) {
+                if trouble.is_some() { break }
+                try { b.put(mut out, v, mut r, ids[i], 0, "")? } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
+            }
+            if trouble.is_some() { belt.stop() }
+            belt.give(c, move out)
+        }
+        trouble
+    }
+    belt.close()?
+    for w in crew { if w is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } } }
+}
+
+priv fn Batch.feed(b: Batch, mut out: Vec<u8>, v: bgit.vault.Vault, mut d: bgit.view.ask.Desk, orders: bool, held: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let r = bgit.vault.Reader.new()
+    let have = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let queue: Vec<Vec<u8>> = []
+    let done = false
+    d.find.hexes = false
+    while !done {
+        let got = try { std.sys.Stdio.read_in(mut have)? } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { done = true }
+        while at < have.len() {
+            let end = std.bytes.find_byte(have.view_of(), at, have.len(), b.cut)
+            if end == have.len() && !done { break }
+            let line = have.view_of()[at..end].to_vec()
+            line.truncate(std.bytes.find_byte(line, 0, line.len(), 0))
+            at = end + 1
+            if !orders {
+                b.line(mut out, v, mut r, mut d.find, line)?
+                bgit.view.ask.brim(mut out)?
+                continue
+            }
+            if line.view_of().eq("flush") {
+                if !held { fail die("flush is only for --buffer mode") }
+                for one in queue { b.order(mut out, v, mut r, mut d.find, one)? }
+                queue.clear()
+                bgit.view.ask.spill(mut out)?
+                continue
+            }
+            if held { queue.push(line) } else { b.order(mut out, v, mut r, mut d.find, line)? }
+        }
+        if at > 0 && at >= have.len() {
+            have.clear()
+            at = 0
+        }
+        if !held { bgit.view.ask.spill(mut out)? }
+    }
+    for one in queue { b.order(mut out, v, mut r, mut d.find, one)? }
+}
+
+priv fn Batch.order(b: Batch, mut out: Vec<u8>, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut f: bgit.view.revs.Finder, line: [u8]) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let text = std.text.from_utf8_lossy(line)
+    if line.len() == 0 { fail die("empty command in input") }
+    if line[0] == ' ' || line[0] == '\t' { fail die("whitespace before command: '$text'") }
+    for word in ["contents", "info"] {
+        if !line.starts_with(word) { continue }
+        if line.len() > word.len() && line[word.len()] != ' ' { continue }
+        if line.len() <= word.len() { fail die("$word requires arguments") }
+        let one = Batch { pieces: b.pieces.clone(), whole: word == "contents", ..b }
+        one.line(mut out, v, mut r, mut f, line[word.len() + 1..line.len()])?
+        bgit.view.ask.brim(mut out)?
+        return
+    }
+    if line.starts_with("flush ") { fail die("flush takes no arguments") }
+    if line.starts_with("mailmap") { fail bgit.view.home.no("the mailmap command of --batch-command is one bgit does not follow") }
+    fail die("unknown command: '$text'")
+}
+
+priv fn dressed(mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, mut out: Vec<u8>, name: str, path: str, filters: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let .Some(hit) = d.find.find(v, name, .Any, true)? else { fail die("Not a valid object name $name") }
+    let where = if path.is_empty() { hit.path.clone() } else { path.clone() }
+    if where.is_empty() && !name.contains(":") { fail die("<object>:<path> required, only <object> '$name' given") }
+    let kind = d.find.r.load(v, hit.id)?
+    if kind != bgit.vault.BLOB {
+        if !filters { fail bgit.view.home.no("--textconv of something that is not a file") }
+        out.push_bytes(d.find.r.data)
+        return
+    }
+    let data = d.find.r.data.clone()
+    let habits = bgit.attrs.habits(d.home.repo)
+    let x = bgit.index.read_at(d.home.index)?
+    habits.spare = d.spare(v, x)?
+    let a = bgit.attrs.Attrs.under(if d.home.repo.root.is_empty() { d.home.repo.git_dir.clone() } else { d.home.repo.root.clone() }, habits)
+    let how = a.of(std.bytes.of_str(where))
+    if how.odd { fail bgit.attrs.oddly(where) }
+    if (filters && (how.filter || how.coded)) || (!filters && how.outside) { fail bgit.view.home.no("the attributes send $where through a program or another encoding, which bgit does not do") }
+    if filters { bgit.dress.wear(mut data, how, hit.id) }
+    out.push_bytes(data)
+}
+
+priv const TABLE: [str; 19] = [
+    "!-e", "!-p", "!-t", "!-s", "--batch?", "--batch-check?", "--batch-command?", "--batch-all-objects", "!-z", "!-Z", "--buffer", "--unordered", "--follow-symlinks", "--textconv", "--filters", "--path=", "--use-mailmap --mailmap", "--filter=", "--allow-unknown-type",
+]
+
+pub fn run(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let g = bgit.view.opts.read("cat-file", args, TABLE, false)?
+    for one in ["--unordered", "--follow-symlinks", "--use-mailmap", "--filter", "--allow-unknown-type"] { if g.has(one) { fail usage("bgit cat-file does not know $one yet; use git for this one") } }
+    let modes: Vec<str> = []
+    for one in ["-e", "-p", "-t", "-s", "--batch", "--batch-check", "--batch-command", "--textconv", "--filters"] { if g.has(one) { modes.push(one.clone()) } }
+    if modes.len() > 1 { fail usage("bgit cat-file does not take ${modes[0]} and ${modes[1]} together") }
+    let mode = if modes.len() == 1 { modes[0].clone() } else { "" }
+    let batch = mode.starts_with("--batch")
+    let all = g.has("--batch-all-objects")
+    if !batch && (all || g.has("-z") || g.has("-Z") || g.has("--buffer")) { fail usage("those options need --batch or --batch-check") }
+    if batch && (g.words.len() > 0 || g.has("--path")) { fail usage("bgit cat-file $mode takes names from standard input, not from the command line") }
+    if g.has("--path") && mode != "--textconv" && mode != "--filters" { fail usage("--path needs --textconv or --filters") }
+    if !batch && g.words.len() != (if mode.is_empty() { 2 } else { 1 }) { fail usage("bgit cat-file needs ${if mode.is_empty() { "a type and a name" } else { "one name" }}") }
+    let d = bgit.view.ask.opened(["cat-file"])?
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    if batch {
+        let format = g.last(mode) ?? ""
+        let given = !format.is_empty()
+        let pieces = bgit.view.files.compile(if given { format } else { USUAL.clone() }, FIELDS, "cat-file")?
+        let level: u8 = 0
+        for p in pieces { if p.atom is .Some(a) { level = std.num.max(level, if a.name == "objecttype" { 1 } else if a.name == "objectsize" { 2 } else { 0 }) } }
+        let b = Batch {
+            split: pieces.any({ p => if p.atom is .Some(a) { a.name == "rest" } else { false } }), whole: mode == "--batch", level, cut: if g.has("-z") || g.has("-Z") { 0 } else { '\n' }, stop: if g.has("-Z") { 0 } else { '\n' }, plain: !given, pieces,
+        }
+        if all {
+            if mode == "--batch-command" { fail usage("--batch-all-objects and --batch-command do not go together") }
+            b.every(v)?
+            return 0
+        }
+        b.feed(mut out, v, mut d, mode == "--batch-command", g.has("--buffer"))?
+        return 0
+    }
+    let name = g.words[g.words.len() - 1].clone()
+    if mode == "--textconv" || mode == "--filters" {
+        dressed(mut d, v, mut out, name, g.last("--path") ?? "", mode == "--filters")?
+        return 0
+    }
+    let .Some(hit) = d.find.find(v, name, .Any, true)? else { fail die("Not a valid object name $name") }
+    let there = d.find.has(v, hit.id)?
+    let r = bgit.vault.Reader.new()
+    match mode {
+        "-e" => return if there { 0 } else { 1 },
+        "-t" | "-s" => {
+            if !there { fail die("git cat-file: could not get object info") }
+            let one = bgit.view.format.read(v, mut r, hit.id, if mode == "-t" { 1 } else { 2 }, name)?
+            out.push_str(if mode == "-t" { bgit.view.revs.kind_name(one.kind) } else { "${one.size}" })
+            out.push('\n')
+        },
+        "-p" => {
+            if !there { fail die("Not a valid object name $name") }
+            if r.load(v, hit.id)? == bgit.vault.TREE {
+                let quote = bgit.config.yes(d.home.text, "core", "quotepath", true)
+                let at: u64 = 0
+                while at < r.data.len() {
+                    let row = bgit.compare.row(r.data, mut at)
+                    bgit.view.files.octal(mut out, row.mode)
+                    out.push_str(if bgit.compare.is_tree(row.mode) { " tree " } else if row.mode == bgit.index.LINK { " commit " } else { " blob " })
+                    bgit.Id.at(r.data, row.end + 1).push_hex(mut out, 40)
+                    out.push('\t')
+                    bgit.patch.push_path(mut out, "", r.data.view_range(row.name, row.end), quote)
+                    out.push('\n')
+                }
+            } else { out.push_bytes(r.data) }
+        },
+        _ => {
+            let want = g.words[0].clone()
+            if !["blob", "tree", "commit", "tag"].any({ one => one == want }) { fail die("invalid object type \"$want\"") }
+            let id = hit.id
+            let bad = die("git cat-file $name: bad file")
+            for _ in 0u64..64u64 {
+                if !d.find.has(v, id)? { fail bad }
+                let kind = r.load(v, id)?
+                if bgit.view.revs.kind_name(kind) == want {
+                    out.push_bytes(r.data)
+                    return 0
+                }
+                if kind == bgit.vault.TAG && bgit.names.target(r.data) is .Some(t) { id = t.0 } else if kind == bgit.vault.COMMIT && want == "tree" {
+                    let none: Vec<bgit.Id> = []
+                    id = bgit.history.facts(r.data, mut none)?.tree
+                } else { fail bad }
+            }
+            fail bad
+        },
+    }
+    0
+}

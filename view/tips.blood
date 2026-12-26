@@ -1,0 +1,290 @@
+namespace bgit.view.tips
+
+@derive(Copy, Eq)
+pub enum State { Fine, Broken, Misnamed, Dangling, Lost }
+
+pub struct Tip {
+    pub name: str
+    pub id: bgit.Id
+    pub link: str
+    pub state: State
+}
+
+pub struct Store {
+    priv git: str
+    priv common: str
+    priv packed: Vec<u8>
+    priv read: bool
+    priv sorted: bool
+    priv from: u64
+}
+
+pub enum Raw { None, Broken, Id { id: bgit.Id }, Link { to: str } }
+
+pub fn Store.new(git_dir: str, common: str) -> Store { Store { git: git_dir.clone(), common: common.clone(), packed: [], read: false, sorted: false, from: 0 } }
+
+priv fn odd(c: u8) -> bool { c < 33 || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '[' || c == '\\' }
+
+pub fn formed(name: str, single: bool, star: bool) -> bool {
+    let d: [u8] = name
+    if d.len() == 0 || name == "@" || d[d.len() - 1] == '.' || d[d.len() - 1] == '/' { return false }
+    let parts: u64 = 0
+    let stars: u64 = 0
+    let start: u64 = 0
+    for i in 0..d.len() + 1 {
+        if i == d.len() || d[i] == '/' {
+            let one = d[start..i]
+            if one.len() == 0 || one[0] == '.' || one.ends_with(".lock") { return false }
+            parts += 1
+            start = i + 1
+            continue
+        }
+        let c = d[i]
+        if c == '*' { stars += 1 } else if odd(c) { return false }
+        if i > 0 && ((c == '.' && d[i - 1] == '.') || (c == '{' && d[i - 1] == '@')) { return false }
+    }
+    (single || parts > 1) && stars <= (if star { 1 } else { 0 })
+}
+
+pub fn rooted(name: str) -> bool {
+    let d: [u8] = name
+    d.len() > 0 && d.all({ c => (c >= 'A' && c <= 'Z') || c == '-' || c == '_' })
+}
+
+pub fn safe(name: str) -> bool {
+    if name.starts_with("refs/") {
+        let rest: str = name[5..name.len()].clone()
+        if rest.is_empty() || rest.starts_with("/") { return false }
+        return !rest.split("/").any({ part => part == ".." || part == "." })
+    }
+    rooted(name)
+}
+
+priv fn own(name: str) -> bool { !name.starts_with("refs/") || name.starts_with("refs/bisect/") || name.starts_with("refs/worktree/") || name.starts_with("refs/rewritten/") }
+
+pub fn Store.dir(s: Store, name: str) -> (str, str) {
+    if name.starts_with("main-worktree/") { return (s.common.clone(), name[14..name.len()].clone()) }
+    if name.starts_with("worktrees/") {
+        let cut = name.find_from("/", 10) ?? name.len()
+        if cut < name.len() { return ("${s.common}/${name[0..cut]}", name[cut + 1..name.len()].clone()) }
+    }
+    (if own(name) { s.git.clone() } else { s.common.clone() }, name.clone())
+}
+
+priv fn Store.open(mut s: Store) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if s.read { return }
+    s.read = true
+    s.packed = try { bgit.disk.bytes("${s.common}/packed-refs")? } catch { std.sys.IoError { kind, .. } => {
+        if kind is .NotFound { return }
+        fail bgit.view.home.no("${s.common}/packed-refs cannot be read (${kind.message()})")
+    } }
+    if s.packed.view_of().starts_with("# pack-refs with:") {
+        let end = std.bytes.find_byte(s.packed, 0, s.packed.len(), '\n')
+        s.sorted = std.bytes.find(s.packed, 0, end, " sorted") < end
+        s.from = std.num.min(end + 1, s.packed.len())
+    }
+}
+
+priv fn unpacked() -> bgit.Refusal { bgit.view.home.no("packed-refs cannot be understood") }
+
+priv fn line_at(d: [u8], at: u64) -> u64 fails { bgit.Refusal } {
+    let end = std.bytes.find_byte(d, at, d.len(), '\n')
+    if end >= d.len() || end < at + 42 || d[at + 40] != ' ' { fail unpacked() }
+    end
+}
+
+priv fn Store.packed_id(mut s: Store, name: str) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    s.open()?
+    let d = s.packed.view_of()
+    let want: [u8] = name
+    if !s.sorted {
+        let at = s.from
+        while at < d.len() {
+            if d[at] == '^' || d[at] == '#' {
+                at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+                continue
+            }
+            let end = line_at(d, at)?
+            if d[at + 41..end].eq(want) { return bgit.Id.from_hex(d[at..at + 40]) }
+            at = end + 1
+        }
+        return .None
+    }
+    let lo = s.from
+    let hi = d.len()
+    while lo < hi {
+        let at = lo + (hi - lo) / 2
+        while at > lo && d[at - 1] != '\n' { at -= 1 }
+        while at > lo && d[at] == '^' {
+            at -= 1
+            while at > lo && d[at - 1] != '\n' { at -= 1 }
+        }
+        if d[at] == '^' { fail unpacked() }
+        let end = line_at(d, at)?
+        let next = end + 1
+        if next < d.len() && d[next] == '^' { next = std.bytes.find_byte(d, next, d.len(), '\n') + 1 }
+        match std.bytes.cmp(d[at + 41..end], want) {
+            .Equal => return bgit.Id.from_hex(d[at..at + 40]),
+            .Less => lo = std.num.min(next, d.len()),
+            .Greater => hi = at,
+        }
+    }
+    .None
+}
+
+pub fn told(text: [u8]) -> Raw {
+    if text.starts_with("ref:") {
+        let from: u64 = 4
+        while from < text.len() && bgit.blank(text[from]) { from += 1 }
+        let to = text.len()
+        while to > from && bgit.blank(text[to - 1]) { to -= 1 }
+        let .Some(name) = bgit.text_of(text[from..to]) else { return .Broken }
+        return .Link { to: name }
+    }
+    let .Some(id) = bgit.Id.from_hex(text) else { return .Broken }
+    if text.len() > 40 && !bgit.blank(text[40]) { return .Broken }
+    .Id { id }
+}
+
+pub fn Store.raw(mut s: Store, name: str) -> Raw needs { std.sys.Fs } fails { bgit.Refusal } {
+    let (dir, rest) = s.dir(name)
+    let path = "$dir/$rest"
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if st is .Some(one) {
+        if one.kind is .Symlink {
+            let to: Option<str> = try std.sys.Fs.read_link(path)
+            if to is .Some(to) && to.starts_with("refs/") && formed(to, false, false) { return .Link { to } }
+        }
+        if one.kind is .File | .Symlink {
+            let text: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded(path, 65_536)
+            match text {
+                .Ok(b) => return told(b.view_of()),
+                .Err(e) => if !(e.kind is .NotFound) { return .Broken },
+            }
+        }
+    }
+    if own(rest) && !rest.starts_with("refs/") { return .None }
+    if s.packed_id(rest)? is .Some(id) { .Id { id } } else { .None }
+}
+
+pub fn Store.follow(mut s: Store, name: str) -> Tip needs { std.sys.Fs } fails { bgit.Refusal } {
+    let at = name.clone()
+    let link = ""
+    for _ in 0u64..6u64 {
+        match s.raw(at)? {
+            .None => return Tip { name: at, id: bgit.NONE, link, state: .Dangling },
+            .Broken => return Tip { name: at, id: bgit.NONE, link, state: .Broken },
+            .Id { id } => return Tip { name: at, id, link, state: .Fine },
+            .Link { to } => {
+                if link.is_empty() { link = to.clone() }
+                if !formed(to, true, false) || !safe(to) { return Tip { name: at, id: bgit.NONE, link, state: .Lost } }
+                at = to
+            },
+        }
+    }
+    Tip { name: at, id: bgit.NONE, link, state: .Lost }
+}
+
+pub fn Store.id(mut s: Store, name: str) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let t = s.follow(name)?
+    if t.state is .Fine { .Some(t.id) } else { .None }
+}
+
+priv fn Store.walk(s: Store, root: str, under: str, mut out: Vec<str>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let found = try { std.sys.Fs.list_lossless("$root/$under")? } catch { std.sys.IoError { .. } => return }
+    if found.invalid.len() > 0 { fail bgit.view.home.no("a branch or tag name under $root/$under is not UTF-8 text, which bgit cannot read") }
+    for e in found.entries {
+        if e.name.starts_with(".") || e.name.ends_with(".lock") { continue }
+        let path = "$under${e.name}"
+        let folder = e.kind is .Dir
+        if e.kind is .Symlink {
+            let st = bgit.view.home.seen("$root/$path")
+            folder = if st is .Some(one) { one.kind is .Dir } else { false }
+        }
+        if folder { s.walk(root, "$path/", mut out)? } else { out.push(path) }
+    }
+}
+
+pub fn Store.list(mut s: Store, lead: str) -> Vec<Tip> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let cut = lead.len()
+    while cut > 0 && lead.byte(cut - 1) != '/' { cut -= 1 }
+    let under: str = if cut < 5 { "refs/" } else { lead[0..cut].clone() }
+    let loose: Vec<str> = []
+    if s.git == s.common { s.walk(s.common, under, mut loose)? } else {
+        let shared: Vec<str> = []
+        s.walk(s.common, under, mut shared)?
+        for one in shared { if !own(one) { loose.push(one.clone()) } }
+        let mine: Vec<str> = []
+        for sub in ["refs/bisect/", "refs/rewritten/", "refs/worktree/"] { if sub.starts_with(under) { s.walk(s.git, sub, mut mine)? } else if under.starts_with(sub) { s.walk(s.git, under, mut mine)? } }
+        for one in mine { loose.push(one.clone()) }
+    }
+    loose.sort()
+    s.open()?
+    let out: Vec<Tip> = []
+    let names: Vec<(str, bgit.Id)> = []
+    let d = s.packed.view_of()
+    let at = s.from
+    let want: [u8] = lead
+    let last: (u64, u64) = (0, 0)
+    let ordered = true
+    while at < d.len() {
+        if d[at] == '^' || d[at] == '#' {
+            at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+            continue
+        }
+        let end = line_at(d, at)?
+        if last.1 > 0 && !(std.bytes.cmp(d[last.0..last.1], d[at + 41..end]) is .Less) { ordered = false }
+        last = (at + 41, end)
+        if d[at + 41..end].starts_with(want) {
+            let .Some(id) = bgit.Id.from_hex(d[at..at + 40]) else { fail unpacked() }
+            let .Some(name) = bgit.text_of(d[at + 41..end]) else { fail bgit.view.home.no("a branch or tag name in packed-refs is not UTF-8 text, which bgit cannot read") }
+            names.push((name, id))
+        }
+        at = end + 1
+    }
+    if !ordered { names.sort_by({ a, b => std.bytes.cmp(a.0, b.0) }) }
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < loose.len() || k < names.len() {
+        if i < loose.len() && !loose[i].starts_with(lead) {
+            i += 1
+            continue
+        }
+        let order: std.Ordering = if i == loose.len() { .Greater } else if k == names.len() { .Less } else { std.bytes.cmp(loose[i], names[k].0) }
+        if order is .Greater {
+            out.push(Tip { name: names[k].0.clone(), id: names[k].1, link: "", state: if names[k].1.is_none() { .Broken } else if formed(names[k].0, false, false) { .Fine } else { .Misnamed } })
+            k += 1
+            continue
+        }
+        let t = s.follow(loose[i])?
+        t.name = loose[i].clone()
+        if t.state is .Fine && t.id.is_none() { t.state = .Broken }
+        if !formed(t.name, false, false) {
+            t.state = .Misnamed
+            t.id = bgit.NONE
+        }
+        out.push(t)
+        if order is .Equal { k += 1 }
+        i += 1
+    }
+    out
+}
+
+pub fn Store.has(mut s: Store, lead: str) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    let loose: Vec<str> = []
+    s.walk(s.common, lead, mut loose)?
+    if loose.len() > 0 { return true }
+    s.open()?
+    let want: Vec<u8> = b" "
+    want.push_str(lead)
+    std.bytes.find(s.packed, 0, s.packed.len(), want) < s.packed.len()
+}
+
+pub fn Store.log(s: Store, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let (dir, rest) = s.dir(name)
+    let got = try { bgit.disk.bytes("$dir/logs/$rest")? } catch { std.sys.IoError { kind, .. } => {
+        if kind is .NotFound | .NotDir | .IsDir { return .None }
+        fail bgit.view.home.no("$dir/logs/$rest cannot be read (${kind.message()})")
+    } }
+    .Some(got)
+}

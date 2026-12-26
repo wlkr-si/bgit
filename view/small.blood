@@ -1,0 +1,512 @@
+namespace bgit.view.small
+
+priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
+
+priv fn usage(text: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: text.clone() } }
+
+priv fn no(text: str) -> bgit.Refusal { bgit.view.home.no(text) }
+
+pub struct Lines {
+    priv have: std.bytes.Bytes
+    priv at: u64
+    priv cut: u8
+    priv done: bool
+}
+
+pub fn Lines.new(cut: u8) -> Lines { Lines { have: std.bytes.Bytes.new(), at: 0, cut, done: false } }
+
+pub fn Lines.next(mut l: Lines, mut out: Vec<u8>) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { bgit.Refusal } {
+    while true {
+        if l.at < l.have.len() {
+            let end = std.bytes.find_byte(l.have.view_of(), l.at, l.have.len(), l.cut)
+            if end < l.have.len() || l.done {
+                let line = l.have.view_of()[l.at..end].to_vec()
+                l.at = end + 1
+                return .Some(line)
+            }
+        }
+        if l.done { return .None }
+        bgit.view.ask.spill(mut out)?
+        if l.at > 0 {
+            let rest = if l.at < l.have.len() { l.have.view_of()[l.at..l.have.len()].to_vec() } else { [] }
+            l.have.clear()
+            l.have.push_bytes(rest)
+            l.at = 0
+        }
+        let got = try { std.sys.Stdio.read_in(mut l.have)? } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { l.done = true }
+    }
+    .None
+}
+
+pub fn told(line: Vec<u8>, raw: bool) -> str fails { bgit.Refusal } {
+    let one = line.clone()
+    if !raw && one.len() > 0 && one[0] == '"' {
+        let at: u64 = 0
+        let .Some(got) = bgit.view.traits.unquoted(line, mut at) else { fail die("line is badly quoted") }
+        if at != line.len() { fail die("line is badly quoted") }
+        one = got
+    }
+    bgit.text_of(one) ?? fail no("a name on standard input is not UTF-8 text")
+}
+
+pub fn ignored(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let g = bgit.view.opts.read("check-ignore", args, ["-q --quiet", "-v --verbose", "--stdin", "-z", "-n --non-matching", "--index"], false)?
+    let d = bgit.view.ask.opened(["check-ignore"])?
+    let h = d.home.clone()
+    if h.repo.root.is_empty() { fail die("this operation must be run in a work tree") }
+    let quiet = g.has("-q")
+    let loud = g.has("-v")
+    let every = g.has("-n")
+    let feed = g.has("--stdin")
+    if feed && g.words.len() > 0 { fail die("cannot specify pathnames with --stdin") }
+    if !feed && g.has("-z") { fail die("-z only makes sense with --stdin") }
+    if !feed && g.words.len() == 0 { fail die("no path specified") }
+    if quiet && g.words.len() > 1 { fail die("--quiet is only valid with a single pathname") }
+    if quiet && loud { fail die("cannot have both --quiet and --verbose") }
+    if every && !loud { fail die("--non-matching is only valid with --verbose") }
+    let free = g.flags.any({ f => f.name == "--index" && f.off })
+    let x = if free { bgit.index.Index.new() } else { bgit.index.read_at(h.index)? }
+    let book = bgit.view.shun.Book.new(h.repo.root, bgit.config.yes(h.text, "core", "ignorecase", false))
+    book.usual(h)?
+    let quote = bgit.config.yes(h.text, "core", "quotepath", true)
+    let lines = Lines.new(if g.has("-z") { 0 } else { '\n' })
+    let i: u64 = 0
+    let hits: u64 = 0
+    while true {
+        let said = ""
+        if feed {
+            let .Some(line) = lines.next(mut out)? else { break }
+            said = told(line, g.has("-z"))?
+        } else {
+            if i >= g.words.len() { break }
+            said = g.words[i].clone()
+            i += 1
+        }
+        let path = placed(h, said)?
+        beyond(h, x, said, path)?
+        let bare = if path.len() > 0 && path[path.len() - 1] == '/' { path.view_range(0, path.len() - 1).to_vec() } else { path.clone() }
+        let known = tracked(x, bare)
+        if !known && !free && bgit.view.paths.special(bare, 0) < bare.len() {
+            let one = bgit.view.paths.make(h, [said.clone()], false)?
+            for k in 0..x.entries.len() { if !known && one.has(x.path(k)) { known = true } }
+        }
+        let found: Option<(str, u64, Vec<u8>, bool)> = .None
+        if !known && bare.len() > 0 {
+            let full = std.text.from_utf8_lossy(bare)
+            let dir = ""
+            for k in 0..full.len() {
+                if full.byte(k) != '/' { continue }
+                book.enter(dir)?
+                let above: str = full[0..k].clone()
+                if book.verdict(std.bytes.of_str(above), true) is .Some(r) && !r.negative {
+                    found = .Some((r.from.clone(), r.line, r.text.clone(), r.negative))
+                    break
+                }
+                dir = above
+            }
+            if found.is_none() {
+                book.enter(dir)?
+                let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${h.repo.root}/$full")
+                let folder = bare.len() < path.len() || (if st is .Some(one) { one.kind is .Dir } else { false })
+                if book.verdict(bare, folder) is .Some(r) { found = .Some((r.from.clone(), r.line, r.text.clone(), r.negative)) }
+            }
+        }
+        if found is .Some(one) && one.3 && !loud { found = .None }
+        if found.is_some() { hits += 1 }
+        if quiet || (found.is_none() && !every) { continue }
+        let end: u8 = if g.has("-z") { 0 } else { '\n' }
+        let name = std.bytes.of_str(said)
+        if loud {
+            if found is .Some(one) {
+                if g.has("-z") {
+                    out.push_str("${one.0}\0${one.1}\0")
+                    out.push_bytes(one.2)
+                    out.push(0)
+                } else {
+                    bgit.patch.push_path(mut out, "", std.bytes.of_str(one.0), quote)
+                    out.push_str(":${one.1}:")
+                    out.push_bytes(one.2)
+                    out.push('\t')
+                }
+            } else { out.push_str(if g.has("-z") { "\0\0\0" } else { "::\t" }) }
+        }
+        if g.has("-z") { out.push_bytes(name) } else { bgit.patch.push_path(mut out, "", name, quote) }
+        out.push(end)
+    }
+    if hits > 0 { 0 } else { 1 }
+}
+
+priv fn placed(h: bgit.view.home.Home, given: str) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
+    if given.is_empty() { fail die("empty string is not a valid pathspec. please use . instead if you meant to match all paths") }
+    let path = given.clone()
+    let lead = h.repo.prefix.clone()
+    if path.starts_with(":(top)") {
+        path = path[6..path.len()].clone()
+        lead = ""
+    } else if path.starts_with(":/") {
+        path = path[2..path.len()].clone()
+        lead = ""
+    } else if path.starts_with(":") { fail no("path magic such as '$given' is something bgit check-ignore does not follow") }
+    bgit.view.paths.whole(h, "$given: ", lead, path)?
+}
+
+priv fn tracked(x: bgit.index.Index, path: [u8]) -> bool {
+    let i = x.floor(path)
+    if i < x.entries.len() && x.path(i).eq(path) { return true }
+    let under = path.to_vec()
+    if under.len() == 0 { return x.entries.len() > 0 }
+    under.push('/')
+    let j = x.floor(under)
+    j < x.entries.len() && x.path(j).starts_with(under)
+}
+
+priv fn beyond(h: bgit.view.home.Home, x: bgit.index.Index, said: str, path: [u8]) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let text = std.text.from_utf8_lossy(path)
+    for k in 0..text.len() {
+        if text.byte(k) != '/' { continue }
+        let above: str = text[0..k].clone()
+        let i = x.floor(above)
+        if i < x.entries.len() && x.path(i).eq(above) && x.entries[i].mode == bgit.index.LINK {
+            if k + 1 == text.len() { return }
+            fail die("Pathspec '$said' is in submodule '$above'")
+        }
+    }
+    for k in 0..text.len() {
+        if text.byte(k) != '/' { continue }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${h.repo.root}/${text[0..k]}")
+        if st is .Some(one) && one.kind is .Symlink { fail die("pathspec '$said' is beyond a symbolic link") }
+    }
+}
+
+pub fn traits(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let g = bgit.view.opts.read("check-attr", args, ["-a --all", "--cached", "--stdin", "-z", "--source="], false)?
+    if g.has("--source") { fail usage("bgit check-attr does not know --source yet; use git for this one") }
+    let every = g.has("-a")
+    let feed = g.has("--stdin")
+    let names: Vec<str> = []
+    let files: Vec<str> = []
+    let dash = g.dash
+    if every {
+        if dash is .Some(k) && k > 0 { fail usage("bgit check-attr --all takes no attribute names") }
+        files = g.words.clone()
+    } else if g.words.len() == 0 { fail usage("say which attribute") } else if feed { names = if dash is .Some(k) { g.words.slice(0, k) } else { g.words.clone() } } else if dash is .Some(k) {
+        if k == 0 { fail usage("say which attribute") }
+        names = g.words.slice(0, k)
+        files = g.words.slice(k, g.words.len())
+    } else {
+        names = g.words.slice(0, 1)
+        files = g.words.slice(1, g.words.len())
+    }
+    if feed && files.len() > 0 { fail usage("bgit check-attr takes files from standard input or the command line, not both") }
+    if !feed && files.len() == 0 { fail usage("say which file") }
+    for n in names {
+        if !bgit.view.traits.spelled(n) { fail bgit.view.home.stop(255, "error: $n: not a valid attribute name\n") }
+        if n.starts_with("builtin_") { fail no("the attribute $n is one Git works out by itself") }
+    }
+    let d = bgit.view.ask.opened(["check-attr"])?
+    let h = d.home.clone()
+    let x = bgit.index.read_at(h.index)?
+    let spare: Vec<(Vec<u8>, Vec<u8>)> = []
+    let books = false
+    for i in 0..x.entries.len() { if x.path(i).ends_with(".gitattributes") { books = true } }
+    if books {
+        let v = d.vault()?
+        defer bgit.vault.close(move v)
+        if g.has("--cached") {
+            for i in 0..x.entries.len() {
+                if !x.path(i).ends_with(".gitattributes") || x.entries[i].stage() > 1 { continue }
+                d.find.r.expect(v, x.entries[i].id, bgit.vault.BLOB)?
+                spare.push((x.path(i).to_vec(), d.find.r.data.clone()))
+            }
+        } else { spare = d.spare(v, x)? }
+    }
+    let t = bgit.view.traits.open(h, names, g.has("--cached"), spare)?
+    let quote = bgit.config.yes(h.text, "core", "quotepath", true)
+    let lines = Lines.new(if g.has("-z") { 0 } else { '\n' })
+    let i: u64 = 0
+    while true {
+        let said = ""
+        if feed {
+            let .Some(line) = lines.next(mut out)? else { break }
+            said = told(line, g.has("-z"))?
+        } else {
+            if i >= files.len() { break }
+            said = files[i].clone()
+            i += 1
+        }
+        let path = bgit.view.paths.whole(h, "", h.repo.prefix, said)?
+        let got = t.of(path)?
+        let many = if every { t.names.len() } else { names.len() }
+        for k in 0..many {
+            let one = got.get_view(k)
+            let set: bgit.view.traits.Set = if one is .Some(v) { v.set } else { .Unknown }
+            if every && set is .Unknown | .Unset { continue }
+            let word: Vec<u8> = match set {
+                .On => std.bytes.of_str("set"),
+                .Off => std.bytes.of_str("unset"),
+                .Text => got[k].text.clone(),
+                _ => std.bytes.of_str("unspecified"),
+            }
+            if g.has("-z") {
+                out.push_str("$said\0${t.names[k]}\0")
+                out.push_bytes(word)
+                out.push(0)
+            } else {
+                bgit.patch.push_path(mut out, "", std.bytes.of_str(said), quote)
+                out.push_str(": ${t.names[k]}: ")
+                out.push_bytes(word)
+                out.push('\n')
+            }
+        }
+        bgit.view.ask.brim(mut out)?
+    }
+    0
+}
+
+pub fn formed(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let single = false
+    let star = false
+    let show = false
+    let i: u64 = 0
+    if args.len() == 2 && args[0] == "--branch" {
+        let name = args[1].clone()
+        if name.contains("@{") && !name.starts_with("@{-") { fail die("'$name' is not a valid branch name") }
+        if name.contains("@{") {
+            let d = bgit.view.ask.opened(["asking"])?
+            let .Some(to) = d.find.spell(name)? else { fail die("'$name' is not a valid branch name") }
+            name = if to.starts_with("refs/heads/") { to[11..to.len()].clone() } else if to.starts_with("refs/remotes/") { to[13..to.len()].clone() } else { to }
+        }
+        if name.starts_with("-") || name == "HEAD" || !bgit.view.tips.formed("refs/heads/$name", false, false) { fail die("'$name' is not a valid branch name") }
+        out.push_str("$name\n")
+        return 0
+    }
+    while i < args.len() && args[i].starts_with("-") {
+        match args[i] {
+            "--normalize" | "--print" => show = true,
+            "--allow-onelevel" => single = true,
+            "--no-allow-onelevel" => single = false,
+            "--refspec-pattern" => star = true,
+            _ => fail usage("bgit check-ref-format does not know '${args[i]}'; use git for this one"),
+        }
+        i += 1
+    }
+    if i + 1 != args.len() { fail usage("bgit check-ref-format takes one name") }
+    let name = args[i].clone()
+    if show {
+        let parts = name.split("/").filter { one => !one.is_empty() }
+        name = std.text.join(parts, "/")
+        if args[i].ends_with("/") { name.push("/") }
+    }
+    if !bgit.view.tips.formed(name, single, star) { return 1 }
+    if show { out.push_str("$name\n") }
+    0
+}
+
+pub fn mapped(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let g = bgit.view.opts.read("check-mailmap", args, ["--stdin"], false)?
+    let d = bgit.view.ask.opened(["check-mailmap"])?
+    let feed = g.has("--stdin")
+    if g.words.len() == 0 && !feed { fail die("no contacts specified") }
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    let m = bgit.mailmap.load(d.home.repo, v, mut d.find.r)
+    for w in g.words { contact(m, std.bytes.of_str(w), mut out) }
+    if feed {
+        let lines = Lines.new('\n')
+        while lines.next(mut out)? is .Some(line) { contact(m, line, mut out) }
+    }
+    0
+}
+
+priv fn contact(m: bgit.mailmap.Mailmap, line: [u8], mut out: Vec<u8>) {
+    let p = bgit.pretty.person(line, 0, line.len())
+    let angled = std.bytes.find_byte(line, 0, line.len(), '<') < line.len()
+    let name = if angled { line[p.name.a..p.name.b].to_vec() } else { [] }
+    let mail = if angled { line[p.mail.a..p.mail.b].to_vec() } else { line.to_vec() }
+    if m.find(name, mail) is .Some(to) {
+        if !to.0.is_empty() { name = std.bytes.of_str(to.0) }
+        if !to.1.is_empty() { mail = std.bytes.of_str(to.1) }
+    }
+    if name.len() > 0 {
+        out.push_bytes(name)
+        out.push(' ')
+    }
+    out.push('<')
+    out.push_bytes(mail)
+    out.push_str(">\n")
+}
+
+priv fn blocks(path: str) -> u64 needs { bgit.view.Owners } {
+    let st = std.sys.zero_stat()
+    let code = provide { Arena } {
+        let name: std.ffi.CStr = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return 0 }
+        bgit.view.Owners.lstat(name, mut st) catch { std.os.Errno { .. } => return 0 }
+    }
+    if code != 0 { return 0 }
+    (if std.os.target() is .MacOs { st.words[13] } else { st.words[8] }).to_u64() * 512
+}
+
+priv fn halves(whole: u64, part: u64, unit: str) -> str { "$whole.${if part < 10 { "0" } else { "" }}$part $unit" }
+
+pub fn human(n: u64) -> str {
+    if n > 1_073_741_824 { return halves(n >> 30, (n & 1_073_741_823) / 10_737_419, "GiB") }
+    if n > 1_048_576 { return halves((n + 5243) >> 20, (((n + 5243) & 1_048_575) * 100) >> 20, "MiB") }
+    if n > 1024 { return halves((n + 5) >> 10, (((n + 5) & 1023) * 100) >> 10, "KiB") }
+    "$n ${if n == 1 { "byte" } else { "bytes" }}"
+}
+
+pub fn counted(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let g = bgit.view.opts.read("count-objects", args, ["-v --verbose", "-H --human-readable"], false)?
+    if g.words.len() > 0 { fail usage("bgit count-objects takes no names") }
+    let d = bgit.view.ask.opened(["count-objects"])?
+    if g.has("-v") && d.home.repo.git_dir != d.home.repo.common_dir { fail no("in a linked folder Git counts one of its own folders as garbage") }
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    let base = d.home.objects.clone()
+    let count: u64 = 0
+    let size: u64 = 0
+    let packed: u64 = 0
+    let digits: [u8] = "0123456789abcdef"
+    for a in 0u64..256u64 {
+        let lead = std.text.from_utf8_lossy([digits[a / 16], digits[a % 16]])
+        let names = try { std.sys.Fs.list("$base/$lead")? } catch { std.sys.IoError { .. } => continue }
+        for e in names {
+            let id = if e.name.len() == 38 { bgit.Id.from_hex("$lead${e.name}") } else { Option<bgit.Id>.None }
+            let .Some(one) = id else { fail no("there is a file among the saved pieces that Git calls garbage") }
+            count += 1
+            size += blocks("$base/$lead/${e.name}")
+            if v.find(one) is .Some(_) { packed += 1 }
+        }
+    }
+    let nice = g.has("-H")
+    if !g.has("-v") {
+        out.push_str(if nice { "$count objects, ${human(size)}\n" } else { "$count objects, ${size / 1024} kilobytes\n" })
+        return 0
+    }
+    let total: u64 = 0
+    let packs: u64 = 0
+    let heft: u64 = 0
+    for i in 0..v.count() {
+        let p = v.pack(i)
+        let own: Option<std.sys.Stat> = try std.sys.Fs.stat("$base/pack/${p.name}.pack")
+        let .Some(st) = own else { continue }
+        let list: Option<std.sys.Stat> = try std.sys.Fs.stat("$base/pack/${p.name}.idx")
+        packs += 1
+        total += p.count
+        heft += st.len + (if list is .Some(one) { one.len } else { 0 })
+    }
+    for e in std.sys.Fs.list("$base/pack") ?? [] {
+        let known = e.name == "multi-pack-index" || e.name == "multi-pack-index.d" || (e.name.starts_with("pack-") && ["pack", "idx", "rev", "keep", "bitmap", "promisor", "mtimes"].any({ end => e.name.ends_with(".$end") })) || e.name.starts_with("multi-pack-index-")
+        let stem: str = e.name[0..(e.name.find(".") ?? e.name.len())].clone()
+        let whole = !e.name.starts_with("pack-") || ((std.sys.Fs.exists("$base/pack/$stem.pack") ?? false) && (std.sys.Fs.exists("$base/pack/$stem.idx") ?? false))
+        if !known || !whole { fail no("there is a file beside the packs that Git calls garbage") }
+    }
+    out.push_str("count: $count\nsize: ${if nice { human(size) } else { "${size / 1024}" }}\nin-pack: $total\npacks: $packs\nsize-pack: ${if nice { human(heft) } else { "${heft / 1024}" }}\nprune-packable: $packed\ngarbage: 0\nsize-garbage: ${if nice { "0 bytes" } else { "0" }}\n")
+    let homes = v.homes()
+    for i in 1..homes.len() {
+        out.push_str("alternate: ")
+        bgit.patch.push_path(mut out, "", std.bytes.of_str(homes[i]), true)
+        out.push('\n')
+    }
+    0
+}
+
+priv fn crud(c: u8) -> bool { c <= 32 || c == ',' || c == ':' || c == ';' || c == '<' || c == '>' || c == '"' || c == '\\' || c == '\'' }
+
+priv fn tidy(text: str) -> str {
+    let d: [u8] = text
+    let from: u64 = 0
+    let to = d.len()
+    while from < to && crud(d[from]) { from += 1 }
+    while to > from && crud(d[to - 1]) { to -= 1 }
+    let out: Vec<u8> = []
+    for c in d[from..to] { if c != '\n' && c != '<' && c != '>' { out.push(c) } }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn ident(d: bgit.view.ask.Desk, who: str) -> str needs { std.sys.Env, std.sys.Clock } fails { bgit.Refusal } {
+    let low = std.text.ascii_lower_str(who)
+    let name = std.sys.Env.var_non_empty("GIT_${who}_NAME") ?? (d.find.set(low, "name") ?? (d.find.set("user", "name") ?? ""))
+    let mail = std.sys.Env.var("GIT_${who}_EMAIL") ?? (d.find.set(low, "email") ?? (d.find.set("user", "email") ?? (std.sys.Env.var_non_empty("EMAIL") ?? "")))
+    if tidy(name).is_empty() || (tidy(mail).is_empty() && std.sys.Env.var("GIT_${who}_EMAIL").is_none()) { fail no("nobody is named in the settings, and Git would make a name up or stop") }
+    let line: Vec<u8> = []
+    if std.sys.Env.var_non_empty("GIT_${who}_DATE") is .Some(date) {
+        let plain: str = if date.starts_with("@") { date[1..date.len()].clone() } else { date.clone() }
+        let parts = plain.split(" ")
+        let fine = parts.len() == 2 && parts[0].len() > 5 && std.bytes.of_str(parts[0]).all({ c => c >= '0' && c <= '9' }) && parts[1].len() == 5 && (parts[1].starts_with("+") || parts[1].starts_with("-"))
+        if !fine { fail no("GIT_${who}_DATE is '$date', which bgit does not read here") }
+        line.push_str("${parts[0]} ${parts[1]}")
+    } else {
+        line.push_i64(d.find.now)
+        line.push(' ')
+        bgit.when.zone_text(mut line, bgit.view.look.zone())
+    }
+    "${tidy(name)} <${tidy(mail)}> ${std.text.from_utf8_lossy(line)}"
+}
+
+priv fn editor(d: bgit.view.ask.Desk) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("GIT_EDITOR") is .Some(e) { return .Some(e) }
+    if d.find.set("core", "editor") is .Some(e) { return .Some(e) }
+    let term = std.sys.Env.var("TERM") ?? "dumb"
+    let dumb = term == "dumb" || term.is_empty()
+    if !dumb { if std.sys.Env.var("VISUAL") is .Some(e) { return .Some(e) } }
+    if std.sys.Env.var("EDITOR") is .Some(e) { return .Some(e) }
+    if dumb { .None } else { .Some("vi") }
+}
+
+priv fn known(d: bgit.view.ask.Desk, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Refusal } {
+    match name {
+        "GIT_COMMITTER_IDENT" => .Some(ident(d, "COMMITTER")?),
+        "GIT_AUTHOR_IDENT" => .Some(ident(d, "AUTHOR")?),
+        "GIT_EDITOR" => editor(d),
+        "GIT_SEQUENCE_EDITOR" => .Some(std.sys.Env.var("GIT_SEQUENCE_EDITOR") ?? (d.find.set("sequence", "editor") ?? (editor(d) ?? { return .None }))),
+        "GIT_PAGER" => {
+            let p = std.sys.Env.var("GIT_PAGER") ?? (d.find.set("core", "pager") ?? (std.sys.Env.var("PAGER") ?? "less"))
+            .Some(if p.is_empty() { "cat" } else { p })
+        },
+        "GIT_DEFAULT_BRANCH" => .Some(std.sys.Env.var_non_empty("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME") ?? (d.find.set("init", "defaultbranch") ?? "master")),
+        "GIT_SHELL_PATH" => .Some("/bin/sh"),
+        "GIT_ATTR_SYSTEM" => if std.sys.Env.var("GIT_ATTR_NOSYSTEM").is_some() { .None } else { .Some(bgit.view.setting.attributes()) },
+        "GIT_ATTR_GLOBAL" => { let h = bgit.attrs.habits(d.home.repo); if h.below.is_empty() { .None } else { .Some(h.below) } },
+        "GIT_CONFIG_SYSTEM" => if bgit.config.truth(std.sys.Env.var("GIT_CONFIG_NOSYSTEM") ?? "") == .Some(true) { .None } else { .Some(bgit.config.system_file()) },
+        "GIT_CONFIG_GLOBAL" => {
+            if std.sys.Env.var("GIT_CONFIG_GLOBAL") is .Some(one) { return .Some(one) }
+            let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+            let base = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
+            .Some("$base/git/config\n$home/.gitconfig")
+        },
+        _ => .None,
+    }
+}
+
+priv const VARS: [str; 11] = ["GIT_COMMITTER_IDENT", "GIT_AUTHOR_IDENT", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER", "GIT_DEFAULT_BRANCH", "GIT_SHELL_PATH", "GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL"]
+
+pub fn var(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    if args.len() != 1 || (args[0] != "-l" && !VARS.any({ one => one == args[0] })) { fail usage("bgit var takes -l or the name of one variable that it knows") }
+    let home = match bgit.view.home.seek()? {
+        .Ok(h) => h.clone(),
+        .Err(_) => fail no("there is no repository here, and bgit var needs one"),
+    }
+    let d = bgit.view.ask.seated(move home, ["var"])?
+    if args[0] != "-l" {
+        let .Some(value) = known(d, args[0])? else { return 1 }
+        out.push_str("$value\n")
+        return 0
+    }
+    let (rows, why) = bgit.config.rows(d.home.repo.git_dir, d.home.repo.common_dir)
+    if !why.is_empty() { fail no("the settings cannot be read the way Git would read them: $why") }
+    for l in rows {
+        out.push_str("${l.section}.${l.key}")
+        if !l.bare {
+            out.push('=')
+            out.push_bytes(l.value)
+        }
+        out.push('\n')
+    }
+    for name in VARS {
+        let .Some(value) = known(d, name)? else { continue }
+        for line in value.split("\n") { out.push_str("$name=$line\n") }
+    }
+    0
+}

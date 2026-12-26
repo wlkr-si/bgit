@@ -1,0 +1,104 @@
+namespace bgit.cli.proof
+
+pub struct Proof {
+    pub good: bool
+    pub said: str
+    pub status: str
+}
+
+priv fn form(seal: [u8]) -> str {
+    if seal.starts_with("-----BEGIN PGP ") { return "openpgp" }
+    if seal.starts_with("-----BEGIN SIGNED MESSAGE-----") { return "x509" }
+    if seal.starts_with("-----BEGIN SSH SIGNATURE-----") { return "ssh" }
+    ""
+}
+
+priv const TRUST: [str; 5] = ["undefined", "never", "marginal", "fully", "ultimate"]
+
+priv fn rank(word: str) -> u64 {
+    for i in 0..TRUST.len() { if TRUST[i] == word { return i } }
+    0
+}
+
+priv fn judged(status: str, least: str) -> bool {
+    let trust: u64 = 0
+    let good = false
+    let lines = status.split("\n")
+    for i in 0..lines.len() {
+        if !lines[i].starts_with("[GNUPG:] ") { continue }
+        let words = lines[i].split(" ")
+        if words.len() < 2 { continue }
+        if words[1] == "GOODSIG" { good = true }
+        if ["BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG"].any({ one => one == words[1] }) { return false }
+        if words[1].starts_with("TRUST_") { trust = rank(std.text.ascii_lower_str(words[1][6..words[1].len()].clone())) }
+    }
+    good && trust >= rank(least)
+}
+
+priv fn stamped(data: [u8]) -> str needs { std.sys.Clock } {
+    let at = std.bytes.find(data, 0, data.len(), "\ntagger ")
+    if at == data.len() { at = std.bytes.find(data, 0, data.len(), "\ncommitter ") }
+    if at == data.len() { return "" }
+    let end = std.bytes.find_byte(data, at + 1, data.len(), '\n')
+    let words = std.text.from_utf8_lossy(data[at..end]).split(" ")
+    if words.len() < 3 { return "" }
+    let time = std.num.parse_i64(words[words.len() - 2]) catch { std.Malformed { .. } => return "", std.Overflow { .. } => return "" }
+    let far = std.sys.Clock.zone_offset(std.time.Timestamp { ns: time * 1_000_000_000 }) ?? 0
+    let c = bgit.when.civil(bgit.when.Moment { time: time + far, zone: 0 })
+    let out = "-Overify-time="
+    for part in [(c.year, 4u64), (c.month, 2), (c.day, 2), (c.hour, 2), (c.minute, 2), (c.second, 2)] {
+        let text = "${part.0}"
+        for _ in text.len()..part.1 { out.push("0") }
+        out.push(text)
+    }
+    out
+}
+
+priv fn with_ssh(repo: git.Repo, set: str, seal: str, note: str, when: str) -> Proof needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bgit.Refusal } {
+    let program = bgit.config.get(set, "gpg.ssh", "program") ?? "ssh-keygen"
+    let named = bgit.config.get(set, "gpg.ssh", "allowedsignersfile") ?? ""
+    let list = bgit.cli.sign.homely(named)
+    if named.is_empty() || !(std.sys.Fs.exists(list) ?? false) { return Proof { good: false, said: "error: gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification\n", status: "" } }
+    let first: Vec<str> = ["-Y", "find-principals", "-f", list.clone(), "-s", seal.clone()]
+    if !when.is_empty() { first.push(when.clone()) }
+    let found = bgit.cli.sign.ran(program, first, "/dev/null")?
+    let people = std.text.from_utf8_lossy(found.out).split("\n").filter { one => !one.trim().is_empty() }
+    if !found.good || people.len() == 0 {
+        let more: Vec<str> = ["-Y", "check-novalidate", "-n", "git", "-s", seal.clone()]
+        if !when.is_empty() { more.push(when.clone()) }
+        let got = bgit.cli.sign.ran(program, more, note)?
+        let said = "${std.text.from_utf8_lossy(got.out)}${got.said}${found.said}"
+        return Proof { good: false, said: said.clone(), status: said }
+    }
+    let last = Proof { good: false, said: "", status: "" }
+    for who in people {
+        let args: Vec<str> = ["-Y", "verify", "-n", "git", "-f", list.clone(), "-I", who.trim().clone(), "-s", seal.clone()]
+        if !when.is_empty() { args.push(when.clone()) }
+        let revoked = bgit.config.get(set, "gpg.ssh", "revocationfile") ?? ""
+        if !revoked.is_empty() && (std.sys.Fs.exists(bgit.cli.sign.homely(revoked)) ?? false) { for one in ["-r", bgit.cli.sign.homely(revoked)] { args.push(one.clone()) } }
+        let got = bgit.cli.sign.ran(program, args, note)?
+        let text = std.text.from_utf8_lossy(got.out)
+        let said = "$text${got.said}"
+        last = Proof { good: got.good && text.starts_with("Good"), said: said.clone(), status: said }
+        if last.good { break }
+    }
+    if last.good && rank(bgit.config.get(set, "gpg", "mintrustlevel") ?? "undefined") > 3 { last.good = false }
+    last
+}
+
+pub fn check(repo: git.Repo, set: str, data: [u8], from: u64) -> Proof needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let least = std.text.ascii_lower_str(bgit.config.get(set, "gpg", "mintrustlevel") ?? "undefined")
+    if !TRUST.any({ one => one == least }) { fail bgit.view.home.no("gpg.minTrustLevel is $least, which Git does not know") }
+    let how = form(data[from..data.len()])
+    let note = bgit.cli.hook.noted(repo, data[0..from])?
+    defer bgit.mark.Mark.drop(note)
+    let seal = bgit.cli.hook.noted(repo, data[from..data.len()])?
+    defer bgit.mark.Mark.drop(seal)
+    if how == "ssh" { return with_ssh(repo, set, seal, note, stamped(data[0..from]))? }
+    let program = bgit.config.get(set, "gpg.$how", "program") ?? (if how == "openpgp" { bgit.config.get(set, "gpg", "program") ?? "gpg" } else { "gpgsm" })
+    let args: Vec<str> = if how == "openpgp" { ["--keyid-format=long"] } else { [] }
+    for one in ["--status-fd=1", "--verify", seal.clone(), "-"] { args.push(one.clone()) }
+    let got = bgit.cli.sign.ran(program, args, note)?
+    let status = std.text.from_utf8_lossy(got.out)
+    Proof { good: got.good && judged(status, least), said: got.said.clone(), status }
+}
