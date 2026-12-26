@@ -1,0 +1,222 @@
+namespace bgit.mail
+
+pub const GIT: str = "2.56.1"
+
+pub fn high(text: [u8]) -> bool { text.any({ c => c >= 128 }) }
+
+pub fn coded(text: [u8]) -> bool { text.any({ c => c >= 128 || c == '\n' }) || std.bytes.find(text, 0, text.len(), "=?") < text.len() }
+
+priv fn quotes(text: [u8]) -> bool { text.any({ c => c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == ':' || c == ';' || c == '@' || c == ',' || c == '.' || c == '"' || c == '\\' }) }
+
+priv fn plain(c: u8, person: bool) -> bool {
+    if c <= 32 || c >= 127 { return false }
+    if !person { return c != '=' && c != '?' && c != '_' }
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '!' || c == '*' || c == '+' || c == '-' || c == '/'
+}
+
+priv fn reach(out: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    while n < out.len() && out[out.len() - 1 - n] != '\n' { n += 1 }
+    n
+}
+
+priv const HEX: str = "0123456789ABCDEF"
+
+pub fn encoded(mut out: Vec<u8>, text: [u8], person: bool) {
+    let line = reach(out) + 10
+    out.push_str("=?UTF-8?q?")
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text[at]
+        let size: u64 = if c < 0xC0 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        let end = std.num.min(at + size, text.len())
+        let bare = size == 1 && plain(c, person)
+        let room = if bare { 1 } else { 3 * (end - at) }
+        if line + room + 2 > 76 {
+            out.push_str("?=\n =?UTF-8?q?")
+            line = 11
+        }
+        if bare { out.push(c) } else { for i in at..end {
+            out.push('=')
+            out.push(HEX.byte((text[i] >> 4).to_u64()))
+            out.push(HEX.byte((text[i] & 15).to_u64()))
+        } }
+        line += room
+        at = end
+    }
+    out.push_str("?=")
+}
+
+pub fn flowed(mut out: Vec<u8>, text: [u8], from: u64, next: u64, width: u64) {
+    let column = from
+    let held: Option<u64> = .None
+    let start: u64 = 0
+    let at: u64 = 0
+    while true {
+        let end = at
+        while end < text.len() && text[end] != ' ' && text[end] != '\t' && text[end] != '\n' { end += 1 }
+        let there = column + bgit.view.format.wide(text[at..end])
+        if there > width && held.is_some() {
+            out.push('\n')
+            for _ in 0..next { out.push(' ') }
+            column = next
+            at = (held ?? 0) + 1
+            start = at
+            held = .None
+            continue
+        }
+        out.push_bytes(text[start..end])
+        if end >= text.len() { return }
+        if text[end] == '\n' {
+            let next_one: u8 = if end + 1 < text.len() { text[end + 1] } else { 0 }
+            let word = (next_one >= '0' && next_one <= '9') || (next_one >= 'a' && next_one <= 'z') || (next_one >= 'A' && next_one <= 'Z')
+            held = .None
+            if word {
+                out.push(' ')
+                held = .Some(end)
+                column = there + 1
+            } else {
+                if next_one == '\n' { out.push('\n') }
+                out.push('\n')
+                for _ in 0..next { out.push(' ') }
+                column = next
+            }
+            at = end + 1 + (if !word && (next_one == ' ' || next_one == '\t' || next_one == '\n') { 1u64 } else { 0 })
+            start = at
+            continue
+        }
+        column = there
+        if text[end] == '\t' { column = column | 7 }
+        column += 1
+        held = .Some(end)
+        start = end
+        at = end + 1
+    }
+}
+
+pub fn person(mut out: Vec<u8>, name: [u8], mail: [u8], encode: bool) {
+    let most: u64 = 78
+    out.push_str("From: ")
+    if encode && coded(name) {
+        encoded(mut out, name, true)
+        most = 76
+    } else if quotes(name) {
+        let text: Vec<u8> = ['"']
+        for c in name {
+            if c == '"' || c == '\\' { text.push('\\') }
+            text.push(c)
+        }
+        text.push('"')
+        flowed(mut out, text, 6, 1, 78)
+    } else { flowed(mut out, name, 6, 1, 78) }
+    if most < reach(out) + mail.len() + 3 { out.push('\n') }
+    out.push_str(" <")
+    out.push_bytes(mail)
+    out.push_str(">\n")
+}
+
+pub fn subject(mut out: Vec<u8>, lead: str, text: [u8], encode: bool) {
+    out.push_str("Subject: ")
+    if !lead.is_empty() { out.push_str("[$lead] ") }
+    if encode && coded(text) { encoded(mut out, text, false) } else { flowed(mut out, text, reach(out), 1, 78) }
+    out.push('\n')
+}
+
+pub fn eight(mut out: Vec<u8>) { out.push_str("MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n") }
+
+priv fn stop(d: [u8], from: u64, to: u64) -> u64 {
+    let end = to
+    while end > from && (d[end - 1] == ' ' || (d[end - 1] >= 9 && d[end - 1] <= 13)) { end -= 1 }
+    end
+}
+
+pub fn body(mut out: Vec<u8>, data: [u8], from: u64, guarded: bool) {
+    let at = from
+    let first = true
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        let to = stop(data, at, end)
+        if to == at && first {
+            at = end + 1
+            continue
+        }
+        first = false
+        if guarded {
+            let k = at
+            while k < to && data[k] == '>' { k += 1 }
+            if data[k..to].starts_with("From ") { out.push('>') }
+        }
+        out.push_bytes(data[at..to])
+        out.push('\n')
+        at = end + 1
+    }
+}
+
+pub fn trimmed(mut out: Vec<u8>) { out.truncate(stop(out, 0, out.len())) }
+
+pub fn known(ident: str) -> Option<(str, str)> {
+    let shut = ident.rfind(">") catch { NotFound { .. } => return .None }
+    let open = ident[0..shut].rfind("<") catch { NotFound { .. } => return .None }
+    .Some((ident[0..open].trim().clone(), ident[open + 1..shut].clone()))
+}
+
+priv fn squeezed(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in text { if !(c == ' ' || (c >= 9 && c <= 13)) { out.push(c) } }
+    out
+}
+
+pub fn printed(mut press: bgit.patch.Press, v: bgit.vault.Vault, show: bgit.patch.Show, list: [bgit.compare.Change]) -> bgit.Id needs { std.sys.Fs } fails { bgit.Refusal } {
+    let sum: Vec<u8> = std.Vec.filled(20, 0)
+    let own = bgit.patch.Show { patch: true, context: 3, digits: 40, usual: 40, quote: show.quote, ..bgit.patch.Show.new() }
+    for c in list {
+        let text: Vec<u8> = std.bytes.of_str("diff--git")
+        let from = squeezed(if c.renamed { c.old_path } else { c.path })
+        let to = squeezed(c.path)
+        text.push_str("a/")
+        text.push_bytes(from)
+        text.push_str("b/")
+        text.push_bytes(to)
+        if c.old_mode == 0 { text.push_str("newfilemode") } else if c.new_mode == 0 { text.push_str("deletedfilemode") }
+        if c.old_mode == 0 || c.new_mode == 0 { bgit.patch.octal_text(mut text, if c.old_mode == 0 { c.new_mode } else { c.old_mode }) } else if c.old_mode != c.new_mode {
+            text.push_str("oldmode")
+            bgit.patch.octal_text(mut text, c.old_mode)
+            text.push_str("newmode")
+            bgit.patch.octal_text(mut text, c.new_mode)
+        }
+        if press.tally(v, c, own)?.binary {
+            text.push_str(c.old.hex())
+            text.push_str(c.new.hex())
+        } else {
+            text.push_str(if c.old_mode == 0 { "---/dev/null" } else { "---a/" })
+            if c.old_mode != 0 { text.push_bytes(from) }
+            text.push_str(if c.new_mode == 0 { "+++/dev/null" } else { "+++b/" })
+            if c.new_mode != 0 { text.push_bytes(to) }
+            let raw: Vec<u8> = []
+            press.leave(true)
+            defer press.leave(false)
+            press.patches(mut raw, v, own, [if c.old_mode != 0 && c.new_mode != 0 { bgit.compare.Change { old_mode: c.new_mode, ..c.clone() } } else { c.clone() }])?
+            let at: u64 = 0
+            let inside = false
+            while at < raw.len() {
+                let end = std.num.min(std.bytes.find_byte(raw, at, raw.len(), '\n') + 1, raw.len())
+                let line = raw.view_range(at, end)
+                at = end
+                if line.starts_with("@@ ") {
+                    inside = true
+                    continue
+                }
+                if !inside || line.starts_with("\\ ") { continue }
+                text.push_bytes(squeezed(line))
+            }
+        }
+        let one = std.crypto.sha1(text)
+        let carry: u32 = 0
+        for i in 0u64..20u64 {
+            carry += sum[i].to_u32() + one[i].to_u32()
+            sum[i] = (carry & 255).to_u8()
+            carry = carry >> 8
+        }
+    }
+    bgit.Id.at(sum, 0)
+}

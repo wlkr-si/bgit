@@ -1,0 +1,800 @@
+namespace bgit.cli.post
+
+priv const TABLE: [str; 38] = [
+    "-n --numbered", "-N --no-numbered", "-s --signoff", "--stdout", "--cover-letter", "--numbered-files", "--suffix=", "--start-number=", "-v --reroll-count=", "--filename-max-length=", "--rfc?", "--cover-from-description=", "--description-file=", "--subject-prefix=",
+    "-o --output-directory=", "-k --keep-subject", "--binary", "--zero-commit", "--ignore-if-in-upstream", "--add-header=", "--to=", "--cc=", "--from?", "--in-reply-to=", "--attach?", "--inline?", "--thread?", "--signature=", "--base?", "--signature-file=", "-q --quiet",
+    "--progress", "--interdiff=", "--force-in-body-from", "--always", "--commit-list-format=", "--encode-email-headers", "--notes?",
+]
+
+priv fn die(text: str) -> bgit.Refusal { bgit.cli.stand.die(text) }
+
+priv fn no(text: str) -> bgit.Refusal { bgit.cli.stand.no(text) }
+
+priv enum Way { Files, Out, One { path: str } }
+
+priv struct Plan {
+    set: str
+    numbered: Option<bool> = .None
+    keep: bool = false
+    signed: bool = false
+    way: Way = .Files
+    folder: str = ""
+    cover: Option<bool> = .None
+    bare: bool = false
+    suffix: str = ".patch"
+    start: u64 = 1
+    round: str = ""
+    longest: u64 = 64
+    lead: str = "PATCH"
+    mode: str = "message"
+    words: Option<str> = .None
+    binary: bool = true
+    zero: bool = false
+    news: bool = false
+    heads: Vec<str> = []
+    to: Vec<str> = []
+    cc: Vec<str> = []
+    from: Option<(str, str)> = .None
+    forced: bool = false
+    reply: str = ""
+    border: str = ""
+    inline: bool = false
+    thread: u8 = 0
+    signature: str = ""
+    quiet: bool = false
+    base: str = ""
+    maybe: bool = false
+    before: str = ""
+    list: str = "shortlog"
+    encode: bool = true
+    guarded: bool = false
+    notes: Vec<str> = []
+    me: str = ""
+    now: i64 = 0
+}
+
+priv fn split_args(args: [str]) -> (Vec<str>, Vec<str>) {
+    let mine: Vec<str> = []
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" {
+            for k in i - 1..args.len() { rest.push(args[k].clone()) }
+            break
+        }
+        let cut = a.find("=") ?? a.len()
+        let name: str = if a.starts_with("--") { a[0..cut].clone() } else if a.len() >= 2 && a.starts_with("-") { a[0..a.floor_char_boundary(2)].clone() } else { "" }
+        let bare = if name.starts_with("--no-") { "--${name[5..name.len()]}" } else { name.clone() }
+        let kind: Option<u8> = .None
+        for row in TABLE {
+            let last = row.byte(row.len() - 1)
+            let line = if last == '=' || last == '?' { row[0..row.len() - 1].clone() } else { row.clone() }
+            if line.split(" ").any({ one => one == name || (one == bare && name.starts_with("--no-")) }) { kind = .Some(if name.starts_with("--no-") { 0 } else { last }) }
+        }
+        if name == "--binary" { kind = .None }
+        let .Some(sort) = kind else {
+            rest.push(a)
+            continue
+        }
+        let whole = if a.starts_with("--") { cut == a.len() } else { a.len() == 2 }
+        mine.push(a)
+        if sort == '=' && whole && i < args.len() {
+            mine.push(args[i].clone())
+            i += 1
+        }
+    }
+    (mine, rest)
+}
+
+priv fn truth(set: str, key: str, usual: bool) -> bool fails { bgit.Refusal } {
+    let .Some(value) = bgit.config.get(set, "format", key) else { return usual }
+    bgit.config.truth(value) ?? { fail die("bad boolean config value '$value' for 'format.$key'") }
+}
+
+priv fn headed(mut p: Plan, line: str) {
+    let text = line.clone()
+    while text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+    let low = std.text.ascii_lower_str(text)
+    if low.starts_with("to: ") { p.to.push(text[4..text.len()].clone()) } else if low.starts_with("cc: ") { p.cc.push(text[4..text.len()].clone()) } else { p.heads.push(text) }
+}
+
+priv fn identity(text: str) -> (str, str) fails { bgit.Refusal } { bgit.mail.known(text) ?? { fail die("invalid ident line: $text") } }
+
+priv fn threaded(value: str) -> Option<u8> {
+    if value.is_empty() || value == "shallow" { return .Some(1) }
+    if value == "deep" { return .Some(2) }
+    if bgit.config.truth(value) is .Some(on) { .Some(if on { 1 } else { 0 }) } else { .None }
+}
+
+priv fn moded(name: str) -> str fails { bgit.Refusal } {
+    if name.is_empty() || name == "default" { return "message" }
+    if !["none", "message", "subject", "auto"].any({ one => one == name }) { fail die("$name: invalid cover from description mode") }
+    name.clone()
+}
+
+priv fn planned(g: bgit.view.opts.Given, d: bgit.view.ask.Desk, one_file: bool) -> Plan needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Refusal } {
+    let set = d.home.text.clone()
+    let p = Plan { set: set.clone(), signature: bgit.mail.GIT.clone(), me: bgit.ident.loose(set, "COMMITTER"), now: bgit.view.look.now() }
+    if bgit.config.get(set, "format", "numbered") is .Some(value) { if value != "auto" { p.numbered = .Some(truth(set, "numbered", false)?) } }
+    p.signed = truth(set, "signoff", false)?
+    if bgit.config.get(set, "format", "suffix") is .Some(value) { p.suffix = value }
+    if bgit.config.get(set, "format", "filenamemaxlength") is .Some(value) { p.longest = bgit.count(value, 64) }
+    p.lead = bgit.config.get(set, "format", "subjectprefix") ?? "PATCH"
+    if bgit.config.get(set, "format", "coverfromdescription") is .Some(value) { p.mode = moded(value)? }
+    for one in bgit.config.every(set, "format", "headers") { headed(mut p, one) }
+    for one in bgit.config.every(set, "format", "to") { p.to.push(one.clone()) }
+    for one in bgit.config.every(set, "format", "cc") { p.cc.push(one.clone()) }
+    let own = bgit.mail.known(p.me)
+    if bgit.config.get(set, "format", "from") is .Some(value) { p.from = if bgit.config.truth(value) is .Some(on) { if on { own.clone() } else { .None } } else { .Some(identity(value)?) } }
+    p.forced = truth(set, "forceinbodyfrom", false)?
+    p.encode = truth(set, "encodeemailheaders", true)?
+    if bgit.config.get(set, "format", "thread") is .Some(value) { p.thread = threaded(value) ?? { fail die("bad boolean config value '$value' for 'format.thread'") } }
+    if bgit.config.get(set, "format", "commitlistformat") is .Some(value) { p.list = value }
+    for row in bgit.config.entries(set) {
+        if row.section == "format" && row.key == "attach" { p.border = if row.value.is_empty() { if row.bare { bgit.mail.GIT.clone() } else { "" } } else { row.value.clone() } }
+        if row.section == "format" && row.key == "notes" { noted(mut p, row.value, bgit.config.truth(row.value)) }
+    }
+    let file = bgit.config.get(set, "format", "signaturefile") ?? ""
+    let sign = bgit.config.get(set, "format", "signature")
+    if sign is .Some(value) { p.signature = value.clone() }
+    let given_file = false
+    let direct = sign.is_some()
+    let outs: Vec<str> = []
+    let rfc: Option<str> = .None
+    let prefixed = false
+    let listed = false
+    for f in g.flags {
+        match f.name {
+            "-n" => p.numbered = if f.off { .Some(false) } else { .Some(true) },
+            "-N" => p.numbered = .Some(false),
+            "-s" => p.signed = !f.off,
+            "--stdout" => if !f.off { outs.push("--stdout") },
+            "--cover-letter" => p.cover = .Some(!f.off),
+            "--numbered-files" => p.bare = !f.off,
+            "--suffix" => p.suffix = f.value.clone(),
+            "--start-number" => {
+                if f.value.is_empty() || f.value.contains("-") || std.bytes.of_str(f.value).view_of().any({ c => c < '0' || c > '9' }) { fail bgit.cli.stand.stop(129, "error: option `start-number' expects an integer value with an optional k/m/g suffix") }
+                p.start = bgit.count(f.value, 1)
+            },
+            "-v" => p.round = f.value.clone(),
+            "--filename-max-length" => p.longest = bgit.count(f.value, 64),
+            "--rfc" => rfc = if f.off { .None } else if f.given { .Some(f.value.clone()) } else { .Some("RFC") },
+            "--cover-from-description" => p.mode = if f.off { "message" } else { moded(f.value)? },
+            "--description-file" => p.words = if f.off { .None } else { .Some(f.value.clone()) },
+            "--subject-prefix" => {
+                p.lead = f.value.clone()
+                prefixed = true
+            },
+            "-o" => {
+                outs.push("--output-directory")
+                p.folder = f.value.clone()
+            },
+            "-k" => p.keep = !f.off,
+            "--zero-commit" => p.zero = !f.off,
+            "--ignore-if-in-upstream" => p.news = !f.off,
+            "--add-header" => if f.off {
+                p.heads.clear()
+                p.to.clear()
+                p.cc.clear()
+            } else { headed(mut p, f.value) },
+            "--to" => if f.off { p.to.clear() } else { p.to.push(f.value.clone()) },
+            "--cc" => if f.off { p.cc.clear() } else { p.cc.push(f.value.clone()) },
+            "--from" => p.from = if f.off { .None } else if f.given { .Some(identity(f.value)?) } else { own.clone() },
+            "--in-reply-to" => {
+                let text = f.value.trim().clone()
+                while text.starts_with("<") || text.starts_with(" ") { text = text[1..text.len()].clone() }
+                while text.ends_with(">") || text.ends_with(" ") { text = text[0..text.len() - 1].clone() }
+                if text.is_empty() && !f.off { fail die("insane in-reply-to: ${f.value}") }
+                p.reply = text
+            },
+            "--attach" | "--inline" => {
+                p.border = if f.off { "" } else if f.given { f.value.clone() } else { bgit.mail.GIT.clone() }
+                p.inline = f.name == "--inline"
+            },
+            "--thread" => p.thread = if f.off { 0 } else { threaded(f.value) ?? { fail bgit.cli.stand.usage("bgit format-patch takes --thread, --thread=shallow and --thread=deep") } },
+            "--signature" => {
+                p.signature = if f.off { "" } else { f.value.clone() }
+                direct = true
+            },
+            "--signature-file" => {
+                file = if f.off { "" } else { f.value.clone() }
+                given_file = !f.off
+            },
+            "--base" => {
+                p.base = if f.off { "-" } else if f.given { f.value.clone() } else { "auto" }
+                p.maybe = false
+            },
+            "-q" => p.quiet = !f.off,
+            "--interdiff" => p.before = f.value.clone(),
+            "--force-in-body-from" => p.forced = !f.off,
+            "--commit-list-format" => {
+                p.list = f.value.clone()
+                listed = true
+            },
+            "--encode-email-headers" => p.encode = !f.off,
+            "--notes" => noted(mut p, f.value, if f.off { .Some(false) } else if f.given { .None } else { .Some(true) }),
+            _ => {},
+        }
+    }
+    let typed = bgit.view.opts.Given { flags: g.flags.filter { f => f.name == "--signature" }, words: [], dash: .None, ended: false }
+    if !file.is_empty() && ((given_file && typed.flags.len() == 0) || (!direct && !given_file)) {
+        p.signature = bgit.text_of(try { std.sys.Fs.read(if given_file { file } else { bgit.cli.sign.homely(file) })? } catch { std.sys.IoError { kind, .. } => fail die("unable to read signature file '$file': ${kind.message()}") }) ?? { fail no("the signature file is not UTF-8 text") }
+    }
+    if p.numbered == .Some(true) && p.keep && g.has("-n") { fail die("options '-n' and '-k' cannot be used together") }
+    if p.keep && (prefixed || rfc.is_some()) { fail die("options '--subject-prefix/--rfc' and '-k' cannot be used together") }
+    if rfc is .Some(word) && !word.is_empty() { p.lead = if word.starts_with("-") { "${p.lead} ${word[1..word.len()]}" } else { "$word ${p.lead}" } }
+    if !p.round.is_empty() { p.lead = "${p.lead} v${p.round}" }
+    if p.keep { p.lead = "" }
+    if one_file && outs.contains("--stdout") { fail die("options '--stdout' and '--output' cannot be used together") }
+    if one_file && outs.contains("--output-directory") { fail die("options '--output' and '--output-directory' cannot be used together") }
+    if outs.contains("--stdout") && outs.contains("--output-directory") { fail die("options '--stdout' and '--output-directory' cannot be used together") }
+    if outs.contains("--stdout") { p.way = .Out }
+    if p.folder.is_empty() { p.folder = bgit.config.get(set, "format", "outputdirectory") ?? "" }
+    if p.base.is_empty() { if bgit.config.get(set, "format", "useautobase") is .Some(value) {
+        p.maybe = std.text.ascii_lower_str(value) == "whenable"
+        if p.maybe || truth(set, "useautobase", false)? { p.base = "auto" }
+    } }
+    if p.base == "-" { p.base = "" }
+    if p.cover.is_none() && listed { p.cover = .Some(true) }
+    if p.start == 0 { p.start = 1 }
+    p
+}
+
+priv fn noted(mut p: Plan, name: str, on: Option<bool>) {
+    if on == .Some(false) { p.notes.clear() } else { p.notes.push(if on == .Some(true) { "" } else { bgit.cli.margin.widened(name) }) }
+}
+
+priv struct Piece {
+    id: bgit.Id
+    tree: bgit.Id
+    above: bgit.Id
+    raw: Vec<u8>
+}
+
+priv struct Shop {
+    p: Plan
+    show: bgit.patch.Show
+    look: bgit.pretty.Look
+    press: bgit.patch.Press
+    r: bgit.vault.Reader
+    marks: Vec<(str, bgit.notes.Book)>
+    refs: Vec<str>
+    own: str
+    total: u64
+    counted: bool
+    cover: bool
+}
+
+priv fn whole(raw: [u8], id: bgit.Id) -> Vec<u8> fails { bgit.Refusal } {
+    let p = bgit.pretty.parts(raw)?
+    if bgit.pretty.unreadable(p, raw) { fail no("${id.hex()} is written in an encoding bgit does not read") }
+    if p.latin != 0 { bgit.pretty.from_latin(raw, p.latin) } else { raw.to_vec() }
+}
+
+priv fn Shop.file(s: Shop, n: u64, title: [u8]) -> str {
+    if s.p.bare { return "$n" }
+    let digits = "$n"
+    let out: Vec<u8> = []
+    if !s.p.round.is_empty() {
+        out.push_str("v")
+        out.push_bytes(bgit.view.format.clean(s.p.round))
+        out.push('-')
+    }
+    for _ in digits.len()..std.num.max(4, digits.len()) { out.push('0') }
+    out.push_str(digits)
+    let tail = bgit.view.format.clean(title)
+    out.push('-')
+    out.push_bytes(tail)
+    let most = std.num.max(s.p.longest, s.p.suffix.len() + 5) - s.p.suffix.len() - 1
+    if out.len() > most { out.truncate(most) }
+    "${std.text.from_utf8_lossy(out)}${s.p.suffix}"
+}
+
+priv fn Shop.lead(s: Shop, n: u64) -> str {
+    if s.p.keep || !s.counted || s.p.lead.is_empty() && false { return s.p.lead.clone() }
+    let top = "${s.total}"
+    let at = "$n"
+    let pad = ""
+    for _ in at.len()..std.num.max(at.len(), top.len()) { pad.push("0") }
+    "${s.p.lead}${if s.p.lead.is_empty() { "" } else { " " }}$pad$at/$top"
+}
+
+priv fn Shop.opened(mut s: Shop, mut out: Vec<u8>, id: bgit.Id, n: u64) {
+    out.push_str("From ${if s.p.zero { bgit.NONE.hex() } else { id.hex() }} Mon Sep 17 00:00:00 2001\n")
+    if s.p.thread > 0 {
+        if !s.own.is_empty() { if !(s.p.thread == 1 && s.refs.len() > 0 && (!s.cover || n > 1)) { s.refs.push(s.own.clone()) } }
+        let mail = if bgit.mail.known(s.p.me) is .Some(me) { me.1 } else { "" }
+        s.own = "${if n == 0 && s.cover { "cover" } else { id.hex() }}.${s.p.now}.git.$mail"
+        out.push_str("Message-ID: <${s.own}>\n")
+    }
+    if s.refs.len() == 0 { return }
+    out.push_str("In-Reply-To: <${s.refs[s.refs.len() - 1]}>\nReferences: ")
+    for i in 0..s.refs.len() { out.push_str("${if i == 0 { "" } else { "\t" }}<${s.refs[i]}>\n") }
+}
+
+priv fn Shop.extras(s: Shop, mut out: Vec<u8>) {
+    for one in s.p.heads { out.push_str("$one\n") }
+    for (name, list) in [("To", s.p.to.clone()), ("Cc", s.p.cc.clone())] { for i in 0..list.len() { out.push_str("${if i == 0 { "$name: " } else { "    " }}${list[i]}${if i + 1 < list.len() { "," } else { "" }}\n") } }
+}
+
+priv fn Shop.closed(s: Shop, mut out: Vec<u8>) {
+    if s.p.signature.is_empty() { return }
+    out.push_str("-- \n${s.p.signature}${if s.p.signature.ends_with("\n") { "" } else { "\n" }}\n")
+}
+
+priv fn Shop.remarks(mut s: Shop, v: bgit.vault.Vault, id: bgit.Id) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Vec<u8> = []
+    for i in 0..s.marks.len() {
+        let .Some(blob) = s.marks[i].1.get(v, mut s.r, id)? else { continue }
+        s.r.expect(v, blob, bgit.vault.BLOB)?
+        let data = s.r.data.clone()
+        let to = data.len()
+        if to > 0 && data[to - 1] == '\n' { to -= 1 }
+        let name = s.marks[i].0.clone()
+        out.push_str(if name == "refs/notes/commits" { "\nNotes:\n" } else { "\nNotes (${if name.starts_with("refs/notes/") { name[11..name.len()] } else { name[5..name.len()] }}):\n" })
+        let at: u64 = 0
+        while at < to {
+            let end = std.bytes.find_byte(data, at, to, '\n')
+            out.push_str("    ")
+            out.push_bytes(data.view_range(at, end))
+            out.push('\n')
+            at = end + 1
+        }
+    }
+    out
+}
+
+priv fn Shop.solid(mut s: Shop, v: bgit.vault.Vault, list: [bgit.compare.Change]) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if !s.p.binary { return }
+    for c in list { if c.old != c.new && s.press.tally(v, c, s.show)?.binary { fail no("${std.text.from_utf8_lossy(c.path)} is not text, and bgit does not write changes to such files into a patch yet; use git for this one, or --no-binary to leave them out") } }
+}
+
+priv fn Shop.between(mut s: Shop, v: bgit.vault.Vault, to: bgit.Id, mut out: Vec<u8>, indent: bool) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let from = bgit.names.peel(v, mut s.r, s.before(), bgit.vault.TREE)?
+    let own = s.show.clone()
+    own.quiet()
+    own.patch = true
+    let list = s.press.changes(v, own, from, to)?
+    s.solid(v, list)?
+    let round = bgit.count(s.p.round, 0)
+    out.push_str(if round > 1 && "$round" == s.p.round { "Interdiff against v${round - 1}:\n" } else { "Interdiff:\n" })
+    let text: Vec<u8> = []
+    s.press.write(mut text, v, own, list)?
+    if !indent {
+        out.push_bytes(text)
+        return
+    }
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(std.bytes.find_byte(text, at, text.len(), '\n') + 1, text.len())
+        out.push_str("  ")
+        out.push_bytes(text.view_range(at, end))
+        at = end
+    }
+}
+
+priv fn Shop.before(s: Shop) -> bgit.Id { bgit.Id.from_hex(s.p.before) ?? bgit.NONE }
+
+priv fn vouched(words: str, me: str, set: str) -> str {
+    let mine = "Signed-off-by: $me"
+    let whole = "x\n\n$words"
+    if bgit.cli.commit.blocked(bgit.cli.commit.bared(whole), set) {
+        let lines = words.split("\n")
+        let at = lines.len()
+        while at > 0 && !lines[at - 1].is_empty() {
+            at -= 1
+            if lines[at] == mine { return "$words\n" }
+        }
+    }
+    let out = bgit.cli.commit.signed(whole, me, set)
+    out[3..out.len()].clone()
+}
+
+priv fn Shop.letter(mut s: Shop, v: bgit.vault.Vault, one: Piece, n: u64, foot: str) -> (Vec<u8>, str) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let data = whole(one.raw, one.id)?
+    let m = bgit.pretty.parts(data)?
+    if m.odd { fail no("${one.id.hex()} does not name its author and committer the way Git writes them") }
+    let out: Vec<u8> = []
+    s.opened(mut out, one.id, n)
+    let name = data.view_range(m.author.name.a, m.author.name.b).to_vec()
+    let mail = data.view_range(m.author.mail.a, m.author.mail.b).to_vec()
+    let inner = false
+    if s.p.from is .Some(who) {
+        inner = s.p.forced || !name.view_of().eq(std.bytes.of_str(who.0)) || !mail.view_of().eq(std.bytes.of_str(who.1))
+        bgit.mail.person(mut out, std.bytes.of_str(who.0), std.bytes.of_str(who.1), s.p.encode)
+    } else { bgit.mail.person(mut out, name, mail, s.p.encode) }
+    out.push_str("Date: ")
+    bgit.when.push(mut out, m.author.when, .Rfc, s.p.now)
+    out.push('\n')
+    let title: Vec<u8> = []
+    let from = bgit.pretty.subject(mut title, data, m.message, if s.p.keep { "\n" } else { " " })
+    let first: Vec<u8> = title.view_range(0, title.len()).to_vec()
+    let line: Vec<u8> = []
+    let _ = bgit.pretty.subject(mut line, data, m.message, "\n")
+    first = line.view_range(0, std.bytes.find_byte(line, 0, line.len(), '\n')).to_vec()
+    let file = s.file(n, first)
+    bgit.mail.subject(mut out, s.lead(n), title, s.p.encode)
+    let words = data[m.message..std.num.max(m.message, m.end)]
+    let deep = bgit.mail.high(words) || (inner && bgit.mail.high(name)) || (s.p.signed && bgit.mail.high(std.bytes.of_str(s.p.me)))
+    let parted = !s.p.border.is_empty()
+    if deep && !parted { bgit.mail.eight(mut out) }
+    s.extras(mut out)
+    if parted { out.push_str("MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"------------${s.p.border}\"\n\nThis is a multi-part message in MIME format.\n--------------${s.p.border}\nContent-Type: text/plain; charset=UTF-8; format=fixed\nContent-Transfer-Encoding: 8bit\n\n") }
+    out.push('\n')
+    if inner {
+        out.push_str("From: ")
+        out.push_bytes(name)
+        out.push_str(" <")
+        out.push_bytes(mail)
+        out.push_str(">\n\n")
+    }
+    let start = out.len()
+    let text: Vec<u8> = []
+    bgit.mail.body(mut text, data.view_range(0, std.num.max(m.message, m.end)), from, s.p.guarded)
+    bgit.mail.trimmed(mut text)
+    let hollow = text.len() == 0
+    if s.p.signed && !hollow {
+        let given = bgit.text_of(text) ?? { fail no("the message of ${one.id.hex()} is not UTF-8 text, so it cannot be signed off here") }
+        text = std.bytes.of_str(vouched(given, s.p.me, s.p.set))
+    }
+    out.push_bytes(text)
+    bgit.mail.trimmed(mut out)
+    out.push('\n')
+    if out.len() <= start { out.push('\n') }
+    if s.p.signed && hollow { out.push_str("Signed-off-by: ${s.p.me}\n") }
+    let dashes = false
+    let notes = s.remarks(v, one.id)?
+    if notes.len() > 0 {
+        out.push_str("---\n")
+        out.push_bytes(notes)
+        dashes = true
+    }
+    let list = s.press.changes(v, s.show, one.above, one.tree)?
+    let split = "\n--------------${s.p.border}"
+    if list.len() > 0 {
+        s.solid(v, list)?
+        if s.show.patch && s.show.stat { out.push_str(if dashes { "\n" } else { "---\n" }) } else { out.push('\n') }
+        if s.show.patch && s.show.stat { dashes = true }
+        let figures = s.show.clone()
+        figures.patch = false
+        let was = out.len()
+        s.press.write(mut out, v, figures, list)?
+        if out.len() > was { out.push('\n') }
+        if parted && out.len() > was { out.push_str("$split\nContent-Type: text/x-patch; name=\"$file\"\nContent-Transfer-Encoding: 8bit\nContent-Disposition: ${if s.p.inline { "inline" } else { "attachment" }}; filename=\"$file\"\n\n") }
+        let drawn = s.show.clone()
+        drawn.quiet()
+        drawn.patch = true
+        s.press.write(mut out, v, drawn, list)?
+    }
+    if !s.p.before.is_empty() && !s.cover {
+        out.push('\n')
+        s.between(v, one.tree, mut out, true)?
+    }
+    out.push_str(foot)
+    if parted { out.push_str("$split--\n\n\n") } else { s.closed(mut out) }
+    (out, file)
+}
+
+priv fn Shop.described(s: Shop, branch: str) -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let head: Vec<u8> = std.bytes.of_str("*** SUBJECT HERE ***")
+    let body: Vec<u8> = std.bytes.of_str("*** BLURB HERE ***\n")
+    if s.p.mode == "none" { return (head, body) }
+    let text: Vec<u8> = []
+    if s.p.words is .Some(file) { text = std.sys.Fs.read(file) catch { std.sys.IoError { kind, .. } => fail die("unable to read branch description file '$file': ${kind.message()}") } } else if !branch.is_empty() { text = std.bytes.of_str(bgit.config.get(s.p.set, "branch.$branch", "description") ?? "") }
+    if text.len() == 0 { return (head, body) }
+    let title: Vec<u8> = []
+    let from = bgit.pretty.subject(mut title, text, 0, " ")
+    if s.p.mode == "subject" || (s.p.mode == "auto" && title.len() <= 100) { head = title } else { from = 0 }
+    body = []
+    bgit.mail.body(mut body, text, from, false)
+    (head, body)
+}
+
+priv fn Shop.listing(s: Shop, v: bgit.vault.Vault, list: Vec<Piece>, people: bgit.mailmap.Mailmap, mut out: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    if s.p.list == "shortlog" {
+        let raws: Vec<(bgit.Id, Vec<u8>)> = []
+        for one in list { raws.push((one.id, one.raw.clone())) }
+        return bgit.view.short.roll(raws, v, people, mut out)?
+    }
+    let form = if s.p.list == "modern" { "%w(72)[%(count)/%(total)] %s" } else if s.p.list.starts_with("log:") { s.p.list[4..s.p.list.len()].clone() } else if s.p.list.contains("%") { s.p.list.clone() } else { fail die("'${s.p.list}' is not a valid format string") }
+    let width: u64 = 0
+    if form.starts_with("%w(72)") {
+        width = 72
+        form = form[6..form.len()].clone()
+    }
+    for i in 0..list.len() {
+        let mine = form.replace("%(count)", "${i + 1}").replace("%(total)", "${list.len()}")
+        let odd = bgit.pretty.beyond(mine)
+        if !odd.is_empty() { fail bgit.cli.stand.usage("bgit does not know '$odd' in a format yet; use git for this one") }
+        let look = bgit.pretty.Look { kind: .Custom { format: mine, ends: false }, digits: 40, people: people.clone(), ..s.look.clone() }
+        let text: Vec<u8> = []
+        bgit.pretty.render(mut text, look, v, list[i].id, list[i].raw)?
+        if width > 0 { bgit.mail.flowed(mut out, text, 0, 0, width) } else { out.push_bytes(text) }
+        out.push('\n')
+    }
+    out.push('\n')
+}
+
+priv fn Shop.front(mut s: Shop, v: bgit.vault.Vault, list: Vec<Piece>, origin: Option<bgit.Id>, branch: str, people: bgit.mailmap.Mailmap, foot: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let last = list[list.len() - 1].id
+    let out: Vec<u8> = []
+    s.opened(mut out, last, 0)
+    let who = s.p.from ?? (bgit.mail.known(s.p.me) ?? { fail no("the committer cannot be read") })
+    bgit.mail.person(mut out, std.bytes.of_str(who.0), std.bytes.of_str(who.1), s.p.encode)
+    let stamp: Vec<u8> = std.bytes.of_str("x <x> ${if s.p.from.is_some() { "0 +0000" } else { bgit.cli.commit.moment_now("COMMITTER")? }}")
+    out.push_str("Date: ")
+    bgit.when.push(mut out, bgit.pretty.person(stamp, 0, stamp.len()).when, .Rfc, s.p.now)
+    out.push('\n')
+    let (head, body) = s.described(branch)?
+    bgit.mail.subject(mut out, s.lead(0), head, s.p.encode)
+    let deep = false
+    for one in list { if bgit.mail.high(one.raw) { deep = true } }
+    if deep { bgit.mail.eight(mut out) }
+    s.extras(mut out)
+    out.push('\n')
+    out.push_bytes(body)
+    out.push('\n')
+    s.listing(v, list, people, mut out)?
+    if origin is .Some(from) {
+        let figures = s.show.clone()
+        figures.quiet()
+        figures.stat = true
+        figures.summary = true
+        let tree = if from.is_none() { bgit.NONE } else { bgit.names.peel(v, mut s.r, from, bgit.vault.TREE)? }
+        s.press.write(mut out, v, figures, s.press.changes(v, figures, tree, list[list.len() - 1].tree)?)?
+        out.push('\n')
+    }
+    if !s.p.before.is_empty() { s.between(v, list[list.len() - 1].tree, mut out, false)? }
+    out.push_str(foot)
+    s.closed(mut out)
+    out
+}
+
+priv fn ranged(word: str) -> bool { word.starts_with("^") || word.contains("..") || word.contains("^!") || word.contains("^@") || word.contains("^-") }
+
+pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, bgit.view.look.Screen, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let (mine, rest) = split_args(args)
+    let root = false
+    let one_file = ""
+    let shapeless = true
+    let binary = true
+    let kept: Vec<str> = []
+    let many = false
+    for i in 0..rest.len() {
+        let w = rest[i].clone()
+        if kept.contains("--") {
+            kept.push(w)
+            continue
+        }
+        if ["--name-only", "--name-status", "--check"].any({ one => one == w }) { fail die("$w does not make sense") }
+        if w == "--root" { root = true } else if w == "--binary" { binary = true } else if w == "--no-binary" { binary = false } else if w == "--no-stat" { kept.push("-p") } else if w.starts_with("--output=") { one_file = w[9..w.len()].clone() } else { kept.push(w.clone()) }
+        if ["-p", "-u", "--patch", "--no-stat", "--stat", "--shortstat", "--numstat", "--raw", "--summary", "--patch-with-stat"].any({ one => one == w }) || w.starts_with("--stat=") { shapeless = false }
+        if w.starts_with("--max-count") || (w.len() > 1 && w.starts_with("-") && std.bytes.of_str(w[1..w.len()]).view_of().all({ c => c >= '0' && c <= '9' })) { many = true }
+    }
+    let g = bgit.view.opts.read("format-patch", mine, TABLE, false)?
+    let d = bgit.cli.stand.opened("format-patch")?
+    let past = ""
+    if g.last("--interdiff") is .Some(name) {
+        let v = d.vault()?
+        defer bgit.vault.close(move v)
+        let hit: Option<Option<bgit.view.revs.Hit>> = try d.find.find(v, name, .Any, false)
+        let .Some(one) = hit ?? .None else { fail bgit.cli.stand.stop(129, "error: malformed object name '$name'") }
+        past = one.id.hex()
+    }
+    let p = planned(g, d, !one_file.is_empty())?
+    p.binary = binary
+    p.before = past
+    if !one_file.is_empty() { p.way = .One { path: one_file } }
+    p.guarded = p.way is .Out && truth(p.set, "mboxrd", false)?
+    let said = bgit.view.words.read("log", kept) catch { bgit.Refusal { code, message } => fail bgit.Refusal { code, message: message.replace("bgit log ", "bgit format-patch ") } }
+    let set = bgit.settings.read_in(p.set)?
+    let bare = truth(p.set, "noprefix", false) catch { bgit.Refusal { code, message } => fail bgit.Refusal { code, message: "${message}hint: 'format.noprefix' used to accept any value and treat that as 'true'.\nhint: Now it only accepts boolean values, like what 'diff.noprefix' does.\n" } }
+    let q = bgit.view.look.read_args("log", said, false, bgit.settings.Settings { pretty: "", date: "", decorate: .Some(false), color: .None, patch_color: .None, before: if bare { "" } else { "a/" }, after: if bare { "" } else { "b/" }, plain_prefix: true, ..set.clone() })?
+    if q.show.picky() { fail bgit.cli.stand.usage("bgit format-patch does not know -S, -G and --diff-filter; use git for this one") }
+    if q.look.color { q.look.color = false }
+    if shapeless {
+        q.show.stat = true
+        q.show.summary = true
+    }
+    q.show.patch = true
+    if q.show.width == 0 { q.show.width = 72 }
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    if !q.counted { q.look.digits = v.short() }
+    q.show.digits = q.look.digits
+    q.show.usual = v.short()
+    let people = bgit.mailmap.load(d.home.repo, v, mut d.find.r)
+    let words = q.revs.clone()
+    if words.len() == 0 { q.revs.push("HEAD") }
+    let named = bgit.view.short.chosen(mut d, v, mut q)?
+    if !named {
+        q.choice.tips.clear()
+        q.revs = ["HEAD"]
+        let files = q.paths.clone()
+        q.paths = []
+        let _ = bgit.view.short.chosen(mut d, v, mut q)?
+        q.paths = files
+    }
+    let since = !root && !many && !(q.every || q.branches || q.tags || q.remotes) && q.choice.tips.len() == 1 && q.choice.hide.len() == 0 && q.choice.sides.len() == 0
+    let word = "HEAD"
+    if named && words.len() > 0 {
+        let some = words.filter { w => !w.starts_with("^") }
+        word = if some.len() == 1 { some[0].clone() } else { "." }
+    }
+    if since {
+        let top = q.choice.tips[0]
+        q.choice.tips.clear()
+        q.choice.hide.push(top)
+        q.choice.tips.push(bgit.names.read(d.home.repo, "HEAD")? ?? { fail die("bad revision 'HEAD'") })
+        word = "HEAD"
+    } else if ranged(word) {
+        let cut = word.rfind("..") ?? 0
+        word = word[cut + 2..word.len()].clone()
+    }
+    for f in q.paths { q.choice.paths.push(bgit.view.look.spec(d.home.repo.prefix, f)?) }
+    q.choice.merges = .Some(false)
+    let h = bgit.history.History.new()
+    let r = bgit.vault.Reader.new()
+    q.choice.reverse = true
+    let warned = ""
+    let marks: Vec<(str, bgit.notes.Book)> = []
+    let names: Vec<str> = []
+    p.notes.sort()
+    for one in p.notes { names.push(if one.is_empty() { std.sys.Env.var("GIT_NOTES_REF") ?? bgit.config.get(p.set, "core", "notesref") ?? "refs/notes/commits" } else { one.clone() }) }
+    if p.notes.contains("") && (bgit.config.get(p.set, "notes", "displayref").is_some() || std.sys.Env.var("GIT_NOTES_DISPLAY_REF").is_some()) { fail no("notes.displayRef is set, which bgit does not follow here") }
+    for name in names {
+        if marks.any({ had => had.0 == name }) { continue }
+        let .Some(tip) = bgit.names.read(d.home.repo, name)? else {
+            if name != "refs/notes/commits" { warned.push("warning: notes ref $name is invalid\n") }
+            continue
+        }
+        let top = bgit.names.peel(v, mut r, tip, bgit.vault.TREE)?
+        marks.push((name.clone(), bgit.notes.Book.open(v, mut r, top)?))
+    }
+    if p.news && (q.choice.tips.len() != 1 || q.choice.hide.len() != 1) {
+        std.sys.Stdio.write_err_bytes(warned) ?? ()
+        if p.way is .Files && !p.folder.is_empty() { std.sys.Fs.make_dir_all(p.folder)? }
+        fail die("need exactly one range")
+    }
+    let nodes = bgit.view.short.picked(d, v, mut h, mut q)?
+    let habits = bgit.attrs.habits(d.home.repo)
+    habits.driven = bgit.attrs.DRIVES
+    habits.careful = true
+    let press = bgit.patch.Press.under(q.choice.paths, d.home.repo.root, habits)
+    let list: Vec<Piece> = []
+    for n in nodes {
+        h.read(v, mut r, n)?
+        let raw = r.data.clone()
+        let m = bgit.pretty.parts(raw)?
+        let above = if h.parents(n) == 0 { bgit.NONE } else { bgit.names.peel(v, mut r, h.id(v, h.parent(n, 0)), bgit.vault.TREE)? }
+        list.push(Piece { id: h.id(v, n), tree: m.tree, above, raw })
+    }
+    if p.news {
+        let there: Set<bgit.Id> = Set.new()
+        let other = bgit.view.look.Asked { choice: bgit.choose.Choice { tips: [q.choice.hide[0]], hide: [q.choice.tips[0]], merges: .Some(false), ..bgit.choose.Choice.new() }, ..q.clone() }
+        let h2 = bgit.history.History.new()
+        for n in bgit.view.short.picked(d, v, mut h2, mut other)? {
+            let above = if h2.parents(n) == 0 { bgit.NONE } else { bgit.names.peel(v, mut r, h2.id(v, h2.parent(n, 0)), bgit.vault.TREE)? }
+            let changes = press.changes(v, q.show, above, bgit.names.peel(v, mut r, h2.id(v, n), bgit.vault.TREE)?)?
+            if changes.len() > 0 { let _ = there.insert(bgit.mail.printed(mut press, v, q.show, changes)?) }
+        }
+        let fresh: Vec<Piece> = []
+        for one in move list {
+            let changes = press.changes(v, q.show, one.above, one.tree)?
+            if changes.len() > 0 && there.contains(bgit.mail.printed(mut press, v, q.show, changes)?) { continue }
+            fresh.push(one)
+        }
+        list = fresh
+    }
+    if list.len() == 0 {
+        std.sys.Stdio.write_err_bytes(warned) ?? ()
+        if p.way is .Files && !p.folder.is_empty() { std.sys.Fs.make_dir_all(p.folder)? }
+        return 0
+    }
+    let total = list.len()
+    if p.cover.is_none() {
+        let auto = bgit.config.get(p.set, "format", "coverletter") ?? "false"
+        p.cover = .Some(if auto == "auto" { total > 1 } else { truth(p.set, "coverletter", false)? })
+        if !p.before.is_empty() && total > 1 && bgit.config.get(p.set, "format", "coverletter").is_none() { p.cover = .Some(true) }
+    }
+    let covered = p.cover == .Some(true)
+    if !p.before.is_empty() && !covered && total > 1 { fail die("--interdiff requires --cover-letter or single patch") }
+    let all_press = bgit.patch.Press.under([], d.home.repo.root, habits)
+    let foot = if p.base.is_empty() { "" } else {
+        based(mut d, v, mut h, mut r, mut all_press, p, q.show, list) catch { bgit.Refusal { code, message } => {
+            std.sys.Stdio.write_err_bytes(warned) ?? ()
+            if p.way is .Files && !p.folder.is_empty() { std.sys.Fs.make_dir_all(p.folder)? }
+            fail bgit.Refusal { code, message }
+        } }
+    }
+    let replies: Vec<str> = if p.reply.is_empty() { [] } else { [p.reply.clone()] }
+    let counted = !p.keep && (p.numbered ?? (total > 1 || (covered && p.numbered.is_none())))
+    let s = Shop { show: q.show.clone(), look: q.look.clone(), press, r, marks, refs: replies, own: "", total: if counted { total + p.start - 1 } else { total }, counted, cover: covered, p }
+    let sheets: Vec<(str, Vec<u8>)> = []
+    if covered {
+        let whose: Set<bgit.Id> = Set.new()
+        for one in list { let _ = whose.insert(one.id) }
+        let edge: Set<bgit.Id> = Set.new()
+        let origin: Option<bgit.Id> = .None
+        for n in nodes { for k in 0..h.parents(n) {
+            let up = h.id(v, h.parent(n, k))
+            if !whose.contains(up) && edge.insert(up) { origin = .Some(up) }
+        } }
+        if edge.len() != 1 { origin = .None }
+        let branch = ""
+        if word == "HEAD" || word == "@" || word.is_empty() { branch = bgit.names.branch(d.home.repo) ?? "" } else if bgit.names.full(d.home.repo, word)? is .Some(full) && full.starts_with("refs/heads/") { branch = full[11..full.len()].clone() }
+        sheets.push((s.file(0, "cover-letter"), s.front(v, list, origin, branch, people, foot)?))
+    }
+    for i in 0..list.len() {
+        let (text, file) = s.letter(v, list[i], i + s.p.start, if i == 0 && !covered { foot } else { "" })?
+        sheets.push((file, text))
+    }
+    std.sys.Stdio.write_err_bytes(warned) ?? ()
+    if s.p.way is .Files {
+        let folder = s.p.folder.clone()
+        if !folder.is_empty() && folder != "." { std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => fail die("could not create directory '$folder': ${kind.message()}") } }
+        for one in sheets {
+            let at = if folder.is_empty() { one.0.clone() } else { "$folder${if folder.ends_with("/") { "" } else { "/" }}${one.0}" }
+            if !s.p.quiet { bgit.out.put("$at\n")? }
+            std.sys.Fs.write(at, one.1) catch { std.sys.IoError { kind, .. } => fail bgit.cli.stand.stop(128, "error: cannot open patch file $at: ${kind.message()}\nfatal: failed to create output files") }
+        }
+        return 0
+    }
+    let all: Vec<u8> = []
+    for i in 0..sheets.len() {
+        if i > (if covered { 1u64 } else { 0 }) { all.push('\n') }
+        all.push_bytes(sheets[i].1)
+    }
+    if s.p.way is .One { path } { std.sys.Fs.write(path, all)? } else { bgit.out.put(all)? }
+    0
+}
+
+priv fn based(mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, mut h: bgit.history.History, mut r: bgit.vault.Reader, mut press: bgit.patch.Press, p: Plan, show: bgit.patch.Show, list: Vec<Piece>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let base = bgit.NONE
+    if p.base == "auto" {
+        let up: Option<bgit.Id> = .None
+        if bgit.names.branch(d.home.repo) is .Some(branch) { if bgit.names.upstream(d.home.repo, branch)? is .Known { name } { up = bgit.names.read(d.home.repo, name)? } }
+        let .Some(there) = up else {
+            if p.maybe { return "" }
+            fail die("failed to get upstream, if you want to record base commit automatically,\nplease use git branch --set-upstream-to to track a remote branch.\nOr you could specify base commit by --base=<base-commit-id> manually")
+        }
+        let seen: Vec<u32> = []
+        let found = bgit.choose.bases(mut h, v, mut r, there, list[list.len() - 1].id, mut seen)?
+        if found.len() != 1 {
+            if p.maybe { return "" }
+            fail die("could not find exact merge base")
+        }
+        base = found[0]
+    } else {
+        let .Some(hit) = d.find.find(v, p.base, .Any, false)? else { fail die("unknown commit ${p.base}") }
+        base = bgit.names.peel(v, mut r, hit.id, bgit.vault.COMMIT)?
+    }
+    for one in list { if !bgit.choose.reaches(mut h, v, mut r, one.id, base)? {
+        if p.maybe { return "" }
+        fail die("base commit should be the ancestor of revision list")
+    } }
+    for one in list { if one.id == base { fail die("base commit shouldn't be in revision list") } }
+    let mine: Set<bgit.Id> = Set.new()
+    let tips: Vec<bgit.Id> = []
+    for one in list {
+        let _ = mine.insert(one.id)
+        tips.push(one.id)
+    }
+    let c = bgit.choose.Choice { tips, hide: [base], merges: .Some(false), ..bgit.choose.Choice.new() }
+    let walk = bgit.history.History.new()
+    walk.shallow(v, d.home.repo.common_dir)?
+    let s = bgit.choose.Stream.open(c, mut walk, v, mut r)?
+    let marks: Vec<str> = []
+    while s.next(c, mut walk, v, mut r)? is .Some(n) {
+        let id = walk.id(v, n)
+        if mine.contains(id) { continue }
+        let above = if walk.parents(n) == 0 { bgit.NONE } else { bgit.names.peel(v, mut r, walk.id(v, walk.parent(n, 0)), bgit.vault.TREE)? }
+        marks.push(bgit.mail.printed(mut press, v, show, press.changes(v, show, above, bgit.names.peel(v, mut r, id, bgit.vault.TREE)?)?)?.hex())
+    }
+    let out = "\nbase-commit: ${base.hex()}\n"
+    marks.reverse()
+    for one in marks { out.push("prerequisite-patch-id: $one\n") }
+    out
+}
