@@ -119,7 +119,7 @@ The 250,000 are three rounds of that review, on three earlier builds, of `log`, 
 
 ## Known differences
 
-Refusals are bgit's own words and exit codes. A few have the wrong words: `restore` and `blame` say there is no such file when you give its full path, and `diff` with the id of Git's empty tree says that a saved piece is missing. What it refuses is in the [README](../README.md#what-it-leaves-out). Here is where it goes on and does something else than Git 2.56.
+Refusals are bgit's own words and exit codes. What it refuses is in the [README](../README.md#what-it-leaves-out). Here is where it goes on and does something else than Git 2.56.
 
 **What is printed**
 
@@ -131,7 +131,6 @@ Refusals are bgit's own words and exit codes. A few have the wrong words: `resto
 - C# hunk headings can differ on rare characters, such as superscript digits.
 - Color can differ in three rare places: a blank line added at the end of a file can be marked as a mistake, and a hunk heading that starts with a no-break space, or ends in a carriage return and a vertical tab, can be colored a little differently.
 - `gc` says what it packed. `clone` of a folder leaves out the last line, `done.`
-- `status -z --long` answers, where Git refuses the pair. Git also stops at a color it does not know in your settings, or at `-c .a=1`, where bgit goes on if the command does not need it.
 - On a terminal, the code that clears the line comes after a server's words, not before.
 - On a Mac, on a branch that holds two names the disk takes for one, `switch` can list the changed files differently.
 - `fetch.output=compact`, `merge.stat=compact` and `color.advice` are ignored.
@@ -144,7 +143,9 @@ Refusals are bgit's own words and exit codes. A few have the wrong words: `resto
 - `gc` never removes anything, and packs what nothing points to as well.
 - When an ignore or attributes list is there but cannot be read, commands that would store or write by it refuse. Git often warns and goes on. `log` and `show` go on and say nothing.
 - Where `/bin/sh` is dash, as on Debian and Ubuntu, Ctrl-C while an editor that ignores it is open makes `commit` stop and say that nothing was committed. Git goes on when the editor closes. In `vim` Ctrl-C works as it does with Git.
-- A hook that is not executable is skipped, as in Git, but without Git's hint.
+- The list of untracked files and the table of offsets that Git can keep in the index only save time. bgit leaves them out when it writes the index, and Git makes them again.
+- `core.compression` and `core.fsync` change nothing: bgit compresses in one way and always waits for the disk.
+- Git warns about line endings also for a file written in the same second as the index. bgit does so only when the file is newer.
 - On a Mac, `restore` keeps the folder's spelling of a name, `Foo` for a saved `foo`. Git also changes the spelling.
 - Where a link stands in a submodule's place, `status` answers and Git stops.
 - `fetch`, `pull` and a `file://` clone from another person's folder need `safe.directory`, and are refused when that folder holds a link among its pieces.

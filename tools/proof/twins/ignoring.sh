@@ -28,3 +28,6 @@ seed; echo "secret" > ex; git config core.excludesfile ex; mkdir d; echo pw > d/
 
 === check ignore-worktree state 
 seed; echo secret > .git/info/exclude; git worktree add -qb w ../w >/dev/null 2>&1; cd ../w; echo pw > secret; "$G" add -A >/dev/null 2>&1; rc; git ls-files
+
+=== check forced-outside-a-sparse-checkout state
+git init -q -b main; echo '*.o' > .gitignore; mkdir d; echo x > d/x; echo a > a; git add -A; git commit -qm x; git sparse-checkout set --no-cone '/*' '!/d'; mkdir -p d; echo o > d/i.o; echo n > d/n; echo o > i.o; "$G" add -f d 2>&1; echo $?; "$G" add -f i.o 2>&1; echo $?; "$G" add -f . 2>&1; echo $?; "$G" add -f --sparse d 2>&1; echo $?; git ls-files -s
