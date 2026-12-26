@@ -81,21 +81,30 @@ priv struct Place {
     branch: Option<str>
     head: Option<bgit.Id>
     upstream: Option<str>
+    name: str
+    pushes: bool
     gone: bool
     ahead: u64
     behind: u64
 }
 
-priv fn where_at(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader) -> Place needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env } fails { bgit.Refusal } {
-    let p = Place { branch: bgit.names.branch(repo), head: bgit.names.read(repo, "HEAD")?, upstream: .None, gone: false, ahead: 0, behind: 0 }
-    let .Some(branch) = p.branch else { return p }
+priv fn where_at(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, numbered: bool) -> Place needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env } fails { bgit.Refusal } {
+    let p = Place { branch: bgit.names.branch(repo), head: bgit.names.read(repo, "HEAD")?, upstream: .None, name: "", pushes: true, gone: false, ahead: 0, behind: 0 }
+    let .Some(branch) = p.branch else {
+        if p.head is .Some(id) && numbered {
+            let from = parted(repo, v, id)?.0
+            if ["rebase-merge", "rebase-apply"].any({ name => std.sys.Fs.exists("${repo.git_dir}/$name") ?? true }) || bgit.names.tracked(repo, from)?.is_some() { fail bgit.Refusal { code: "unsupported", message: "Git names the upstream of $from here although you are not on it, which bgit does not; use git status" } }
+        }
+        return p
+    }
     let .Some(far) = bgit.names.tracked(repo, branch)? else { return p }
     p.upstream = .Some(far.clone())
-    let .Some(theirs) = bgit.names.read(repo, far)? else {
+    p.name = bgit.names.brief(repo, far, false)?
+    let there: Option<bgit.Id> = if bgit.names.read(repo, far)? is .Some(id) { bgit.names.tip(v, mut r, id, far)? } else { .None }
+    let (.Some(theirs), .Some(mine)) = (there, p.head) else {
         p.gone = true
         return p
     }
-    let .Some(mine) = p.head else { return p }
     if mine == theirs { return p }
     let h = bgit.history.History.new()
     h.shallow(v, repo.common_dir)?
@@ -104,10 +113,6 @@ priv fn where_at(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader) 
     let again = bgit.same.Same.new([], false)
     p.behind = bgit.choose.between(mut h, v, mut r, [theirs], [mine], false, .None, mut again)?.len()
     p
-}
-
-priv fn name_of(far: str) -> str {
-    if far.starts_with("refs/remotes/") { far[13..far.len()].clone() } else if far.starts_with("refs/heads/") { far[11..far.len()].clone() } else { far.clone() }
 }
 
 priv fn near(path: [u8], prefix: str) -> Vec<u8> {
@@ -249,8 +254,8 @@ priv fn second(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Ve
         out.push(end)
         out.push_str("# branch.head ${p.branch ?? "(detached)"}")
         out.push(end)
-        if p.upstream is .Some(u) {
-            out.push_str("# branch.upstream ${name_of(u)}")
+        if p.upstream.is_some() {
+            out.push_str("# branch.upstream ${p.name}")
             out.push(end)
             if !p.gone && p.head.is_some() {
                 out.push_str("# branch.ab +${p.ahead} -${p.behind}")
@@ -325,10 +330,10 @@ priv fn brief(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec
             out.push_str("HEAD (no branch)")
             shut(mut out, a, a.tint.nobranch)
         }
-        if p.upstream is .Some(u) {
+        if p.upstream.is_some() {
             out.push_str("...")
             open(mut out, a, a.tint.remote)
-            out.push_str(name_of(u))
+            out.push_str(p.name)
             shut(mut out, a, a.tint.remote)
             if p.gone {
                 out.push_str(" [gone]")
@@ -447,7 +452,7 @@ fn parted(repo: git.Repo, v: bgit.vault.Vault, head: bgit.Id) -> (str, bool) nee
         let .Some(id) = bgit.Id.from_hex(lines[i][41..81]) else { continue }
         let words = lines[i].split(" ")
         let to = words[words.len() - 1].clone()
-        if bgit.names.full(repo, to)? is .Some(name) {
+        if bgit.names.only(repo, to)? is .Some(name) {
             if name != "HEAD" && bgit.names.read(repo, name)? is .Some(at) {
                 let r = bgit.vault.Reader.new()
                 let real = bgit.names.peel(v, mut r, at, bgit.vault.COMMIT) catch { bgit.Refusal { .. } => at }
@@ -467,22 +472,33 @@ fn parted(repo: git.Repo, v: bgit.vault.Vault, head: bgit.Id) -> (str, bool) nee
 priv fn commits(n: u64) -> str { if n == 1 { "$n commit" } else { "$n commits" } }
 
 priv fn upstream(p: Place, hints: bool, quick: bool) -> str {
-    let .Some(u) = p.upstream else { return "" }
-    let far = name_of(u)
+    if p.upstream.is_none() { return "" }
+    let far = p.name.clone()
+    if p.head.is_none() { return "" }
     if p.gone {
         return "Your branch is based on '$far', but the upstream is gone.\n${if hints { "  (use \"git branch --unset-upstream\" to fixup)\n" } else { "" }}"
     }
-    if p.head.is_none() { return "" }
     if p.ahead == 0 && p.behind == 0 { return "Your branch is up to date with '$far'.\n" }
-    if quick { return "Your branch and '$far' refer to different commits.\n${if hints { "  (use \"git status --ahead-behind\" for details)\n" } else { "" }}" }
-    if p.behind == 0 { return "Your branch is ahead of '$far' by ${commits(p.ahead)}.\n${if hints { "  (use \"git push\" to publish your local commits)\n" } else { "" }}" }
+    if quick { return "Your branch and '$far' refer to different commits.\n${if hints && p.pushes { "  (use \"git status --ahead-behind\" for details)\n" } else { "" }}" }
+    if p.behind == 0 { return "Your branch is ahead of '$far' by ${commits(p.ahead)}.\n${if hints && p.pushes { "  (use \"git push\" to publish your local commits)\n" } else { "" }}" }
     if p.ahead == 0 { return "Your branch is behind '$far' by ${commits(p.behind)}, and can be fast-forwarded.\n${if hints { "  (use \"git pull\" to update your local branch)\n" } else { "" }}" }
     "Your branch and '$far' have diverged,\nand have ${p.ahead} and ${p.behind} different commits each, respectively.\n${if hints { "  (use \"git pull\" if you want to integrate the remote branch with yours)\n" } else { "" }}"
 }
 
+priv fn compared(repo: git.Repo) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    if bgit.config.get(bgit.config.all(repo), "status", "comparebranches").is_some() { fail bgit.Refusal { code: "unsupported", message: "status.compareBranches is set, which bgit does not follow; use git for this one" } }
+}
+
+priv fn leading(repo: git.Repo, p: Place, quick: bool) -> Place needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let one = p.clone()
+    if p.branch is .Some(b) && p.upstream is .Some(far) { if !p.gone && (p.ahead > 0 || quick) && (p.behind == 0 || quick) { one.pushes = bgit.names.pushes(repo, b, far)? } }
+    one
+}
+
 pub fn follows(repo: git.Repo, v: bgit.vault.Vault) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal } {
     let r = bgit.vault.Reader.new()
-    upstream(where_at(repo, v, mut r)?, bgit.config.yes(bgit.config.all(repo), "advice", "statushints", true), false)
+    compared(repo)?
+    upstream(leading(repo, where_at(repo, v, mut r, false)?, false)?, bgit.config.yes(bgit.config.all(repo), "advice", "statushints", true), false)
 }
 
 priv fn unhinted(text: [u8]) -> Vec<u8> {
@@ -616,8 +632,12 @@ pub fn told(at: bgit.cli.look.Where, args: [str], tty: bool, committing: str) ->
     let plain = a.porcelain == 0 && !a.short
     if plain && bgit.cli.switch.sparse(repo) { fail bgit.Refusal { code: "unsupported", message: "this is a sparse checkout, which bgit status does not describe; use git status, or bgit status --porcelain" } }
     if plain && ["rebase-merge", "rebase-apply"].any({ name => std.sys.Fs.exists("${repo.git_dir}/$name") ?? true }) { fail bgit.Refusal { code: "unsupported", message: "a rebase or am is under way, which bgit status does not describe; use git status, or bgit status --porcelain" } }
-    let p = if plain || a.branch { where_at(repo, v, mut r)? } else {
-        Place { branch: .None, head: bgit.names.read(repo, "HEAD")?, upstream: .None, gone: false, ahead: 0, behind: 0 }
+    let p = if plain || a.branch { where_at(repo, v, mut r, a.porcelain == 2)? } else {
+        Place { branch: .None, head: bgit.names.read(repo, "HEAD")?, upstream: .None, name: "", pushes: true, gone: false, ahead: 0, behind: 0 }
+    }
+    if plain {
+        compared(repo)?
+        p = leading(repo, p, a.quick)?
     }
     let tree = if p.head is .Some(id) { bgit.names.peel(v, mut r, id, bgit.vault.TREE)? } else { bgit.NONE }
     let staged = bgit.state.staged(v, x, tree)?
