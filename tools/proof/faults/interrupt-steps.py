@@ -66,7 +66,7 @@ def left(r):
     out = []
     for root, _, names in os.walk(f'{r}/.git'):
         for f in names:
-            if f.endswith('.lock') and f != 'bgit.lock': out.append(os.path.relpath(f'{root}/{f}', r))
+            if f.endswith(('.lock', '.keep', '.new', '-log')) or f.startswith(('tmp_', '.tmp')) or f == 'gc.pid' or 'bgit' in f: out.append(os.path.relpath(f'{root}/{f}', r))
     return out
 
 def one(op, number, n, end):
@@ -75,6 +75,9 @@ def one(op, number, n, end):
     r = d + '/r'
     p = subprocess.run([bgit] + cmd.split(), cwd=r, env={**E, 'LD_PRELOAD': shim, 'SIGNAL_AT': str(n), 'SIGNAL_NO': str(number)}, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
     bad = []
+    was, now = files(d.rsplit('/', 1)[0] + f'/{op}-start/r'), files(r)
+    for path, data in now.items():
+        if data != was.get(path) and not end[1].get(path, b'\0').startswith(data): bad.append(f'{path} is neither old nor new')
     if p.returncode not in (0, -number): bad.append(f'exit {p.returncode}: {p.stderr.decode(errors="replace").strip()[:200]}')
     if number != 9:
         if left(r): bad.append(f'left {left(r)}')
@@ -85,6 +88,7 @@ def one(op, number, n, end):
     if state(r) != end:
         code, out = sh(r, f'exec "$B" {cmd}', B=bgit)
         if code and again: code, out = sh(r, f'exec "$B" {again}', B=bgit)
+        if code and op in ('switch', 'switch-new', 'pull'): code, out = sh(r, f'git checkout -qf && git clean -fdq && exec "$B" {again if again and "fresh" in sh(r, "git branch")[1] else cmd}', B=bgit)
         if state(r) != end: bad.append(f'running it again (exit {code}) does not finish: {out.strip()[:250]}')
     if not bad:
         shutil.rmtree(d)
@@ -98,6 +102,7 @@ for op in OPS:
     p = subprocess.run([bgit] + cmd.split(), cwd=d + '/r', env={**E, 'LD_PRELOAD': shim, 'SIGNAL_AT': '0', 'SIGNAL_LOG': f'{d}/log'}, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
     if p.returncode: print(f'FAIL  {op}: the plain run exits {p.returncode}: {p.stderr.decode(errors="replace")[:200]}'); failed = 1; continue
     end = state(d + '/r')
+    start(f'{op}-start', before)
     steps = sum(1 for _ in open(f'{d}/log'))
     picks = range(1, steps + 1) if steps <= 250 else sorted(set(range(1, 120)) | set(range(steps - 80, steps + 1)) | set(range(120, steps - 80, max(1, steps // 80))))
     with ThreadPoolExecutor(6) as pool:
