@@ -1,7 +1,7 @@
 # bgit
 
-> [!IMPORTANT]
-> bgit is only days old, and no outside person has reviewed it yet: keep a copy of anything you cannot replace. **Do not use versions 0.2.0 to 0.2.3.** They can lose work.
+> [!WARNING]
+> **Do not use bgit on work you care about, and do not run it beside other repositories you care about.** A review on 2026-12-25 found that 0.3.0 can still lose work: `restore` run inside a folder with brackets in its name can overwrite a file in another folder, some mistyped `checkout`, `switch` and `branch` commands go ahead where Git refuses, and `snapshot` can delete repositories next to its target. [All of it is listed](docs/proof.md#what-is-wrong-in-030). Every download is withdrawn until it is fixed and checked again.
 
 bgit runs many of Git's commands in the repositories you already have, and splits the big reading jobs between your cores. For the commands and options it knows, it prints what Git 2.56 prints, in English and apart from the [known differences](docs/proof.md#known-differences); for the rest it [stops and says so](#what-it-leaves-out). It does not have every command or flag yet, `log --graph` and `diff -w` among them. For those you use `git` in the same folder. It is written in [Blood](https://github.com/anomalyco/blood) and never calls `git`.
 
@@ -51,29 +51,13 @@ bgit prints the same bytes as Git, or a clear refusal: in English, for the comma
 
 `tools/compare REPOSITORY` runs 59 commands through `git` and `bgit` and compares every byte. On git/git all 59 are the same. `tools/twins` runs more than 1,400 steps and checks through both and compares the files, the index, the branches and the reflog. `tools/kill` kills commands partway and checks that nothing is lost.
 
-Versions 0.2.0 to 0.2.3 lost work all the same. [docs/proof.md](docs/proof.md) has what was wrong, how it was tested since, where the output still differs and what has not been tried.
+Versions 0.2.0 to 0.3.0 lost work all the same. [docs/proof.md](docs/proof.md) has what was wrong, how it was tested since, where the output still differs and what has not been tried.
 
 ## Install
 
-```sh
-brew install wlkr-si/tap/bgit
-```
+There is no download at the moment: every version so far can lose work. If you have one, remove it.
 
-Or, on a Mac with Apple silicon and macOS 15 or later:
-
-```sh
-curl -fsSL https://github.com/wlkr-si/bgit/releases/latest/download/bgit-macos-arm64.tar.gz | tar -xz bgit
-```
-
-On 64-bit Intel or AMD Linux with glibc 2.34 or later, such as Ubuntu 22.04, Debian 12 or Red Hat 9:
-
-```sh
-curl -fsSL https://github.com/wlkr-si/bgit/releases/latest/download/bgit-linux-x86_64.tar.gz | tar -xz bgit
-```
-
-Either `curl` line leaves a single program, `bgit`. Move it somewhere on your `PATH`. The checksums are in `SHA256SUMS.txt` beside each [release](https://github.com/wlkr-si/bgit/releases/latest).
-
-To build it yourself you need [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and Clang 16 or later:
+To work on bgit you need [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and Clang 16 or later:
 
 ```sh
 git clone https://github.com/wlkr-si/bgit && cd bgit

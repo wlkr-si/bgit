@@ -2,12 +2,30 @@
 
 This page is for deciding whether to trust bgit with your work: what was wrong, how it was looked for, what still differs from Git and what nobody has tried.
 
-- **Versions 0.2.0 to 0.2.3 can lose work. Do not use them.** They were announced as safe, and they were not.
-- What was found is fixed in 0.3.0, and the last reviewer knows of nothing left in it that loses work where Git would have kept it, on a computer's own disk. [The statement is below](#what-the-last-reviewers-said).
+- **Every version so far, 0.2.0 to 0.3.0, can lose work. Do not use them.** They were announced as safe, and they were not.
+- 0.3.0 was withdrawn on 2026-12-25, the day it came out, after another review. [What it found](#what-is-wrong-in-030) is not fixed yet. The reviewers before it had said they knew of nothing left that loses work, and [their statements below](#what-the-last-reviewers-said) turned out to be wrong.
 - No drive has really lost power in these checks, and few of them ran on ext4, a common disk format on Linux. [What was never tried](#never-tried) has the rest.
 - What bgit prints was checked as well. It may say "the same bytes as Git, or a clear refusal", with [the reviewer's words beside it](#what-the-last-reviewers-said) and a list of [known differences](#known-differences).
 
-## What was wrong, and is fixed
+## What is wrong in 0.3.0
+
+A model from another company than the author reviewed 0.3.0 on 2026-12-25 and showed 13 ways in which it does harm where Git does not. None is fixed yet. In each case Git refused, or kept what bgit lost.
+
+1. **`gc`** can delete a pack whose index is wrong, though its contents are whole and Git leaves it for repair.
+2. **`snapshot --to OUT`** deletes repositories it finds in `OUT.old` and `OUT.new`.
+3. **`serve`** deletes a repository named `.new-…` in its folder when it starts, and a file named `.bgit-answer-…`.
+4. **`snapshot`** can replace a good copy with an incomplete one and say it worked.
+5. **`restore`** run inside a folder with brackets in its name, such as `[x]`, also overwrites the same file in `x`. `GIT_LITERAL_PATHSPECS` is not followed.
+6. **`branch -M`** that fails because the source is locked has already replaced the destination and its reflog.
+7. **Commands Git refuses go ahead:** `checkout HEAD typo -- FILE` overwrites FILE, `switch -B NAME`, a flag Git's `switch` does not have, resets NAME, and `branch -M -d NAME` deletes an unmerged branch.
+8. **`receive` and `recover`** drop contents that were only staged, in files they had no reason to touch.
+9. **`receive --dry-run`** moves the name that remembers the server's branch, so a later `git push --force-with-lease` can replace work it should have protected.
+10. **A remote with its own fetch mapping** gives the wrong `@{u}`: wrong history, wrong contents from `restore`, and a branch deleted that Git keeps.
+11. **`fetch --prune`** deletes the names of branches that still exist, when the mapping has a `*` in the middle.
+12. **`switch -C`** in a new linked worktree with no commits can take a branch another worktree is using.
+13. **`add`** with `core.filemode=false` records a file that replaced a link as a link.
+
+## What was wrong before 0.3.0, and is fixed
 
 The first review, on 2026-12-24, showed 15 ways in which 0.2.3 lost or damaged work, and suspected one more, which was real. Later reviews found more of the same kind, most of it in code those versions share. The worst first:
 
@@ -61,6 +79,8 @@ Git 2.56 on Linux and Apple's Git 2.54 on a Mac worked beside bgit, on made-up r
 You can run all of this on your own repositories. [CONTRIBUTING.md](../CONTRIBUTING.md#prove-it) says how.
 
 ## What the last reviewers said
+
+**Both spoke too soon.** The review of 2026-12-25 found [more](#what-is-wrong-in-030), so do not rely on the first statement. It is kept here as it was said.
 
 **About everything that writes,** on 2026-12-25, at commit [`a8bb6bc`](https://github.com/wlkr-si/bgit/commit/a8bb6bc). The server it speaks of is one that still runs version 0.1.0.
 

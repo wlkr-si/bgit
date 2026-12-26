@@ -169,7 +169,7 @@ picker.addEventListener('click', ({ target }) => {
   tell()
 })
 
-get('copy').addEventListener('click', async ({ currentTarget }) => {
+get('copy')?.addEventListener('click', async ({ currentTarget }) => {
   const line = document.querySelector('.install code')
   try { await navigator.clipboard.writeText(line.textContent); currentTarget.textContent = 'Copied' } catch { getSelection().selectAllChildren(line) }
   clearTimeout(waiting)
