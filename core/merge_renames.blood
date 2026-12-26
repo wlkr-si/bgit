@@ -1,0 +1,414 @@
+namespace bgit.merge
+
+priv struct Pair {
+    from: u32
+    to: u32
+    side: u64
+    old: Vec<u8>
+    new: Vec<u8>
+}
+
+priv struct Counted {
+    from: Vec<Vec<u8>>
+    to: Vec<Vec<(Vec<u8>, u64)>>
+    ran: bool
+}
+
+priv struct Counts {
+    to: Vec<u32> = []
+    many: Vec<u64> = []
+    unknown: u64 = 0
+}
+
+priv struct Heft {
+    size: u64 = 0
+    marks: Vec<u64> = []
+    ready: bool = false
+    crs: bool = false
+}
+
+@derive(Copy)
+priv struct Guess {
+    score: u64
+    named: bool
+    from: u32
+    to: u32
+    used: bool
+}
+
+priv const UNUSED: Guess = Guess { score: 0, named: false, from: 0, to: 0, used: false }
+
+priv fn better(x: Guess, y: Guess) -> bool {
+    if x.used != y.used { return x.used }
+    if x.score != y.score { return x.score > y.score }
+    x.named && !y.named
+}
+
+priv fn tail(p: [u8]) -> [u8] from { p } { p[bgit.renames.base(p)..p.len()] }
+
+priv fn Counts.add(mut c: Counts, to: u32) {
+    for i in 0..c.to.len() {
+        if c.to[i] == to {
+            c.many[i] += 1
+            return
+        }
+    }
+    c.to.push(to)
+    c.many.push(1)
+}
+
+priv fn Counts.sure(c: Counts) -> bool {
+    let first: u64 = 0
+    let second: u64 = 0
+    for n in c.many {
+        if n >= first {
+            second = first
+            first = n
+        } else if n > second {
+            second = n
+        }
+    }
+    first > second + c.unknown
+}
+
+priv fn note_move(mut counts: Map<u32, Counts>, dirs: [Dir], k: u64, from: u32, to: u32) {
+    let a = from
+    let b = to
+    let first = true
+    while true {
+        let lost = dirs[a.to_u64()].lost[k]
+        if lost == HERE { return }
+        if lost == WANTED || first {
+            let _ = counts.ensure(a, Counts {})
+            let _ = counts.modify(a) { mut c => c.add(b) }
+        }
+        first = false
+        if lost == LOST || b == 0 || !tail(dirs[a.to_u64()].path).eq(tail(dirs[b.to_u64()].path)) { return }
+        a = dirs[a.to_u64()].up
+        b = dirs[b.to_u64()].up
+    }
+}
+
+priv fn guessed(counts: Map<u32, Counts>, dirs: [Dir]) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    counts.for_each { from, c =>
+        let stamps: Vec<u32> = []
+        for d in c.to { stamps.push(stamp(dirs[d.to_u64()].path)) }
+        let best: u64 = 0
+        let to: u32 = 0
+        for i in shelved(stamps) {
+            if c.many[i] > best {
+                best = c.many[i]
+                to = c.to[i]
+            }
+        }
+        out.insert(from, to)
+    }
+    out
+}
+
+priv fn weighed(v: bgit.vault.Vault, mut r: bgit.vault.Reader, s: Store, id: bgit.Id) -> Heft needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out = Heft { ready: true }
+    s.load(v, mut r, id, bgit.vault.BLOB)?
+    out.size = r.data.len()
+    out.crs = std.bytes.find(r.data, 0, r.data.len(), "\r\n") < r.data.len()
+    bgit.renames.print(r.data, mut out.marks, !bgit.renames.binary(r.data))
+    out
+}
+
+priv fn as_told(v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut m: Mixer, s: Store, ids: [bgit.Id], paths: [Vec<u8>], list: [u64], mut hefts: Vec<Heft>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    for i in list {
+        if !hefts[i].crs { continue }
+        hefts[i].crs = false
+        let kind = m.attrs.of(paths[i])
+        if !kind.binary && !kind.text { continue }
+        s.load(v, mut r, ids[i], bgit.vault.BLOB)?
+        bgit.renames.print(r.data, mut hefts[i].marks, kind.text)
+    }
+}
+
+priv fn weigh_all(v: bgit.vault.Vault, mut r: bgit.vault.Reader, s: Store, ids: [bgit.Id], list: [u64], mut hefts: Vec<Heft>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let todo: Vec<u64> = []
+    for i in list { if !hefts[i].ready { todo.push(i) } }
+    todo.sort_unstable()
+    todo.dedup()
+    if todo.len() <= FEW {
+        for i in todo { hefts[i] = weighed(v, mut r, s, ids[i])? }
+        return
+    }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let parts = std.tasks.run_workers(std.num.clamp(todo.len() / 2, 1, std.tasks.Tasks.width())) { _w =>
+        let own = bgit.vault.Reader.new()
+        let got: Vec<(u64, Heft)> = []
+        let trouble: Option<bgit.Refusal> = .None
+        while trouble.is_none() {
+            let k = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if k >= todo.len() { break }
+            let one: Result<Heft, bgit.Refusal> = try weighed(v, mut own, s, ids[todo[k]])
+            match move one {
+                .Ok(x) => got.push((todo[k], move x)),
+                .Err(e) => { trouble = .Some(again(e)) },
+            }
+        }
+        (got, trouble)
+    }
+    for part in move parts {
+        let (got, trouble) = move part
+        if trouble is .Some(e) { fail again(e) }
+        for one in move got {
+            let (i, x) = move one
+            hefts[i] = move x
+        }
+    }
+}
+
+priv fn close(a: u64, b: u64, least: u64) -> bool {
+    let most = std.num.max(a, b)
+    let few = std.num.min(a, b)
+    b > 0 && most * (bgit.renames.FULL - least) >= (most - few) * bgit.renames.FULL
+}
+
+priv fn score(a: Heft, b: Heft, least: u64) -> u64 {
+    if !close(a.size, b.size, least) { return 0 }
+    bgit.renames.shared(a.marks, b.marks) * bgit.renames.FULL / std.num.max(a.size, b.size)
+}
+
+priv struct Sides {
+    from: Vec<u32>
+    to: Vec<u32>
+    pair: Vec<u32>
+    used: Vec<bool>
+}
+
+priv fn exactly(mut p: Sides, spots: [Spot], side: u64) {
+    let by_id: Map<bgit.Id, Vec<u32>> = Map.new()
+    for i in 0..p.from.len() { by_id.push_entry(spots[p.from[i].to_u64()].has[0].id, i.to_u32()) }
+    let many = p.from.len()
+    let room: u64 = 64
+    while many * 100 / 80 > room { room *= 4 }
+    let turned = many > room * 80 / 100
+    for t in 0..p.to.len() {
+        let new = p.to[t].to_u64()
+        let .Some(got) = by_id.get_view(spots[new].has[side].id) else { continue }
+        let best = NOWHERE
+        let looked: u64 = 0
+        for k in 0..got.len() {
+            let f = got[if turned { got.len() - 1 - k } else { k }]
+            let old = p.from[f.to_u64()].to_u64()
+            let modes = bgit.renames.plain(spots[old].has[0].mode) && bgit.renames.plain(spots[new].has[side].mode)
+            if (!modes && spots[old].has[0].mode != spots[new].has[side].mode) || p.used[f.to_u64()] { continue }
+            if looked == bgit.renames.ALIKE { break }
+            looked += 1
+            let named = bgit.renames.same_name(spots[old].path, spots[new].path)
+            if best == NOWHERE || named { best = f }
+            if named { break }
+        }
+        if best == NOWHERE { continue }
+        p.pair[t] = best
+        p.used[best.to_u64()] = true
+    }
+}
+
+priv fn alone(list: [u32], spots: [Spot], open: [bool]) -> Map<Vec<u8>, u32> {
+    let out: Map<Vec<u8>, u32> = Map.new()
+    for i in 0..list.len() {
+        if !open[i] { continue }
+        let key: Vec<u8> = []
+        key.push_bytes(tail(spots[list[i].to_u64()].path))
+        if out.contains(key) { out.insert(key, NOWHERE) } else { out.insert(key, i.to_u32()) }
+    }
+    out
+}
+
+priv fn by_name(p: Sides, spots: [Spot], dirs: [Dir], k: u64, counts: Map<u32, Counts>) -> Vec<(u32, u32)> {
+    let open_from: Vec<bool> = []
+    let open_to: Vec<bool> = []
+    for i in 0..p.from.len() { open_from.push(!p.used[i]) }
+    for t in 0..p.to.len() { open_to.push(p.pair[t] == NOWHERE) }
+    let olds = alone(p.from, spots, open_from)
+    let news = alone(p.to, spots, open_to)
+    let guess = guessed(counts, dirs)
+    let whole: Map<Vec<u8>, u32> = Map.new()
+    if guess.len() > 0 { for t in 0..p.to.len() { if open_to[t] { whole.insert(spots[p.to[t].to_u64()].path.clone(), t.to_u32()) } } }
+    let out: Vec<(u32, u32)> = []
+    for i in 0..p.from.len() {
+        let spot = p.from[i].to_u64()
+        if p.used[i] || spots[spot].need[k] == 0 { continue }
+        let key: Vec<u8> = []
+        key.push_bytes(tail(spots[spot].path))
+        let .Some(only) = news.lookup(key) else { continue }
+        let to = only
+        if only == NOWHERE || (olds.lookup(key) ?? NOWHERE) == NOWHERE {
+            to = NOWHERE
+            if guess.lookup(spots[spot].dir) is .Some(d) {
+                let want: Vec<u8> = dirs[d.to_u64()].path.clone()
+                want.push('/')
+                want.push_bytes(key)
+                to = whole.lookup(want) ?? NOWHERE
+            }
+        }
+        if to != NOWHERE { out.push((i.to_u32(), to)) }
+    }
+    out
+}
+
+priv fn spare(p: Sides, mut spots: [Spot], mut dirs: [Dir], k: u64, mut counts: Map<u32, Counts>) -> Vec<u32> {
+    let left: Vec<u32> = []
+    for i in 0..p.from.len() { if !p.used[i] && spots[p.from[i].to_u64()].need[k] != 0 { left.push(i.to_u32()) } }
+    for i in left {
+        let d = spots[p.from[i.to_u64()].to_u64()].dir
+        while d != 0 && dirs[d.to_u64()].lost[k] > LOST {
+            let _ = counts.ensure(d, Counts {})
+            let _ = counts.modify(d) { mut c => c.unknown += 1 }
+            d = dirs[d.to_u64()].up
+        }
+    }
+    counts.for_each { d, c => if dirs[d.to_u64()].lost[k] == WANTED && c.sure() { dirs[d.to_u64()].lost[k] = LEADS } }
+    let out: Vec<u32> = []
+    for i in left {
+        let spot = p.from[i.to_u64()].to_u64()
+        let d = spots[spot].dir
+        while dirs[d.to_u64()].lost[k] == LEADS { d = dirs[d.to_u64()].up }
+        if spots[spot].need[k] == FOR_PLACE && dirs[d.to_u64()].lost[k] != WANTED { spots[spot].need[k] = NO_MORE } else { out.push(i) }
+    }
+    out
+}
+
+priv fn row(hefts: [Heft], spots: [Spot], p: Sides, left: [u32], t: u32, least: u64) -> [Guess; 4] {
+    let four: [Guess; 4] = [UNUSED, UNUSED, UNUSED, UNUSED]
+    let new = p.to[t.to_u64()].to_u64()
+    let there = p.from.len() + t.to_u64()
+    for f in left {
+        let named = bgit.renames.same_name(spots[p.from[f.to_u64()].to_u64()].path, spots[new].path)
+        let s = if hefts[f.to_u64()].ready && hefts[there].ready { score(hefts[f.to_u64()], hefts[there], least) } else { 0 }
+        let g = Guess { score: s, named, from: f, to: t, used: true }
+        let worst: u64 = 0
+        for n in 1u64..4u64 { if better(four[worst], four[n]) { worst = n } }
+        if better(g, four[worst]) { four[worst] = g }
+    }
+    four
+}
+
+priv fn renamed(mut j: Job, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut m: Mixer, s: Store, trail: [u32], side: u64, rules: Rules, mut known: Map<Vec<u8>, Option<Vec<u8>>>) -> (Vec<Pair>, Counted) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let k = side - 1
+    let bit: u8 = if side == 1 { 2 } else { 4 }
+    let p = Sides { from: [], to: [], pair: [], used: [] }
+    let adds: Vec<u32> = []
+    let counts: Map<u32, Counts> = Map.new()
+    let need = false
+    for one in trail {
+        if (one & 1) != 0 { continue }
+        let i = (one / 2).to_u64()
+        let had = (j.spots[i].files & 1) != 0
+        let has = (j.spots[i].files & bit) != 0
+        if had == has { continue }
+        if has { adds.push(one / 2) }
+        if j.spots[i].need[k] != 0 { need = true }
+        if j.spots[i].has[if has { side } else { 0 }].id == bgit.vault.NO_TEXT { continue }
+        if has { p.to.push(one / 2) } else { p.from.push(one / 2) }
+    }
+    if rules.renames && need && p.from.len() > 0 && p.to.len() > 0 {
+        p.pair = std.Vec.filled(p.to.len(), NOWHERE)
+        p.used = std.Vec.filled(p.from.len(), false)
+        exactly(mut p, j.spots, side)
+        if rules.least < bgit.renames.FULL { likely(mut j, v, mut r, mut m, s, mut p, side, rules, mut counts)? }
+    }
+    let to_of: Map<u32, u32> = Map.new()
+    for t in 0..p.pair.len() { if p.pair[t] != NOWHERE { to_of.insert(p.to[t], p.from[p.pair[t].to_u64()]) } }
+    let out: Vec<Pair> = Vec.with_capacity(adds.len())
+    for to in adds {
+        let from = to_of.lookup(to) ?? NOWHERE
+        let new = j.spots[to.to_u64()].path.clone()
+        out.push(Pair { from, to, side, old: if from == NOWHERE { new.clone() } else { j.spots[from.to_u64()].path.clone() }, new })
+    }
+    let gone: Set<u32> = Set.new()
+    to_of.for_each { _to, from => { let _ = gone.insert(from) } }
+    for one in trail {
+        if (one & 1) != 0 || gone.contains(one / 2) { continue }
+        let i = (to_of.lookup(one / 2) ?? one / 2).to_u64()
+        if j.spots[i].need[k] != FOR_PLACE && j.spots[i].need[k] != FOR_TEXT { continue }
+        known.insert(j.spots[i].path.clone(), if to_of.contains(one / 2) { .Some(j.spots[(one / 2).to_u64()].path.clone()) } else { .None })
+    }
+    let told = Counted { from: [], to: [], ran: need && adds.len() + p.from.len() > 0 }
+    counts.for_each { d, c =>
+        if j.dirs[d.to_u64()].lost[k] <= LOST { return }
+        told.from.push(j.dirs[d.to_u64()].path.clone())
+        let where: Vec<(Vec<u8>, u64)> = []
+        for i in 0..c.to.len() { where.push((j.dirs[c.to[i].to_u64()].path.clone(), c.many[i])) }
+        told.to.push(move where)
+    }
+    (out, told)
+}
+
+priv fn added(j: Job, trail: [u32], side: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for one in trail { if (one & 1) == 0 && (j.spots[(one / 2).to_u64()].files & (1 | bit(side))) == bit(side) { out.push(one / 2) } }
+    out
+}
+
+priv fn likely(mut j: Job, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut m: Mixer, s: Store, mut p: Sides, side: u64, rules: Rules, mut counts: Map<u32, Counts>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let k = side - 1
+    for t in 0..p.to.len() { if p.pair[t] != NOWHERE { note_move(mut counts, j.dirs, k, j.spots[p.from[p.pair[t].to_u64()].to_u64()].dir, j.spots[p.to[t].to_u64()].dir) } }
+    let many = p.from.len()
+    let ids: Vec<bgit.Id> = Vec.with_capacity(many + p.to.len())
+    let plain: Vec<bool> = Vec.with_capacity(many + p.to.len())
+    let paths: Vec<Vec<u8>> = Vec.with_capacity(many + p.to.len())
+    for f in p.from {
+        ids.push(j.spots[f.to_u64()].has[0].id)
+        paths.push(j.spots[f.to_u64()].path.clone())
+        plain.push(bgit.renames.plain(j.spots[f.to_u64()].has[0].mode))
+    }
+    for t in p.to {
+        ids.push(j.spots[t.to_u64()].has[side].id)
+        paths.push(j.spots[t.to_u64()].path.clone())
+        plain.push(bgit.renames.plain(j.spots[t.to_u64()].has[side].mode))
+    }
+    let hefts: Vec<Heft> = []
+    for _ in ids { hefts.push(Heft {}) }
+    let near = by_name(p, j.spots, j.dirs, k, counts)
+    near.retain { one => plain[one.0.to_u64()] && plain[many + one.1.to_u64()] }
+    let list: Vec<u64> = []
+    for one in near {
+        list.push(one.0.to_u64())
+        list.push(many + one.1.to_u64())
+    }
+    weigh_all(v, mut r, s, ids, list, mut hefts)?
+    as_told(v, mut r, mut m, s, ids, paths, list, mut hefts)?
+    let enough = rules.least + (bgit.renames.FULL - rules.least) / 2
+    for one in near {
+        let f = one.0.to_u64()
+        let t = one.1.to_u64()
+        if p.pair[t] != NOWHERE || score(hefts[f], hefts[many + t], enough) < enough { continue }
+        p.pair[t] = one.0
+        p.used[f] = true
+        note_move(mut counts, j.dirs, k, j.spots[p.from[f].to_u64()].dir, j.spots[p.to[t].to_u64()].dir)
+    }
+    let left = spare(p, mut j.spots, mut j.dirs, k, mut counts)
+    let open: Vec<u32> = []
+    for t in 0..p.to.len() { if p.pair[t] == NOWHERE { open.push(t.to_u32()) } }
+    if left.len() == 0 || open.len() == 0 { return }
+    if left.len() * open.len() > rules.limit * rules.limit {
+        j.wanted = std.num.max(j.wanted, std.num.max(left.len(), open.len()))
+        return
+    }
+    list.clear()
+    for f in left { if plain[f.to_u64()] { list.push(f.to_u64()) } }
+    for t in open { if plain[many + t.to_u64()] { list.push(many + t.to_u64()) } }
+    weigh_all(v, mut r, s, ids, list, mut hefts)?
+    as_told(v, mut r, mut m, s, ids, paths, list, mut hefts)?
+    let board: Vec<Guess> = Vec.with_capacity(open.len() * 4)
+    if left.len() * open.len() < 4096 {
+        for t in open { for g in row(hefts, j.spots, p, left, t, rules.least) { board.push(g) } }
+    } else {
+        let fours = std.tasks.par_map(open) { t => row(hefts, j.spots, p, left, t, rules.least) }
+        for four in fours { for g in four { board.push(g) } }
+    }
+    board.sort_by { x, y => if better(x, y) { .Less } else if better(y, x) { .Greater } else { .Equal } }
+    for g in board {
+        if !g.used || g.score < rules.least { break }
+        if p.pair[g.to.to_u64()] != NOWHERE || p.used[g.from.to_u64()] { continue }
+        p.pair[g.to.to_u64()] = g.from
+        p.used[g.from.to_u64()] = true
+        note_move(mut counts, j.dirs, k, j.spots[p.from[g.from.to_u64()].to_u64()].dir, j.spots[p.to[g.to.to_u64()].to_u64()].dir)
+    }
+}
