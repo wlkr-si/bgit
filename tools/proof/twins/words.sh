@@ -17,10 +17,10 @@ odd; git switch -q side; git rm -q f; git commit -qm gone; echo mine > f; said $
 git init -q -b main .; n="$(printf 'z\nremote: said')"; echo 1 > "$n"; git add .; git commit -qm one; git branch side; echo 2 > "$n"; git commit -qam two; echo mine > "$n"; said $G switch side; [ $code = 6 ] && [ "$(wc -l < ../said)" -eq 2 ] && grep -qF 'z\nremote: said' ../said
 
 === hold commands-lists-what-bgit-does
-seed; $G commands > ../said && grep -q '^commands: This list' ../said && ! grep -q '^describe:' ../said && $G commands --json | grep -q '"command":"commands"'
+seed; $G commands > ../said && grep -q '^commands: This list' ../said && ! grep -q '^bisect:' ../said && $G commands --json | grep -q '"command":"commands"'
 
-=== hold describe-is-not-a-command
-seed; said $G describe; [ $code = 2 ] && grep -qF "bgit has no 'describe'" ../said
+=== hold bisect-is-not-a-command
+seed; said $G bisect; [ $code = 2 ] && grep -qF "bgit has no 'bisect'" ../said
 
 === refuse commit-with-unknown-diff-algorithm
 seed; echo b > f; git add f; git config diff.algorithm fastest
