@@ -1,0 +1,784 @@
+namespace bgit.merge
+
+pub struct Note {
+    pub kind: str
+    pub paths: Vec<Vec<u8>>
+    pub text: Vec<u8>
+}
+
+pub struct Clash {
+    pub path: Vec<u8>
+    pub has: [Version; 3]
+}
+
+pub struct Answer {
+    pub tree: bgit.Id
+    pub clean: bool
+    pub clashes: Vec<Clash>
+    pub notes: Vec<Note>
+    pub stuck: Vec<Stuck>
+    pub wanted: u64
+}
+
+priv struct Implied {
+    from: Vec<Vec<u8>> = []
+    told: bool = false
+}
+
+priv struct Job {
+    spots: Vec<Spot> = []
+    dirs: Vec<Dir> = []
+    by_path: Map<Vec<u8>, u32> = Map.new()
+    by_dir: Map<Vec<u8>, u32> = Map.new()
+    notes: Vec<Note> = []
+    stuck: Vec<Stuck> = []
+    clean: bool = true
+    wanted: u64 = 0
+    depth: u64 = 0
+    loud: bool = false
+    met: u64 = 0
+    made: bool = false
+}
+
+priv enum Seen { Nothing, Row, Spot { n: u32 }, Dir { n: u32 } }
+
+priv fn parent(path: [u8]) -> [u8] from { path } {
+    let at = bgit.renames.base(path)
+    path[0..if at > 0 { at - 1 } else { 0 }]
+}
+
+priv fn Job.mapped(mut j: Job) {
+    for i in 0..j.dirs.len() { j.by_dir.insert(j.dirs[i].path.clone(), i.to_u32()) }
+    for i in 0..j.spots.len() { j.by_path.insert(j.spots[i].path.clone(), i.to_u32()) }
+}
+
+priv fn Job.seen(j: Job, path: [u8]) -> Seen {
+    if j.by_path.index_of_slice_opt(path) is .Some(i) { return .Spot { n: j.by_path.values_view()[i] } }
+    if j.by_dir.index_of_slice_opt(path) is .Some(i) { return .Dir { n: j.by_dir.values_view()[i] } }
+    let .Some(i) = j.by_dir.index_of_slice_opt(parent(path)) else { return .Nothing }
+    let d = j.by_dir.values_view()[i].to_u64()
+    if j.dirs[d].state == OPEN && bgit.names.entry(j.dirs[d].rows, tail(path)).is_some() { .Row } else { .Nothing }
+}
+
+priv fn filled(shape: str, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let d: [u8] = shape
+    for c in d {
+        if c == '%' {
+            out.push_bytes(parts[i])
+            i += 1
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+priv fn Job.say(mut j: Job, kind: str, paths: Vec<Vec<u8>>, shape: str, parts: Vec<Vec<u8>>) {
+    if j.depth > 0 && !j.loud { return }
+    let text: Vec<u8> = []
+    if j.depth > 0 {
+        text.push_str("  From inner merge:")
+        for _ in 0..j.depth * 2 { text.push(' ') }
+    }
+    text.push_bytes(filled(shape, parts))
+    j.notes.push(Note { kind: kind.clone(), paths: paths.clone(), text })
+}
+
+pub struct Kit {
+    pub repo: git.Repo
+    pub rules: Rules
+    pub names: bgit.merge.text.Names
+    pub store: Store
+    pub r: bgit.vault.Reader
+    priv w: bgit.lines.Work
+    priv mixer: Mixer
+}
+
+pub fn Kit.open(repo: git.Repo, move rules: Rules, move names: bgit.merge.text.Names) -> Kit needs { std.sys.Fs, std.sys.Env } {
+    let mixer = Mixer.open(repo, rules)
+    Kit { repo: repo.clone(), rules, names, store: Store.new(), r: bgit.vault.Reader.new(), w: bgit.lines.Work.new(), mixer }
+}
+
+priv fn Kit.labels(k: Kit, paths: [Vec<u8>]) -> bgit.merge.text.Names {
+    let out: Vec<Vec<u8>> = [k.names.base.clone(), k.names.ours.clone(), k.names.theirs.clone()]
+    if !paths[0].view_of().eq(paths[1]) || !paths[1].view_of().eq(paths[2]) {
+        for i in 0u64..3u64 {
+            out[i].push(':')
+            out[i].push_bytes(paths[i])
+        }
+    }
+    bgit.merge.text.Names { base: out[0].clone(), ours: out[1].clone(), theirs: out[2].clone() }
+}
+
+priv fn Kit.work(mut k: Kit, path: [u8], has: [Version; 3], paths: [Vec<u8>], more: u64, inner: bool) -> Job3 needs { std.sys.Fs } fails { bgit.Refusal } {
+    let way = way_for(mut k.mixer, path, inner)?
+    way.marker += more
+    Job3 { path: path.to_vec(), has, names: k.labels(paths), way }
+}
+
+priv fn Job.blend(mut j: Job, mut k: Kit, v: bgit.vault.Vault, path: [u8], has: [Version; 3], paths: Vec<Vec<u8>>, more: u64, ready: Option<Mixed> = .None) -> (Version, bool) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let (mode, clean) = mode_of(has[0], has[1], has[2])
+    let out = Version { mode, id: has[1].id }
+    if easy(has[0], has[1], has[2]) is .Some(id) { return (Version { mode, id }, clean) }
+    let inner = j.depth > 0
+    let sort = sort_of(has[1].mode)
+    let same = sort_of(has[0].mode) == sort
+    if sort == 8 {
+        let mixed = ready ?? mix(v, mut k.r, mut k.w, k.store, k.rules, inner, k.work(path, has, paths, more, inner)?)?
+        if mixed.binary {
+            let names = k.labels(paths)
+            j.say("CONFLICT (binary)", [path.to_vec()], "warning: Cannot merge binary files: % (% vs. %)", [path.to_vec(), names.ours.clone(), names.theirs.clone()])
+        }
+        clean = clean && mixed.clean
+        out.id = k.store.add(bgit.vault.BLOB, std.mem.take(mut mixed.data))
+        j.say("Auto-merging", [path.to_vec()], "Auto-merging %", [path.to_vec()])
+    } else if sort == 14 {
+        let got = joined(k.repo, paths[0], if same { has[0].id } else { bgit.NONE }, has[1].id, has[2].id, inner)?
+        if !got.kind.is_empty() { j.say(got.kind, [paths[0].clone()], "%", [bytes(got.text)]) }
+        if got.id is .Some(id) {
+            out.id = id
+        } else {
+            clean = false
+            if !inner { j.stuck.push(Stuck { path: paths[0].clone(), short: got.short.clone() }) }
+            if inner && same { out.id = has[0].id }
+            if inner && !same { out = has[0] }
+        }
+    } else if inner {
+        clean = false
+        out = has[0]
+    } else if k.rules.text.favor is .Theirs {
+        out.id = has[2].id
+    } else if !(k.rules.text.favor is .Ours) {
+        clean = false
+    }
+    (out, clean)
+}
+
+priv fn paths_of(x: Spot) -> Vec<Vec<u8>> { if x.names.len() == 3 { x.names.clone() } else { [x.path.clone(), x.path.clone(), x.path.clone()] } }
+
+priv fn bit(side: u64) -> u8 { if side == 0 { 1 } else if side == 1 { 2 } else { 4 } }
+
+priv fn Job.routes(mut j: Job, told: Counted) -> Map<Vec<u8>, Vec<u8>> {
+    let out: Map<Vec<u8>, Vec<u8>> = Map.new()
+    for n in 0..told.from.len() {
+        let most: u64 = 0
+        let twice = false
+        let to: u64 = 0
+        for i in 0..told.to[n].len() {
+            let many = told.to[n][i].1
+            if many == most {
+                twice = true
+            } else if many > most {
+                most = many
+                twice = false
+                to = i
+            }
+        }
+        if twice {
+            j.say("CONFLICT(directory rename unclear split)", [told.from[n].clone()], "CONFLICT (directory rename split): Unclear where to rename % to; it was renamed to multiple other directories, with no destination getting a majority of the files.", [told.from[n].clone()])
+            j.clean = false
+        } else if most > 0 {
+            out.insert(told.from[n].clone(), told.to[n][to].0.clone())
+        }
+    }
+    out
+}
+
+priv fn climb(path: [u8], routes: Map<Vec<u8>, Vec<u8>>) -> Option<(Vec<u8>, Vec<u8>)> {
+    let at = parent(path)
+    while at.len() > 0 {
+        if routes.index_of_slice_opt(at) is .Some(i) { return .Some((at.to_vec(), routes.values_view()[i].clone())) }
+        at = parent(at)
+    }
+    .None
+}
+
+priv fn implied_by(path: [u8], way: (Vec<u8>, Vec<u8>)) -> Vec<u8> { under(way.1, path[way.0.len() + 1..path.len()]) }
+
+priv fn Job.blocked(j: Job, path: [u8], side: u64, from: [u8]) -> bool {
+    match j.seen(path) {
+        .Nothing => false,
+        .Row => true,
+        .Dir { n } => j.dirs[n.to_u64()].state == TAKEN || (j.dirs[n.to_u64()].have & bit(side)) != 0,
+        .Spot { n } => {
+            let x = n.to_u64()
+            let have: u8 = if j.spots[x].mixed { j.dirs[j.spots[x].inner.to_u64()].have } else { 0 }
+            j.spots[x].done || ((j.spots[x].files | have) & bit(side)) != 0 || ((j.spots[x].files & 1) != 0 && !from.eq(path))
+        },
+    }
+}
+
+priv fn listed(all: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..all.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_bytes(all[i])
+    }
+    out
+}
+
+priv fn Job.folder(mut j: Job, path: [u8], have: u8) -> u32 {
+    if path.len() == 0 { return 0 }
+    if j.by_dir.index_of_slice_opt(path) is .Some(i) { return j.by_dir.values_view()[i] }
+    let up = j.folder(parent(path), have)
+    let n = j.dirs.len().to_u32()
+    j.made = true
+    j.dirs.push(Dir { path: path.to_vec(), up, trees: [bgit.NONE, bgit.NONE, bgit.NONE], have, watch: 0, side: 0, state: OPEN, lost: [HERE, HERE] })
+    j.by_dir.insert(path.to_vec(), n)
+    n
+}
+
+priv fn dropped(path: [u8]) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "a folder was renamed on one side, and Git would leave out what ${std.text.from_utf8_lossy(path)} holds when it follows that here, so bgit does not; -c merge.directoryRenames=false merges without following it" } }
+
+priv fn Job.room(mut j: Job, path: [u8]) fails { bgit.Refusal } {
+    let at = parent(path)
+    while at.len() > 0 {
+        match j.seen(at) {
+            .Nothing => { at = parent(at) },
+            .Row => fail dropped(at),
+            .Spot { n } => {
+                let x = n.to_u64()
+                if j.spots[x].done && j.spots[x].out.mode != 0 { fail dropped(at) }
+                if j.spots[x].mixed { return j.reopened(j.spots[x].inner.to_u64())? }
+                at = parent(at)
+            },
+            .Dir { n } => return j.reopened(n.to_u64())?,
+        }
+    }
+}
+
+priv fn Job.reopened(mut j: Job, d: u64) fails { bgit.Refusal } {
+    if j.dirs[d].state != TAKEN { return }
+    if !j.dirs[d].out.is_none() { fail dropped(j.dirs[d].path) }
+    j.dirs[d].state = OPEN
+}
+
+priv fn Job.move_to(mut j: Job, k: Kit, mut p: Pair, new: Vec<u8>, ask: bool) fails { bgit.Refusal } {
+    let i = p.to.to_u64()
+    j.room(new)?
+    if j.spots[i].mixed && p.side == 1 { fail dropped(j.spots[i].path) }
+    let old = j.spots[i].path.clone()
+    let names = paths_of(j.spots[i])
+    let _ = j.by_path.remove(old)
+    let home = j.folder(parent(new), j.spots[i].files)
+    j.spots[i].mixed = false
+    j.spots[i].inner = NOWHERE
+    let at: Option<u32> = if j.by_path.index_of_slice_opt(new) is .Some(n) { .Some(j.by_path.values_view()[n]) } else { .None }
+    if at is .Some(n) {
+        let t = n.to_u64()
+        let kept = paths_of(j.spots[t])
+        kept[p.side] = names[p.side].clone()
+        j.spots[t].names = kept
+        j.spots[t].files = j.spots[t].files | j.spots[i].files
+        j.spots[t].has[p.side] = j.spots[i].has[p.side]
+        j.spots[i].dead = true
+        p.to = n
+        i = t
+    } else {
+        j.spots[i].path = new.clone()
+        j.spots[i].dir = home
+        j.spots[i].names = names
+        if j.by_dir.index_of_slice_opt(new) is .Some(n) {
+            j.spots[i].inner = j.by_dir.values_view()[n]
+            j.spots[i].mixed = true
+        }
+        j.by_path.insert(new.clone(), p.to)
+    }
+    let mine = if p.side == 1 { k.names.ours.clone() } else { k.names.theirs.clone() }
+    let other = if p.side == 1 { k.names.theirs.clone() } else { k.names.ours.clone() }
+    let paths: Vec<Vec<u8>> = [new.clone(), old.clone()]
+    if ask {
+        j.spots[i].clash = true
+        if p.from == NOWHERE {
+            j.say("CONFLICT (directory rename suggested)", paths, "CONFLICT (file location): % added in % inside a directory that was renamed in %, suggesting it should perhaps be moved to %.", [old, mine, other, new.clone()])
+        } else {
+            j.say("CONFLICT (directory rename suggested)", paths, "CONFLICT (file location): % renamed to % in %, inside a directory that was renamed in %, suggesting it should perhaps be moved to %.", [p.old.clone(), old, mine, other, new.clone()])
+        }
+    } else if p.from == NOWHERE {
+        j.say("Path updated due to directory rename", paths, "Path updated: % added in % inside a directory that was renamed in %; moving it to %.", [old, mine, other, new.clone()])
+    } else {
+        j.say("Path updated due to directory rename", paths, "Path updated: % renamed to % in %, inside a directory that was renamed in %; moving it to %.", [p.old.clone(), old, mine, other, new.clone()])
+    }
+    p.new = new.clone()
+}
+
+priv fn Job.steer(mut j: Job, k: Kit, mut pairs: [Vec<Pair>; 2], routes: [Map<Vec<u8>, Vec<u8>>; 2]) -> Vec<Pair> fails { bgit.Refusal } {
+    let implied: [Map<Vec<u8>, Implied>; 2] = [Map.new(), Map.new()]
+    for s in 0u64..2u64 {
+        if routes[1 - s].len() == 0 { continue }
+        for p in pairs[s] {
+            let .Some(way) = climb(p.new, routes[1 - s]) else { continue }
+            let to = implied_by(p.new, way)
+            let _ = implied[s].ensure(to.clone(), Implied {})
+            let _ = implied[s].modify(to) { mut one => one.from.push(p.new.clone()) }
+        }
+    }
+    let out: Vec<Pair> = []
+    for s in 0u64..2u64 {
+        for one in move std.mem.take(mut pairs[s]) {
+            let p = move one
+            let to: Option<Vec<u8>> = .None
+            if p.to != NOWHERE && routes[1 - s].len() > 0 && !implied[1 - s].contains(p.new) && climb(p.new, routes[1 - s]) is .Some(way) {
+                if routes[s].contains(way.1) {
+                    let from = way.0.clone()
+                    let there = way.1.clone()
+                    j.say("Directory rename skipped since directory was renamed on both sides", [from.clone(), p.new.clone(), there.clone()], "WARNING: Avoiding applying % -> % rename to %, because % itself was renamed.", [from.clone(), there.clone(), p.new.clone(), there.clone()])
+                } else {
+                    to = j.allowed(mut implied[s], p, implied_by(p.new, way))
+                }
+            }
+            if to is .Some(new) { j.move_to(k, mut p, new, k.rules.moves is .Ask)? } else if p.from == NOWHERE { continue }
+            out.push(move p)
+        }
+    }
+    out
+}
+
+priv fn Job.allowed(mut j: Job, mut implied: Map<Vec<u8>, Implied>, p: Pair, to: Vec<u8>) -> Option<Vec<u8>> {
+    let at = implied.ensure(to.clone(), Implied {})
+    let told = implied.values_view()[at].told
+    let from: Vec<Vec<u8>> = implied.values_view()[at].from.clone()
+    from.sort_by { a, b => std.bytes.cmp(a, b) }
+    let paths: Vec<Vec<u8>> = [to.clone()]
+    for one in from { paths.push(one.clone()) }
+    if told {
+        j.clean = false
+        return .None
+    }
+    if j.blocked(to, p.side, p.old) {
+        j.say("CONFLICT (file in way of directory rename)", paths, "CONFLICT (implicit dir rename): Existing file/dir at % in the way of implicit directory rename(s) putting the following path(s) there: %.", [to.clone(), listed(from)])
+    } else if from.len() > 1 {
+        j.say("CONFLICT(directory rename collision)", paths, "CONFLICT (implicit dir rename): Cannot map more than one path to %; implicit directory renames tried to put these paths there: %", [to.clone(), listed(from)])
+    } else {
+        return .Some(to.clone())
+    }
+    let _ = implied.modify(to) { mut one => one.told = true }
+    j.clean = false
+    .None
+}
+
+priv fn Job.spot_at(j: Job, path: [u8]) -> Option<u64> { if j.by_path.index_of_slice_opt(path) is .Some(i) { .Some(j.by_path.values_view()[i].to_u64()) } else { .None } }
+
+priv fn Job.gone(mut j: Job, i: u64) {
+    j.spots[i].done = true
+    j.spots[i].out = NOTHING
+}
+
+priv fn Job.follow(mut j: Job, mut k: Kit, v: bgit.vault.Vault, pairs: [Pair]) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let more = 1 + 2 * j.depth
+    let n: u64 = 0
+    while n < pairs.len() {
+        let side = pairs[n].side
+        let old = pairs[n].old.clone()
+        let new = pairs[n].new.clone()
+        n += 1
+        let .Some(o) = j.spot_at(old) else { continue }
+        if j.spots[o].done { continue }
+        let .Some(t) = j.spot_at(new) else { continue }
+        if o == t { continue }
+        if n < pairs.len() && pairs[n].old.view_of().eq(old) {
+            let twin = pairs[n].new.clone()
+            n += 1
+            if twin.view_of().eq(new) {
+                j.spots[t].has[0] = j.spots[o].has[0]
+                j.spots[t].files = j.spots[t].files | 1
+                j.gone(o)
+                continue
+            }
+            let .Some(u) = j.spot_at(twin) else { continue }
+            let was = [j.spots[o].has[0], j.spots[t].has[1], j.spots[u].has[2]]
+            let (mixed, clean) = j.blend(mut k, v, old, was, [old.clone(), new.clone(), twin.clone()], more)?
+            j.spots[t].has[1] = mixed
+            j.spots[u].has[2] = if !clean && mixed == was[1] { was[2] } else { mixed }
+            j.spots[t].clash = true
+            j.spots[u].clash = true
+            j.spots[o].clash = true
+            j.say("CONFLICT (rename/rename)", [old.clone(), new.clone(), twin.clone()], "CONFLICT (rename/rename): % renamed to % in % and to % in %.", [old, new, k.names.ours.clone(), twin, k.names.theirs.clone()])
+            continue
+        }
+        let other = 3 - side
+        let deleted = j.spots[o].files == 1
+        let turned = !deleted && (sort_of(j.spots[o].has[other].mode) == 8) != (sort_of(j.spots[t].has[side].mode) == 8)
+        let collides = (j.spots[t].files & bit(other)) != 0 && !turned
+        let mine = if side == 1 { k.names.ours.clone() } else { k.names.theirs.clone() }
+        let theirs = if side == 1 { k.names.theirs.clone() } else { k.names.ours.clone() }
+        if collides && !deleted {
+            let was = [j.spots[o].has[0], NOTHING, NOTHING]
+            was[side] = j.spots[t].has[side]
+            was[other] = j.spots[o].has[other]
+            let paths: Vec<Vec<u8>> = [old.clone(), old.clone(), old.clone()]
+            paths[side] = new.clone()
+            let (mixed, clean) = j.blend(mut k, v, old, was, paths, more)?
+            j.spots[t].has[side] = mixed
+            if !clean { j.say("CONFLICT (rename involved in collision)", [new.clone(), old.clone()], "CONFLICT (rename involved in collision): rename of % -> % has content conflicts AND collides with another path; this may result in nested conflict markers.", [old.clone(), new.clone()]) }
+        } else {
+            if !collides {
+                let names = paths_of(j.spots[t])
+                names[0] = old.clone()
+                j.spots[t].has[0] = j.spots[o].has[0]
+                j.spots[t].files = j.spots[t].files | 1
+                if turned {
+                    j.spots[o].has[0] = NOTHING
+                    j.spots[o].files = j.spots[o].files & 6
+                } else if !deleted {
+                    j.spots[t].has[other] = j.spots[o].has[other]
+                    j.spots[t].files = j.spots[t].files | bit(other)
+                    names[other] = old.clone()
+                }
+                j.spots[t].names = names
+            }
+            if deleted {
+                j.spots[t].clash = true
+                j.say("CONFLICT (rename/delete)", [new.clone(), old.clone()], "CONFLICT (rename/delete): % renamed to % in %, but deleted in %.", [old.clone(), new.clone(), mine, theirs])
+            }
+        }
+        if !turned { j.gone(o) }
+    }
+}
+
+priv fn Job.unique(j: Job, path: [u8], name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = path.to_vec()
+    out.push('~')
+    for c in name { out.push(if c == '/' { '_' } else { c }) }
+    let size = out.len()
+    let n: u64 = 0
+    while !(j.seen(out) is .Nothing) {
+        out.truncate(size)
+        out.push('_')
+        out.push_u64(n)
+        n += 1
+    }
+    out
+}
+
+priv fn Job.unchanged(j: Job, mut k: Kit, v: bgit.vault.Vault, path: [u8], a: Version, b: Version) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    if a.mode != b.mode { return false }
+    if a.id == b.id { return true }
+    if !k.rules.tidy || sort_of(a.mode) != 8 { return false }
+    let kind = way_for(mut k.mixer, path, j.depth > 0)?.kind
+    let texts: Vec<Vec<u8>> = []
+    for id in [a.id, b.id] {
+        k.store.load(v, mut k.r, id, bgit.vault.BLOB)?
+        let data = k.r.data.clone()
+        tidied(mut data, kind, id)
+        texts.push(data)
+    }
+    texts[0].view_of().eq(texts[1])
+}
+
+priv fn Job.decide(mut j: Job, mut k: Kit, v: bgit.vault.Vault, i: u64, ready: Option<Mixed>, mut rows: Vec<Vec<u8>>, mut clashing: Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let whole = false
+    let from: u64 = 1
+    if j.spots[i].mixed {
+        let d = j.spots[i].inner.to_u64()
+        if j.dirs[d].out.is_none() {
+            j.spots[i].alike = j.spots[i].alike & (7 ^ j.dirs[d].have)
+        } else {
+            if j.spots[i].files == 1 { return }
+            from = if (j.dirs[d].have & 2) != 0 { 2 } else { 1 }
+            let name = if from == 1 { k.names.ours.clone() } else { k.names.theirs.clone() }
+            let old = j.spots[i].path.clone()
+            let new = j.unique(old, name)
+            j.spots[i].names = paths_of(j.spots[i])
+            j.spots[i].path = new.clone()
+            let _ = j.by_path.remove(old)
+            j.by_path.insert(new.clone(), i.to_u32())
+            whole = true
+            j.say("CONFLICT (file/directory)", [new.clone(), old.clone()], "CONFLICT (file/directory): directory in the way of % from %; moving it to % instead.", [old, name, new])
+        }
+        for s in 0u64..3u64 { if (j.spots[i].files & bit(s)) == 0 { j.spots[i].has[s] = NOTHING } }
+    }
+    let inner = j.depth > 0
+    let path = j.spots[i].path.clone()
+    let has = j.spots[i].has
+    let files = j.spots[i].files
+    let held = whole || j.spots[i].clash
+    let clean = !held
+    let out = NOTHING
+    if j.spots[i].alike != 0 {
+        out = if j.spots[i].alike == 6 { has[1] } else if j.spots[i].alike == 3 { has[2] } else { has[1] }
+        if out.mode == 0 { clean = true }
+    } else if files >= 6 && sort_of(has[1].mode) != sort_of(has[2].mode) {
+        clean = false
+        if inner {
+            out = has[0]
+        } else {
+            j.apart(k, i, mut rows, mut clashing)
+            path = j.spots[i].path.clone()
+            out = has[1]
+        }
+    } else if files >= 6 {
+        let (mixed, fine) = j.blend(mut k, v, path, has, paths_of(j.spots[i]), j.depth * 2, ready)?
+        out = mixed
+        clean = clean && fine
+        if fine && whole {
+            j.spots[i].files = bit(from)
+            j.spots[i].has[from] = mixed
+        }
+        if !fine {
+            let why = if sort_of(mixed.mode) == 14 { "submodule" } else if files == 6 { "add/add" } else { "content" }
+            j.say("CONFLICT (contents)", [path.clone()], "CONFLICT (%): Merge conflict in %", [bytes(why), path.clone()])
+        }
+    } else if files == 3 || files == 5 {
+        let side: u64 = if files == 5 { 2 } else { 1 }
+        out = has[if inner { 0 } else { side }]
+        clean = false
+        if k.rules.tidy && j.unchanged(mut k, v, path, has[0], has[side])? {
+            if !j.spots[i].clash {
+                out = NOTHING
+                clean = true
+            }
+        } else if !(j.spots[i].clash && has[0].id == has[side].id) {
+            let kept = if side == 1 { k.names.ours.clone() } else { k.names.theirs.clone() }
+            let lost = if side == 1 { k.names.theirs.clone() } else { k.names.ours.clone() }
+            j.say("CONFLICT (modify/delete)", [path.clone()], "CONFLICT (modify/delete): % deleted in % and modified in %.  Version % of % left in tree.", [path.clone(), lost, kept.clone(), kept.clone(), path.clone()])
+        }
+    } else if files == 2 || files == 4 {
+        out = if files == 4 { has[2] } else { has[1] }
+    } else {
+        clean = !j.spots[i].clash
+    }
+    if !clean { clashing.push(i) }
+    if out.mode != 0 {
+        let row: Vec<u8> = []
+        push_row(mut row, tail(path), out)
+        rows.push(row)
+    }
+}
+
+priv fn Job.apart(mut j: Job, k: Kit, i: u64, mut rows: Vec<Vec<u8>>, mut clashing: Vec<u64>) {
+    let path = j.spots[i].path.clone()
+    let has = j.spots[i].has
+    let plain = sort_of(has[1].mode) == 8
+    let one = plain || sort_of(has[2].mode) == 8
+    let ours = if plain || !one { j.unique(path, k.names.ours) } else { path.clone() }
+    let theirs = if !plain { j.unique(path, k.names.theirs) } else { path.clone() }
+    if one {
+        j.say("CONFLICT (distinct modes)", [path.clone(), if plain { ours.clone() } else { theirs.clone() }], "CONFLICT (distinct types): % had different types on each side; renamed one of them so each can be recorded somewhere.", [path.clone()])
+    } else {
+        j.say("CONFLICT (distinct modes)", [path.clone(), ours.clone(), theirs.clone()], "CONFLICT (distinct types): % had different types on each side; renamed both of them so each can be recorded somewhere.", [path.clone()])
+    }
+    let base = sort_of(has[0].mode)
+    let with_ours = base == sort_of(has[1].mode)
+    let with_theirs = base == sort_of(has[2].mode)
+    let n = j.spots.len()
+    j.spots.push(Spot {
+        path: theirs.clone(), dir: j.spots[i].dir, inner: NOWHERE, files: if with_theirs { 5 } else { 4 }, alike: 0, mixed: false,
+        has: [if with_theirs { has[0] } else { NOTHING }, NOTHING, has[2]], need: [0, 0],
+    })
+    j.spots[i].path = ours.clone()
+    j.spots[i].files = if with_ours { 3 } else { 2 }
+    j.spots[i].has = [if with_ours { has[0] } else { NOTHING }, has[1], NOTHING]
+    let _ = j.by_path.remove(path)
+    j.by_path.insert(ours.clone(), i.to_u32())
+    j.by_path.insert(theirs.clone(), n.to_u32())
+    clashing.push(n)
+    let row: Vec<u8> = []
+    push_row(mut row, tail(theirs), has[2])
+    rows.push(row)
+}
+
+priv fn bound(d: Dir, mut news: Vec<Vec<u8>>) -> Vec<u8> {
+    news.sort_by { a, b =>
+        let x: u64 = 0
+        let y: u64 = 0
+        let one = bgit.compare.row(a, mut x)
+        let two = bgit.compare.row(b, mut y)
+        bgit.compare.order(a, one, b, two)
+    }
+    let out: Vec<u8> = Vec.with_capacity(d.rows.len() + news.len() * 48)
+    let at: u64 = 0
+    let from: u64 = 0
+    for row in news {
+        let start: u64 = 0
+        let new = bgit.compare.row(row, mut start)
+        while at < d.rows.len() {
+            let next = at
+            let old = bgit.compare.row(d.rows, mut next)
+            if !(bgit.compare.order(d.rows, old, row, new) is .Less) { break }
+            at = next
+        }
+        out.push_bytes(d.rows.view_range(from, at))
+        from = at
+        out.push_bytes(row)
+    }
+    out.push_bytes(d.rows.view_range(from, d.rows.len()))
+    out
+}
+
+priv fn Job.hidden(j: Job, d: u64) -> bool {
+    let .Some(i) = j.spot_at(j.dirs[d].path) else { return false }
+    !j.spots[i].mixed && !(j.spots[i].done && j.spots[i].out.mode == 0)
+}
+
+priv fn Job.settle(mut j: Job, mut k: Kit, v: bgit.vault.Vault) -> Vec<Clash> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let inner = j.depth > 0
+    let tasks: Vec<Job3> = []
+    let whose: Vec<u64> = []
+    let lots: Vec<Vec<u64>> = []
+    for _ in j.dirs { lots.push([]) }
+    for i in 0..j.spots.len() {
+        if j.spots[i].dead { continue }
+        lots[j.spots[i].dir.to_u64()].push(i)
+        let has = j.spots[i].has
+        if j.spots[i].done || j.spots[i].files < 6 || j.spots[i].alike != 0 || j.spots[i].mixed || sort_of(has[1].mode) != 8 || sort_of(has[2].mode) != 8 || easy(has[0], has[1], has[2]).is_some() { continue }
+        tasks.push(k.work(j.spots[i].path, has, paths_of(j.spots[i]), j.depth * 2, inner)?)
+        whose.push(i)
+    }
+    let ready: Map<u64, Mixed> = Map.new()
+    let n: u64 = 0
+    for one in move mix_all(v, mut k.r, k.store, k.rules, inner, tasks)? {
+        ready.insert(whose[n], move one)
+        n += 1
+    }
+    let clashing: Vec<u64> = []
+    let kids: Vec<Vec<u32>> = []
+    for _ in j.dirs { kids.push([]) }
+    for i in 1..j.dirs.len() { kids[j.dirs[i].up.to_u64()].push(i.to_u32()) }
+    let firm: Vec<bool> = std.Vec.filled(j.dirs.len(), false)
+    let left = j.dirs.len()
+    while left > 0 {
+        left -= 1
+        if j.dirs[left].state != OPEN { continue }
+        if j.dirs[left].rows.len() > 0 { firm[left] = true }
+        let rows: Vec<Vec<u8>> = []
+        for d in kids[left] {
+            if j.dirs[d.to_u64()].out.is_none() { continue }
+            if j.made && j.hidden(d.to_u64()) {
+                if firm[d.to_u64()] { fail dropped(j.dirs[d.to_u64()].path) }
+                continue
+            }
+            if firm[d.to_u64()] || j.dirs[d.to_u64()].state != OPEN { firm[left] = true }
+            let row: Vec<u8> = []
+            push_row(mut row, tail(j.dirs[d.to_u64()].path), Version { mode: 0o040000, id: j.dirs[d.to_u64()].out })
+            rows.push(row)
+        }
+        let lot = std.mem.take(mut lots[left])
+        lot.sort_by { a, b => std.bytes.cmp(j.spots[b].path, j.spots[a].path) }
+        for i in lot {
+            if j.spots[i].done {
+                if j.spots[i].out.mode != 0 {
+                    let row: Vec<u8> = []
+                    push_row(mut row, tail(j.spots[i].path), j.spots[i].out)
+                    rows.push(row)
+                    firm[left] = true
+                }
+                continue
+            }
+            let clashes = clashing.len()
+            j.decide(mut k, v, i, ready.remove(i), mut rows, mut clashing)?
+            if clashing.len() == clashes { firm[left] = true }
+        }
+        let data = bound(j.dirs[left], mut rows)
+        if data.len() == 0 && left > 0 { continue }
+        let id = bgit.Id.hash_of("tree", data)
+        j.dirs[left].out = id
+        if left == 0 || !j.dirs[left].trees.any({ t => t == id }) { let _ = k.store.add(bgit.vault.TREE, data) }
+    }
+    let out: Vec<Clash> = []
+    for i in clashing {
+        let has = j.spots[i].has
+        for s in 0u64..3u64 { if (j.spots[i].files & bit(s)) == 0 { has[s] = NOTHING } }
+        out.push(Clash { path: j.spots[i].path.clone(), has })
+    }
+    out.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    out
+}
+
+priv fn Job.book(j: Job, mut k: Kit, v: bgit.vault.Vault) -> Option<Vec<u8>> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let id = bgit.NONE
+    for x in j.spots { if x.dir == 0 && x.path.view_of().eq(".gitattributes") { id = if x.done { x.out.id } else { x.has[1].id } } }
+    if bgit.names.entry(j.dirs[0].rows, ".gitattributes") is .Some(e) { id = e.1 }
+    if id.is_none() { return .None }
+    k.store.load(v, mut k.r, id, bgit.vault.BLOB)?
+    .Some(k.r.data.clone())
+}
+
+priv fn learned(mut j: Job, mut k: Kit, v: bgit.vault.Vault, roots: [bgit.Id; 3]) -> ([Vec<Pair>; 2], Vec<Counted>) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal } {
+    let known: [Map<Vec<u8>, Option<Vec<u8>>>; 2] = [Map.new(), Map.new()]
+    let (trails, wide) = walk(mut j, v, mut k.r, k.store, roots, known, false)?
+    let pairs: [Vec<Pair>; 2] = [[], []]
+    let told: Vec<Counted> = []
+    for s in 0u64..2u64 {
+        let (got, counted) = renamed(mut j, v, mut k.r, k.store, trails[s], s + 1, k.rules, mut known[s])?
+        pairs[s] = move got
+        told.push(move counted)
+    }
+    if !wide || !k.rules.renames || j.wanted > 0 || !told.any({ one => one.ran }) { return (pairs, told) }
+    let again = Job { depth: j.depth, loud: j.loud }
+    let (fresh, _) = walk(mut again, v, mut k.r, k.store, roots, known, true)?
+    for s in 0u64..2u64 {
+        let targets: Set<Vec<u8>> = Set.new()
+        known[s].for_each { _old, new => if new is .Some(to) { let _ = targets.insert(to.clone()) } }
+        pairs[s] = []
+        for to in added(again, fresh[s], s + 1) {
+            let path = again.spots[to.to_u64()].path.clone()
+            if !targets.contains(path) { pairs[s].push(Pair { from: NOWHERE, to, side: s + 1, old: path.clone(), new: path }) }
+        }
+        let at: Map<Vec<u8>, u32> = Map.new()
+        for i in 0..again.spots.len() { at.insert(again.spots[i].path.clone(), i.to_u32()) }
+        known[s].for_each { old, new => if new is .Some(to) { pairs[s].push(Pair { from: 0, to: at.lookup(to) ?? NOWHERE, side: s + 1, old: old.clone(), new: to.clone() }) } }
+    }
+    j = move again
+    (pairs, told)
+}
+
+pub fn trees(mut k: Kit, v: bgit.vault.Vault, base: bgit.Id, ours: bgit.Id, theirs: bgit.Id, depth: u64 = 0) -> Answer needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal } {
+    let j = Job { depth, loud: k.rules.loud }
+    let (pairs, told) = learned(mut j, mut k, v, [base, ours, theirs])?
+    if k.rules.tidy { k.mixer = Mixer.open(k.repo, k.rules, j.book(mut k, v)?) }
+    let routes: [Map<Vec<u8>, Vec<u8>>; 2] = [Map.new(), Map.new()]
+    if depth == 0 && !(k.rules.moves is .Leave) {
+        routes[0] = j.routes(told[0])
+        routes[1] = j.routes(told[1])
+        for d in routes[0].keys() {
+            if !routes[1].contains(d) { continue }
+            let _ = routes[0].remove(d)
+            let _ = routes[1].remove(d)
+        }
+    }
+    j.mapped()
+    let moved = j.steer(k, mut pairs, routes)?
+    moved.sort_by { a, b => std.bytes.cmp(a.old, b.old) }
+    j.follow(mut k, v, moved)?
+    let clashes = j.settle(mut k, v)?
+    Answer { tree: j.dirs[0].out, clean: j.clean && clashes.len() == 0, clashes, notes: std.mem.take(mut j.notes), stuck: std.mem.take(mut j.stuck), wanted: j.wanted }
+}
+
+pub fn commits(mut k: Kit, v: bgit.vault.Vault, mut h: bgit.history.History, ours: u32, theirs: u32, bases: [u32], depth: u64 = 0) -> Answer needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal } {
+    let notes: Vec<Note> = []
+    let base = bgit.NONE
+    let named = bytes("empty tree")
+    h.load(v, mut k.r, ours)?
+    h.load(v, mut k.r, theirs)?
+    if bases.len() > 0 {
+        let at = bases[bases.len() - 1]
+        h.load(v, mut k.r, at)?
+        named.clear()
+        if bases.len() == 1 { h.id(v, at).push_hex(mut named, v.digits(h.id(v, at), k.digits(v)?)) } else { named.push_str("merged common ancestors") }
+        let names = bgit.merge.text.Names { base: [], ours: k.names.ours.clone(), theirs: k.names.theirs.clone() }
+        let i = bases.len() - 1
+        while i > 0 {
+            i -= 1
+            k.names = bgit.merge.text.Names { base: [], ours: bytes("Temporary merge branch 1"), theirs: bytes("Temporary merge branch 2") }
+            let below = bgit.merge.base.common(mut h, v, mut k.r, at, [bases[i]])?
+            let got = commits(mut k, v, mut h, at, bases[i], below, depth + 1)?
+            for one in move got.notes { notes.push(move one) }
+            at = h.invent(got.tree, at, bases[i])
+        }
+        k.names = names
+        base = h.tree(at)
+    }
+    k.names.base = named
+    let out = trees(mut k, v, base, h.tree(ours), h.tree(theirs), depth)?
+    for one in move std.mem.take(mut out.notes) { notes.push(move one) }
+    out.notes = notes
+    out
+}
+
+priv fn Kit.digits(k: Kit, v: bgit.vault.Vault) -> u64 fails { bgit.Refusal } {
+    let set = bgit.config.abbrev(k.mixer.config)?
+    if set > 0 { set } else { v.short() }
+}
