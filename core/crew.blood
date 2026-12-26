@@ -9,6 +9,7 @@ priv struct Tray {
     next: u64
     busy: bool
     spare: Vec<Vec<u8>>
+    lost: Option<bgit.Refusal>
 }
 
 pub linear struct Belt {
@@ -26,7 +27,7 @@ pub fn Belt.wrote(b: Belt) -> bool { b.filled.load(std.sync.Ordering.Relaxed) }
 
 pub fn Belt.new(pieces: u64, trim: bool) -> Belt {
     Belt {
-        tray: std.sync.Mutex.new(Tray { ready: Map.new(), next: 0, busy: false, spare: [] }), next: std.sync.Atomic.new(0),
+        tray: std.sync.Mutex.new(Tray { ready: Map.new(), next: 0, busy: false, spare: [], lost: .None }), next: std.sync.Atomic.new(0),
         written: std.sync.Atomic.new(0), shut: std.sync.Atomic.new(false), trim: std.sync.Atomic.new(trim), filled: std.sync.Atomic.new(false), heaped: std.sync.Atomic.new(0), pieces,
     }
 }
@@ -66,6 +67,8 @@ priv fn pick(tray: std.sync.Mutex<Tray>) -> Option<Vec<u8>> {
     }
 }
 
+priv fn lose(tray: std.sync.Mutex<Tray>, code: str, message: str) { tray.with { mut t => if t.lost.is_none() { t.lost = .Some(bgit.Refusal { code: code.clone(), message: message.clone() }) } } }
+
 priv fn put_back(tray: std.sync.Mutex<Tray>, move used: Vec<u8>) {
     tray.with { mut t => if t.spare.len() < SPARES { t.spare.push(std.mem.take(mut used)) } }
 }
@@ -84,8 +87,10 @@ pub fn Belt.give(b: Belt, i: u64, move out: Vec<u8>) needs { std.sys.Stdio } {
         if bytes.len() > 0 && !b.shut.load(std.sync.Ordering.Relaxed) {
             b.filled.store(true, std.sync.Ordering.Relaxed)
             let from: u64 = if b.trim.swap(false, std.sync.Ordering.Relaxed) { 1 } else { 0 }
-            let sent = try { std.sys.Stdio.write_out(bytes[from..bytes.len()])?; true } catch { std.sys.IoError { .. } => false }
-            if !sent { b.stop() }
+            try { bgit.out.put(bytes[from..bytes.len()])? } catch { bgit.Refusal { code, message } => {
+                lose(b.tray, code, message)
+                b.stop()
+            } }
         }
         let _ = b.heaped.fetch_sub(bytes.len(), std.sync.Ordering.Relaxed)
         let _ = b.written.fetch_add(1, std.sync.Ordering.Release)
@@ -93,8 +98,8 @@ pub fn Belt.give(b: Belt, i: u64, move out: Vec<u8>) needs { std.sys.Stdio } {
     }
 }
 
-pub fn Belt.close(move b: Belt) -> bool {
-    let Belt { tray, next: _, written: _, shut, trim: _, filled: _, heaped: _, pieces: _ } = move b
-    let _ = std.sync.Mutex.into_inner(move tray)
-    !shut.load(std.sync.Ordering.Relaxed)
+pub fn Belt.close(move b: Belt) fails { bgit.Refusal } {
+    let Belt { tray, next: _, written: _, shut: _, trim: _, filled: _, heaped: _, pieces: _ } = move b
+    let Tray { ready: _, next: _, busy: _, spare: _, lost } = std.sync.Mutex.into_inner(move tray)
+    if lost is .Some(why) { fail bgit.Refusal { code: why.code.clone(), message: why.message.clone() } }
 }

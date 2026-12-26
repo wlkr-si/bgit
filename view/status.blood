@@ -1,4 +1,4 @@
-namespace bgit.cli.status
+namespace bgit.view.status
 
 priv struct Ask {
     quote: bool
@@ -26,8 +26,40 @@ priv fn open(mut out: Vec<u8>, a: Ask, color: str) { if a.color { out.push_str(c
 priv fn shut(mut out: Vec<u8>, a: Ask, color: str) { if a.color && !color.is_empty() { out.push_str(PLAIN) } }
 
 priv fn inside_loose(s: bgit.spec.Specs, folder: [u8]) -> bool {
-    if folder.len() == 0 || folder[folder.len() - 1] != '/' || s.has(folder) { return false }
-    s.globbed() || s.items.any({ one => one.text.starts_with(std.text.from_utf8_lossy(folder)) })
+    if folder.len() == 0 || folder[folder.len() - 1] != '/' { return false }
+    s.items.any({ one => one.glob || one.text.starts_with(std.text.from_utf8_lossy(folder)) }) && (s.items.len() > 1 || !s.has(folder))
+}
+
+priv fn kept_folder(x: bgit.index.Index, folder: str) -> bool {
+    let i = x.floor(folder)
+    i < x.entries.len() && x.path(i).starts_with(folder)
+}
+
+priv fn unopened(root: str, x: bgit.index.Index, specs: bgit.spec.Specs) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    let lead = specs.lead()
+    let known = false
+    let top = lead.find("/") ?? 0
+    for i in 0..lead.len() {
+        if lead.byte(i) != '/' { continue }
+        let folder: str = lead[0..i].clone()
+        let there = try { std.sys.Fs.stat("$root/$folder")?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+        if there {
+            known = kept_folder(x, "$folder/")
+            continue
+        }
+        if i == top { return "" }
+        if !known { fail bgit.Refusal { code: "unsupported", message: "$lead is not a folder here, and Git may warn about that; name a folder that is here, or use git status" } }
+        let why = try { let _ = std.sys.Fs.list("$root/$lead")?; "" } catch { std.sys.IoError { kind, .. } => kind.message() }
+        return "warning: could not open directory '$lead': $why"
+    }
+    ""
+}
+
+priv fn stashes(repo: git.Repo) -> u64 needs { std.sys.Fs } {
+    let text = try { bgit.disk.bytes("${repo.common_dir}/logs/refs/stash")? } catch { std.sys.IoError { .. } => return 0 }
+    let n: u64 = 0
+    for c in text.view_of() { if c == '\n' { n += 1 } }
+    n
 }
 
 priv fn chosen(text: str, key: str) -> Option<str> {
@@ -45,7 +77,7 @@ priv fn read(args: [str], tty: bool, prefix: str, set: bgit.settings.Settings) -
         a.copies = word == "copies" || word == "copy"
         a.pairs = a.copies || bgit.config.truth(v) != .Some(false)
     }
-    let asked = bgit.cli.words.read("status", args)?
+    let asked = bgit.view.words.read("status", args)?
     for w in asked.words { a.specs.add(prefix, w)? }
     let named = asked.has("-b")
     if named { a.branch = true }
@@ -254,7 +286,7 @@ priv fn octal(mut out: Vec<u8>, mode: u32) {
     }
 }
 
-priv fn second(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<u8>>, prefix: str) {
+priv fn second(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<u8>>, prefix: str, stashed: u64) {
     let end: u8 = if a.nul { 0 } else { '\n' }
     let lead = if a.nul { "" } else { prefix }
     if a.branch {
@@ -271,6 +303,10 @@ priv fn second(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Ve
                 out.push(end)
             }
         }
+    }
+    if stashed > 0 {
+        out.push_str("# stash $stashed")
+        out.push(end)
     }
     for pass in 0u64..2u64 {
         for r in list {
@@ -431,6 +467,13 @@ priv fn line(mut out: Vec<u8>, a: Ask, color: str, text: str, r: Row, prefix: st
     out.push('\n')
 }
 
+priv fn named(mut out: Vec<u8>, a: Ask, name: str) {
+    let color = a.color && !a.tint.branch.is_empty()
+    if color { out.push_str(a.tint.branch) }
+    out.push_str(name)
+    if color { out.push_str(PLAIN) }
+}
+
 priv fn unstage(p: Place) -> str { if p.head.is_none() { "  (use \"git rm --cached <file>...\" to unstage)\n" } else { "  (use \"git restore --staged <file>...\" to unstage)\n" } }
 
 priv fn under_way(mut out: Vec<u8>, repo: git.Repo, v: bgit.vault.Vault, verb: str, mark: str, clashes: bool) needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -527,7 +570,9 @@ priv fn unhinted(text: [u8]) -> Vec<u8> {
 
 priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<u8>>, repo: git.Repo, prefix: str, v: bgit.vault.Vault) needs { std.sys.Fs } fails { bgit.Refusal } {
     if p.branch is .Some(b) {
-        out.push_str("On branch $b\n")
+        out.push_str("On branch ")
+        named(mut out, a, b)
+        out.push('\n')
         let stands = upstream(p, !a.committing, a.quick)
         if !stands.is_empty() { out.push_str("$stands\n") }
     } else if p.head is .Some(id) {
@@ -535,7 +580,7 @@ priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<
         let (from, here) = parted(repo, v, id)?
         out.push_str(if from.is_empty() { "Not currently on any branch." } else if here { "HEAD detached at " } else { "HEAD detached from " })
         shut(mut out, a, a.tint.nobranch)
-        out.push_str(from)
+        if !from.is_empty() { named(mut out, a, from) }
         out.push('\n')
     }
     if p.head.is_none() { out.push_str(if a.committing { "\nInitial commit\n\n" } else { "\nNo commits yet\n\n" }) }
@@ -570,7 +615,8 @@ priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<
         out.push_str("Unmerged paths:\n")
         if !merging && !picking { out.push_str(unstage(p)) }
         let gone = list.any({ r => r.clash.len() > 0 && (r.x == 'D' || r.y == 'D') })
-        out.push_str(if gone { "  (use \"git add/rm <file>...\" as appropriate to mark resolution)\n" } else { "  (use \"git add <file>...\" to mark resolution)\n" })
+        let lost = list.all({ r => r.clash.len() == 0 || (r.x == 'D' && r.y == 'D') })
+        out.push_str(if lost { "  (use \"git rm <file>...\" to mark resolution)\n" } else if gone { "  (use \"git add/rm <file>...\" as appropriate to mark resolution)\n" } else { "  (use \"git add <file>...\" to mark resolution)\n" })
         for r in list {
             if r.clash.len() == 0 { continue }
             let text = if r.x == 'D' && r.y == 'D' { "both deleted:    " } else if r.x == 'A' && r.y == 'U' { "added by us:     " } else if r.x == 'U' && r.y == 'D' { "deleted by them: " }
@@ -621,8 +667,7 @@ priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<
     }
 }
 
-pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
-    if bgit.config.get(at.set.text, "diff", "algorithm") is .Some(w) && bgit.lines.way_of(w) is .None { fail bgit.Refusal { code: "unsupported", message: "diff.algorithm is set to something Git does not accept; use git for this one" } }
+pub fn run(at: bgit.view.look.Where, args: [str], tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     told(at, args, tty, "")?
 }
 
@@ -632,27 +677,30 @@ pub struct Drawn {
     pub template: bool = false
 }
 
-pub fn told(at: bgit.cli.look.Where, args: [str], tty: bool, committing: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+pub fn told(at: bgit.view.look.Where, args: [str], tty: bool, committing: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     bgit.out.put(text(at, args, tty, Drawn { index: committing.clone() })?)?
     0
 }
 
-pub fn text(at: bgit.cli.look.Where, args: [str], tty: bool, how: Drawn) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+pub fn text(at: bgit.view.look.Where, args: [str], tty: bool, how: Drawn) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let repo = at.repo
     let committing = how.index.clone()
-    if repo.root.is_empty() { fail bgit.Refusal { code: "usage", message: bgit.cli.front.nowhere(repo) } }
+    if repo.root.is_empty() { fail bgit.Refusal { code: "usage", message: bgit.view.front.nowhere(repo) } }
     let a = read(args, tty, repo.prefix, at.set)?
     a.committing = !committing.is_empty()
     a.amending = how.base.is_some()
     a.quick = !a.full && a.porcelain == 0 && !a.nul && !bgit.config.yes(at.set.text, "status", "aheadbehind", true)
     let v_least = bgit.config.abbrev(bgit.config.all(repo))?
+    if !a.committing { bgit.shape.sound(repo.objects_dir(), at.set.text)? }
     let v = bgit.vault.open(repo.objects_dir())?
     v.asked = v_least
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
     let x = bgit.index.read_at(if a.committing { committing.clone() } else { "${repo.git_dir}/index" })?
+    if !a.committing && !(a.loose is .None) && a.specs.items.len() == 0 && !x.home.is_empty() && x.home != "Location ${repo.root}, system ${if std.os.target() is .MacOs { "Darwin" } else { "Linux" }}" { fail bgit.Refusal { code: "unsupported", message: "the index holds a list of new files made in another place, which Git warns about and bgit does not; use git status" } }
     let plain = a.porcelain == 0 && !a.short
-    if plain && bgit.cli.switch.sparse(repo) { fail bgit.Refusal { code: "unsupported", message: "this is a sparse checkout, which bgit status does not describe; use git status, or bgit status --porcelain" } }
+    if (plain && !a.committing) || (a.branch && a.porcelain == 0) { bgit.tongue.plain("this status")? }
+    if plain && bgit.view.guard.sparse(repo) { fail bgit.Refusal { code: "unsupported", message: "this is a sparse checkout, which bgit status does not describe; use git status, or bgit status --porcelain" } }
     if plain && ["rebase-merge", "rebase-apply"].any({ name => std.sys.Fs.exists("${repo.git_dir}/$name") ?? true }) { fail bgit.Refusal { code: "unsupported", message: "a rebase or am is under way, which bgit status does not describe; use git status, or bgit status --porcelain" } }
     let p = if plain || a.branch { where_at(repo, v, mut r, a.porcelain == 2)? } else {
         Place { branch: .None, head: bgit.names.read(repo, "HEAD")?, upstream: .None, name: "", pushes: true, gone: false, ahead: 0, behind: 0 }
@@ -670,10 +718,11 @@ pub fn text(at: bgit.cli.look.Where, args: [str], tty: bool, how: Drawn) -> Vec<
     if staged.len() > 1 && a.pairs { bgit.renames.find(mut staged, v, mut r, a.limit, Map.new(), a.copies)? }
     let shared = bgit.state.shared(repo)
     shared.habits.spare = bgit.plant.books(v, x, [])?
+    if !a.committing { bgit.attrs.checked(repo.root, x, shared.habits, false)? }
     let found = bgit.state.look(repo.root, x, a.loose, shared)
     if !(a.loose is .None) {
-        for one in shared.shut { std.sys.Stdio.eprintln("warning: unable to access '${one.0}': ${one.1}") }
-        for one in found.passed { std.sys.Stdio.eprintln(one) }
+        for one in shared.shut { bgit.tongue.warn("warning: unable to access '${one.0}': ${one.1}")? }
+        for one in found.passed { bgit.tongue.warn(one)? }
     }
     let read: Vec<Vec<u8>> = found.loose.clone()
     for l in found.local {
@@ -681,7 +730,7 @@ pub fn text(at: bgit.cli.look.Where, args: [str], tty: bool, how: Drawn) -> Vec<
         path.push_bytes(x.path(l.entry.to_u64()))
         read.push(move path)
     }
-    for one in bgit.attrs.unheard(repo.root, shared.habits, read) { std.sys.Stdio.eprintln(one) }
+    for one in bgit.attrs.unheard(repo.root, shared.habits, read) { bgit.tongue.warn(one)? }
     found.sound()?
     let inner = bgit.state.muddied(repo, x, 0)
     if plain && x.entries.any({ e => e.mode == bgit.index.LINK }) && bgit.config.yes(at.set.text, "status", "submodulesummary", false) { fail bgit.Refusal { code: "unsupported", message: "status.submoduleSummary is set, which bgit does not follow; use git status" } }
@@ -689,11 +738,22 @@ pub fn text(at: bgit.cli.look.Where, args: [str], tty: bool, how: Drawn) -> Vec<
     if inner.len() > 0 { fail bgit.Refusal { code: "unsupported", message: "the submodule ${inner[0]} may hold changes of its own, which bgit status does not describe; use git status" } }
     if found.blind.len() > 0 { fail bgit.Refusal { code: "unsupported", message: "${found.blind[0]} goes through a Git filter or re-encoding, which bgit does not run, so it cannot tell whether it changed; use git status" } }
     let list = rows(repo, x, found, staged)
+    if a.pairs && x.entries.any({ e => e.stage() == 0 && e.promised() }) && list.any({ one => one.y == 'D' || one.y == 'M' }) { fail bgit.Refusal { code: "unsupported", message: "a file is only marked to be added and another is changed or gone, which Git may show as renamed and bgit does not; add --no-renames, or use git status" } }
     let loose: Vec<Vec<u8>> = found.loose.clone()
     let specs: view bgit.spec.Specs = a.specs
-    if specs.items.len() > 0 && !specs.every {
-        bgit.cli.add.folder_only(repo.root, x, specs)?
+    if specs.items.len() > 0 && !(a.loose is .None) {
+        let why = unopened(repo.root, x, specs)?
+        if !why.is_empty() { bgit.tongue.warn(why)? }
+        if specs.items.any({ one => one.glob || specs.items.len() > 1 || !one.text.is_empty() }) {
+            for one in list {
+                let name = std.text.from_utf8_lossy(one.path)
+                if one.y == 'D' && (try { std.sys.Fs.lstat("${repo.root}/$name")?.kind is .Dir } catch { std.sys.IoError { .. } => false }) { fail bgit.Refusal { code: "unsupported", message: "$name was a file and is a folder now, which bgit status does not narrow down; use git status" } }
+            }
+        }
         for one in loose { if inside_loose(specs, one) { fail bgit.Refusal { code: "unsupported", message: "bgit status cannot narrow down the new folder ${std.text.from_utf8_lossy(one)} to those paths; name the folder, or use git status" } } }
+    }
+    if specs.items.len() > 0 && !specs.every {
+        folder_only(repo.root, x, specs)?
         for one in list { if one.from.len() > 0 && specs.has(one.path) != specs.has(one.from) { fail bgit.Refusal { code: "unsupported", message: "bgit status cannot show one side of a rename; name both, or use git status" } } }
         list.retain { one => specs.has(one.path) }
         loose.retain { one => specs.has(one) }
@@ -715,7 +775,7 @@ pub fn text(at: bgit.cli.look.Where, args: [str], tty: bool, how: Drawn) -> Vec<
     }
     let out: Vec<u8> = []
     if a.porcelain == 2 {
-        second(mut out, a, p, list, loose, if relative { repo.prefix.clone() } else { "" })
+        second(mut out, a, p, list, loose, if relative { repo.prefix.clone() } else { "" }, if bgit.config.yes(at.set.text, "status", "showstash", false) { stashes(repo) } else { 0 })
     } else if a.porcelain == 1 || a.short {
         brief(mut out, a, p, list, loose, if relative { repo.prefix.clone() } else { "" })
     } else {
@@ -729,4 +789,14 @@ pub fn text(at: bgit.cli.look.Where, args: [str], tty: bool, how: Drawn) -> Vec<
         }
     }
     out
+}
+
+pub fn folder_only(root: str, x: bgit.index.Index, specs: bgit.spec.Specs) needs { std.sys.Fs } fails { bgit.Refusal } {
+    for one in specs.items {
+        if !one.slashed { continue }
+        let w = one.text.clone()
+        let held = if x.find(w) is .Some(k) { x.entries[k].mode != bgit.index.LINK } else { false }
+        let plain = try { !(std.sys.Fs.lstat("$root/$w")?.kind is .Dir) } catch { std.sys.IoError { .. } => false }
+        if held || plain { fail bgit.Refusal { code: "not-found", message: "$w is a file, not a folder, so '$w/' matches nothing; nothing was touched" } }
+    }
 }

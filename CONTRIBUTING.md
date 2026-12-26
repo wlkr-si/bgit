@@ -4,7 +4,7 @@ Come in. bgit has plenty left to do, and the [open issues](https://github.com/wl
 
 ## The one rule
 
-**The same bytes as Git, or a clear refusal.** Output that is nearly right is a bug. A flag, command or repository that bgit does not know exits 2, says so and changes nothing. A half-finished feature is welcome as long as the other half still refuses.
+**The same bytes as Git, or a clear refusal.** Output that is nearly right is a bug. A flag or command that bgit does not know exits 2, and a repository, setting or file it does not handle exits 3. Both say so and change nothing. A half-finished feature is welcome as long as the other half still refuses.
 
 And nobody's work may be lost. Try anything that writes on a made-up repository first.
 
@@ -56,7 +56,7 @@ tools/faults steps commit                        # one command broken at every s
 
 ## Where things are
 
-`core/` is the library and `cli/` is the command, and `reader/` is a second one that only reads. [docs/design.md](docs/design.md) says how it works and why, and ends with a table of which file does what. A new flag for a reading command goes into the table in `cli/words.blood` and into `cli/look.blood`, once it and its pairs have been compared with Git. A new command is also listed there, in `run`, and in `cli/guide.blood`.
+`core/` is the library, `view/` holds the six reading commands, `cli/` is the full command and `reader/` is a second one that only reads. [docs/design.md](docs/design.md) says how it works and why, and ends with a table of which file does what. A new flag for a reading command goes into the table in `view/words.blood` and into `view/look.blood`, once it and its pairs have been compared with Git. A setting goes into the table in `core/settings.blood`. A new command is listed in `git_command` in `cli/main.blood` and in `cli/guide.blood`.
 
 A few rules the code follows, all in [AGENTS.md](AGENTS.md): pure Blood, never run `git` from the program, no comments and no prompts.
 
