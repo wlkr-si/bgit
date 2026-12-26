@@ -17,6 +17,7 @@ pub struct Kind {
     pub coded: bool
     pub outside: bool = false
     pub steered: bool = false
+    pub odd: bool = false
 }
 
 pub struct Habits {
@@ -34,6 +35,7 @@ pub struct Habits {
     pub frozen: bool = false
     pub spare: Vec<(Vec<u8>, Vec<u8>)> = []
     pub wide: bool = true
+    pub careful: bool = false
 }
 
 priv fn wide() -> bool needs { std.sys.Env } {
@@ -153,6 +155,8 @@ pub struct Attrs {
     priv below: std.bytes.Bytes
     priv above: std.bytes.Bytes
     priv shut: Vec<Shut>
+    priv careful: bool
+    priv odd: Vec<str>
 }
 
 pub struct Shut {
@@ -234,7 +238,7 @@ priv fn unquoted(d: [u8], from: u64, mut out: Vec<u8>) -> Option<u64> {
 }
 
 priv fn named(name: [u8]) -> bool {
-    if name.len() == 0 || name[0] == '-' { return false }
+    if name.len() == 0 || name[0] == '-' || name.starts_with("builtin_") { return false }
     for c in name { if !(c == '-' || c == '.' || c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false } }
     true
 }
@@ -300,6 +304,33 @@ priv fn parse(text: [u8], mut out: Vec<Rule>, mut words: Words, macros: bool) {
     }
 }
 
+priv fn strange(text: [u8], macros: bool) -> bool {
+    let at: u64 = if text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { 3 } else { 0 }
+    let words = Words.new()
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..end]
+        at = end + 1
+        let i = skipped(line, 0)
+        if i == line.len() || line[i] == '#' { continue }
+        if line.len() >= LONGEST { return true }
+        let after = reach(line, i)
+        let name: Vec<u8> = []
+        if line[i] == '"' && unquoted(line, i, mut name) is .Some(stop) { after = stop } else {
+            name.clear()
+            name.push_bytes(line[i..after])
+        }
+        if name.len() > 6 && name.view_of().starts_with("[attr]") {
+            let from = skipped(name, 6)
+            if !macros || !named(name.view_range(from, reach(name, from))) { return true }
+        } else if bgit.wild.Pattern.read(name).negative { return true }
+        if states(line, after, mut words).is_none() { return true }
+    }
+    false
+}
+
+priv fn Attrs.judge(mut a: Attrs, dir: str, text: [u8], macros: bool) { if a.careful && strange(text, macros) { a.odd.push(dir.clone()) } }
+
 priv fn learn(text: [u8], mut words: Words) {
     let spare: Vec<Rule> = []
     parse(text, mut spare, mut words, true)
@@ -310,7 +341,7 @@ pub fn Attrs.new(root: str) -> Attrs needs { std.sys.Fs } { Attrs.under(root, Ha
 pub fn Attrs.under(root: str, h: Habits) -> Attrs needs { std.sys.Fs } {
     let a = Attrs {
         root: root.clone(), rules: [], deep: Map.new(), last: [], last_kind: NOTHING, top: [], words: Words.new(),
-        filters: h.config.clone(), autocrlf: h.autocrlf, crlf: h.crlf, fold: h.fold, below: std.bytes.Bytes.new(), above: std.bytes.Bytes.new(), shut: [],
+        filters: h.config.clone(), autocrlf: h.autocrlf, crlf: h.crlf, fold: h.fold, below: std.bytes.Bytes.new(), above: std.bytes.Bytes.new(), shut: [], careful: h.careful, odd: [],
     }
     if root.is_empty() { return a }
     let above = if h.above.is_empty() { "$root/.git/info/attributes" } else { h.above.clone() }
@@ -324,6 +355,8 @@ pub fn Attrs.under(root: str, h: Habits) -> Attrs needs { std.sys.Fs } {
     if system is .Some(why) { a.shut.push(Shut { under: "", name: bgit.disk.named(root, h.system), why: why.clone() }) }
     if personal is .Some(why) { a.shut.push(Shut { under: "", name: bgit.disk.named(root, h.below), why: why.clone() }) }
     if local is .Some(why) { a.shut.push(Shut { under: "", name: bgit.disk.named(root, above), why: why.clone() }) }
+    a.judge("", a.below.clone(), true)
+    a.judge("", a.above.clone(), true)
     a.settle_root(a.book(""))
     let top: [u8] = ".gitattributes"
     for first in [true, false] {
@@ -336,6 +369,7 @@ pub fn Attrs.under(root: str, h: Habits) -> Attrs needs { std.sys.Fs } {
 }
 
 priv fn Attrs.settle_root(mut a: Attrs, own: [u8]) {
+    a.judge("", own, true)
     let words = Words.new()
     learn(a.below, mut words)
     learn(own, mut words)
@@ -370,7 +404,9 @@ priv fn Attrs.load(mut a: Attrs, path: [u8]) needs { std.sys.Fs } {
         let dir = bgit.text_of(path[0..i]) ?? ""
         if a.deep.contains(dir) { continue }
         let rules: Vec<Rule> = []
-        parse(a.book(dir), mut rules, mut a.words, false)
+        let text = a.book(dir)
+        a.judge(dir, text, false)
+        parse(text, mut rules, mut a.words, false)
         a.deep.insert(dir.clone(), move rules)
     }
 }
@@ -378,6 +414,27 @@ priv fn Attrs.load(mut a: Attrs, path: [u8]) needs { std.sys.Fs } {
 pub fn Attrs.unread(a: Attrs, path: [u8]) -> Option<str> {
     for one in a.shut { if one.soft { continue } else if one.under.is_empty() || (path.len() > one.under.len() && path.starts_with(one.under) && path[one.under.len()] == '/') { return .Some(one.name.clone()) } }
     .None
+}
+
+pub fn checked(root: str, x: bgit.index.Index, h: Habits, shut: bool) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if root.is_empty() { return }
+    let own = h.clone()
+    own.careful = true
+    let a = Attrs.under(root, own)
+    let before: [u8] = "/"
+    for i in 0..x.entries.len() {
+        let path = x.path(i)
+        let cut = path.len()
+        while cut > 0 && path[cut - 1] != '/' { cut -= 1 }
+        if cut == 0 || path[0..cut].eq(before) { continue }
+        before = path[0..cut]
+        a.load(path)
+    }
+    if a.odd.len() > 0 {
+        let name = if a.odd[0].is_empty() { ".gitattributes" } else { "${a.odd[0]}/.gitattributes" }
+        fail oddly(name)
+    }
+    if shut && a.shut.len() > 0 { fail bgit.Refusal { code: "unsupported", message: "${a.shut[0].name} cannot be read (${a.shut[0].why}), and Git warns about that, which bgit does not here; use git for this one" } }
 }
 
 pub fn unheard(root: str, h: Habits, paths: [Vec<u8>]) -> Vec<str> needs { std.sys.Fs } {
@@ -398,6 +455,7 @@ pub fn Attrs.pretend(mut a: Attrs, file: [u8], text: [u8]) needs { std.sys.Fs } 
         return
     }
     let dir = bgit.text_of(file[0..file.len() - name.len() - 1]) ?? ""
+    a.judge(dir, text, false)
     let rules: Vec<Rule> = []
     parse(text, mut rules, mut a.words, false)
     a.deep.insert(dir.clone(), move rules)
@@ -524,6 +582,8 @@ priv fn settle(mut kind: Kind, autocrlf: u8, crlf: bool) {
 
 pub fn unmarked() -> Kind { NOTHING }
 
+pub fn oddly(path: [u8]) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "the attributes for ${std.text.from_utf8_lossy(path)} have a line Git warns about, which bgit does not; use git for this one" } }
+
 pub fn Attrs.of(mut a: Attrs, path: [u8]) -> Kind needs { std.sys.Fs } {
     if a.root.is_empty() { return NOTHING }
     if path.len() == a.last.len() && path.eq(a.last) { return a.last_kind }
@@ -547,6 +607,7 @@ pub fn Attrs.of(mut a: Attrs, path: [u8]) -> Kind needs { std.sys.Fs } {
     apply(a.rules, a.words, "", path, name, a.fold, mut got)
     if got.len() > 0 { meaning(a, got, mut kind) }
     settle(mut kind, a.autocrlf, a.crlf)
+    kind.odd = a.odd.any({ one => one.is_empty() || (path.len() > one.len() && path.starts_with(one) && path[one.len()] == '/') })
     a.last.clear()
     a.last.push_bytes(path)
     a.last_kind = kind
