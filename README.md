@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > bgit is only days old, and no outside person has reviewed it yet: keep a copy of anything you cannot replace. **Do not use versions 0.2.0 to 0.2.3.** They can lose work.
 
-bgit runs Git's everyday commands on every core of your machine. It takes `git`'s own flags, prints `git`'s own output and works in the repositories you already have. It does not have every command or flag yet, `log --graph` and `diff -w` among them. For those [it stops and says so](#what-it-leaves-out), and you use `git` in the same folder. It is written in [Blood](https://github.com/anomalyco/blood) and never calls `git`.
+bgit runs many of Git's commands in the repositories you already have, and splits the big reading jobs between your cores. It prints what `git` prints, or [stops and says so](#what-it-leaves-out). It does not have every command or flag yet, `log --graph` and `diff -w` among them. For those you use `git` in the same folder. It is written in [Blood](https://github.com/anomalyco/blood) and never calls `git`.
 
 ```sh
 bgit log --stat -- drivers/net        # history, one path at a time
@@ -16,7 +16,7 @@ bgit clone git@github.com:you/project
 
 ## How much faster
 
-The Linux kernel, 1.5 million commits, on a six-core desktop with Git 2.56 and bgit 0.3.0:
+The Linux kernel, 1.5 million commits, on a six-core Intel i5-9500T with Git 2.56 and bgit 0.3.0:
 
 | | git | bgit | faster |
 | --- | ---: | ---: | ---: |
@@ -33,9 +33,9 @@ The Linux kernel, 1.5 million commits, on a six-core desktop with Git 2.56 and b
 | `status` | 150 ms | 69 ms | 2.2x |
 | `log -20` | 5.8 ms | 9.8 ms | 0.6x |
 
-Each is the middle of five runs, with the repository already in memory and no commit-graph file, which is how a new clone arrives. Git's commit-graph file helps both, and on most commands it helps bgit more: with one, `log -- kernel/sched` takes 0.30 s against 1.2 s.
+Each is the middle of five runs, with the repository already in memory and no commit-graph file, which is how a new clone arrives. Git's commit-graph file helps both, and on most commands it helps bgit more: with one, `log -- kernel/sched` takes 0.30 s against 1.2 s. [bgit.wlkr.si](https://bgit.wlkr.si) shows 19.0 s and 4.0 s for `log`, because it replays a separate recording, in which each program writes to a file.
 
-A command that stops after a few results can be slower than Git, up to 15 times: `log --author=Greg -5` takes 1.8 s against 0.15 s. [Every number is here](docs/proof.md#speed), with where bgit is slower.
+A command that stops after a few results can be far slower than Git, 45 times in the worst we have found: `log --oneline -100 -- tools` takes 1.8 s against 0.04 s. [Every number is here](docs/proof.md#speed), with where bgit is slower.
 
 Adding the kernel's source, about 98,000 files, to a new repository takes 3.8 s against 24.1 s, with the same result.
 
@@ -47,9 +47,7 @@ Git does most of this work on one core. bgit reads the pack through memory, spli
 
 ## The same answers
 
-bgit prints "the same bytes as Git, or a clear refusal". That was reviewed, and may be said with these words beside it:
-
-> in English, for the commands and options bgit knows, and apart from the [known differences](https://github.com/wlkr-si/bgit/blob/main/docs/proof.md#known-differences). Checked against Git 2.56 on Linux and Apple's Git 2.54 on a Mac in more than 250,000 commands; if you find one that differs, it is a bug.
+bgit prints the same bytes as Git, or a clear refusal: in English, for the commands and options it knows, and apart from the [known differences](docs/proof.md#known-differences). Reviews of `log`, `show`, `diff`, `blame` and `rev-list` compared more than 250,000 commands with Git 2.56 on Linux and Apple's Git 2.54 on a Mac while it was being fixed. If you find one that differs from those, it is a bug.
 
 `tools/compare REPOSITORY` runs 59 commands through `git` and `bgit` and compares every byte. On git/git all 59 are the same. `tools/twins` runs more than 1,400 steps and checks through both and compares the files, the index, the branches and the reflog. `tools/kill` kills commands partway and checks that nothing is lost.
 
