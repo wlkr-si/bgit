@@ -1,6 +1,6 @@
 # How bgit works
 
-bgit is a library in `core/` and a command in `cli/`. `reader/` is a second, smaller command. Everything is Blood. It never runs `git`. It starts other programs only where Git does too: `ssh`, `curl`, your editor, your pager and your hooks.
+bgit is a library in `core/` and a command in `cli/`. `reader/` is a second, smaller command. Everything is Blood. It never runs `git` to do its own work. It starts other programs only where Git does too: `ssh`, `curl`, your credential helpers, your editor, your pager and your hooks. A repository in a folder on this machine is asked through `git-upload-pack` and `git-receive-pack`, as Git does. That is the other side answering, and the one place where a program of Git's runs.
 
 ## Reading
 
@@ -63,10 +63,25 @@ The guess is then proved. The first section starts at a known place, so its chai
 - A rename takes the locks of both names, `HEAD`, `packed-refs` and the settings before it writes any of them, and puts everything back if the disk fails partway.
 - The whole command line is checked against one table (`cli/words`) before the repository is opened: each flag, whether it takes a value, which exclude each other and how many names. An empty value or name is refused and never taken for none. Only what is typed is read as a pattern, never the folder it is typed in.
 - `receive` and `recover` change only the index entries of files that differ between the two versions, and refuse if one of those holds a version that is only staged.
-- `save`, `receive` and `recover` with `--dry-run` take no lock and write nothing under `.git`. `commit --dry-run` takes the lock of the index for a moment, as Git does. `receive --dry-run` looks at what the server sends in a folder of its own that it takes away again.
+- `save`, `receive` and `recover` with `--dry-run` take no lock and write nothing under `.git`. `commit --dry-run` takes the lock of the index for a moment, as Git does. `receive --dry-run` looks at what the server sends in a draft of its own that it takes away again, and moves no name.
 - Which local name follows which remote branch comes from the fetch settings, read in one place, `names`. A setting bgit cannot follow is refused before anything is fetched, pruned or deleted.
-- A clone that fails takes away only the files on its list, and stops at a file it needs that something else has put there.
+- A clone that fails or is stopped takes away only the files on its list, and stops at a file it needs that something else has put there. What it made is flushed before it says it is done.
 - A version that holds a file name such as `../x` or `.git/config`, or two names your disk cannot tell apart, is refused before anything is written.
+
+## Another repository
+
+`clone`, `fetch`, `pull`, `push`, `send` and `receive` are one road with different ends.
+
+- **One place says what an address means.** `remote` reads the settings of a remote, `url.X.insteadOf` and the old forms, and `pipe` turns the result into ssh, http, https, a folder or a refusal, by the rules of `protocol.allow`. An address that would be taken for an option is refused.
+- **One place says what a refspec means.** `refspec` reads, matches, turns round and shortens them. What to fetch, what to push, what to prune, what `@{u}` is and what a clone writes all come from it.
+- **`pipe` is the road.** It starts the program or makes the request, asks a credential helper or `GIT_ASKPASS` when the other side wants a name, and never asks at the terminal. A password goes to `curl` on its standard input, not on its command line. https goes through `curl`, plain http through Blood's own client. What arrives over http is read as it comes and never held whole.
+- **`deal` speaks the protocol,** versions 0, 1 and 2. `haggle` picks which commits to name, in Git's order for `consecutive`, `skipping` and `noop`, and stops where Git stops, so a fetch of a few commits takes one or two questions however long the history is.
+- **What arrives goes to a draft on the disk** and is indexed there. Nothing moves until every new name leads to a whole history, checked as far back as what was here before. A fetch that is stopped leaves the names as they were.
+- **`settle` moves the names,** each with the value it had when it was read, through `refs.reserve`. One name that cannot move does not hold up the others unless `--atomic` says so, as in Git.
+- **`bundle` makes the pack,** for a push and for the server. It reuses the stored form of a piece and its delta where the other side has the base or will get it, keeps chains of deltas from closing in a ring, and hands the pack out in batches, so a push holds a few megabytes of it and not all.
+- **What may be left out is decided once.** The other side has a piece only if a commit it named leads to it, and a folder counts as sent only when all of it was. The section below says why.
+- **A shallow edge belongs to both sides.** The commits a server closes or opens are taken from its answer and written through the lock of `shallow` with the pack that goes with them. A server that opens a commit which is not here is an error, as in Git.
+- `GIT_TRACE_PACKET` and `GIT_TRACE_PACKFILE` show the talk in Git's own form.
 
 ## The server and the backup
 
@@ -87,9 +102,11 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `lock` `mark` `refs` | Git's locks, what this run made, moving branches |
 | `turn` `sparse` `plant` | The plan for a change of the working folder, which files a sparse checkout has, writing them |
 | `stow` `stage` `tree` `guard` `ledger` | Writing pieces, staging, trees, holding a new pack, what a clone made |
-| `fetch` `unpack` `bundle` | The wire, indexing what arrives, packing what leaves |
+| `remote` `refspec` `haggle` | What an address and a refspec mean, which commits to name |
+| `wire` `fetch` `unpack` `bundle` | The wire, asking, indexing what arrives, packing what leaves |
 | `delta` `tidy` `chart` | Delta compression, `gc`, the commit-graph |
 | `upload` `receive` `rules` `house` `snapshot` `fsck` | The server, what a repository allows, the backup, what is wrong with a piece |
 | `shelf` | What is flushed, and storing what `receive` brings |
-| `folder` `work` `graph` `ask` | `save`, `send`, `receive` and `recover` |
+| `folder` `work` `graph` | `save`, `send`, `receive` and `recover` |
+| `cli/pipe` `cli/deal` `cli/settle` `cli/meter` `cli/trace` | The road to another repository, the talk on it, moving names, progress, traces |
 | `settings` `config` `ident` | What the settings say, which values Git accepts, and whose name goes on a commit |
