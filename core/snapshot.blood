@@ -5,16 +5,17 @@ priv const TAKEN: str = "taken"
 pub struct Taken {
     pub count: u64
     pub left: Vec<str>
+    pub passed: Vec<str>
 }
 
 priv enum Known {
     Nothing,
-    Mine { paths: Vec<str> },
-    Earlier,
+    Mine { marks: Vec<bgit.ledger.Mark>, repos: Vec<str> },
+    Earlier { repos: Vec<str> },
 }
 
 priv struct Held {
-    paths: Vec<str>
+    marks: Vec<bgit.ledger.Mark>
     words: Vec<u8>
 }
 
@@ -24,22 +25,28 @@ priv fn all_hex(name: str, n: u64) -> bool {
     true
 }
 
-priv fn folder(path: str, mut made: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn folder(path: str, mut made: Vec<bgit.ledger.Mark>) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.create_dir(path)?
-    made.push(path.clone())
+    made.push(bgit.ledger.mark(path, false)?)
 }
 
-priv fn file(path: str, bytes: [u8], mut made: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn file(path: str, bytes: [u8], mut made: Vec<bgit.ledger.Mark>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if there(path)? { fail std.sys.IoError { kind: .Exists, path: path.clone() } }
     std.sys.Fs.write_durable(path, bytes, .Ordered)?
-    made.push(path.clone())
+    made.push(bgit.ledger.mark(path, true)?)
 }
 
-priv fn link(from: str, to: str, mut made: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn link(from: str, to: str, mut made: Vec<bgit.ledger.Mark>) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
-    made.push(to.clone())
+    made.push(bgit.ledger.mark(to, false)?)
 }
 
-priv fn objects(from: str, to: str, mut made: Vec<str>) -> u64 needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+priv struct Listed {
+    lists: u64
+    alone: Vec<str>
+}
+
+priv fn objects(from: str, to: str, mut made: Vec<bgit.ledger.Mark>) -> Listed needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
     for d in ["pack", "info"] { folder(bgit.join(to, d), mut made)? }
     for d in std.sys.Fs.list(from)? {
         if !all_hex(d.name, 2) { continue }
@@ -51,15 +58,17 @@ priv fn objects(from: str, to: str, mut made: Vec<str>) -> u64 needs { std.sys.F
             link("$from/${d.name}/${f.name}", "$to/${d.name}/${f.name}", mut made)?
         }
     }
-    let lists: u64 = 0
+    let out = Listed { lists: 0, alone: [] }
+    let packs: Set<str> = Set.new()
     for f in std.sys.Fs.list(bgit.join(from, "pack"))? {
         if f.name.ends_with(".promisor") { fail unlike("it is a partial copy of another repository") }
         if f.name.starts_with(".") || f.name.starts_with("tmp_") || !(f.name.ends_with(".pack") || f.name.ends_with(".idx")) { continue }
         if !(f.kind is .File) { fail unlike("objects/pack/${f.name} is not an ordinary file") }
         link("$from/pack/${f.name}", "$to/pack/${f.name}", mut made)?
-        if f.name.ends_with(".idx") { lists += 1 }
+        if f.name.ends_with(".idx") { out.lists += 1 } else { let _ = packs.insert(f.name[0..f.name.len() - 5].clone()) }
     }
-    lists
+    for name in packs.items_view() { if !there(bgit.join(to, "pack/$name.idx"))? { out.alone.push("$name.pack") } }
+    out
 }
 
 priv fn unlike(why: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "$why, which a snapshot cannot copy" } }
@@ -92,13 +101,21 @@ priv fn ordinary(repo: git.Repo) needs { std.sys.Fs } fails { bgit.Refusal, git.
     if bgit.disk.list(bgit.join(repo.common_dir, "worktrees"))?.len() > 0 { fail unlike("it has linked folders") }
 }
 
-priv fn proven(to: str, refs: str, lists: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn whole_pack(path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let read: Result<bgit.unpack.Table, bgit.Refusal> = try bgit.unpack.read(map.view_of())
+    let _ = try std.ReadMap.close(move map)
+    if read is .Err(e) { fail bgit.Refusal { code: "damaged", message: "$path has no list and cannot be read whole (${e.message})" } }
+}
+
+priv fn proven(to: str, refs: str, found: Listed) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = git.open_bare(to)?
     if named(repo)? != refs { fail bgit.Refusal { code: "damaged", message: "its branches and tags did not read back the same" } }
     let v = bgit.vault.open_own(repo.objects_dir())?
     defer bgit.vault.close(move v)
-    if v.count() != lists { fail bgit.Refusal { code: "damaged", message: "the list of one of its packs cannot be read" } }
+    if v.count() != found.lists { fail bgit.Refusal { code: "damaged", message: "the list of one of its packs cannot be read" } }
     for k in 0..v.count() { let _ = v.pack(k).proven()? }
+    for name in found.alone { whole_pack(bgit.join(to, "objects/pack/$name"))? }
     bgit.tidy.alone(v, bgit.tidy.loose_ids(repo)?)?
     let tips: Vec<bgit.Id> = []
     for r in bgit.names.all(repo, "refs/")? { tips.push(r.id) }
@@ -106,12 +123,21 @@ priv fn proven(to: str, refs: str, lists: u64) needs { std.sys.Fs, std.tasks.Tas
     let _ = bgit.fetch.whole(v, repo.common_dir, tips, [])?
 }
 
-priv fn one(repo: git.Repo, to: str, mut made: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn lasting(name: str, last: str, to: str) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let was = git.open_bare(last)?
+    let v = bgit.vault.open_own(git.open_bare(to)?.objects_dir())?
+    defer bgit.vault.close(move v)
+    for r in bgit.names.all(was, "refs/")? {
+        if !v.has(r.id) { fail bgit.Refusal { code: "refused", message: "the last copy has ${r.id.hex()} as ${r.name} and $name no longer holds it" } }
+    }
+}
+
+priv fn one(repo: git.Repo, to: str, mut made: Vec<bgit.ledger.Mark>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     ordinary(repo)?
     folder(to, mut made)?
     for d in ["refs", "refs/heads", "refs/tags", "info", "objects"] { folder(bgit.join(to, d), mut made)? }
     let refs = ""
-    let lists: u64 = 0
+    let found = Listed { lists: 0, alone: [] }
     {
         let held = bgit.refs.hold(repo)?
         defer std.sys.Fs.close_quiet(move held)
@@ -119,10 +145,10 @@ priv fn one(repo: git.Repo, to: str, mut made: Vec<str>) needs { std.sys.Fs, std
         for f in ["HEAD", "config"] { file(bgit.join(to, f), std.sys.Fs.read(bgit.join(repo.common_dir, f))?, mut made)? }
         let shallow = bgit.join(repo.common_dir, "shallow")
         if std.sys.Fs.exists(shallow)? { file(bgit.join(to, "shallow"), std.sys.Fs.read(shallow)?, mut made)? }
-        lists = objects(repo.objects_dir(), bgit.join(to, "objects"), mut made)?
+        found = objects(repo.objects_dir(), bgit.join(to, "objects"), mut made)?
     }
     file(bgit.join(to, "packed-refs"), std.bytes.of_str(refs), mut made)?
-    proven(to, refs, lists)?
+    proven(to, refs, found)?
 }
 
 priv fn stopped(name: str, message: str, new: str, home: str) -> str {
@@ -151,22 +177,27 @@ priv fn within(path: str, other: str) -> bool needs { std.sys.Fs } {
 priv fn walk(root: str, under: str, mut h: Held) needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = if under.is_empty() { root.clone() } else { bgit.join(root, under) }
     let list = std.sys.Fs.list_lossless(dir)?
-    for raw in list.invalid { h.words.push_bytes(raw) }
+    for raw in list.invalid {
+        h.words.push_str("unreadable ")
+        h.words.push_bytes(raw)
+        h.words.push(0)
+    }
     let names: Vec<str> = []
     for e in list.entries { if !under.is_empty() || e.name != TAKEN { names.push(e.name.clone()) } }
     names.sort()
     for name in names {
         let path = if under.is_empty() { name.clone() } else { bgit.join(under, name) }
         let at = bgit.join(root, path)
+        let m = bgit.ledger.mark(at, false)?
         let st = std.sys.Fs.lstat(at)?
         let what = match st.kind {
             .Dir => "folder",
-            .File => if path.contains("/objects/") { "${st.len}" } else { std.enc.hex_str(std.crypto.sha1(std.sys.Fs.read(at)?)) },
+            .File => bgit.stow.sum_of(at)?,
             _ => "other",
         }
         h.words.push_str("$what $path")
         h.words.push(0)
-        h.paths.push(path.clone())
+        h.marks.push(move m)
         if st.kind is .Dir { walk(root, path, mut h)? }
     }
 }
@@ -175,7 +206,17 @@ priv fn print_of(h: Held, target: str) -> str {
     let all = std.bytes.of_str(target)
     all.push(0)
     all.push_bytes(h.words)
-    "print ${std.enc.hex_str(std.crypto.sha1(all))}"
+    "contents ${std.enc.hex_str(std.crypto.sha1(all))}"
+}
+
+priv fn only_ours(new: str, h: Held, made: Vec<bgit.ledger.Mark>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let mine: Set<str> = Set.new()
+    for m in made { if m.path != new { let _ = mine.insert(m.path.clone()) } }
+    let odd = ""
+    for m in h.marks { if !mine.contains(m.path) { odd = m.path.clone() } }
+    for m in made { if !bgit.ledger.same(m) { odd = m.path.clone() } }
+    if odd.is_empty() && (h.marks.len() != mine.len() || std.bytes.find(h.words, 0, h.words.len(), "unreadable ") < h.words.len()) { odd = new.clone() }
+    if !odd.is_empty() { fail no("$odd was put there or changed by something else while the copy was being made, so nothing was replaced; look at $new, move it away and run this again") }
 }
 
 priv fn stamped(line: str, n: u64) -> bool {
@@ -188,40 +229,30 @@ priv fn stamped(line: str, n: u64) -> bool {
 priv fn known(path: str, target: str) -> Known needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
     if !there(path)? { return .Nothing }
     if !(std.sys.Fs.lstat(path)?.kind is .Dir) { fail no("$path is not a folder, so nothing was copied or removed") }
+    let own = bgit.ledger.mark(path, false)?
     let list = std.sys.Fs.list_lossless(path)?
-    if list.entries.len() == 0 && list.invalid.len() == 0 { return .Mine { paths: [] } }
-    let n: u64 = 0
+    if list.entries.len() == 0 && list.invalid.len() == 0 { return .Mine { marks: [move own], repos: [] } }
+    let repos: Vec<str> = []
     let fine = list.invalid.len() == 0
     for e in list.entries {
         if e.name == TAKEN && e.kind is .File { continue }
         if !e.name.ends_with(".git") || !(e.kind is .Dir) { fine = false }
-        n += 1
+        repos.push(e.name.clone())
     }
     let told = bgit.disk.maybe(bgit.join(path, TAKEN)) ?? ""
     let lines = told.split("\n")
-    if fine && stamped(lines[0], n) {
-        if told == "${lines[0]}\n" { return .Earlier }
-        let h = Held { paths: [TAKEN.clone()], words: [] }
+    if fine && stamped(lines[0], repos.len()) {
+        if told == "${lines[0]}\n" { return .Earlier { repos } }
+        let h = Held { marks: [move own, bgit.ledger.mark(bgit.join(path, TAKEN), true)?], words: [] }
         walk(path, "", mut h)?
-        if told == "${lines[0]}\n${print_of(h, target)}\n" { return .Mine { paths: std.mem.take(mut h.paths) } }
+        if told == "${lines[0]}\n${print_of(h, target)}\n" { return .Mine { marks: std.mem.take(mut h.marks), repos } }
     }
     fail no("$path is not as bgit snapshot left it, so nothing was copied or removed; look at what changed and move it away, or give a folder that is new or empty")
 }
 
-priv fn undo(made: Vec<str>) needs { std.sys.Fs } {
-    let n = made.len()
-    while n > 0 {
-        n -= 1
-        std.sys.Fs.remove(made[n]) ?? ()
-    }
-}
-
 priv fn retire(old: str, target: str) needs { std.sys.Fs } {
     let found: Option<Known> = try known(old, target)
-    let .Some(.Mine { paths }) = found else { return }
-    let all: Vec<str> = [old.clone()]
-    for p in paths { all.push(bgit.join(old, p)) }
-    undo(all)
+    if found is .Some(.Mine { marks, repos: _ }) { bgit.ledger.undo(marks) }
 }
 
 priv fn numbered(rest: str) -> bool {
@@ -246,24 +277,43 @@ pub fn take(root: str, to: str) -> Taken needs { std.sys.Fs, std.sys.Clock, std.
     errdefer bgit.place.unmade(spot)
     let target = spot.path.clone()
     if target == "/" || within(target, home) || within(home, target) { fail no("the copy cannot be the folder of repositories, or be inside or around it") }
-    let _ = known(target, target)?
+    let last: Vec<str> = match known(target, target)? {
+        .Nothing => [],
+        .Mine { marks: _, repos } => repos.clone(),
+        .Earlier { repos } => repos.clone(),
+    }
     let (pid, nonce) = std.sys.Fs.temp_seed(target)
     let new = "$target.new-$pid-$nonce"
     let old = "$target.old-$pid-$nonce"
     for place in [new.clone(), old.clone()] { if there(place)? { fail no("$place is already there, so nothing was copied or removed") } }
     let repos: Vec<str> = []
-    for e in std.sys.Fs.list(home)? {
-        if !e.name.ends_with(".git") || e.name.starts_with(".") { continue }
+    let passed: Vec<str> = []
+    let all = std.sys.Fs.list_lossless(home)?
+    for raw in all.invalid {
+        let name = std.text.from_utf8_lossy(raw)
+        if name.ends_with(".git") { fail no("$name has a name that is not text, so nothing was copied") }
+        passed.push(name)
+    }
+    for e in all.entries {
+        if !e.name.ends_with(".git") {
+            if ![".new-", ".bgit-answer-"].any({ w => e.name.starts_with(w) }) && e.name != ".bgit.lock" { passed.push(e.name.clone()) }
+            continue
+        }
+        if e.name == ".git" { fail no("$home is itself the folder of files of a repository, which a snapshot does not copy, so nothing was copied") }
         if e.kind is .Symlink { fail no("${e.name} is a link, which a snapshot would leave out, so nothing was copied") }
-        if !(e.kind is .Dir) { continue }
+        if !(e.kind is .Dir) { fail no("${e.name} is not a folder, so nothing was copied; move it away if it is not a repository") }
         if std.sys.Fs.exists(bgit.join(home, "${e.name}/objects/info/alternates"))? { fail no("${e.name} borrows pieces from another repository, so a copy of it would be incomplete; nothing was copied") }
         repos.push(e.name.clone())
     }
-    let made: Vec<str> = []
-    errdefer undo(made)
+    for name in last { if !repos.contains(name) { fail no("$name is in the last copy and no longer in $home, so nothing was copied and $target was kept; put it back, or if it was meant to go, move $target away and run this again") } }
+    let made: Vec<bgit.ledger.Mark> = []
+    errdefer bgit.ledger.undo(made)
     folder(new, mut made)?
     for name in repos {
-        try { one(git.open_bare(bgit.join(home, name))?, bgit.join(new, name), mut made)? } catch {
+        try {
+            one(git.open_bare(bgit.join(home, name))?, bgit.join(new, name), mut made)?
+            if last.contains(name) { lasting(name, bgit.join(target, name), bgit.join(new, name))? }
+        } catch {
             bgit.Refusal { code, message } => fail bgit.Refusal { code, message: stopped(name, message, new, home) },
             std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
             e => {
@@ -272,8 +322,9 @@ pub fn take(root: str, to: str) -> Taken needs { std.sys.Fs, std.sys.Clock, std.
             },
         }
     }
-    let h = Held { paths: [], words: [] }
+    let h = Held { marks: [], words: [] }
     walk(new, "", mut h)?
+    only_ours(new, h, made)?
     file(bgit.join(new, TAKEN), std.bytes.of_str("${std.time.format_rfc3339(std.sys.Clock.wall())} ${repos.len()}\n${print_of(h, target)}\n"), mut made)?
     let above = std.path.parent(target) ?? "."
     let up = if above.is_empty() { "." } else { above }
@@ -294,5 +345,5 @@ pub fn take(root: str, to: str) -> Taken needs { std.sys.Fs, std.sys.Clock, std.
     bgit.shelf.durable(up)?
     retire(old, target)
     let parts = target.split("/")
-    Taken { count: repos.len(), left: beside(up, parts[parts.len() - 1])? }
+    Taken { count: repos.len(), left: beside(up, parts[parts.len() - 1])?, passed }
 }
