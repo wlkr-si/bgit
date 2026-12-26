@@ -5,13 +5,16 @@ pub struct Step {
     pub old: Option<bgit.Id>
     pub new: Option<bgit.Id>
     pub about: str
+    pub later: bool = false
 }
 
 priv const MANY: u64 = 16
 
 pub const CROWDED: str = "crowded by "
 
-priv fn settled(repo: git.Repo, name: str) -> str needs { std.sys.Fs } {
+pub fn leads(repo: git.Repo, name: str) -> bool needs { std.sys.Fs } { (bgit.disk.maybe("${repo.common_dir}/$name") ?? "").starts_with("ref: ") }
+
+pub fn settled(repo: git.Repo, name: str) -> str needs { std.sys.Fs } {
     let at = name.clone()
     for _ in 0u64..5u64 {
         let told = bgit.disk.maybe("${repo.common_dir}/$at") ?? ""
@@ -19,6 +22,25 @@ priv fn settled(repo: git.Repo, name: str) -> str needs { std.sys.Fs } {
         at = told[5..told.len()].trim().clone()
     }
     at
+}
+
+pub fn echoed(repo: git.Repo, s: Step, who: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Refusal, std.sys.IoError } {
+    if who.is_empty() { return }
+    if s.new.is_none() {
+        if s.old.is_none() && leads(repo, s.name) { bgit.refs.append(bgit.refs.log_of(repo, s.name), bgit.refs.line(.None, .None, who, ""))? }
+        return
+    }
+    let set = bgit.config.all(repo)
+    let at = s.name.clone()
+    let names: Vec<str> = []
+    for _ in 0u64..5u64 {
+        let told = bgit.disk.maybe("${repo.common_dir}/$at") ?? ""
+        if !told.starts_with("ref: ") { break }
+        names.push(at.clone())
+        at = told[5..told.len()].trim().clone()
+    }
+    if s.new == s.old && at == "refs/heads/${bgit.names.branch(repo) ?? ""}" { names.push("HEAD") }
+    for name in names { if bgit.refs.logs(repo, set, name) { bgit.refs.append(bgit.refs.log_of(repo, name), bgit.refs.line(s.old, s.new, who, s.about))? } }
 }
 
 priv fn change(s: Step) -> bgit.refs.Change { bgit.refs.Change { name: s.name.clone(), old: .Some(s.old), new: s.new, itself: s.new.is_none(), about: s.about.clone() } }
@@ -89,6 +111,16 @@ priv fn shelved(repo: git.Repo, steps: Vec<Step>, who: str) needs { std.sys.Fs, 
     for s in steps { if bgit.refs.logs(repo, settings, s.name) { bgit.refs.append(bgit.refs.log_of(repo, s.name), bgit.refs.line(.None, s.new, who, s.about))? } }
 }
 
+pub fn lead(repo: git.Repo, name: str, to: str, id: bgit.Id, who: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } {
+    try {
+        bgit.refs.move_all(repo, who, [bgit.refs.Change { name: name.clone(), aim: to.clone(), new: .Some(id), itself: true, about: "fetch" }])?
+        .None
+    } catch {
+        bgit.Refusal { code, message } => .Some(if code == "busy" { standing(repo, message) } else { message }),
+        std.sys.IoError { kind, path } => .Some("$path: ${kind.message()}"),
+    }
+}
+
 pub fn drop_refs(repo: git.Repo, steps: Vec<Step>, who: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } {
     let all: Vec<bgit.refs.Change> = []
     for s in steps { all.push(change(s)) }
@@ -102,13 +134,24 @@ pub fn drop_refs(repo: git.Repo, steps: Vec<Step>, who: str) -> str needs { std.
 }
 
 pub fn move_refs(repo: git.Repo, given: Vec<Step>, who: str, together: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let wrong = moved(repo, given, who, together)?
+    if !together || wrong.all({ w => w.is_empty() }) { for i in 0..given.len() { if wrong[i].is_empty() && given[i].new != given[i].old && !given[i].later { echoed(repo, given[i], who)? } } }
+    wrong
+}
+
+priv fn moved(repo: git.Repo, given: Vec<Step>, who: str, together: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let wrong: Vec<str> = []
     let steps: Vec<Step> = []
     let where: Vec<u64> = []
     let fresh: Vec<Step> = []
+    for _ in given { wrong.push("") }
+    for i in 0..given.len() {
+        if !given[i].later || given[i].new.is_none() { continue }
+        wrong[i] = tried(repo, given[i], who, false)
+    }
     for i in 0..given.len() {
         let s = given[i]
-        wrong.push("")
+        if s.later { continue }
         let real = if s.new.is_some() { settled(repo, s.name) } else { s.name.clone() }
         if s.new == s.old || (real != s.name && given.any({ o => o.name == real && o.new.is_some() })) { continue }
         let one = Step { name: real, old: s.old, new: s.new, about: s.about.clone() }

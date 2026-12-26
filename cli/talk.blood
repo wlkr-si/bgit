@@ -1,9 +1,23 @@
 namespace bgit.cli
 
+@derive(std.Json)
+priv struct Name {
+    place: str
+    name: str
+    old: str
+    new: str
+    changed: bool
+}
+
 priv struct Sent {
     version: git.Oid
+    there: u64
+    places: u64
     changed: bool
     kept: Option<str>
+    names: Vec<Name>
+    stopped: Vec<str>
+    late: Vec<str>
 }
 
 priv struct Taken {
@@ -26,9 +40,7 @@ pub fn address(url: str) -> str fails { bgit.Refusal } {
     if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
 }
 
-priv fn empty(branch: str) -> bgit.Refusal { bgit.Refusal { code: "not-found", message: "the server has no $branch yet; run bgit send first" } }
-
-priv fn follows(settings: str, branch: str) -> bool { bgit.config.every(settings, "branch.$branch", "merge").len() > 0 }
+priv fn empty(branch: str) -> bgit.Refusal { bgit.Refusal { code: "not-found", message: "nothing was brought for $branch: the server has none yet, or your settings leave it out; run bgit send first" } }
 
 priv fn unset() -> bgit.Refusal { bgit.Refusal { code: "not-found", message: "no server is set; run bgit init --server http://HOST:PORT/NAME" } }
 
@@ -43,32 +55,38 @@ priv fn send(dir: str, force: bool, dry: bool) -> Sent needs { http.Client, std.
     let settings = at.set.text.clone()
     let .Some(mine) = p.head else { fail bgit.Refusal { code: "not-found", message: "nothing is saved here yet; run bgit save first" } }
     if bgit.remote.names(settings).len() == 0 { fail unset() }
-    let m = bgit.cli.push.far(p.repo, settings, "")?
-    let said = bgit.view.words.read("push", [])?
-    let sign = bgit.cli.push.alone(p.repo, settings, said)?
+    let words: Vec<str> = ["-q"]
+    if force { words.push("--force") }
+    if dry { words.push("--dry-run") }
+    let said = bgit.view.words.read("push", words)?
     let plan = bgit.cli.push.plan(p.repo, settings, said, false)?
-    plan.sign = sign
     plan.mute = true
-    plan.quiet = true
-    plan.force = force
-    plan.dry = dry
-    let plain = m.push.len() == 0 && ["", "simple"].any({ w => w == (bgit.config.get(settings, "push", "default") ?? "") }) && !follows(settings, p.branch)
-    bgit.cli.push.ready(p.repo, settings, m, if plain { ["refs/heads/${p.branch}:refs/heads/${p.branch}"] } else { [] }, false, false, mut plan)?
-    let out = Sent { version: mine, changed: false, kept: .None }
-    for url in m.pushes { bgit.cli.pipe.allowed(settings, bgit.cli.pipe.way(url)?)? }
-    for url in m.pushes {
-        let s = bgit.cli.push.to_one(p.repo, m, url, plan)?
-        for a in s.aims {
+    plan.same = p.branch.clone()
+    let table = bgit.cli.push.pushed(p.repo, said, move plan) catch { bgit.Refusal { code, message } => fail in_own_words(code, message), _ => ? }
+    let out = Sent { version: mine, there: 0, places: table.turns.len(), changed: false, kept: .None, names: [], stopped: [], late: [] }
+    for t in table.turns {
+        let place = bgit.remote.plain_url(t.url)
+        let holds = false
+        for a in t.sent.aims {
             if !a.set { continue }
-            if a.state == bgit.cli.push.GOOD { out.changed = true }
-            if bgit.cli.push.is_behind(a) { fail bgit.Refusal { code: "behind", message: "the server has a version this folder does not; run bgit receive, or bgit send --force to put yours first; a bgit server keeps theirs, another may not" } }
-            if bgit.cli.push.no_reason(a) is .Some(why) { fail bgit.Refusal { code: if why.starts_with("changed since") { "behind" } else { "failed" }, message: "the server did not take it: $why" } }
+            let good = a.state == bgit.cli.push.GOOD
+            let same = a.state == bgit.cli.push.SAME
+            if (good || same) && !a.new.is_none() && a.new == bgit.Id.of(mine) { holds = true }
+            if good { out.changed = true }
+            if good || same { out.names.push(Name { place: place.clone(), name: a.name.clone(), old: a.old.hex(), new: a.new.hex(), changed: good }) }
+            if bgit.cli.push.is_behind(a) { out.late.push(if table.turns.len() > 1 { "${a.name} on $place" } else { a.name.clone() }) } else if !good && !same { out.stopped.push("${a.name} on $place: ${bgit.cli.push.no_reason(a) ?? "it was not taken"}") }
         }
-        if s.stopped { fail bgit.Refusal { code: "refused", message: "the pre-push hook said no, so nothing was sent" } }
-        if s.code != 0 { fail bgit.Refusal { code: "failed", message: "the server did not take it; what it said is above" } }
-        for line in std.text.from_utf8_lossy(bgit.wire.clean(s.words)).lines() { if line.starts_with(KEPT_WORDS) { out.kept = .Some(line[KEPT_WORDS.len()..line.len()].clone()) } }
+        if t.sent.stopped { out.stopped.push("the pre-push hook said no to $place") } else if t.sent.code != 0 && out.late.len() == 0 && out.stopped.len() == 0 { out.stopped.push("$place did not take it; what it said is above") }
+        if holds && t.sent.code == 0 { out.there += 1 } else if holds { out.there += 1 }
+        for line in std.text.from_utf8_lossy(bgit.wire.clean(t.sent.words)).lines() { if line.starts_with(KEPT_WORDS) { out.kept = .Some(line[KEPT_WORDS.len()..line.len()].clone()) } }
     }
     out
+}
+
+priv fn in_own_words(code: str, message: str) -> bgit.Refusal {
+    if code != "fatal" && code != "fatal1" && code != "error" { return bgit.Refusal { code: code.clone(), message: message.clone() } }
+    let first: str = message.trim().split("\n\n")[0].replace("\n", " ")
+    bgit.Refusal { code: "refused", message: first }
 }
 
 priv fn differs(repo: git.Repo, old: Option<git.Oid>, new: git.Oid) -> Vec<bgit.folder.Change> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -82,54 +100,40 @@ priv fn receive(dir: str, force: bool, dry: bool) -> Taken needs { http.Client, 
     bgit.work.quiet(p.repo)?
     let settings = at.set.text.clone()
     if bgit.remote.names(settings).len() == 0 { fail unset() }
-    let said = bgit.view.words.read("pull", ["-q"])?
-    let nested = bgit.cli.fetch.alone(p.repo, settings, said)?
-    let q = bgit.cli.fetch.order(settings, said, "receive", at.wide, false)?
-    q.nested = nested
-    q.over_head = true
-    q.dry = dry
-    let m = bgit.cli.fetch.far(p.repo, settings, "")?
-    if !follows(settings, p.branch) { q.specs = bgit.cli.fetch.specs(["refs/heads/${p.branch}"], 0, true)? }
-    let d = try { bgit.cli.fetch.run_one(p.repo, m, q)? } catch {
-        bgit.Refusal { code, message } => fail if code == "fatal" && message.starts_with("couldn't find remote ref ") { empty(p.branch) } else { bgit.Refusal { code, message } },
+    let words: Vec<str> = ["-q", "--ff-only"]
+    if dry { words.push("--dry-run") }
+    let said = bgit.view.words.read("pull", words)?
+    let q = bgit.cli.fetch.order(settings, said, "", at.wide, false)?
+    q.careful = if force { 2 } else { 1 }
+    q.mute = true
+    q.same = p.branch.clone()
+    let went: Result<bgit.cli.pull.Moved, bgit.Refusal> = try { .Ok(bgit.cli.pull.brought(at, said, q, "receive", true)?) } catch {
+        bgit.Refusal { code, message } => .Err(if code == "fatal" && message.starts_with("couldn't find remote ref ") { empty(p.branch) } else { in_own_words(code, message) }),
         _ => ?,
     }
-    if d.code != 0 { fail bgit.Refusal { code: "conflict", message: "what the server has could not be noted here, so no file and no branch was changed; what stood in the way is above" } }
-    let heads: Vec<bgit.Id> = []
-    for t in d.takes { if t.how == bgit.cli.fetch.MERGE { heads.push(t.id) } }
-    if heads.len() == 0 { fail empty(p.branch) }
-    if heads.len() > 1 { fail bgit.Refusal { code: "unsupported", message: "${p.branch} follows more than one branch; use git pull" } }
-    let least = bgit.config.abbrev(settings)?
-    let v = bgit.vault.open(p.repo.objects_dir())?
-    v.asked = least
-    defer bgit.vault.close(move v)
-    let r = bgit.vault.Reader.new()
-    let theirs = bgit.names.peel(v, mut r, heads[0], bgit.vault.COMMIT)?
-    let same = Taken { version: theirs.oid(), changed: false, ahead: false, kept: .None, changes: [] }
-    let straight = true
-    if p.head is .Some(head) {
-        let mine = bgit.Id.of(head)
-        if mine == theirs { return same }
-        let h = bgit.history.History.new()
-        if bgit.choose.reaches(mut h, v, mut r, mine, theirs)? { return Taken { version: head, ahead: true, ..same } }
-        straight = bgit.choose.reaches(mut h, v, mut r, theirs, mine)?
-        if !straight && !force { fail bgit.Refusal { code: "diverged", message: "this folder and the server both have new versions; run bgit send --force to put yours first, which a bgit server follows by keeping theirs, or bgit receive --force to take theirs, which keeps yours here" } }
+    let d = went?
+    let theirs = d.new.oid()
+    let same = Taken { version: theirs, changed: false, ahead: false, kept: .None, changes: [] }
+    match d.ended {
+        bgit.cli.pull.FAILED => fail bgit.Refusal { code: "conflict", message: "what the server has could not be noted here, so no file and no branch was changed; what stood in the way is above" },
+        bgit.cli.pull.NOTHING => fail empty(p.branch),
+        bgit.cli.pull.LEVEL => return same,
+        bgit.cli.pull.AHEAD => return Taken { version: p.head ?? theirs, ahead: true, ..same },
+        bgit.cli.pull.DONE => return Taken { changed: true, changes: differs(p.repo, p.head, theirs)?, ..same },
+        bgit.cli.pull.WOULD => return Taken { changed: true, changes: bgit.work.preview(p, p.repo, theirs)?, ..same },
+        _ => {},
     }
-    if dry { return Taken { changed: true, changes: bgit.work.preview(p, p.repo, theirs.oid())?, ..same } }
-    let changes = differs(p.repo, p.head, theirs.oid())?
-    if straight {
-        bgit.cli.pull.forward(at, v, mut r, if p.head is .Some(head) { .Some(bgit.Id.of(head)) } else { .None }, theirs, "receive", true, said)?
-        return Taken { changed: true, changes, ..same }
-    }
+    if !force { fail bgit.Refusal { code: "diverged", message: "this folder and the server both have new versions; run bgit send --force to put yours first, which a bgit server follows by keeping theirs, or bgit receive --force to take theirs, which keeps yours here" } }
+    if dry { return Taken { changed: true, changes: bgit.work.preview(p, p.repo, theirs)?, ..same } }
     let held = bgit.refs.hold(p.repo)?
     defer std.sys.Fs.close_quiet(move held)
     let now = bgit.work.open(dir)?
     if now.branch != p.branch || now.head != p.head { fail bgit.Refusal { code: "conflict", message: "the folder moved while bgit was working; nothing was changed, so try again" } }
     let before = kept_here(p.repo)?
-    let moved = bgit.work.switch_to(now, held, theirs.oid())?
+    let moved = bgit.work.switch_to(now, held, theirs)?
     let kept: Option<str> = .None
     for k in kept_here(p.repo)? { if !before.contains(k) { kept = .Some(k.clone()) } }
-    Taken { version: theirs.oid(), changed: true, ahead: false, kept, changes: moved }
+    Taken { version: theirs, changed: true, ahead: false, kept, changes: moved }
 }
 
 priv fn kept_here(repo: git.Repo) -> Vec<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {

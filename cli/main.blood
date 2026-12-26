@@ -203,6 +203,39 @@ priv fn landed(t: Taken, dry: bool, json: bool, quote: bool) needs { std.sys.Std
     say(Moved { changed: t.changed, version: t.version.to_hex(), ahead: t.ahead, kept: t.kept.clone(), changes: rows(t.changes) }, json, words)?
 }
 
+@derive(std.Json)
+priv struct Posted {
+    changed: bool
+    version: Option<str>
+    ahead: bool
+    kept: Option<str>
+    changes: Vec<Row>
+    names: Vec<Name>
+    stopped: Vec<str>
+}
+
+priv fn told_sent(s: Sent, dry: bool, json: bool, quote: bool) needs { std.sys.Stdio } fails { bgit.Refusal } {
+    let whole = s.places > 0 && s.there == s.places
+    let mine = bgit.Id.of(s.version).hex()
+    let lines: Vec<str> = []
+    if whole { lines.push(if !s.names.any({ n => n.changed && n.new == mine }) { "The server already has ${short(s.version)}" } else { "${if dry { "Would send" } else { "Sent" }} ${short(s.version)}" }) }
+    for n in s.names {
+        if !n.changed || (whole && n.new == mine) { continue }
+        let where = "${bgit.view.legible(bgit.refspec.brief(n.name), quote)}${if s.places > 1 { " on ${n.place}" } else { "" }}"
+        lines.push(if n.new == bgit.NONE.hex() { "${if dry { "Would remove" } else { "Removed" }} $where there" } else { "${if dry { "Would send" } else { "Sent" }} ${n.new[0..12]} to $where" })
+    }
+    if !whole { lines.push("${short(s.version)}, the version here, is ${if s.there > 0 { "not on every server you send to" } else if dry { "not among what would be sent" } else { "not on the server; your settings send something else" }}") }
+    if s.kept is .Some(k) { lines.push("The server's earlier version is kept as ${bgit.view.legible(k, true)}") }
+    if s.late.len() + s.stopped.len() > 0 {
+        let done = lines.filter({ l => l.starts_with("Sent ") || l.starts_with("Removed ") })
+        if !json { for l in done { bgit.out.put("$l\n")? } }
+        let more = if s.changed { "; the rest was sent" } else { "; nothing was sent" }
+        if s.late.len() > 0 { fail bgit.Refusal { code: "behind", message: "the server has a version of ${s.late[0]} this folder does not$more; run bgit receive, or bgit send --force to put yours first; a bgit server keeps theirs, another may not" } }
+        fail bgit.Refusal { code: if s.stopped[0].starts_with("the pre-push hook") { "refused" } else { "failed" }, message: "${std.text.join(s.stopped, "; ")}$more" }
+    }
+    say(Posted { changed: s.changed, version: if whole { .Some(s.version.to_hex()) } else { .None }, ahead: false, kept: s.kept.clone(), changes: [], names: s.names.clone(), stopped: s.stopped.clone() }, json, std.text.join(lines, "\n"))?
+}
+
 priv fn yours(folder: str, verb: str) needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } fails { bgit.Refusal } {
     let found: Option<git.Repo> = try bgit.house.find(folder)
     if found is .Some(repo) {
@@ -234,8 +267,8 @@ priv fn run_local(c: Command) needs { bgit.view.front.Moves, http.Client, std.sy
             let folder = "."
             yours(folder, "send")?
             let s = send(folder, force, dry_run)?
-            let words = if !s.changed { "The server already has ${short(s.version)}" } else { "${if dry_run { "Would send" } else { "Sent" }} ${short(s.version)}${if s.kept is .Some(k) { "\nThe server's earlier version is kept as ${bgit.view.legible(k, true)}" } else { "" }}" }
-            say(Moved { changed: s.changed, version: s.version.to_hex(), ahead: false, kept: s.kept.clone(), changes: [] }, json, words)?
+            let quote = quoting(folder)
+            told_sent(s, dry_run, json, quote)?
         },
         .Receive { force, folder: named, dry_run, json } => {
             moved_into(named)?
@@ -430,7 +463,10 @@ priv fn writing(words: Vec<str>, json: bool) -> u8 needs { bgit.view.Owners, bgi
     }
 }
 
-priv fn hosted(verb: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } { provide { Runner } { bgit.cli.host.run(verb, args)? } }
+priv fn hosted(verb: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if bgit.cli.trace.aimed("GIT_TRACE_PACKET").is_empty() { return provide { Runner } { bgit.cli.host.run(verb, args)? } }
+    provide { bgit.cli.trace.Traced(bgit.cli.trace.seam(verb)) } { provide { Runner } { bgit.cli.host.run(verb, args)? } }
+}
 
 priv fn writes(words: Vec<str>) -> bool { ["receive-pack", "upload-pack", "add", "clone", "commit", "fetch", "push", "pull", "switch", "checkout", "restore", "branch", "gc", "init", "save", "send", "receive", "recover"].any({ w => w == words[0] }) }
 
@@ -444,7 +480,7 @@ priv fn guarded(words: Vec<str>, json: bool) -> u8 needs { bgit.view.Owners, bgi
     let code: u8 = 0
     scope {
         let job = fork {
-            let c = writing(words, json)
+            let c = provide { bgit.view.stop.Heard(["fetch", "pull", "receive", "receive-pack", "upload-pack"].any({ w => w == words[0] })) } { writing(words, json) }
             done.store(true, std.sync.Ordering.Release)
             bgit.view.stop.wake()
             c
