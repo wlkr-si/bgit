@@ -8,7 +8,7 @@ export GIT_CEILING_DIRECTORIES=$W GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTE
 git init -qb main r; cd r; echo 1 > f; git add f; git commit -qm 1
 mkdir -p .git/objects/12; : > .git/objects/12/34567890123456789012345678901234567890
 "$B" gc > /dev/null 2>&1; echo "refused gc: rc $?"
-journal=$(grep -c ' gc\.pid$' .git/bgit.lock 2>/dev/null)
-echo "lines in the journal naming gc.pid afterwards: ${journal:-0}"
+left=$(find .git -name 'gc.pid*' -o -name '*.lock' -o -name '*.keep')
+echo "left behind: ${left:-nothing}"
 cd /; rm -rf "$W"
-[ "${journal:-0}" = 0 ]
+[ -z "$left" ]
