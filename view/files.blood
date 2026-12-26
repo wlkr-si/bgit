@@ -1,0 +1,591 @@
+namespace bgit.view.files
+
+priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
+
+priv fn usage(text: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: text.clone() } }
+
+priv struct Look {
+    prefix: str
+    quote: bool
+    nul: bool
+    stage: bool
+    tags: bool
+    low: bool
+    digits: Option<u64>
+    pieces: Option<Vec<bgit.view.format.Piece>>
+    bad: Option<bgit.Refusal> = .None
+}
+
+priv struct Walk {
+    root: str
+    book: bgit.view.shun.Book
+    which: bgit.view.paths.Paths
+    out: Vec<Vec<u8>>
+    ignored: bool
+    folders: bool
+    empty: bool
+}
+
+priv fn Walk.tracked(w: Walk, x: bgit.index.Index, path: str) -> u8 {
+    let i = x.floor(path)
+    if i < x.entries.len() && x.path(i).eq(path) { return 1 }
+    let under = "$path/"
+    let j = x.floor(under)
+    if j < x.entries.len() && x.path(j).starts_with(under) { 2 } else { 0 }
+}
+
+priv fn Walk.hollow(mut w: Walk, dir: str) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    for e in w.list(dir)? {
+        if e.name == ".git" { continue }
+        if !(e.kind is .Dir) { return false }
+        if !w.hollow("$dir/${e.name}")? { return false }
+    }
+    true
+}
+
+priv fn Walk.list(w: Walk, dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let found = try { std.sys.Fs.list_lossless(if dir.is_empty() { w.root.clone() } else { "${w.root}/$dir" })? } catch { std.sys.IoError { path, kind } => fail bgit.view.home.no("$path cannot be read (${kind.message()})") }
+    if found.invalid.len() > 0 { fail bgit.view.home.no("a file name here is not UTF-8 text") }
+    let out: Vec<std.sys.DirEntry> = []
+    for e in found.entries { out.push(e.clone()) }
+    out
+}
+
+priv fn Walk.push(mut w: Walk, path: str) { if w.which.has(path) { w.out.push(std.bytes.of_str(path)) } }
+
+priv fn Walk.shown(mut w: Walk, dir: str, shut: bool) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    for e in w.list(dir)? {
+        if e.name == ".git" || e.kind is .Other { continue }
+        let path = "$dir/${e.name}"
+        if !shut { w.book.enter(dir)? }
+        let own = shut || w.book.shuns(path, e.kind is .Dir)
+        if e.kind is .Dir {
+            if own != w.ignored && !w.ignored { continue }
+            if w.shown(path, own)? { return true }
+        } else if own == w.ignored { return true }
+    }
+    false
+}
+
+priv fn Walk.step(mut w: Walk, x: bgit.index.Index, dir: str, shut: bool, outside: bool) needs { std.sys.Fs } fails { bgit.Refusal } {
+    for e in w.list(dir)? {
+        if e.name == ".git" || e.kind is .Other { continue }
+        let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+        let folder = e.kind is .Dir
+        if folder && !w.which.may(path) && !w.which.has("$path/") && !w.which.has(path) { continue }
+        let known = if outside { 0 } else { w.tracked(x, path) }
+        if known == 1 { continue }
+        if !shut { w.book.enter(dir)? }
+        let own = shut || w.book.shuns(path, folder)
+        if !folder {
+            if own == w.ignored { w.push(path) }
+            continue
+        }
+        if known == 2 {
+            w.step(x, path, own, false)?
+            continue
+        }
+        if own && !w.ignored { continue }
+        if bgit.state.nested("${w.root}/$path") {
+            if own == w.ignored { w.push("$path/") }
+            continue
+        }
+        if w.folders && w.which.has("$path/") {
+            if own && w.ignored {
+                w.push("$path/")
+                continue
+            }
+            if !w.ignored {
+                if w.shown(path, own)? || (w.empty && w.hollow(path)?) {
+                    w.push("$path/")
+                    continue
+                }
+                continue
+            }
+        }
+        w.step(x, path, own, true)?
+    }
+}
+
+pub fn others(h: bgit.view.home.Home, x: bgit.index.Index, book: bgit.view.shun.Book, which: bgit.view.paths.Paths, ignored: bool, folders: bool, empty: bool) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let w = Walk { root: h.repo.root.clone(), book: book.clone(), which: which.clone(), out: [], ignored, folders, empty }
+    w.step(x, "", false, false)?
+    w.out.sort_by({ a, b => std.bytes.cmp(a, b) })
+    std.mem.take(mut w.out)
+}
+
+pub fn octal(mut out: Vec<u8>, mode: u32) {
+    let i: u32 = 18
+    while i > 0 {
+        i -= 3
+        out.push('0' + ((mode >> i) & 7).to_u8())
+    }
+}
+
+pub fn padded(mut out: Vec<u8>, text: str, wide: u64) {
+    for _ in text.len()..wide { out.push(' ') }
+    out.push_str(text)
+}
+
+priv fn Look.name(l: Look, mut out: Vec<u8>, path: [u8]) {
+    bgit.view.paths.named(mut out, l.prefix, path, l.quote, l.nul)
+}
+
+priv fn Look.put(l: Look, mut out: Vec<u8>, v: Option<view bgit.vault.Vault>, mut r: bgit.vault.Reader, x: bgit.index.Index, i: u64, tag: u8) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let e = x.entries[i]
+    let path = x.path(i)
+    if l.bad is .Some(why) { fail bgit.Refusal { code: why.code.clone(), message: why.message.clone() } }
+    if l.pieces is .Some(pieces) {
+        for p in pieces {
+            let .Some(a) = p.atom else {
+                out.push_bytes(p.plain)
+                continue
+            }
+            match a.text {
+                "objectmode" => octal(mut out, e.mode),
+                "objectname" => e.id.push_hex(mut out, if l.digits is .Some(n) && v is .Some(vault) { vault.digits(e.id, if n == 0 { vault.short() } else { n }) } else { 40 }),
+                "objecttype" => out.push_str(if e.mode == bgit.index.LINK { "commit" } else if e.mode == 0o040000 { "tree" } else { "blob" }),
+                "stage" => out.push_u64(e.stage().to_u64()),
+                "path" => l.name(mut out, path),
+                _ => {
+                    let size = if e.mode == bgit.index.LINK { "-" } else if v is .Some(vault) { "${r.size(vault, e.id)?}" } else { "-" }
+                    padded(mut out, size, if a.text.ends_with(":padded") { 7 } else { 0 })
+                },
+            }
+        }
+        out.push(if l.nul { 0 } else { '\n' })
+        return
+    }
+    if l.tags {
+        out.push(if l.low && e.assumed() { std.text.ascii_lower(tag) } else { tag })
+        out.push(' ')
+    }
+    if l.stage {
+        octal(mut out, e.mode)
+        out.push(' ')
+        e.id.push_hex(mut out, if l.digits is .Some(n) && v is .Some(vault) { vault.digits(e.id, if n == 0 { vault.short() } else { n }) } else { 40 })
+        out.push(' ')
+        out.push_u64(e.stage().to_u64())
+        out.push('\t')
+    }
+    l.name(mut out, path)
+    out.push(if l.nul { 0 } else { '\n' })
+}
+
+pub fn compile(format: str, known: [str], verb: str) -> Vec<bgit.view.format.Piece> fails { bgit.Refusal } {
+    let d: [u8] = format
+    let out: Vec<bgit.view.format.Piece> = []
+    let plain: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '%' {
+            plain.push(d[i])
+            i += 1
+            continue
+        }
+        if i + 1 < d.len() && d[i + 1] == '%' {
+            plain.push('%')
+            i += 2
+            continue
+        }
+        if i + 3 < d.len() && d[i + 1] == 'x' {
+            let n: u8 = 0
+            let good = true
+            for k in i + 2..i + 4 {
+                let c = d[k]
+                if c >= '0' && c <= '9' { n = n * 16 + (c - '0') } else if c >= 'a' && c <= 'f' { n = n * 16 + (c - 'a' + 10) } else if c >= 'A' && c <= 'F' { n = n * 16 + (c - 'A' + 10) } else { good = false }
+            }
+            if good {
+                plain.push(n)
+                i += 4
+                continue
+            }
+        }
+        if i + 1 < d.len() && d[i + 1] == '(' {
+            let end = std.bytes.find_byte(d, i, d.len(), ')')
+            if end == d.len() { fail die("bad $verb format: element '${format[i + 1..format.len()]}' does not end in ')'") }
+            let name: str = format[i + 2..end].clone()
+            if !known.any({ one => one == name }) { fail if name.starts_with("eol") { usage("bgit $verb does not know %($name) yet; use git for this one") } else { die("bad $verb format: %($name)") } }
+            if plain.len() > 0 { out.push(bgit.view.format.Piece { plain: plain.clone(), atom: .None }) }
+            plain.clear()
+            out.push(bgit.view.format.Piece { plain: [], atom: .Some(bgit.view.format.Atom { text: name.clone(), name, arg: .None, deep: false }) })
+            i = end + 1
+            continue
+        }
+        if verb == "cat-file" {
+            plain.push('%')
+            i += 1
+            continue
+        }
+        fail die("bad $verb format: element '${format[i + 1..format.len()]}' does not start with '('")
+    }
+    if plain.len() > 0 { out.push(bgit.view.format.Piece { plain, atom: .None }) }
+    out
+}
+
+pub fn digits(g: bgit.view.opts.Given, text: str) -> Option<u64> fails { bgit.Refusal } {
+    let out: Option<u64> = .None
+    for f in g.flags {
+        if f.name != "--abbrev" { continue }
+        if f.off {
+            out = .None
+            continue
+        }
+        if !f.given {
+            out = .Some(bgit.config.abbrev(text)?)
+            continue
+        }
+        if f.value.is_empty() || f.value.len() > 6 || !std.bytes.of_str(f.value).all({ c => c >= '0' && c <= '9' }) { fail usage("bgit does not take '${f.value}' for --abbrev") }
+        let n = bgit.count(f.value, 0)
+        out = if n == 0 { .None } else { .Some(std.num.clamp(n, 4, 40)) }
+    }
+    if out == .Some(40) { .None } else { out }
+}
+
+priv fn unlike(root: str, x: bgit.index.Index, i: u64) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    let full = "$root/${std.text.from_utf8_lossy(x.path(i))}"
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
+    let .Some(one) = st else { return true }
+    if bgit.state.mode_of(one) != x.entries[i].mode || one.kind is .Dir { return true }
+    let data: Vec<u8> = []
+    bgit.disk.read(mut data, full, one.kind is .Symlink)?
+    bgit.Id.hash_of("blob", data) != x.entries[i].id
+}
+
+priv const TABLE: [str; 27] = [
+    "-z", "-t", "-v", "-f", "-c --cached", "-d --deleted", "-m --modified", "-o --others", "-i --ignored", "-s --stage", "-u --unmerged", "--directory", "--empty-directory", "-x --exclude=", "-X --exclude-from=", "!--exclude-standard", "!--full-name", "--error-unmatch", "--abbrev?", "--deduplicate", "--sparse", "--format=",
+    "-k --killed", "--eol", "--resolve-undo", "--recurse-submodules", "--debug",
+]
+
+pub fn list(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let g = bgit.view.opts.read("ls-files", args, TABLE, false)?
+    for one in ["-k", "--eol", "--resolve-undo", "--recurse-submodules", "--debug"] { if g.has(one) { fail usage("bgit ls-files does not know $one yet; use git for this one") } }
+    let d = bgit.view.ask.opened(["ls-files"])?
+    let h = d.home.clone()
+    let cached = g.has("-c")
+    let gone = g.has("-d")
+    let changed = g.has("-m")
+    let others = g.has("-o")
+    let stage = g.has("-s") || g.has("-u")
+    let only = g.has("-u")
+    let ignored = g.has("-i")
+    let l = Look { prefix: if g.has("--full-name") { "" } else { h.repo.prefix.clone() }, quote: bgit.config.yes(h.text, "core", "quotepath", true), nul: g.has("-z"), stage, tags: g.has("-t") || g.has("-v") || g.has("-f"), low: g.has("-v"), digits: digits(g, h.text)?, pieces: .None }
+    if g.last("--format") is .Some(f) {
+        try { l.pieces = .Some(compile(f, ["objectmode", "objectname", "objecttype", "objectsize", "objectsize:padded", "stage", "path"], "ls-files")?) } catch { bgit.Refusal { code, message } => {
+            l.bad = .Some(bgit.Refusal { code, message })
+        } }
+        for one in ["-s", "-o", "-t", "-v", "-f"] { if g.has(one) { fail usage("--format cannot be used with -s, -o, -k, -t, --resolve-undo, --deduplicate, --eol") } }
+        if g.has("--deduplicate") { fail usage("--format cannot be used with -s, -o, -k, -t, --resolve-undo, --deduplicate, --eol") }
+    }
+    if g.has("-f") { fail usage("bgit ls-files does not know -f yet; use git for this one") }
+    let book = bgit.view.shun.Book.new(h.repo.root, bgit.config.yes(h.text, "core", "ignorecase", false))
+    let rules = false
+    for f in g.flags {
+        if f.off { continue }
+        if f.name == "--exclude-standard" {
+            book.usual(h)?
+            rules = true
+        }
+        if f.name == "-x" {
+            book.first(std.bytes.of_str(f.value), "--exclude option", 0)
+            rules = true
+        }
+        if f.name == "-X" {
+            let at = if f.value.starts_with("/") { f.value.clone() } else { "${if h.repo.root.is_empty() { h.here.clone() } else { h.repo.root.clone() }}/${f.value}" }
+            let text = try { bgit.disk.bytes(at)? } catch { std.sys.IoError { .. } => fail die("cannot use ${f.value} as an exclude file") }
+            book.listed(text, f.value)
+            rules = true
+        }
+    }
+    if (others || gone || changed || ignored) && h.repo.root.is_empty() { fail die("this operation must be run in a work tree") }
+    if ignored && !others && !cached { fail die("ls-files -i must be used with either -o or -c") }
+    if ignored && !rules { fail die("ls-files --ignored needs some exclude pattern") }
+    let which = bgit.view.paths.make(h, g.words, true)?
+    let x = bgit.index.read_at(h.index)?
+    let known = cached || !(stage || gone || others || changed)
+    let used: Vec<bool> = []
+    for _ in which.items { used.push(which.items.len() == 0) }
+    if others {
+        let lead = std.text.from_utf8_lossy(which.lead())
+        if !lead.is_empty() {
+            let first: str = lead[0..(lead.find("/") ?? 0)].clone()
+            let top: Option<std.sys.Stat> = try std.sys.Fs.lstat("${h.repo.root}/$first")
+            let there = if top is .Some(st) { st.kind is .Dir } else { false }
+            if there {
+                try { let _ = std.sys.Fs.list_lossless("${h.repo.root}/$lead")? } catch { std.sys.IoError { kind, .. } => bgit.view.revs.warn("could not open directory '$lead': ${if kind is .NotDir { "Not a directory" } else if kind is .Denied { "Permission denied" } else { "No such file or directory" }}") }
+            }
+        }
+        for one in found(h, x, book, which, ignored, g.has("--directory"), !g.flags.any({ f => f.name == "--empty-directory" && f.off }), g)? {
+            for k in 0..which.items.len() { if which.items[k].hits(one) > 0 { used[k] = true } }
+            if l.tags { out.push_str("? ") }
+            l.name(mut out, one)
+            out.push(if l.nul { 0 } else { '\n' })
+            bgit.view.ask.brim(mut out)?
+        }
+    }
+    if known || stage || gone || changed {
+        let needs = l.digits.is_some() || (match l.pieces {
+            .Some(p) => p.any({ one => if one.atom is .Some(a) { a.name.starts_with("objectsize") } else { false } }),
+            .None => false,
+        })
+        if needs {
+            let v = d.vault()?
+            defer bgit.vault.close(move v)
+            tracked(h, x, mut book, which, l, .Some(v), Asked { known, stage, only, gone, changed, ignored, once: g.has("--deduplicate") && !l.tags && !stage }, mut used, mut out)?
+        } else { tracked(h, x, mut book, which, l, .None, Asked { known, stage, only, gone, changed, ignored, once: g.has("--deduplicate") && !l.tags && !stage }, mut used, mut out)? }
+    }
+    if g.has("--error-unmatch") {
+        let bad = ""
+        for k in 0..which.items.len() { if !used[k] && !which.items[k].said.is_empty() && !which.items[k].barred { bad.push("error: pathspec '${which.items[k].said}' did not match any file(s) known to git\n") } }
+        if !bad.is_empty() { fail bgit.view.home.stop(1, "${bad}Did you forget to 'git add'?\n") }
+    }
+    0
+}
+
+priv struct Asked {
+    known: bool
+    stage: bool
+    only: bool
+    gone: bool
+    changed: bool
+    ignored: bool
+    once: bool
+}
+
+priv fn found(h: bgit.view.home.Home, x: bgit.index.Index, book: bgit.view.shun.Book, which: bgit.view.paths.Paths, ignored: bool, folders: bool, empty: bool, g: bgit.view.opts.Given) -> Vec<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal } {
+    let plain = !ignored && !folders && which.items.len() == 0 && g.flags.any({ f => f.name == "--exclude-standard" }) && !g.has("-x") && !g.has("-X")
+    if !plain { return others(h, x, book, which, ignored, folders, empty)? }
+    let s = bgit.state.shared(h.repo)
+    let f = bgit.state.look(h.repo.root, x, .All, s)
+    f.sound()?
+    if f.passed.len() > 0 { fail bgit.view.home.no("Git warns about an ignore file here") }
+    f.loose.clone()
+}
+
+priv fn tracked(h: bgit.view.home.Home, x: bgit.index.Index, mut book: bgit.view.shun.Book, which: bgit.view.paths.Paths, l: Look, v: Option<view bgit.vault.Vault>, q: Asked, mut used: Vec<bool>, mut out: Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let r = bgit.vault.Reader.new()
+    let marks: Map<u32, u8> = Map.new()
+    if q.gone || q.changed {
+        let s = bgit.state.shared(h.repo)
+        let f = bgit.state.look(h.repo.root, x, .None, s)
+        f.sound()?
+        for one in f.local { marks.insert(one.entry, one.what) }
+    }
+    let lead = which.lead()
+    let i = if lead.len() == 0 { 0 } else { x.floor(lead) }
+    let last: Vec<u8> = []
+    let back = bgit.state.returning(h.text)
+    while i < x.entries.len() {
+        let k = i
+        i += 1
+        let e = x.entries[k]
+        let path = x.path(k)
+        if lead.len() > 0 && !path.starts_with(lead) { break }
+        if !which.has(path) { continue }
+        if q.ignored {
+            let shut = false
+            let at: u64 = 0
+            let dir: view str = ""
+            let text = std.text.from_utf8_lossy(path)
+            while at < text.len() && !shut {
+                if text.byte(at) == '/' {
+                    book.enter(dir)?
+                    if book.shuns(path[0..at], true) { shut = true }
+                    dir = text[0..at]
+                }
+                at += 1
+            }
+            if !shut {
+                book.enter(dir)?
+                shut = book.shuns(path, false)
+            }
+            if !shut { continue }
+        }
+        if q.only && e.stage() == 0 { continue }
+        if q.once && last.view_of().eq(path) { continue }
+        let away = e.skipped()
+        if away && back {
+            let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${h.repo.root}/${std.text.from_utf8_lossy(path)}")
+            away = st.is_none()
+        }
+        if q.known || q.stage {
+            for n in 0..used.len() { if !used[n] && which.items[n].hits(path) > 0 { used[n] = true } }
+            l.put(mut out, v, mut r, x, k, if e.stage() > 0 { 'M' } else if away { 'S' } else { 'H' })?
+            if q.once {
+                last.clear()
+                last.push_bytes(path)
+                continue
+            }
+        }
+        if !(q.gone || q.changed) || away {
+            bgit.view.ask.brim(mut out)?
+            continue
+        }
+        let mark = marks.get_cloned(k.to_u32()) ?? 0
+        let missing = false
+        if mark == 'D' || e.stage() > 0 || e.assumed() {
+            let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${h.repo.root}/${std.text.from_utf8_lossy(path)}")
+            missing = st.is_none()
+            if !missing && e.stage() > 0 && unlike(h.repo.root, x, k)? { mark = 'M' }
+        }
+        if (q.gone && missing) || (q.changed && (missing || mark != 0)) { for n in 0..used.len() { if !used[n] && which.items[n].hits(path) > 0 { used[n] = true } } }
+        if q.gone && missing {
+            l.put(mut out, v, mut r, x, k, 'R')?
+            if q.once {
+                last.clear()
+                last.push_bytes(path)
+                continue
+            }
+        }
+        if q.changed && (missing || mark != 0) {
+            l.put(mut out, v, mut r, x, k, 'C')?
+            if q.once {
+                last.clear()
+                last.push_bytes(path)
+            }
+        }
+        bgit.view.ask.brim(mut out)?
+    }
+}
+
+priv struct Leaves {
+    deep: bool
+    trees: bool
+    only: bool
+    size: bool
+    names: bool
+    ids: bool
+    prefix: str
+    base: str
+    quote: bool
+    nul: bool
+    digits: Option<u64>
+    words: Vec<Vec<u8>>
+    pieces: Option<Vec<bgit.view.format.Piece>>
+}
+
+priv fn Leaves.wants(l: Leaves, path: [u8], folder: bool) -> u8 {
+    if l.words.len() == 0 { return 2 }
+    if folder {
+        for w in l.words {
+            let want = w.view_of()
+            if want.len() > path.len() + 1 && want.starts_with(path) && want[path.len()] == '/' { return 1 }
+        }
+    }
+    let under: u8 = 0
+    for w in l.words {
+        let want = w.view_of()
+        let bare = if want.len() > 0 && want[want.len() - 1] == '/' { want[0..want.len() - 1] } else { want }
+        if want.len() == 0 { return 2 }
+        if path.starts_with(bare) && path.len() >= bare.len() {
+            if path.len() == bare.len() { if bare.len() == want.len() || folder { return if bare.len() == want.len() { 2 } else { std.num.max(under, 1) } } } else if path[bare.len()] == '/' { return 2 }
+        }
+        if folder && bare.starts_with(path) && bare.len() > path.len() && bare[path.len()] == '/' { under = 1 }
+    }
+    under
+}
+
+priv fn Leaves.put(l: Leaves, mut out: Vec<u8>, v: bgit.vault.Vault, mut sizes: bgit.vault.Reader, mode: u32, id: bgit.Id, path: [u8]) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let kind = if mode == bgit.index.LINK { "commit" } else if bgit.compare.is_tree(mode) { "tree" } else { "blob" }
+    let n = if l.digits is .Some(least) { v.digits(id, if least == 0 { v.short() } else { least }) } else { 40 }
+    if l.pieces is .Some(pieces) {
+        for p in pieces {
+            let .Some(a) = p.atom else {
+                out.push_bytes(p.plain)
+                continue
+            }
+            match a.text {
+                "objectmode" => octal(mut out, mode),
+                "objecttype" => out.push_str(kind),
+                "objectname" => id.push_hex(mut out, n),
+                "path" => bgit.view.paths.named(mut out, l.prefix, path, l.quote, l.nul),
+                _ => padded(mut out, if kind == "blob" { "${sizes.size(v, id)?}" } else { "-" }, if a.text.ends_with(":padded") { 7 } else { 0 }),
+            }
+        }
+        out.push(if l.nul { 0 } else { '\n' })
+        return
+    }
+    if l.ids {
+        id.push_hex(mut out, n)
+        out.push(if l.nul { 0 } else { '\n' })
+        return
+    }
+    if !l.names {
+        octal(mut out, mode)
+        out.push(' ')
+        out.push_str(kind)
+        out.push(' ')
+        id.push_hex(mut out, n)
+        if l.size {
+            out.push(' ')
+            padded(mut out, if kind == "blob" { "${sizes.size(v, id)?}" } else { "-" }, 7)
+        }
+        out.push('\t')
+    }
+    bgit.view.paths.named(mut out, l.prefix, path, l.quote, l.nul)
+    out.push(if l.nul { 0 } else { '\n' })
+}
+
+priv fn Leaves.step(l: Leaves, mut out: Vec<u8>, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut sizes: bgit.vault.Reader, tree: bgit.Id, mut path: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    r.expect(v, tree, bgit.vault.TREE)?
+    let raw = std.mem.take(mut r.data)
+    let had = path.len()
+    if had > bgit.compare.DEEPEST { fail bgit.compare.too_deep() }
+    let at: u64 = 0
+    while at < raw.len() {
+        let row = bgit.compare.row(raw, mut at)
+        let id = bgit.Id.at(raw, row.end + 1)
+        path.truncate(had)
+        path.push_bytes(raw.view_range(row.name, row.end))
+        let folder = bgit.compare.is_tree(row.mode)
+        let fit = l.wants(path, folder)
+        if fit == 0 { continue }
+        if folder {
+            let dive = l.deep || fit == 1
+            if (fit == 2 && !dive) || l.trees { l.put(mut out, v, mut sizes, row.mode, id, path)? }
+            if dive {
+                path.push('/')
+                l.step(mut out, v, mut r, mut sizes, id, mut path)?
+            }
+        } else if (!l.only || row.mode == bgit.index.LINK) && fit == 2 { l.put(mut out, v, mut sizes, row.mode, id, path)? }
+        bgit.view.ask.brim(mut out)?
+    }
+    path.truncate(had)
+    r.data = move raw
+}
+
+pub fn tree(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let g = bgit.view.opts.read("ls-tree", args, ["-d", "-r", "-t", "-z", "-l --long", "--name-only --name-status", "--object-only", "--full-name", "--full-tree", "--format=", "--abbrev?"], false)?
+    if g.words.len() == 0 { fail usage("bgit ls-tree needs a version or a tree") }
+    let ways: u64 = 0
+    for one in ["-l", "--name-only", "--object-only"] { if g.has(one) { ways += 1 } }
+    if ways > 1 || (ways > 0 && g.last("--format").is_some()) { fail usage("bgit ls-tree takes one of --long, --name-only, --object-only and --format") }
+    let d = bgit.view.ask.opened(["ls-tree"])?
+    let h = d.home.clone()
+    let whole = g.has("--full-tree")
+    let base = if whole { "" } else { h.repo.prefix.clone() }
+    let l = Leaves {
+        deep: g.has("-r"), trees: g.has("-t") || (g.has("-d") && g.has("-r")), only: g.has("-d"), size: g.has("-l"), names: g.has("--name-only"), ids: g.has("--object-only"), prefix: if whole || g.has("--full-name") { "" } else { base.clone() }, base,
+        quote: bgit.config.yes(h.text, "core", "quotepath", true), nul: g.has("-z"), digits: digits(g, h.text)?, words: [], pieces: .None,
+    }
+    if g.last("--format") is .Some(f) { l.pieces = .Some(compile(f, ["objectmode", "objectname", "objecttype", "objectsize", "objectsize:padded", "path"], "ls-tree")?) }
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    let name = g.words[0].clone()
+    let hit = d.find.find(v, name, .Any, false)?
+    let .Some(one) = hit else { fail die("Not a valid object name $name") }
+    for k in 1..g.words.len() {
+        if g.words[k].is_empty() { fail die("empty string is not a valid pathspec. please use . instead if you meant to match all paths") }
+        l.words.push(bgit.view.paths.whole(h, "${g.words[k]}: ", l.base, g.words[k])?)
+    }
+    if l.words.len() == 0 && !l.base.is_empty() { l.words.push(std.bytes.of_str(l.base)) }
+    let found: Option<(bgit.Id, u8)> = if v.has(one.id) { d.find.deref(v, one.id)? } else { .None }
+    let .Some((id, kind)) = found else { fail die("not a tree object") }
+    if kind == bgit.vault.BLOB { fail die("not a tree object") }
+    if kind == bgit.vault.COMMIT { id = bgit.names.peel(v, mut d.find.r, id, bgit.vault.TREE)? }
+    let r = bgit.vault.Reader.new()
+    let sizes = bgit.vault.Reader.new()
+    let path: Vec<u8> = []
+    l.step(mut out, v, mut r, mut sizes, id, mut path)?
+    0
+}
