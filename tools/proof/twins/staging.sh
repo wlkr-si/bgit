@@ -384,3 +384,15 @@ seed; git switch -qc o; mkdir d; echo theirs > d/a; git add d; git commit -qm d;
 seed; mkdir "sp ace"; echo 1 > "sp ace/a
 b"; echo 2 > "back\\slash"; echo 3 > "-dash"; echo 4 > "trail "; echo 5 > "ta	b"; echo 6 > "q\"q"; echo 7 > ":colon"; echo 8 > "é"; "$G" add -A; rc; git status --porcelain; git commit -qm n; echo z > "back\\slash"; echo z > "sp ace/a
 b"; "$G" status --porcelain; "$G" restore .; rc
+
+=== check other-letters state
+seed; mkdir -p dé/ü; printf 'x\n' > dé/ü/ñ; printf 'y\n' > ä; printf 'z\n' > 日本; "$G" add ä; rc; "$G" add dé/ü/ñ 日本; rc; "$G" commit -m 'Grüße aus 日本' -- ä; rc; "$G" switch -c zweï; rc; "$G" branch; "$G" restore --staged dé; rc; "$G" checkout HEAD -- ä; rc; "$G" add -u nö 2>&1; rc
+
+=== check known-to-git state
+seed; echo a > a; echo b > b; mkdir d; "$G" add -u a b 2>&1; echo $?; "$G" add -u a nope 2>&1; echo $?; "$G" add -u f a 2>&1; echo $?; "$G" add -u d 2>&1; echo $?
+
+=== check touched state
+seed; echo one > one; git add one; git commit -qm one; touch -d 2020-01-01 one; "$G" checkout one 2>&1; rc; git diff-files; touch -d 2020-01-02 one; "$G" restore .; rc; git diff-files; touch -d 2020-01-03 one; echo x > f; "$G" commit -m two f; rc; git diff-files; touch -d 2020-01-04 one; "$G" checkout HEAD one 2>&1; rc; git diff-files; touch -d 2020-01-05 one; "$G" add one; rc; git diff-files; touch -d 2020-01-06 one; "$G" add -u; rc; git diff-files
+
+=== check nothing-to-commit state
+seed; "$G" commit -m none 2>&1; rc; cat .git/COMMIT_EDITMSG; "$G" commit -m again f 2>&1; rc; cat .git/COMMIT_EDITMSG; echo n > n; "$G" commit -m third -- f 2>&1; rc; ls .git
