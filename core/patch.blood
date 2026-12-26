@@ -36,6 +36,33 @@ pub struct Show {
     pub tint: bgit.tint.Tint
     pub moved: u8
     pub moved_ws: u8
+    pub ease: u8 = 0
+    pub gaps: bool = false
+    pub strict: bool = false
+    pub idle: Vec<bgit.seek.Pattern> = []
+    pub turned: bool = false
+    pub strip: str = ""
+    pub harder: bool = false
+    pub least: u64 = bgit.renames.LEAST
+    pub order: Vec<str> = []
+    pub from: str = ""
+    pub cut: bool = false
+    pub sought: bool = false
+    pub text: bool = false
+    pub compact: bool = false
+    pub sign_new: u8 = '+'
+    pub sign_old: u8 = '-'
+    pub sign_same: u8 = ' '
+    pub glare: u8 = GLARE_NEW
+}
+
+pub const GLARE_NEW: u8 = 1
+pub const GLARE_OLD: u8 = 2
+pub const GLARE_SAME: u8 = 4
+
+priv fn Show.tail(s: Show, path: [u8]) -> [u8] from { path } {
+    let from = std.num.min(s.strip.len(), path.len())
+    path[if from > 0 && from < path.len() && path[from] == '/' { from + 1 } else { from }..path.len()]
 }
 
 pub fn Show.new() -> Show {
@@ -58,9 +85,17 @@ pub fn Show.quiet(mut s: Show) {
     s.summary = false
 }
 
+pub fn Show.picks(s: Show) -> bool { s.gaps || s.idle.len() > 0 }
+
+pub fn Show.sifts(s: Show) -> bool { s.ease != 0 || s.idle.len() > 0 || (s.gaps && s.strict) }
+
+pub fn Show.lenient(s: Show) -> bool { s.ease != 0 || s.picks() }
+
 pub fn Show.moving(s: Show) -> bool { s.patch && s.color && s.moved != bgit.moved.NONE }
 
 pub fn Show.both(s: Show) -> bool { s.patch && s.stat }
+
+pub fn Show.mixed(s: Show) -> bool { s.patch && (s.raw || s.states || s.names || s.stat || s.numbers || s.short_stat) }
 
 pub struct Press {
     pub walk: bgit.compare.Walker
@@ -70,6 +105,9 @@ pub struct Press {
     pub short: u64 = 0
     pub aside: u64 = 0
     pub bare: Vec<u64> = []
+    pub emptied: bool = false
+    pub still: Vec<bgit.compare.Change> = []
+    pub lesser: u64 = 0
     priv work: bgit.lines.Work
     priv a: Vec<u8>
     priv b: Vec<u8>
@@ -88,7 +126,7 @@ priv fn link(mode: u32) -> bool { (mode >> 12) == 14 }
 
 pub fn Press.heft(mut p: Press, v: bgit.vault.Vault, c: bgit.compare.Change) -> u64 needs { std.sys.Fs } {
     let most = std.num.max(p.walk.r.heft(v, c.old), p.walk.r.heft(v, c.new))
-    if c.new.is_none() && (c.new_mode >> 12) == 8 {
+    if (c.new.is_none() && (c.new_mode >> 12) == 8) || (c.old.is_none() && (c.old_mode >> 12) == 8) {
         let found: Option<std.sys.Stat> = try std.sys.Fs.lstat("${p.root}/${std.text.from_utf8_lossy(c.path)}")
         if found is .Some(st) { if st.kind is .File { most = std.num.max(most, st.len) } }
     }
@@ -220,7 +258,7 @@ priv fn fill(mut to: Vec<u8>, mut attrs: bgit.attrs.Attrs, mut r: bgit.vault.Rea
 }
 
 priv fn Press.load(mut p: Press, v: bgit.vault.Vault, c: bgit.compare.Change) needs { std.sys.Fs } fails { bgit.Refusal } {
-    fill(mut p.a, mut p.attrs, mut p.walk.r, v, p.root, if c.renamed { c.old_path } else { c.path }, c.old_mode, c.old, false)?
+    fill(mut p.a, mut p.attrs, mut p.walk.r, v, p.root, if c.renamed { c.old_path } else { c.path }, c.old_mode, c.old, c.keep)?
     fill(mut p.b, mut p.attrs, mut p.walk.r, v, p.root, c.path, c.new_mode, c.new, c.keep)?
 }
 
@@ -237,7 +275,7 @@ priv fn found(g: bgit.seek.Pattern, line: [u8], path: [u8]) -> bool fails { bgit
     g.blank() || g.hits(trim(line))
 }
 
-priv fn unsearched(kind: bgit.attrs.Kind, data: [u8]) -> bool { kind.binary || (!kind.text && (bgit.renames.binary(data) || bgit.renames.huge(data))) }
+priv fn unsearched(kind: bgit.attrs.Kind, data: [u8], text: bool = false) -> bool { !text && (kind.binary || (!kind.text && (bgit.renames.binary(data) || bgit.renames.huge(data)))) }
 
 priv fn count_of(d: [u8], needle: [u8], loose: bool) -> u64 {
     let n: u64 = 0
@@ -266,6 +304,7 @@ priv fn count_of(d: [u8], needle: [u8], loose: bool) -> u64 {
 
 pub fn Press.changes(mut p: Press, v: bgit.vault.Vault, show: Show, old: bgit.Id, new: bgit.Id) -> Vec<bgit.compare.Change> needs { std.sys.Fs } fails { bgit.Refusal } {
     let list = p.walk.trees(v, old, new)?
+    if show.harder && show.renames && list.any({ c => if show.turned { c.new_mode == 0 } else { c.old_mode == 0 } }) { p.still = p.walk.trees(v, bgit.NONE, old)? }
     p.refine(v, show, mut list)?
     list
 }
@@ -273,15 +312,38 @@ pub fn Press.changes(mut p: Press, v: bgit.vault.Vault, show: Show, old: bgit.Id
 pub fn Press.refine(mut p: Press, v: bgit.vault.Vault, show: Show, mut list: Vec<bgit.compare.Change>) needs { std.sys.Fs } fails { bgit.Refusal } {
     let unseen = p.unseen(list.view_of())?
     if unseen.len() > 0 { list.retain { c => !(module_only(c) && unseen.contains(c.path)) } }
+    if show.turned { for c in mut list {
+        let (old, old_mode) = (c.old, c.old_mode)
+        c.old = c.new
+        c.old_mode = c.new_mode
+        c.new = old
+        c.new_mode = old_mode
+    } }
+    if show.strip != "" { list.retain { c => c.path.view_of().starts_with(show.strip) } }
+    let still = std.mem.take(mut p.still)
+    if show.harder && still.len() > 0 {
+        let there: Set<Vec<u8>> = Set.new()
+        for c in list { let _ = there.insert(c.path.clone()) }
+        for c in move still {
+            if there.contains(c.path) || !c.path.view_of().starts_with(show.strip) { continue }
+            c.old = c.new
+            c.old_mode = c.new_mode
+            c.still = true
+            list.push(move c)
+        }
+        list.sort_by { x, y => std.bytes.cmp(x.path, y.path) }
+    }
     if show.renames {
         let held: Map<bgit.Id, Vec<u8>> = Map.new()
         let live: Map<Vec<u8>, bgit.Id> = Map.new()
-        if list.any({ c => c.new_mode == 0 || (show.copies && c.old_mode != 0) }) {
+        if list.any({ c => c.new_mode == 0 || (show.copies && c.old_mode != 0) }) && list.any({ c => c.old_mode == 0 }) {
             for i in 0..list.len() {
-                if list[i].old_mode != 0 || !list[i].new.is_none() || list[i].new_mode == 0 { continue }
-                let data = p.fetch(v, list[i].path, list[i].new_mode, bgit.NONE)?
+                let coming = list[i].old_mode == 0 && list[i].new.is_none() && list[i].new_mode != 0
+                let going = list[i].old_mode != 0 && list[i].old.is_none() && (list[i].new_mode == 0 || show.copies)
+                if !coming && !going { continue }
+                let data = p.fetch(v, list[i].path, if coming { list[i].new_mode } else { list[i].old_mode }, bgit.NONE, list[i].keep)?
                 let id = bgit.Id.hash_of("blob", data)
-                list[i].new = id
+                if coming { list[i].new = id } else { list[i].old = id }
                 live.insert(list[i].path.clone(), id)
                 held.insert(id, move data)
             }
@@ -292,10 +354,20 @@ pub fn Press.refine(mut p: Press, v: bgit.vault.Vault, show: Show, mut list: Vec
                 texts.push(p.marked(c.path, if c.new_mode != 0 { c.new_mode } else { c.old_mode })?.plainly())
             }
         }
-        p.short = std.num.max(p.short, bgit.renames.find(mut list, v, mut p.walk.r, show.limit, held, show.copies, texts)?)
+        let short = bgit.renames.find(mut list, v, mut p.walk.r, show.limit, held, show.copies, texts, show.least)?
+        if short >= bgit.renames.LESS {
+            p.lesser = std.num.max(p.lesser, short - bgit.renames.LESS)
+        } else {
+            p.short = std.num.max(p.short, short)
+        }
+        list.retain { c => !c.still }
         if live.len() > 0 { for i in 0..list.len() {
-            if live.lookup(list[i].path) is .Some(id) {
+            if !show.turned {
+                let .Some(id) = live.lookup(list[i].path) else { continue }
                 list[i].new = bgit.NONE
+                list[i].worked = id
+            } else if live.lookup(if list[i].renamed { list[i].old_path } else { list[i].path }) is .Some(id) {
+                list[i].old = bgit.NONE
                 list[i].worked = id
             }
         } }
@@ -320,9 +392,10 @@ pub fn Press.refine(mut p: Press, v: bgit.vault.Vault, show: Show, mut list: Vec
             let was = p.marked(if c.renamed { c.old_path } else { c.path }, c.old_mode)?
             let now = p.marked(c.path, c.new_mode)?
             if was.outside || now.outside { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(c.path)} has a diff driver that changes what is searched, which bgit does not run; use git for this one" } }
-            if unsearched(was, p.a) || unsearched(now, p.b) { continue }
+            if unsearched(was, p.a, show.text) || unsearched(now, p.b, show.text) { continue }
             if show.context == 0 { p.shorten() }
             p.work.way = bgit.lines.MYERS
+            p.work.ease = 0
             bgit.lines.compare(mut p.work, p.a, p.b)
             let hit = false
             for e in p.work.edits {
@@ -335,10 +408,71 @@ pub fn Press.refine(mut p: Press, v: bgit.vault.Vault, show: Show, mut list: Vec
         list = move kept
     }
     if show.copies { bgit.renames.settle(mut list) }
+    p.emptied = false
+    if show.sifts() {
+        let kept: Vec<bgit.compare.Change> = []
+        let had = list.len() > 0
+        for c in move std.mem.take(mut list) { if p.visible(v, show, mut c)? { kept.push(move c) } }
+        list = move kept
+        p.emptied = had && list.len() == 0
+    }
     if show.filter != "" {
         let f: [u8] = show.filter
         list.retain { c => std.bytes.find_byte(f, 0, f.len(), c.status()) < f.len() }
     }
+    if show.order.len() > 0 { arrange(mut list, show) }
+    if show.from != "" {
+        let want: [u8] = show.from
+        let .Some(k) = list.find_index({ c => if show.sought { c.path.view_of().eq(want) } else { !(std.bytes.cmp(c.path, want) is .Less) } }) else {
+            if list.len() == 0 || !show.sought { return }
+            fail bgit.Refusal { code: "not-found", message: "no such path '${show.from}' in the diff" }
+        }
+        let first: Vec<bgit.compare.Change> = []
+        if !show.cut { for i in 0..k { first.push(list[i].clone()) } }
+        list.drop_front(k)
+        for c in move first { list.push(move c) }
+    }
+}
+
+priv fn arrange(mut list: Vec<bgit.compare.Change>, show: Show) {
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..list.len() {
+        let path = show.tail(list[i].path)
+        let rank = show.order.len()
+        for k in 0..show.order.len() {
+            if rank < show.order.len() { break }
+            let end = path.len()
+            while true {
+                if bgit.wild.matches(show.order[k], path[0..end], false, false) {
+                    rank = k
+                    break
+                }
+                while end > 0 && path[end - 1] != '/' { end -= 1 }
+                if end == 0 { break }
+                end -= 1
+            }
+        }
+        ranked.push((rank, i))
+    }
+    ranked.sort()
+    let out: Vec<bgit.compare.Change> = []
+    for one in ranked { out.push(list[one.1].clone()) }
+    list = move out
+}
+
+pub fn Press.visible(mut p: Press, v: bgit.vault.Vault, show: Show, mut c: bgit.compare.Change) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    if c.renamed || c.old_mode != c.new_mode || (c.new_mode >> 12) == 14 { return true }
+    p.load(v, c)?
+    if c.new.is_none() { c.worked = bgit.Id.hash_of("blob", p.b) }
+    if c.old.is_none() { c.worked = bgit.Id.hash_of("blob", p.a) }
+    let kind = p.marked(c.path, c.new_mode)?
+    if kind.outside { return true }
+    if unsearched(kind, p.a, show.text) || unsearched(kind, p.b, show.text) { return !p.a.view_of().eq(p.b) }
+    if show.context == 0 { p.shorten() }
+    p.work.way = show.way
+    p.work.ease = show.ease
+    bgit.lines.compare(mut p.work, p.a, p.b)
+    blocks(p.work, p.a, p.b, show).len() > 0
 }
 
 pub struct Tally {
@@ -347,6 +481,8 @@ pub struct Tally {
     pub added: u64
     pub gone: u64
     pub binary: bool
+    pub hid: bool = false
+    pub noted: u64 = 0
 }
 
 priv fn columns(d: [u8]) -> u64 {
@@ -412,13 +548,30 @@ pub fn joined(a: [u8], b: [u8], high: bool) -> Vec<u8> {
 
 pub fn Press.tally(mut p: Press, v: bgit.vault.Vault, c: bgit.compare.Change, show: Show) -> Tally needs { std.sys.Fs } fails { bgit.Refusal } {
     let high = show.quote
-    let name: Vec<u8> = if c.renamed { joined(c.old_path, c.path, high) } else { [] }
-    if !c.renamed { push_path(mut name, "", c.path, high) }
-    let t = Tally { wide: columns(name), name, added: 0, gone: 0, binary: false }
+    let name: Vec<u8> = if c.renamed { joined(show.tail(c.old_path), show.tail(c.path), high) } else { [] }
+    if !c.renamed { push_path(mut name, "", show.tail(c.path), high) }
+    let bare = name.len()
+    if show.compact {
+        let (old, new) = (c.old_mode, c.new_mode)
+        if old == 0 {
+            name.push_str(if (new >> 12) == 10 { " (new +l)" } else if new == 0o100755 { " (new +x)" } else { " (new)" })
+        } else if new == 0 {
+            name.push_str(" (gone)")
+        } else if (new >> 12) != (old >> 12) && (new >> 12) == 10 {
+            name.push_str(" (mode +l)")
+        } else if (new >> 12) != (old >> 12) && (old >> 12) == 10 {
+            name.push_str(" (mode -l)")
+        } else if old == 0o100644 && new == 0o100755 {
+            name.push_str(" (mode +x)")
+        } else if old == 0o100755 && new == 0o100644 {
+            name.push_str(" (mode -x)")
+        }
+    }
+    let t = Tally { wide: columns(name), noted: name.len() - bare, name, added: 0, gone: 0, binary: false }
     p.load(v, c)?
     let kind = p.marked(c.path, if c.new_mode != 0 { c.new_mode } else { c.old_mode })?
     if kind.steered { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(c.path)} has a diff driver that changes how it is compared, which bgit does not follow; use git for this one" } }
-    if kind.binary || (!kind.text && (bgit.renames.binary(p.a) || bgit.renames.binary(p.b) || bgit.renames.huge(p.a) || bgit.renames.huge(p.b))) {
+    if unsearched(kind, p.a) || unsearched(kind, p.b) {
         t.binary = true
         if c.old == c.new && !c.new.is_none() { return t }
         t.added = p.b.len()
@@ -428,10 +581,97 @@ pub fn Press.tally(mut p: Press, v: bgit.vault.Vault, c: bgit.compare.Change, sh
     if c.old == c.new && !c.new.is_none() { return t }
     if show.context == 0 { p.shorten() }
     p.work.way = show.way
+    p.work.ease = show.ease
+    if show.picks() {
+        bgit.lines.compare(mut p.work, p.a, p.b)
+        for one in blocks(p.work, p.a, p.b, show) { for k in one.0..one.1 {
+            t.gone += p.work.edits[k].a_end - p.work.edits[k].a
+            t.added += p.work.edits[k].b_end - p.work.edits[k].b
+        } }
+        t.hid = t.gone + t.added == 0 && !c.renamed && c.old_mode == c.new_mode
+        return t
+    }
     bgit.lines.tally(mut p.work, p.a, p.b)
     t.gone = p.work.gone
     t.added = p.work.added
+    t.hid = show.ease != 0 && t.gone + t.added == 0 && !c.renamed && c.old_mode == c.new_mode
     t
+}
+
+priv fn blank_line(line: [u8], ease: u8) -> bool { if ease == 0 { line.len() < 2 } else { !line.any({ c => c != ' ' && (c < 9 || c > 13) }) } }
+
+priv fn hollow_run(d: [u8], starts: Vec<u32>, from: u64, to: u64, ease: u8) -> bool {
+    for i in from..to { if !blank_line(d[starts[i].to_u64()..starts[i + 1].to_u64()], ease) { return false } }
+    true
+}
+
+priv fn idle_run(d: [u8], starts: Vec<u32>, from: u64, to: u64, idle: Vec<bgit.seek.Pattern>) -> bool {
+    for i in from..to {
+        let hit = false
+        for one in idle { {
+            let line = d[starts[i].to_u64()..starts[i + 1].to_u64()]
+            let bare = trim(line)
+            if (one.blank() && bare.len() < line.len()) || one.hits(bare) { hit = true }
+        } }
+        if !hit { return false }
+    }
+    true
+}
+
+priv fn overlooked(w: bgit.lines.Work, a: [u8], b: [u8], show: Show, e: bgit.lines.Edit) -> bool {
+    if show.gaps && hollow_run(a, w.a, e.a, e.a_end, show.ease) && hollow_run(b, w.b, e.b, e.b_end, show.ease) { return true }
+    show.idle.len() > 0 && idle_run(a, w.a, e.a, e.a_end, show.idle) && idle_run(b, w.b, e.b, e.b_end, show.idle)
+}
+
+priv fn blocks(w: bgit.lines.Work, a: [u8], b: [u8], show: Show) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let many = w.edits.len()
+    let reach = show.context * 2 + show.between
+    let i: u64 = 0
+    if !show.picks() {
+        while i < many {
+            let j = i + 1
+            while j < many && w.edits[j].a - w.edits[j - 1].a_end <= reach { j += 1 }
+            out.push((i, j))
+            i = j
+        }
+        return out
+    }
+    let idle: Vec<bool> = []
+    for e in w.edits { idle.push(overlooked(w, a, b, show, e)) }
+    while i < many {
+        let k = i
+        while k < many && idle[k] {
+            if k + 1 == many || w.edits[k + 1].a - w.edits[k].a_end >= show.context { i = k + 1 }
+            k += 1
+        }
+        if i >= many { break }
+        let last = i
+        let extra: u64 = 0
+        let j = i + 1
+        while j < many {
+            let gap = w.edits[j].a - w.edits[j - 1].a_end
+            if gap > reach { break }
+            let near = gap < show.context
+            if near && (!idle[j] || last + 1 == j) {
+                last = j
+                extra = 0
+            } else if near {
+                extra += w.edits[j].b_end - w.edits[j].b
+            } else if last + 1 != j && w.edits[j].a + extra - w.edits[last].a_end > reach {
+                break
+            } else if !idle[j] {
+                last = j
+                extra = 0
+            } else {
+                extra += w.edits[j].b_end - w.edits[j].b
+            }
+            j += 1
+        }
+        out.push((i, last + 1))
+        i = last + 1
+    }
+    out
 }
 
 priv fn width_of(n: u64) -> u64 {
@@ -467,6 +707,7 @@ priv fn write_stat(mut out: Vec<u8>, rows: [Tally], show: Show, aside: u64) {
     let bins: u64 = 0
     let digits: u64 = 0
     for t in rows {
+        if t.hid { continue }
         longest = std.num.max(longest, t.wide)
         if t.binary {
             bins = std.num.max(bins, 14 + width_of(t.added) + width_of(t.gone))
@@ -486,6 +727,7 @@ priv fn write_stat(mut out: Vec<u8>, rows: [Tally], show: Show, aside: u64) {
         if name + digits + 6 + graph > width { name = width - digits - 6 - graph } else { graph = width - digits - 6 - name }
     }
     for t in rows {
+        if t.hid { continue }
         let from: u64 = 0
         let wide = t.wide
         let room = name
@@ -542,14 +784,18 @@ priv fn write_stat(mut out: Vec<u8>, rows: [Tally], show: Show, aside: u64) {
 priv fn write_total(mut out: Vec<u8>, rows: [Tally]) {
     let added: u64 = 0
     let gone: u64 = 0
+    let many: u64 = 0
     for t in rows {
+        if t.hid { continue }
+        many += 1
         if t.binary { continue }
         added += t.added
         gone += t.gone
     }
+    if many == 0 { return }
     out.push(' ')
-    out.push_u64(rows.len())
-    out.push_str(if rows.len() == 1 { " file changed" } else { " files changed" })
+    out.push_u64(many)
+    out.push_str(if many == 1 { " file changed" } else { " files changed" })
     if added > 0 || gone == 0 {
         out.push_str(", ")
         out.push_u64(added)
@@ -563,8 +809,9 @@ priv fn write_total(mut out: Vec<u8>, rows: [Tally]) {
     out.push('\n')
 }
 
-priv fn write_summary(mut out: Vec<u8>, list: [bgit.compare.Change], high: bool) -> bool {
+priv fn write_summary(mut out: Vec<u8>, list: [bgit.compare.Change], show: Show) -> bool {
     let any = false
+    let high = show.quote
     for c in list {
         if c.renamed {
             out.push_str(if c.copied { " copy " } else { " rename " })
@@ -628,12 +875,14 @@ priv fn range(mut out: Vec<u8>, from: u64, count: u64) {
     }
 }
 
-priv fn push_added(mut out: Vec<u8>, show: Show, whole: [u8], rule: u32, last: bool) {
+priv fn push_ruled(mut out: Vec<u8>, show: Show, sign: u8, whole: [u8], rule: u32, last: bool) {
     let line = whole
+    let mark = if sign == '+' { show.sign_new } else if sign == '-' { show.sign_old } else { show.sign_same }
+    let tint = if sign == '+' { show.tint.new.clone() } else if sign == '-' { show.tint.old.clone() } else { show.tint.context.clone() }
     if show.tint.space.is_empty() {
         let back = line.len() > 0 && line[line.len() - 1] == '\r'
-        out.push_str(show.tint.new)
-        out.push('+')
+        out.push_str(tint)
+        out.push(mark)
         out.push_bytes(if back { line[0..line.len() - 1] } else { line })
         out.push_str(PLAIN)
         if back { out.push('\r') }
@@ -647,14 +896,14 @@ priv fn push_added(mut out: Vec<u8>, show: Show, whole: [u8], rule: u32, last: b
             back = true
         }
         out.push_str(show.tint.space)
-        out.push('+')
+        out.push(mark)
         out.push_bytes(line)
         out.push_str(PLAIN)
         if back { out.push('\r') }
         return
     }
-    out.push_str(show.tint.new)
-    out.push('+')
+    out.push_str(tint)
+    out.push(mark)
     out.push_str(PLAIN)
     let end = line.len()
     if (rule & bgit.attrs.AT_END) != 0 { while end > 0 && bgit.blank(line[end - 1]) { end -= 1 } }
@@ -686,7 +935,7 @@ priv fn push_added(mut out: Vec<u8>, show: Show, whole: [u8], rule: u32, last: b
         from = i
     }
     if end > from {
-        out.push_str(show.tint.new)
+        out.push_str(tint)
         out.push_bytes(line[from..end])
         out.push_str(PLAIN)
     }
@@ -699,14 +948,15 @@ priv fn push_added(mut out: Vec<u8>, show: Show, whole: [u8], rule: u32, last: b
 }
 
 priv fn drawn(mut out: Vec<u8>, show: Show, sign: u8, body: [u8], rule: u32, last: bool) {
-    if show.color && sign == '+' {
-        push_added(mut out, show, body, rule, last)
+    if show.color && (show.glare & (if sign == '+' { GLARE_NEW } else if sign == '-' { GLARE_OLD } else { GLARE_SAME })) != 0 {
+        push_ruled(mut out, show, sign, body, rule, last)
     } else {
+        if show.color && sign == '+' { out.push_str(show.tint.new) }
         let back = show.color && body.len() > 0 && body[body.len() - 1] == '\r'
         if show.color && sign == '-' { out.push_str(show.tint.old) }
         if show.color && sign == ' ' { out.push_str(show.tint.context) }
         let empty = show.bare_blank && sign == ' ' && body.len() == 0
-        if !empty { out.push(sign) }
+        if !empty { out.push(if sign == '+' { show.sign_new } else if sign == '-' { show.sign_old } else { show.sign_same }) }
         out.push_bytes(if back { body[0..body.len() - 1] } else { body })
         if show.color && !empty { out.push_str(PLAIN) }
         if back { out.push('\r') }
@@ -767,13 +1017,13 @@ priv fn hollow(d: [u8], starts: Vec<u32>) -> u64 {
     let k = n
     while k > 0 {
         let line = d[starts[k - 1].to_u64()..starts[k].to_u64()]
-        if line.any({ c => !bgit.blank(c) }) { break }
+        if line.any({ c => !bgit.blank(c) }) || starts[k].to_u64() < (if line[line.len() - 1] == '\n' { 3 } else { 2 }) { break }
         k -= 1
     }
     n - k
 }
 
-priv fn hunks(mut out: Vec<u8>, mut held: bgit.moved.Held, w: bgit.lines.Work, a: [u8], b: [u8], show: Show, driver: bgit.attrs.Driver, wide: bool, rule: u32) {
+priv fn hunks(mut out: Vec<u8>, mut held: bgit.moved.Held, w: bgit.lines.Work, some: Vec<(u64, u64)>, a: [u8], b: [u8], show: Show, driver: bgit.attrs.Driver, wide: bool, rule: u32) {
     let many_a = w.a.len() - 1
     let many_b = w.b.len() - 1
     let tail_a = std.u64.MAX
@@ -783,21 +1033,18 @@ priv fn hunks(mut out: Vec<u8>, mut held: bgit.moved.Held, w: bgit.lines.Work, a
         let y = hollow(b, w.b)
         if y > x {
             tail_a = many_a - x
-            tail_b = many_b - y
+            tail_b = many_b - std.num.min(y + 1, many_b)
         }
     }
-    let i: u64 = 0
     let looked: u64 = 0
     let title: Vec<u8> = []
-    while i < w.edits.len() {
-        let j = i
-        while j + 1 < w.edits.len() && w.edits[j + 1].a - w.edits[j].a_end <= show.context * 2 + show.between { j += 1 }
+    for one in some {
+        let (i, j) = one
         let first = w.edits[i]
-        let last = w.edits[j]
-        let lead = std.num.min(show.context, std.num.min(first.a, first.b))
+        let last = w.edits[j - 1]
         let trail = std.num.min(show.context, std.num.min(many_a - last.a_end, many_b - last.b_end))
-        let a0 = first.a - lead
-        let b0 = first.b - lead
+        let a0 = first.a - std.num.min(show.context, first.a)
+        let b0 = first.b - std.num.min(show.context, first.b)
         let bare = last.a_end + trail == a0
         if show.color { out.push_str(show.tint.frag) }
         out.push_str("@@ -")
@@ -815,32 +1062,30 @@ priv fn hunks(mut out: Vec<u8>, mut held: bgit.moved.Held, w: bgit.lines.Work, a
         }
         looked = a0
         if title.len() > 0 {
-            if show.color { out.push_str(show.tint.context) }
+            let from: u64 = 0
+            if show.color {
+                while from < title.len() && (title[from] == ' ' || title[from] == '\t') { from += 1 }
+                out.push_str(show.tint.context)
+            }
             out.push(' ')
-            if show.color { out.push_str(PLAIN) }
-            if show.color { out.push_str(show.tint.func) }
-            out.push_bytes(title)
+            out.push_bytes(title.view_range(0, from))
+            if show.color {
+                out.push_str(PLAIN)
+                out.push_str(show.tint.func)
+            }
+            out.push_bytes(title.view_range(from, title.len()))
             if show.color { out.push_str(PLAIN) }
         }
         out.push('\n')
-        let at = a0
-        for k in i..j + 1 {
+        let at = b0
+        for k in i..j {
             let e = w.edits[k]
-            while at < e.a {
-                push_line(mut out, mut held, show, ' ', a[w.a[at].to_u64()..w.a[at + 1].to_u64()], rule, false)
-                at += 1
-            }
-            while at < e.a_end {
-                push_line(mut out, mut held, show, '-', a[w.a[at].to_u64()..w.a[at + 1].to_u64()], rule, false)
-                at += 1
-            }
-            for n in e.b..e.b_end { push_line(mut out, mut held, show, '+', b[w.b[n].to_u64()..w.b[n + 1].to_u64()], rule, !bare && at >= tail_a && n >= tail_b || bare && at > tail_a && n >= tail_b) }
+            for n in at..e.b { push_line(mut out, mut held, show, ' ', b[w.b[n].to_u64()..w.b[n + 1].to_u64()], rule, false) }
+            for n in e.a..e.a_end { push_line(mut out, mut held, show, '-', a[w.a[n].to_u64()..w.a[n + 1].to_u64()], rule, false) }
+            for n in e.b..e.b_end { push_line(mut out, mut held, show, '+', b[w.b[n].to_u64()..w.b[n + 1].to_u64()], rule, n >= tail_b && if bare { e.a_end > tail_a } else { e.a_end >= tail_a }) }
+            at = e.b_end
         }
-        while at < last.a_end + trail {
-            push_line(mut out, mut held, show, ' ', a[w.a[at].to_u64()..w.a[at + 1].to_u64()], rule, false)
-            at += 1
-        }
-        i = j + 1
+        for n in at..last.b_end + trail { push_line(mut out, mut held, show, ' ', b[w.b[n].to_u64()..w.b[n + 1].to_u64()], rule, false) }
     }
 }
 
@@ -862,18 +1107,22 @@ priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Sho
     if !same { p.load(v, c)? }
     let old = c.old
     let new = c.new
-    if new.is_none() && c.new_mode != 0 {
-        new = bgit.Id.hash_of("blob", p.b)
+    if (new.is_none() && c.new_mode != 0) || (old.is_none() && c.old_mode != 0) {
+        if new.is_none() && c.new_mode != 0 { new = bgit.Id.hash_of("blob", p.b) } else { old = bgit.Id.hash_of("blob", p.a) }
         if new == old {
             same = true
             if c.old_mode == c.new_mode && !c.renamed { return }
         }
     }
-    let from: [u8] = if c.renamed { c.old_path } else { c.path }
+    let was = show.tail(if c.renamed { c.old_path } else { c.path })
+    let now = show.tail(c.path)
+    let before: str = if show.turned { show.after.clone() } else { show.before.clone() }
+    let after: str = if show.turned { show.before.clone() } else { show.after.clone() }
+    let began = out.len()
     meta(mut out, show, "diff --git ")
-    push_path(mut out, show.before, from, show.quote)
+    push_path(mut out, before, was, show.quote)
     out.push(' ')
-    push_path(mut out, show.after, c.path, show.quote)
+    push_path(mut out, after, now, show.quote)
     close(mut out, show)
     if c.old_mode == 0 {
         meta(mut out, show, "new file mode ")
@@ -897,10 +1146,10 @@ priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Sho
         out.push('%')
         close(mut out, show)
         meta(mut out, show, if c.copied { "copy from " } else { "rename from " })
-        push_path(mut out, "", from, show.quote)
+        push_path(mut out, "", was, show.quote)
         close(mut out, show)
         meta(mut out, show, if c.copied { "copy to " } else { "rename to " })
-        push_path(mut out, "", c.path, show.quote)
+        push_path(mut out, "", now, show.quote)
         close(mut out, show)
     }
     if same { return }
@@ -916,36 +1165,41 @@ priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Sho
     close(mut out, show)
     let kind = p.marked(c.path, if c.new_mode != 0 { c.new_mode } else { c.old_mode })?
     if kind.outside { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(c.path)} has a diff driver that changes what is shown, which bgit does not run; use git for this one" } }
-    if kind.binary || (!kind.text && (bgit.renames.binary(p.a) || bgit.renames.binary(p.b) || bgit.renames.huge(p.a) || bgit.renames.huge(p.b))) {
+    if unsearched(kind, p.a, show.text) || unsearched(kind, p.b, show.text) {
         if p.a.view_of().eq(p.b) { return }
         out.push_str("Binary files ")
-        if c.old_mode == 0 { out.push_str("/dev/null") } else { push_path(mut out, show.before, from, show.quote) }
+        if c.old_mode == 0 { out.push_str("/dev/null") } else { push_path(mut out, before, was, show.quote) }
         out.push_str(" and ")
-        if c.new_mode == 0 { out.push_str("/dev/null") } else { push_path(mut out, show.after, c.path, show.quote) }
+        if c.new_mode == 0 { out.push_str("/dev/null") } else { push_path(mut out, after, now, show.quote) }
         out.push_str(" differ\n")
         return
     }
     if show.context == 0 { p.shorten() }
     p.work.way = show.way
+    p.work.ease = show.ease
     bgit.lines.compare(mut p.work, p.a, p.b)
-    if p.work.edits.len() == 0 { return }
+    let some = blocks(p.work, p.a, p.b, show)
+    if some.len() == 0 {
+        if show.lenient() && !c.renamed && c.old_mode == c.new_mode { out.truncate(began) }
+        return
+    }
     meta(mut out, show, "--- ")
-    if c.old_mode == 0 { out.push_str("/dev/null") } else { push_path(mut out, show.before, from, show.quote) }
-    if c.old_mode != 0 && std.bytes.find_byte(from, 0, from.len(), ' ') < from.len() { tabbed(mut out, show) } else { close(mut out, show) }
+    if c.old_mode == 0 { out.push_str("/dev/null") } else { push_path(mut out, before, was, show.quote) }
+    if c.old_mode != 0 && std.bytes.find_byte(was, 0, was.len(), ' ') < was.len() { tabbed(mut out, show) } else { close(mut out, show) }
     meta(mut out, show, "+++ ")
-    if c.new_mode == 0 { out.push_str("/dev/null") } else { push_path(mut out, show.after, c.path, show.quote) }
-    if c.new_mode != 0 && std.bytes.find_byte(c.path, 0, c.path.len(), ' ') < c.path.len() { tabbed(mut out, show) } else { close(mut out, show) }
+    if c.new_mode == 0 { out.push_str("/dev/null") } else { push_path(mut out, after, now, show.quote) }
+    if c.new_mode != 0 && std.bytes.find_byte(now, 0, now.len(), ' ') < now.len() { tabbed(mut out, show) } else { close(mut out, show) }
     let driver = kind.driver
     if c.renamed {
-        let was = p.marked(c.old_path, c.old_mode)?.driver
-        if !(was is .Plain) { driver = was }
+        let first = p.marked(c.old_path, c.old_mode)?.driver
+        if !(first is .Plain) { driver = first }
     }
-    hunks(mut out, mut p.held, p.work, p.a, p.b, show, driver, p.wide, ruled(kind.space, show.space))
+    hunks(mut out, mut p.held, p.work, some, p.a, p.b, show, driver, p.wide, ruled(kind.space, show.space))
 }
 
-pub fn Press.fetch(mut p: Press, v: bgit.vault.Vault, path: [u8], mode: u32, id: bgit.Id) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
+pub fn Press.fetch(mut p: Press, v: bgit.vault.Vault, path: [u8], mode: u32, id: bgit.Id, keep: bool = false) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
     let out: Vec<u8> = []
-    fill(mut out, mut p.attrs, mut p.walk.r, v, p.root, path, mode, id, false)?
+    fill(mut out, mut p.attrs, mut p.walk.r, v, p.root, path, mode, id, keep)?
     out
 }
 
@@ -958,7 +1212,10 @@ pub fn Press.patches(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: 
 }
 
 pub fn Press.write(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Show, list: [bgit.compare.Change]) needs { std.sys.Fs } fails { bgit.Refusal } {
-    if list.len() == 0 { return }
+    if list.len() == 0 {
+        if p.emptied && show.mixed() { out.push(if show.nul { 0 } else { '\n' }) }
+        return
+    }
     let rows: Vec<Tally> = []
     if show.stat || show.numbers || show.short_stat { for c in list { rows.push(p.tally(v, c, show)?) } }
     let apart = heading(mut out, v, show, list, rows, p.aside)
@@ -974,7 +1231,7 @@ pub fn heading(mut out: Vec<u8>, v: bgit.vault.Vault, show: Show, list: [bgit.co
     let stop: u8 = if show.nul { 0 } else { '\n' }
     if show.names {
         for c in list {
-            if show.nul { out.push_bytes(c.path) } else { push_path(mut out, "", c.path, show.quote) }
+            if show.nul { out.push_bytes(show.tail(c.path)) } else { push_path(mut out, "", show.tail(c.path), show.quote) }
             out.push(stop)
         }
         apart = true
@@ -986,9 +1243,9 @@ pub fn heading(mut out: Vec<u8>, v: bgit.vault.Vault, show: Show, list: [bgit.co
                 out.push(' ')
                 octal(mut out, c.new_mode)
                 out.push(' ')
-                push_short(mut out, v, c.old, show.digits)
+                push_short(mut out, v, if show.turned && c.moved_on { bgit.NONE } else if c.old.is_none() && c.old_mode != 0 { c.worked } else { c.old }, show.digits)
                 out.push(' ')
-                push_short(mut out, v, if c.moved_on { bgit.NONE } else if c.new.is_none() { c.worked } else { c.new }, show.digits)
+                push_short(mut out, v, if !show.turned && c.moved_on { bgit.NONE } else if c.new.is_none() && c.new_mode != 0 { c.worked } else { c.new }, show.digits)
                 out.push(' ')
             }
             out.push(c.status())
@@ -1001,10 +1258,10 @@ pub fn heading(mut out: Vec<u8>, v: bgit.vault.Vault, show: Show, list: [bgit.co
             let gap: u8 = if show.nul { 0 } else { '\t' }
             out.push(gap)
             if c.renamed {
-                if show.nul { out.push_bytes(c.old_path) } else { push_path(mut out, "", c.old_path, show.quote) }
+                if show.nul { out.push_bytes(show.tail(c.old_path)) } else { push_path(mut out, "", show.tail(c.old_path), show.quote) }
                 out.push(gap)
             }
-            if show.nul { out.push_bytes(c.path) } else { push_path(mut out, "", c.path, show.quote) }
+            if show.nul { out.push_bytes(show.tail(c.path)) } else { push_path(mut out, "", show.tail(c.path), show.quote) }
             out.push(stop)
         }
         apart = true
@@ -1013,6 +1270,7 @@ pub fn heading(mut out: Vec<u8>, v: bgit.vault.Vault, show: Show, list: [bgit.co
         if show.numbers {
             for i in 0..rows.len() {
                 let t = rows[i]
+                if t.hid { continue }
                 if t.binary {
                     out.push_str("-\t-\t")
                 } else {
@@ -1022,14 +1280,14 @@ pub fn heading(mut out: Vec<u8>, v: bgit.vault.Vault, show: Show, list: [bgit.co
                     out.push('\t')
                 }
                 if !show.nul {
-                    out.push_bytes(t.name)
+                    out.push_bytes(t.name.view_range(0, t.name.len() - t.noted))
                 } else {
                     if list[i].renamed {
                         out.push(0)
-                        out.push_bytes(list[i].old_path)
+                        out.push_bytes(show.tail(list[i].old_path))
                         out.push(0)
                     }
-                    out.push_bytes(list[i].path)
+                    out.push_bytes(show.tail(list[i].path))
                 }
                 out.push(stop)
             }
@@ -1039,6 +1297,6 @@ pub fn heading(mut out: Vec<u8>, v: bgit.vault.Vault, show: Show, list: [bgit.co
         if show.short_stat { write_total(mut out, rows) }
         apart = true
     }
-    if show.summary { if write_summary(mut out, list, show.quote) { apart = true } }
+    if show.summary { if write_summary(mut out, list, show) { apart = true } }
     apart
 }
