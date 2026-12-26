@@ -61,6 +61,8 @@ If a machine inside Tailscale should not reach bgit, such as one that faces the 
 - Pushes to that repository wait 30 seconds and are then refused. Other repositories take pushes.
 - Clone, fetch and receive go on working, and the server can be restarted.
 
+Do not run `git repack -a -d` or `git gc --prune=now` in a repository people are sending to. Both can take away pieces of a version that is just arriving, with Git's own server too. `bgit gc` and a plain `git gc` do not.
+
 Before `gc` removes a pack it unpacks all of it and checks it against its list. If a pack, a list or a single file does not hold what it should, `gc` names it, stops and changes nothing.
 
 It can take minutes. 400 MB of files that do not compress took 2 minutes to tidy the first time and 2 seconds the next, on a busy machine with 16 threads. Run it by hand when nothing is syncing and no backup is due. Nothing runs it for you.
