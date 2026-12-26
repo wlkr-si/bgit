@@ -70,12 +70,13 @@ pub fn create(root: str, name: str) -> git.Repo needs { std.sys.Fs } fails { bgi
         let (pid, nonce) = std.sys.Fs.temp_seed(at)
         let new = "${root}/.new-${pid}-${nonce}"
         std.sys.Fs.create_dir(new)?
+        let made: Vec<bgit.ledger.Mark> = [bgit.ledger.mark(new, false)?]
         try {
-            lay(new, CONFIG)?
+            lay(new, CONFIG, .None, mut made)?
             std.sys.Fs.rename(new, at)?
         } catch {
             std.sys.IoError { kind, .. } => {
-                std.sys.Fs.remove_tree(new) ?? ()
+                bgit.ledger.undo(made)
                 if !std.sys.Fs.exists(at)? { fail bgit.Refusal { code: "failed", message: "could not make ${stem(name)} (${kind.message()})" } }
             },
         }
@@ -84,20 +85,53 @@ pub fn create(root: str, name: str) -> git.Repo needs { std.sys.Fs } fails { bgi
     git.open_bare(at)?
 }
 
-pub fn lay(dir: str, config: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn kept(book: Option<bgit.ledger.Ledger>, mut made: Vec<bgit.ledger.Mark>, path: str, whole: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let m = bgit.ledger.mark(path, whole)?
+    made.push(bgit.ledger.kept(m))
+    if book is .Some(l) { l.note([move m])? }
+}
+
+pub fn lay(dir: str, config: str, book: Option<bgit.ledger.Ledger>, mut made: Vec<bgit.ledger.Mark>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh = bgit.ledger.absent(dir)
     bgit.shelf.raise(dir)?
-    for d in ["objects/pack", "objects/info", "refs/heads", "refs/tags", "info"] { std.sys.Fs.make_dir_all(bgit.join(dir, d))? }
+    for one in fresh { kept(book, mut made, one, false)? }
+    for d in ["objects", "objects/pack", "objects/info", "refs", "refs/heads", "refs/tags", "info"] {
+        let at = bgit.join(dir, d)
+        if bgit.ledger.there(at) { continue }
+        std.sys.Fs.create_dir(at)?
+        kept(book, mut made, at, false)?
+    }
     let lines: Vec<(str, str)> = [("config", config.clone()), ("HEAD", "ref: refs/heads/main\n"), ("description", "Kept by bgit\n")]
-    for l in lines { bgit.shelf.place(bgit.join(dir, l.0), "${dir}/${l.0}.new", l.1, .Stable)? }
+    for l in lines { written(bgit.join(dir, l.0), l.1, false, book, mut made)? }
     for d in ["objects", "refs", ""] { bgit.shelf.sync_dir(bgit.join(dir, d))? }
 }
 
-pub fn suit(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, bgit.Refusal } {
+pub fn written(path: str, text: str, again: bool, book: Option<bgit.ledger.Ledger>, mut made: Vec<bgit.ledger.Mark>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !again && bgit.ledger.there(path) { fail std.sys.IoError { kind: .Exists, path: path.clone() } }
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let draft = "$path${bgit.ledger.DRAFT}$pid-$nonce"
+    if book is .Some(l) { l.note([bgit.ledger.intent(draft)])? }
+    let own: Vec<bgit.ledger.Mark> = []
+    errdefer bgit.ledger.undo(own)
+    let fd = std.sys.Fs.open(draft, .CreateNew)?
+    let wrote: Result<(), std.sys.IoError> = try {
+        own.push(bgit.ledger.mark(draft, false)?)
+        if book is .Some(l) { l.note(own)? }
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd)?
+    wrote?
+    std.sys.Fs.rename(draft, path)?
+    kept(book, mut made, path, true)?
+}
+
+pub fn suit(dir: str, book: Option<bgit.ledger.Ledger>, mut made: Vec<bgit.ledger.Mark>) needs { std.sys.Fs } fails { std.sys.IoError, bgit.Refusal } {
     let one = try { std.sys.Fs.lstat("$dir/head")?.inode == std.sys.Fs.lstat("$dir/HEAD")?.inode } catch { std.sys.IoError { .. } => false }
     if !one { return }
     let at = bgit.join(dir, "config")
     let text = "${bgit.disk.text(at)? ?? ""}\tignorecase = true\n\tprecomposeunicode = true\n"
-    bgit.shelf.place(at, "$at.new", text, .Stable)?
+    written(at, text, true, book, mut made)?
 }
 
 pub fn sweep(root: str) -> u64 needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {

@@ -5,15 +5,7 @@ pub struct Folder {
     pub made: bool
     priv dev: u64
     priv inode: u64
-    priv above: Vec<str>
-}
-
-priv fn retract(made: Vec<str>) needs { std.sys.Fs } {
-    let n = made.len()
-    while n > 0 {
-        n -= 1
-        std.sys.Fs.remove(made[n]) ?? ()
-    }
+    priv marks: Vec<bgit.ledger.Mark>
 }
 
 priv fn no(message: str) -> bgit.Refusal { bgit.Refusal { code: "refused", message: message.clone() } }
@@ -31,8 +23,13 @@ pub fn here() -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
     if !told.is_empty() && (std.path.resolve(told) ?? "") == cwd { told } else { cwd }
 }
 
-priv fn part(path: str) needs { std.sys.Fs } fails { bgit.Refusal } {
-    try { std.sys.Fs.create_dir(path)? } catch { std.sys.IoError { kind, .. } => if !(kind is .Exists) { fail no("the folder $path cannot be made (${kind.message()})") } }
+priv fn part(path: str) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    try { std.sys.Fs.create_dir(path)?; true } catch { std.sys.IoError { kind, .. } => if kind is .Exists { false } else { fail no("the folder $path cannot be made (${kind.message()})") } }
+}
+
+priv fn marked(path: str) -> bgit.ledger.Mark needs { std.sys.Fs } fails { bgit.Refusal } {
+    let at = real(path, "the folder")?
+    try { bgit.ledger.mark(at, false)? } catch { std.sys.IoError { kind, .. } => fail no("$path was taken away while bgit was making it (${kind.message()})") }
 }
 
 priv fn look(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -44,6 +41,8 @@ pub fn folder(path: str) -> Folder needs { std.sys.Fs } fails { bgit.Refusal } {
     let named = path.clone()
     while named.len() > 1 && named.ends_with("/") { named = named[0..named.len() - 1].clone() }
     let made: Vec<str> = []
+    let marks: Vec<bgit.ledger.Mark> = []
+    errdefer bgit.ledger.undo(marks)
     if look(named)? is .Some(st) {
         if !(st.kind is .Dir) { fail no("$path is not a folder, so nothing was changed") }
     } else {
@@ -51,15 +50,15 @@ pub fn folder(path: str) -> Folder needs { std.sys.Fs } fails { bgit.Refusal } {
         let lead = parts[0].clone()
         for i in 1..parts.len() {
             if !lead.is_empty() && !parts[i].is_empty() && look(lead)?.is_none() {
-                part(lead)?
-                made.push(lead.clone())
+                if part(lead)? {
+                    marks.push(marked(lead)?)
+                    made.push(lead.clone())
+                }
             }
             lead = "$lead/${parts[i]}"
         }
-        try { std.sys.Fs.create_dir(named)? } catch { std.sys.IoError { kind, .. } => {
-            retract(made)
-            fail no("the folder $path cannot be made (${kind.message()}), so nothing was changed")
-        } }
+        try { std.sys.Fs.create_dir(named)? } catch { std.sys.IoError { kind, .. } => fail no("the folder $path cannot be made (${kind.message()}), so nothing was changed") }
+        marks.push(marked(named)?)
         made.push(named.clone())
     }
     let at = real(named, "the folder")?
@@ -68,9 +67,7 @@ pub fn folder(path: str) -> Folder needs { std.sys.Fs } fails { bgit.Refusal } {
         if bgit.shelf.flush_dir(if up.is_empty() { "." } else { up }) is .Some(e) && !(e.kind is .Denied) { fail no("$path cannot be written to disk (${e.kind.message()})") }
     }
     let .Some(st) = look(at)? else { fail lost("$path was taken away while bgit was looking at it") }
-    let above: Vec<str> = []
-    for one in made { if one != named { above.push(real(one, "the folder")?) } }
-    Folder { path: at, made: made.contains(named), dev: st.dev, inode: st.inode, above }
+    Folder { path: at, made: made.contains(named), dev: st.dev, inode: st.inode, marks: move marks }
 }
 
 pub fn same(f: Folder) -> bool needs { std.sys.Fs } {
@@ -84,27 +81,7 @@ pub fn empty(f: Folder) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     try { std.sys.Fs.list_lossless(f.path)?.entries.len() == 0 && std.sys.Fs.list_lossless(f.path)?.invalid.len() == 0 } catch { std.sys.IoError { kind, .. } => fail no("${f.path} cannot be listed (${kind.message()}), so nothing was changed") }
 }
 
-priv const LAID: [str; 7] = ["HEAD", "config", "description", "packed-refs", "shallow", "index", "bgit.lock"]
-
-pub fn withdrawn(f: Folder, bare: bool) needs { std.sys.Fs } {
-    let dir = if bare { f.path.clone() } else { "${f.path}/.git" }
-    let real = try { std.sys.Fs.lstat(dir)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
-    if !same(f) || !real { return }
-    for e in std.sys.Fs.list(dir) ?? [] {
-        let at = bgit.join(dir, e.name)
-        if e.kind is .Dir {
-            if e.name == "objects" || e.name == "refs" || e.name == "logs" { std.sys.Fs.remove_tree(at) ?? () } else if e.name == "info" { std.sys.Fs.remove(at) ?? () }
-        } else if e.name.starts_with("bgit-draft-") || LAID.any({ n => e.name == n || e.name == "$n.new" || e.name == "$n.lock" }) {
-            std.sys.Fs.remove(at) ?? ()
-        }
-    }
-    if !bare { std.sys.Fs.remove(dir) ?? () }
-}
-
-pub fn unmade(f: Folder) needs { std.sys.Fs } {
-    if f.made && same(f) { std.sys.Fs.remove(f.path) ?? () }
-    retract(f.above)
-}
+pub fn unmade(f: Folder) needs { std.sys.Fs } { bgit.ledger.undo(f.marks) }
 
 pub fn rooted(root: str) fails { bgit.Refusal } {
     if root.is_empty() || root == "/" { fail no("there is no folder of files here, so nothing was changed") }

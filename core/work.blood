@@ -51,23 +51,27 @@ pub fn quiet(repo: git.Repo) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.
     }
 }
 
-pub fn init(dir: str, branch: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+pub fn init(dir: str, branch: str, book: Option<bgit.ledger.Ledger>) -> Option<Vec<bgit.ledger.Mark>> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     bgit.shelf.raise(dir)?
     let at = bgit.join(dir, ".git")
-    if std.sys.Fs.exists(at)? { return false }
+    if std.sys.Fs.exists(at)? { return .None }
+    let made: Vec<bgit.ledger.Mark> = []
+    errdefer bgit.ledger.undo(made)
     let (pid, nonce) = std.sys.Fs.temp_seed(at)
     let draft = "${dir}/.git-new-${pid}-${nonce}"
     let logs = if bgit.config.get(bgit.config.outside(), "core", "logallrefupdates").is_some() { "" } else { "\tlogallrefupdates = true\n" }
-    bgit.house.lay(draft, "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n$logs")?
+    bgit.house.lay(draft, "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n$logs", book, mut made)?
     if std.sys.Fs.exists("$draft/head") ?? false {
         let same = try { std.sys.Fs.lstat("$draft/head")?.inode == std.sys.Fs.lstat("$draft/HEAD")?.inode } catch { std.sys.IoError { .. } => false }
-        if same { bgit.shelf.place(bgit.join(draft, "config"), bgit.join(draft, "config.new"), "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n${logs}\tignorecase = true\n\tprecomposeunicode = true\n", .Stable)? }
+        if same { bgit.house.written(bgit.join(draft, "config"), "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n${logs}\tignorecase = true\n\tprecomposeunicode = true\n", true, book, mut made)? }
     }
-    bgit.shelf.place(bgit.join(draft, "HEAD"), bgit.join(draft, "HEAD.new"), "ref: refs/heads/$branch\n", .Stable)?
+    bgit.house.written(bgit.join(draft, "HEAD"), "ref: refs/heads/$branch\n", true, book, mut made)?
     bgit.shelf.sync_dir(draft)?
     std.sys.Fs.rename(draft, at)?
+    made = bgit.ledger.moved(made, draft, at)
+    if book is .Some(l) { l.note(made)? }
     bgit.shelf.sync_dir(dir)?
-    true
+    .Some(move made)
 }
 
 pub fn set_server(repo: git.Repo, url: str, branch: str) -> bool needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
@@ -94,7 +98,7 @@ priv fn fill(
     errdefer bgit.refs.unlock(held, lock)
     whole(mut store, plan.changes, new)?
     if bgit.refs.read(p.repo, p.ref_name())? != p.head { fail bgit.Refusal { code: "conflict", message: "Git moved ${p.branch} while bgit was working; nothing was changed, so try again" } }
-    bgit.lay.apply(p.repo, mut store, plan, new)?
+    bgit.lay.apply(p.repo, held, mut store, plan, new)?
     relisted(p.repo, x, plan, new)?
 }
 
@@ -243,10 +247,13 @@ pub fn find(repo: git.Repo, mut store: git.object.Store, name: str) -> Option<gi
     if kind is .Commit { .Some(to) } else { .None }
 }
 
-priv fn under(path: str, asked: Vec<str>) -> bool {
-    if asked.len() == 0 { return true }
-    for a in asked { if a == "." || path == a || path.starts_with("$a/") { return true } }
-    false
+priv fn under(path: str, asked: str) -> bool { asked.is_empty() || path == asked || path.starts_with("$asked/") }
+
+priv fn placed(base: str, word: str) -> str fails { bgit.Refusal } {
+    if word.is_empty() || word.starts_with("/") || word.starts_with(":") { fail bgit.Refusal { code: "usage", message: "'$word' is not a path from this folder, such as notes.md" } }
+    let whole = std.path.normalize("$base$word")
+    if whole == ".." || whole.starts_with("../") { fail bgit.Refusal { code: "usage", message: "$word is outside this folder's repository" } }
+    if whole == "." { "" } else if whole.ends_with("/") { whole[0..whole.len() - 1].clone() } else { whole }
 }
 
 pub fn restore(dir: str, from: git.Oid, paths: Vec<str>, dry: bool, people: str) -> Saved needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -268,15 +275,12 @@ pub fn restore(dir: str, from: git.Oid, paths: Vec<str>, dry: bool, people: str)
     let old = bgit.folder.flatten(mut store, p.head)?
     let then = bgit.folder.flatten(mut store, .Some(from))?
     let new: Vec<bgit.folder.File> = []
-    let found = paths.len() == 0
-    for f in then {
-        if under(f.path, paths) {
-            new.push(f.clone())
-            found = true
-        }
-    }
-    if !found { fail bgit.Refusal { code: "not-found", message: "that version has no ${paths[0]}" } }
-    for f in old { if !under(f.path, paths) { new.push(f.clone()) } }
+    let asked: Vec<str> = []
+    for path in paths { asked.push(placed(p.repo.prefix, path)?) }
+    for i in 0..asked.len() { if !asked[i].is_empty() && !then.any({ f => under(f.path, asked[i]) && !(f.path == asked[i] && paths[i].ends_with("/")) }) { fail bgit.Refusal { code: "not-found", message: "that version has no ${paths[i]}, so nothing was changed" } } }
+    let every = asked.len() == 0
+    for f in then { if every || asked.any({ a => under(f.path, a) }) { new.push(f.clone()) } }
+    for f in old { if !every && !asked.any({ a => under(f.path, a) }) { new.push(f.clone()) } }
     new.sort_by { a, b => a.path.cmp(b.path) }
     let plan = planned(p.repo, x, old, new)?
     if plan.changes.len() == 0 || dry {

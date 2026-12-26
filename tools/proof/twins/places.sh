@@ -148,10 +148,10 @@ grep -q dirty s; grep -q dirty ../a
 === hold places-gc-under-C
 stops() { if "$@" >/dev/null 2>&1; then return 1; fi; }
 git init -q -b main here; cd here; echo a > a; git add a; git commit -qm one; mkdir ../away
-stops $G -C ../away gc -q .
+stops $G -C ../away gc -q
 test -z "$(ls .git/objects/pack)"
 git init -q -b main ../away; ( cd ../away; echo o > o; git add o; git commit -qm o )
-$G -C ../away gc -q .
+$G -C ../away gc -q
 test -z "$(ls .git/objects/pack)"; test -n "$(ls ../away/.git/objects/pack)"
 
 === hold places-init-empty-name

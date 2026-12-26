@@ -247,9 +247,8 @@ seed; far; git clone -q --bare ../far ../fork; f=ssh://x$(cd ../fork; pwd); git 
 --- then
 $G push
 
-=== refuse one-remote-not-origin
+=== check one-remote-not-origin state
 seed; far; git remote rename origin upstream 2>/dev/null; git config --unset branch.main.remote; git config --unset branch.main.merge; other "echo x > f1; git commit -qam two; git push -q"
---- then
 $G fetch -q
 
 === refuse everyday-forms
