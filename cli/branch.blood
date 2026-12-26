@@ -149,6 +149,8 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
     if drop {
         for i in 0..words.len() { for j in 0..i { if words[i] == words[j] { fail bad("${words[i]} is named twice, so nothing was deleted") } } }
         let problem: Option<bgit.Refusal> = .None
+        let settings: Option<bgit.config.Claimed> = if far { .None } else { .Some(bgit.config.claim(repo, held, "${repo.common_dir}/config")?) }
+        defer if settings is .Some(c) { bgit.config.free(held, c) }
         for name in words {
             let whole = if far { "refs/remotes/$name" } else { "refs/heads/$name" }
             let found = bgit.names.read(repo, whole)?
@@ -178,10 +180,7 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
             let text = bgit.disk.text("${repo.common_dir}/$whole")? ?? ""
             let was = if text.starts_with("ref: ") { text[5..text.len()].trim().clone() } else { short(v, id) }
             bgit.refs.put(repo, held, whole, .Some(id.oid()), .None)?
-            if !far {
-                let path = "${repo.common_dir}/config"
-                let _ = bgit.config.save(repo, held, path, [.Drop { head: "branch", sub: name.clone() }])?
-            }
+            if settings is .Some(c) { let _ = bgit.config.land(c, bgit.config.drafted(c, [.Drop { head: "branch", sub: name.clone() }])?)? }
             std.sys.Stdio.write_out("Deleted ${if far { "remote-tracking " } else { "" }}branch $name (was $was).\n")?
         }
         bgit.refs.finish(held)?
@@ -205,42 +204,39 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
         if !bgit.refs.sound("refs/heads/$to") || to.starts_with("-") || to == "HEAD" { fail bad("'$to' is not a name a branch can have") }
         if (bgit.disk.text("${repo.common_dir}/refs/heads/$from")? ?? "").starts_with("ref:") { fail refused("$from is a symbolic ref, and renaming it is not supported") }
         let about = "Branch: renamed refs/heads/$from to refs/heads/$to"
+        let settings: Option<bgit.config.Claimed> = .None
+        let moved: Vec<u8> = []
+        defer if settings is .Some(c) { bgit.config.free(held, c) }
+        if current == .Some(from.clone()) { bgit.cli.commit.log_ready(repo, "HEAD")? }
         if from != to {
             if bgit.config.yes(bgit.config.all(repo), "core", "ignorecase", false) && lower(from) == lower(to) { fail refused("$from and $to differ only by capitals, and this disk cannot tell them apart; use git for this one") }
             if bgit.names.read(repo, "refs/heads/$to")?.is_some() && !force { fail refused("there is already a branch called $to") }
             let logs = "${repo.common_dir}/logs/refs/heads"
-            let logged = std.sys.Fs.exists("$logs/$from")?
-            if logged {
+            if std.sys.Fs.exists("$logs/$from")? {
                 bgit.cli.commit.log_ready(repo, "refs/heads/$from")?
                 let _ = std.sys.Fs.read("$logs/$from") catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "the history of $from cannot be read (${kind.message()}), so nothing was renamed" } }
             }
             let taken = bgit.names.read(repo, "refs/heads/$to")?
-            let head = "${repo.git_dir}/HEAD"
-            let top = if current == .Some(from.clone()) { bgit.refs.lock_file(repo, held, head)? } else { "" }
-            errdefer if !top.is_empty() { bgit.refs.unlock(held, top) }
-            if !top.is_empty() && git.refs.head_branch(repo)? != .Some(from.clone()) { fail refused("another program moved HEAD while bgit was working, so nothing was renamed; try again") }
-            bgit.refs.put(repo, held, "refs/heads/$to", if taken is .Some(o) { .Some(o.oid()) } else { .None }, .Some(id.oid()))?
-            if !top.is_empty() { bgit.refs.seal(top, head, "ref: refs/heads/$to\n")? }
-            if !logged { std.sys.Fs.remove("$logs/$to") ?? () }
-            if logged {
-                let parked = "$logs/${bgit.refs.park(held, from, to)?}"
-                std.sys.Fs.rename("$logs/$from", parked)?
-                std.sys.Fs.make_dir_all(std.path.parent("$logs/$to") ?? logs)?
-                let _ = bgit.refs.clear_empty("$logs/$to")?
-                std.sys.Fs.rename(parked, "$logs/$to")?
+            settings = .Some(bgit.config.claim(repo, held, "${repo.common_dir}/config")?)
+            if settings is .Some(c) { moved = bgit.config.drafted(c, [.Move { head: "branch", sub: from.clone(), to: to.clone() }])? }
+            bgit.refs.rename(repo, held, bgit.refs.Rename {
+                from: "refs/heads/$from", to: "refs/heads/$to", id: id.oid(), taken: if taken is .Some(o) { .Some(o.oid()) } else { .None }, head: if current == .Some(from.clone()) { "${repo.git_dir}/HEAD" } else { "" },
+            })?
+        }
+        let short_of: Option<str> = try {
+            bgit.cli.commit.log_move(repo, "refs/heads/$to", .Some(id), id, who, when, about)?
+            if current == .Some(from.clone()) {
+                bgit.cli.commit.log_move(repo, "HEAD", .Some(id), bgit.NONE, who, when, about)?
+                bgit.cli.commit.log_move(repo, "HEAD", if from == to { .Some(id) } else { .None }, id, who, when, about)?
             }
-            bgit.refs.put(repo, held, "refs/heads/$from", .Some(id.oid()), .None)?
+            if settings is .Some(c) { let _ = bgit.config.land(c, moved)? }
+            bgit.refs.finish(held)?
+            .None
+        } catch {
+            bgit.Refusal { message, .. } => .Some(message),
+            std.sys.IoError { kind, path } => .Some("$path: ${kind.message()}"),
         }
-        bgit.cli.commit.log_move(repo, "refs/heads/$to", .Some(id), id, who, when, about)?
-        if current == .Some(from.clone()) {
-            bgit.cli.commit.log_move(repo, "HEAD", .Some(id), bgit.NONE, who, when, about)?
-            bgit.cli.commit.log_move(repo, "HEAD", if from == to { .Some(id) } else { .None }, id, who, when, about)?
-        }
-        if from != to {
-            let path = "${repo.common_dir}/config"
-            let _ = bgit.config.save(repo, held, path, [.Move { head: "branch", sub: from.clone(), to: to.clone() }])?
-        }
-        bgit.refs.finish(held)?
+        if short_of is .Some(why) { fail bgit.Refusal { code: "failed", message: "$from is called $to now, but its history or its settings could not be written in full ($why)" } }
         return 0
     }
     let name = words[0].clone()
