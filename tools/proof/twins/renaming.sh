@@ -231,3 +231,22 @@ seed; git branch -q topic; git branch -q other; git update-ref refs/remotes/far/
 
 === check word-earlier-upstream state
 seed; git branch -q topic; git branch -q other; git update-ref refs/remotes/far/x HEAD; git switch -q topic; git switch -qc cur; git branch -q -u main topic; git branch -q -u topic cur; $G branch -u other '@{-1}@{u}' 2>&1; echo rc=$?; $G branch --unset-upstream '@{-1}@{upstream}' 2>&1; echo rc=$?; $G branch -c '@{-1}' copy 2>&1; echo rc=$?; cat .git/config; $G switch -q '@{-1}@{u}' 2>&1; echo rc=$?; $G branch -m '@{-1}@{u}' new 2>&1; echo rc=$?; cat .git/config; git status -sb
+
+=== check word-reflog state
+seed; git branch -q other; git switch -qc topic; echo t > g; git add g; git commit -qm t; git update-ref refs/remotes/far/x main; git config remote.far.url x; git config remote.far.fetch '+refs/heads/*:refs/remotes/far/*'; git switch -q other; git branch -q -u main; git switch -q main; git branch -q -u far/x topic; for c in 'switch -d @{-1}' 'switch -q topic' 'switch -q main' 'checkout @{-1}@{u}' 'switch -c n1 topic@{u}' 'switch -q main' 'switch -C main' 'checkout -B main' 'switch -t -c n2 @{-2}'; do $G $c 2>&1; echo "$c rc=$?"; done; cut -f2 .git/logs/HEAD; tail -n 1 .git/logs/refs/heads/n1 .git/logs/refs/heads/n2 | cut -f2
+
+=== check word-follow-before state
+seed; git branch -q other; git switch -qc topic; echo t > g; git add g; git commit -qm t; git update-ref refs/remotes/far/x main; git config remote.far.url x; git config remote.far.fetch '+refs/heads/*:refs/remotes/far/*'; git switch -q other; git branch -q -u main; git switch -q main; for c in 'switch -C other topic' 'switch -C other far/x' 'switch -C topic main' 'checkout --orphan zz'; do git config branch.zz.remote .; git config branch.zz.merge refs/heads/main; $G $c 2>&1; echo "$c rc=$?"; done; cat .git/config
+
+=== check word-track-nothing state
+seed; git branch -q other; git switch -qc topic; echo t > g; git add g; git commit -qm t; git update-ref refs/remotes/far/x main; git config remote.far.url x; git config remote.far.fetch '+refs/heads/*:refs/remotes/far/*'; git switch -q other; git branch -q -u main; git switch -q main; $G checkout -t 2>&1; echo rc=$?; $G checkout -t -- 2>&1; echo rc=$?
+
+=== refuse word-by-date
+seed; git branch -q other; git switch -qc topic; echo t > g; git add g; git commit -qm t; git update-ref refs/remotes/far/x main; git config remote.far.url x; git config remote.far.fetch '+refs/heads/*:refs/remotes/far/*'; git switch -q other; git branch -q -u main; git switch -q main; 
+--- then
+$G checkout 'topic@{yesterday}' f
+
+=== refuse word-base-of-two
+seed; git branch -q other; git switch -qc topic; echo t > g; git add g; git commit -qm t; git update-ref refs/remotes/far/x main; git config remote.far.url x; git config remote.far.fetch '+refs/heads/*:refs/remotes/far/*'; git switch -q other; git branch -q -u main; git switch -q main; 
+--- then
+$G switch -d main...topic
