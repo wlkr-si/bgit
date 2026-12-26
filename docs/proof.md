@@ -72,6 +72,8 @@ You can run all of this on your own repositories. [CONTRIBUTING.md](../CONTRIBUT
 
 That was done at [`ae6f844`](https://github.com/wlkr-si/bgit/commit/ae6f844). The checks were run there by the one who made the repairs. The reviewer has not looked again.
 
+The 250,000 are three rounds of that review, on three earlier builds, of `log`, `show`, `diff`, `blame` and `rev-list` only. Each round found differences, which were then fixed, refused or listed. It does not mean that 0.3.0 passed 250,000 commands of every kind.
+
 ## What can still go wrong
 
 - **A power cut can take the last line of the reflog,** as with Git. After `commit --amend` that can leave the replaced version without a name, and Git's own tidying may later remove it. A commit made by Git just before one by bgit is only as safe as Git left it.
