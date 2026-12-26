@@ -192,10 +192,10 @@ pub fn shelved(path: str, move raw: Vec<u8>) -> Shelf fails { bgit.Refusal } {
         let k = s.rows.len()
         if at == 0 && line.starts_with("# pack-refs with: ") {
             claimed = std.bytes.find(line, 0, line.len(), " sorted ") < line.len()
-        } else if line.len() == 41 && line[0] == '^' && k > 0 && s.rows[k - 1].end + 1 == at && bgit.Id.from_hex(line[1..41]) is .Some(_) {
+        } else if line.len() == 41 && line[0] == '^' && k > 0 && s.rows[k - 1].end + 1 == at && bgit.Id.spelt(line[1..41]) {
             s.rows[k - 1].to = end + 1
         } else {
-            if line.len() < 47 || line[40] != ' ' || bgit.Id.from_hex(line[0..40]).is_none() || !line[41..46].eq("refs/") || line[line.len() - 1] < 33 || std.bytes.find_byte(line, 46, line.len(), ' ') < line.len() { fail stray(path, line) }
+            if line.len() < 47 || line[40] != ' ' || !bgit.Id.spelt(line[0..40]) || !line[41..46].eq("refs/") || line[line.len() - 1] < 33 || std.bytes.find_byte(line, 46, line.len(), ' ') < line.len() { fail stray(path, line) }
             if k > 0 {
                 match std.bytes.cmp(s.name(k - 1), line[41..line.len()]) {
                     .Less => {},
@@ -220,6 +220,7 @@ priv fn packed(repo: git.Repo) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refu
         fail unread("$path cannot be read (${kind.message()}), so nothing was changed")
     } }
     if std.bytes.find_byte(raw, 0, raw.len(), 0) < raw.len() { fail bgit.damaged(path, "holds a zero byte") }
+    if raw.len() > 0 && raw[raw.len() - 1] != '\n' { fail bgit.damaged(path, "ends in the middle of a line") }
     std.bytes.validate_utf8(raw) catch { std.Malformed { .. } => fail unread("a branch or tag name in packed-refs is not UTF-8 text, which bgit cannot read; use git for this one") }
     raw
 }
@@ -297,7 +298,9 @@ pub fn other_heads(repo: git.Repo) -> Vec<bgit.Id> needs { std.sys.Fs } fails { 
 priv fn unread(why: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: why.clone() } }
 
 pub fn spellable(repo: git.Repo) needs { std.sys.Fs } fails { bgit.Refusal } {
-    let _ = shelf(repo)?
+    let raw = packed(repo)?
+    let first = raw.view_range(0, std.bytes.find_byte(raw, 0, raw.len(), '\n'))
+    if raw.len() > 0 && !(first.starts_with("# pack-refs with: ") && std.bytes.find(first, 0, first.len(), " sorted ") < first.len()) { let _ = shelved("${repo.common_dir}/packed-refs", move raw)? }
     let left: Vec<str> = [bgit.join(repo.common_dir, "refs")]
     if repo.git_dir != repo.common_dir { left.push(bgit.join(repo.git_dir, "refs")) }
     while left.len() > 0 {
@@ -348,7 +351,7 @@ pub fn survey(repo: git.Repo, prefix: str) -> Survey needs { std.sys.Fs } fails 
     loose.sort()
     let i: u64 = 0
     let order: Vec<u64> = Vec.with_capacity(s.rows.len())
-    for k in 0..s.rows.len() { if s.name(k).starts_with(prefix) { order.push(k) } }
+    for k in 0..s.rows.len() { if s.name(k).starts_with(prefix) { order.push(k) } else { let _ = s.id(k)? } }
     if !s.sorted { order.sort_by { a, b => std.bytes.cmp(s.name(a), s.name(b)) } }
     for k in order {
         let name = std.text.from_utf8_lossy(s.name(k))
@@ -456,11 +459,8 @@ priv fn parent(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, id
 
 pub fn entry(tree: [u8], name: [u8]) -> Option<(u32, bgit.Id)> fails { bgit.Refusal } {
     let at: u64 = 0
-    let last = bgit.compare.Row { mode: 0, name: 0, end: 0 }
     while at < tree.len() {
         let e = bgit.compare.row(tree, mut at)?
-        bgit.compare.follows(tree, last, e)?
-        last = e
         if e.end - e.name == name.len() && tree[e.name..e.end].eq(name) {
             if at < tree.len() { let _ = bgit.compare.row(tree, mut at)? }
             return .Some((e.mode, bgit.Id.at(tree, e.end + 1)))
@@ -469,13 +469,26 @@ pub fn entry(tree: [u8], name: [u8]) -> Option<(u32, bgit.Id)> fails { bgit.Refu
     .None
 }
 
-pub fn inside(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, path: str) -> Option<(u32, bgit.Id)> needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn orderly(tree: [u8]) fails { bgit.Refusal } {
+    let at: u64 = 0
+    let last = bgit.compare.Row { mode: 0, name: 0, end: 0 }
+    while at < tree.len() {
+        let e = bgit.compare.row(tree, mut at)?
+        bgit.compare.follows(tree, last, e)?
+        last = e
+    }
+}
+
+pub fn inside(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, path: str) -> Option<(u32, bgit.Id)> needs { std.sys.Fs } fails { bgit.Refusal } { within(v, mut r, tree, path, false)? }
+
+priv fn within(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, path: str, strict: bool) -> Option<(u32, bgit.Id)> needs { std.sys.Fs } fails { bgit.Refusal } {
     let at = tree
     let mode: u32 = 0o040000
     for part in path.split("/") {
         if part.is_empty() || part == "." { continue }
         if mode != 0o040000 { return .None }
         r.expect(v, at, bgit.vault.TREE)?
+        if strict { orderly(r.data)? }
         let .Some(e) = entry(r.data, part)? else { return .None }
         mode = e.0
         at = e.1
@@ -864,7 +877,7 @@ pub fn parse(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, text
             let part = parts[i].clone()
             if part == "." || part == ".." || (part.is_empty() && i + 1 < parts.len()) { fail unknown(text) }
         }
-        let .Some(e) = inside(v, mut r, tree, path)? else {
+        let .Some(e) = within(v, mut r, tree, path, true)? else {
             fail bgit.Refusal { code: "not-found", message: "'$path' is not in '${text[0..colon]}'" }
         }
         if path.ends_with("/") && e.0 != 0o040000 { fail bgit.Refusal { code: "not-found", message: "'$path' is not in '${text[0..colon]}'" } }
