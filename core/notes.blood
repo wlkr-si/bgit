@@ -1,0 +1,353 @@
+namespace bgit.notes
+
+priv const EMPTY: u8 = 0
+priv const NOTE: u8 = 1
+priv const SHELF: u8 = 2
+priv const DEEPER: u8 = 3
+
+@derive(Copy)
+priv struct Slot {
+    kind: u8
+    deep: u8
+    key: bgit.Id
+    held: bgit.Id
+    to: u32
+}
+
+priv const NOWHERE: Slot = Slot { kind: EMPTY, deep: 0, key: bgit.NONE, held: bgit.NONE, to: 0 }
+
+pub enum Mix { Replace, Join, Lines, Keep }
+
+pub struct Leaf {
+    pub path: Vec<u8>
+    pub mode: u32
+    pub id: bgit.Id
+}
+
+pub struct Book {
+    priv slots: Vec<Slot>
+    priv strays: Vec<Leaf>
+    priv fresh: Vec<bgit.stow.Item>
+    pub touched: bool
+}
+
+priv fn raw(id: bgit.Id) -> Vec<u8> {
+    let out: Vec<u8> = []
+    id.push_raw(mut out)
+    out
+}
+
+priv fn nibble(key: [u8], n: u64) -> u64 { (if n % 2 == 0 { key[n / 2] >> 4 } else { key[n / 2] & 15 }).to_u64() }
+
+priv fn begins(id: bgit.Id, lead: Slot) -> bool {
+    let a = raw(id)
+    let b = raw(lead.key)
+    a[0..lead.deep.to_u64()].eq(b[0..lead.deep.to_u64()])
+}
+
+pub fn Book.new() -> Book { Book { slots: std.Vec.filled(16, NOWHERE), strays: [], fresh: [], touched: false } }
+
+pub fn Book.open(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id) -> Book needs { std.sys.Fs } fails { bgit.Refusal } {
+    let b = Book.new()
+    b.unfold(v, mut r, 0, 0, Slot { kind: SHELF, deep: 0, key: bgit.NONE, held: tree, to: 0 })?
+    b
+}
+
+priv fn hexed(text: [u8]) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    let half: u8 = 0
+    for i in 0..text.len() {
+        let c = text[i]
+        let n: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        if i % 2 == 0 { half = n << 4 } else { out.push(half | n) }
+    }
+    .Some(out)
+}
+
+priv fn Book.unfold(mut b: Book, v: bgit.vault.Vault, mut r: bgit.vault.Reader, node: u64, n: u64, from: Slot) needs { std.sys.Fs } fails { bgit.Refusal } {
+    r.expect(v, from.held, bgit.vault.TREE)?
+    let data = r.data.clone()
+    let deep = from.deep.to_u64()
+    let lead = raw(from.key).view_of()[0..deep].to_vec()
+    let at: u64 = 0
+    while at < data.len() {
+        let e = bgit.compare.row(data, mut at)
+        if e.end + 21 > data.len() { fail bgit.compare.short() }
+        let name = data.view_range(e.name, e.end)
+        let id = bgit.Id.at(data, e.end + 1)
+        let tail = hexed(name)
+        if tail is .Some(rest) && name.len() == 40 - 2 * deep && (e.mode >> 12) == 8 {
+            let whole = lead.clone()
+            whole.push_bytes(rest)
+            b.settle(v, mut r, node, n, Slot { kind: NOTE, deep: 20, key: bgit.Id.at(whole, 0), held: id, to: 0 }, .Join)?
+            continue
+        }
+        if tail is .Some(rest) && name.len() == 2 && deep < 19 && bgit.compare.is_tree(e.mode) {
+            let whole = lead.clone()
+            whole.push_bytes(rest)
+            while whole.len() < 20 { whole.push(0) }
+            b.settle(v, mut r, node, n, Slot { kind: SHELF, deep: from.deep + 1, key: bgit.Id.at(whole, 0), held: id, to: 0 }, .Join)?
+            continue
+        }
+        let path: Vec<u8> = []
+        let hex = from.key.hex()
+        for k in 0..deep {
+            path.push_str(hex[2 * k..2 * k + 2])
+            path.push('/')
+        }
+        path.push_bytes(name)
+        b.strays.push(Leaf { path, mode: e.mode, id })
+    }
+}
+
+priv fn read(v: bgit.vault.Vault, mut r: bgit.vault.Reader, fresh: Vec<bgit.stow.Item>, id: bgit.Id) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
+    if id.is_none() { return [] }
+    for one in fresh { if one.id == id { return one.data.clone() } }
+    if r.load(v, id)? != bgit.vault.BLOB { return [] }
+    r.data.clone()
+}
+
+pub fn joined(old: [u8], new: [u8]) -> Vec<u8> {
+    let out = old.to_vec()
+    if out.len() > 0 && out[out.len() - 1] == '\n' { out.truncate(out.len() - 1) }
+    out.push_str("\n\n")
+    out.push_bytes(new)
+    out
+}
+
+pub fn lined(old: [u8], new: [u8]) -> Vec<u8> {
+    let all: Vec<Vec<u8>> = []
+    for text in [old.to_vec(), new.to_vec()] {
+        let at: u64 = 0
+        while at < text.len() {
+            let end = std.bytes.find_byte(text, at, text.len(), '\n')
+            if end > at { all.push(text.view_range(at, end).to_vec()) }
+            at = end + 1
+        }
+    }
+    all.sort_by { a, b => std.bytes.cmp(a, b) }
+    let out: Vec<u8> = []
+    for i in 0..all.len() {
+        if i > 0 && all[i].view_of().eq(all[i - 1]) { continue }
+        out.push_bytes(all[i])
+        out.push('\n')
+    }
+    out
+}
+
+priv fn Book.mixed(mut b: Book, v: bgit.vault.Vault, mut r: bgit.vault.Reader, old: bgit.Id, new: bgit.Id, how: Mix) -> bgit.Id needs { std.sys.Fs } fails { bgit.Refusal } {
+    if how is .Replace { return new }
+    if how is .Keep { return old }
+    if old == new && how is .Join { return old }
+    let b_text = read(v, mut r, b.fresh, new)?
+    if b_text.len() == 0 && how is .Join { return old }
+    let a_text = read(v, mut r, b.fresh, old)?
+    if a_text.len() == 0 && how is .Join { return new }
+    b.stored(if how is .Lines { lined(a_text, b_text) } else { joined(a_text, b_text) })
+}
+
+pub fn Book.stored(mut b: Book, move data: Vec<u8>) -> bgit.Id {
+    let one = bgit.stow.Item { kind: bgit.vault.BLOB, id: bgit.Id.hash_of("blob", data), data }
+    let id = one.id
+    b.fresh.push(one)
+    id
+}
+
+priv fn Book.settle(mut b: Book, v: bgit.vault.Vault, mut r: bgit.vault.Reader, top: u64, from: u64, given: Slot, how: Mix) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let key = raw(given.key)
+    let node = top
+    let n = from
+    while true {
+        let at = node * 16 + nibble(key, n)
+        let now = b.slots[at]
+        if now.kind == EMPTY {
+            b.slots[at] = given
+            return
+        }
+        if now.kind == DEEPER {
+            node = now.to.to_u64()
+            n += 1
+            continue
+        }
+        if now.kind == NOTE && given.kind == NOTE && now.key == given.key {
+            b.slots[at].held = b.mixed(v, mut r, now.held, given.held, how)?
+            if b.slots[at].held.is_none() { b.slots[at] = NOWHERE }
+            return
+        }
+        if now.kind == NOTE && given.kind == SHELF && begins(now.key, given) {
+            b.unfold(v, mut r, node, n, given)?
+            return
+        }
+        if now.kind == SHELF && begins(given.key, now) && (given.kind == NOTE || given.deep >= now.deep) {
+            b.slots[at] = NOWHERE
+            b.unfold(v, mut r, node, n, now)?
+            continue
+        }
+        let fresh = b.slots.len() / 16
+        for _ in 0..16 { b.slots.push(NOWHERE) }
+        b.slots[at] = Slot { kind: DEEPER, to: fresh.to_u32(), ..NOWHERE }
+        b.slots[fresh * 16 + nibble(raw(now.key), n + 1)] = now
+        node = fresh
+        n += 1
+    }
+}
+
+pub fn Book.get(mut b: Book, v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let key = raw(id)
+    let node: u64 = 0
+    let n: u64 = 0
+    while true {
+        let at = node * 16 + nibble(key, n)
+        let now = b.slots[at]
+        if now.kind == DEEPER {
+            node = now.to.to_u64()
+            n += 1
+            continue
+        }
+        if now.kind == SHELF && begins(id, now) {
+            b.slots[at] = NOWHERE
+            b.unfold(v, mut r, node, n, now)?
+            continue
+        }
+        return if now.kind == NOTE && now.key == id { .Some(now.held) } else { .None }
+    }
+    .None
+}
+
+pub fn Book.put(mut b: Book, v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id, blob: bgit.Id, how: Mix) needs { std.sys.Fs } fails { bgit.Refusal } {
+    b.touched = true
+    b.settle(v, mut r, 0, 0, Slot { kind: NOTE, deep: 20, key: id, held: blob, to: 0 }, how)?
+}
+
+pub fn Book.drop(mut b: Book, v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    if b.get(v, mut r, id)?.is_none() { return false }
+    b.touched = true
+    let key = raw(id)
+    let line: Vec<u64> = []
+    let node: u64 = 0
+    let n: u64 = 0
+    while true {
+        let at = node * 16 + nibble(key, n)
+        line.push(at)
+        if b.slots[at].kind != DEEPER { break }
+        node = b.slots[at].to.to_u64()
+        n += 1
+    }
+    b.slots[line[line.len() - 1]] = NOWHERE
+    while line.len() > 1 {
+        let _ = line.try_pop()
+        let up = line[line.len() - 1]
+        let inner = b.slots[up].to.to_u64()
+        let left = NOWHERE
+        let many: u64 = 0
+        for i in 0u64..16u64 {
+            if b.slots[inner * 16 + i].kind == EMPTY { continue }
+            left = b.slots[inner * 16 + i]
+            many += 1
+        }
+        if many > 1 || (many == 1 && left.kind != NOTE) { break }
+        b.slots[up] = left
+    }
+    true
+}
+
+priv fn Book.spread(b: Book, node: u64, n: u64, wide: u64) -> u64 {
+    if n % 2 != 0 || n > 2 * wide { return wide }
+    for i in 0u64..16u64 { if b.slots[node * 16 + i].kind == EMPTY || b.slots[node * 16 + i].kind == NOTE { return wide } }
+    wide + 1
+}
+
+priv fn fanned(id: bgit.Id, wide: u64, bytes: u64) -> Vec<u8> {
+    let hex = id.hex()
+    let out: Vec<u8> = []
+    for k in 0..bytes {
+        out.push_str(hex[2 * k..2 * k + 2])
+        if k < wide && k + 1 < bytes { out.push('/') }
+    }
+    out
+}
+
+priv fn Book.each(mut b: Book, v: bgit.vault.Vault, mut r: bgit.vault.Reader, node: u64, n: u64, given: u64, whole: bool, mut out: Vec<Leaf>, mut notes: Vec<(bgit.Id, bgit.Id)>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let wide = b.spread(node, n, given)
+    for i in 0u64..16u64 {
+        let at = node * 16 + i
+        while b.slots[at].kind == SHELF && (whole || n >= 2 * wide) {
+            let now = b.slots[at]
+            b.slots[at] = NOWHERE
+            b.unfold(v, mut r, node, n, now)?
+        }
+        let now = b.slots[at]
+        if now.kind == DEEPER { b.each(v, mut r, now.to.to_u64(), n + 1, wide, whole, mut out, mut notes)? } else if now.kind == NOTE {
+            notes.push((now.key, now.held))
+            out.push(Leaf { path: fanned(now.key, wide, 20), mode: 0o100644, id: now.held })
+        } else if now.kind == SHELF { out.push(Leaf { path: fanned(now.key, wide, now.deep.to_u64()), mode: 0o040000, id: now.held }) }
+    }
+}
+
+pub fn Book.all(mut b: Book, v: bgit.vault.Vault, mut r: bgit.vault.Reader) -> Vec<(bgit.Id, bgit.Id)> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Vec<Leaf> = []
+    let notes: Vec<(bgit.Id, bgit.Id)> = []
+    b.each(v, mut r, 0, 0, 0, true, mut out, mut notes)?
+    notes
+}
+
+priv fn woven(list: Vec<Leaf>, from: u64, to: u64, cut: u64, mut out: Vec<bgit.stow.Item>) -> bgit.Id {
+    let rows: Vec<Leaf> = []
+    let i = from
+    while i < to {
+        let path = list[i].path.view_of()
+        let end = std.bytes.find_byte(path, cut, path.len(), '/')
+        if end == path.len() {
+            rows.push(Leaf { path: path[cut..end].to_vec(), mode: list[i].mode, id: list[i].id })
+            i += 1
+            continue
+        }
+        let j = i + 1
+        while j < to && list[j].path.len() > end && list[j].path.view_of()[0..end + 1].eq(path[0..end + 1]) { j += 1 }
+        rows.push(Leaf { path: path[cut..end].to_vec(), mode: 0o040000, id: woven(list, i, j, end + 1, mut out) })
+        i = j
+    }
+    rows.sort_by { a, b => std.bytes.cmp(weighed(a), weighed(b)) }
+    let data: Vec<u8> = []
+    for one in rows {
+        data.push_str("${octal(one.mode)} ")
+        data.push_bytes(one.path)
+        data.push(0)
+        one.id.push_raw(mut data)
+    }
+    let id = bgit.Id.hash_of("tree", data)
+    out.push(bgit.stow.Item { kind: bgit.vault.TREE, id, data })
+    id
+}
+
+priv fn weighed(one: Leaf) -> Vec<u8> {
+    let name = one.path.clone()
+    if bgit.compare.is_tree(one.mode) { name.push('/') }
+    name
+}
+
+priv fn octal(mode: u32) -> str {
+    let out = ""
+    let n = mode
+    while n > 0 {
+        out = "${n & 7}$out"
+        n = n >> 3
+    }
+    out
+}
+
+pub fn Book.tree(mut b: Book, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut items: Vec<bgit.stow.Item>) -> bgit.Id needs { std.sys.Fs } fails { bgit.Refusal } {
+    let list: Vec<Leaf> = []
+    let notes: Vec<(bgit.Id, bgit.Id)> = []
+    b.each(v, mut r, 0, 0, 0, false, mut list, mut notes)?
+    let taken: Set<Vec<u8>> = Set.new()
+    for one in list {
+        let _ = taken.insert(one.path.clone())
+        for k in 0..one.path.len() { if one.path[k] == '/' { let _ = taken.insert(one.path.view_range(0, k).to_vec()) } }
+    }
+    for one in b.strays { if !taken.contains(one.path) { list.push(Leaf { path: one.path.clone(), mode: one.mode, id: one.id }) } }
+    list.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    for one in std.mem.take(mut b.fresh) { items.push(bgit.stow.Item { kind: one.kind, id: one.id, data: one.data.clone() }) }
+    woven(list, 0, list.len(), 0, mut items)
+}

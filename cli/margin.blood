@@ -1,0 +1,434 @@
+namespace bgit.cli.margin
+
+priv const VERBS: [str; 10] = ["list", "add", "copy", "append", "edit", "show", "merge", "remove", "prune", "get-ref"]
+
+pub layer Caught(move held: std.sync.Shared<std.sync.Mutex<Vec<u8>>>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in(mut into)? }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { std.sync.Shared.with_mutex(held) { mut out => out.push_bytes(bytes) } }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(bytes)? }
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(s) }
+    fn is_tty(fd: i32) -> bool { fd != 1 && std.sys.Stdio.is_tty(fd) }
+}
+
+pub fn die(text: str) -> bgit.Refusal { bgit.cli.stand.die(text) }
+
+priv fn many() -> bgit.Refusal { bgit.cli.stand.usage("too many arguments") }
+
+pub struct Desk {
+    pub d: bgit.view.ask.Desk
+    pub r: bgit.vault.Reader
+    pub ref: str
+}
+
+pub fn widened(name: str) -> str { if name.starts_with("refs/notes/") { name.clone() } else if name.starts_with("notes/") { "refs/$name" } else { "refs/notes/$name" } }
+
+pub fn opened(given: Option<str>) -> Desk needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let d = bgit.cli.stand.opened("notes")?
+    let ref = if given is .Some(name) { widened(name) } else { std.sys.Env.var("GIT_NOTES_REF") ?? bgit.config.get(d.home.text, "core", "notesref") ?? "refs/notes/commits" }
+    Desk { d, r: bgit.vault.Reader.new(), ref }
+}
+
+pub fn Desk.within(k: Desk, verb: str) fails { bgit.Refusal } { if !k.ref.starts_with("refs/notes/") { fail die("refusing to $verb notes in ${k.ref} (outside of refs/notes/)") } }
+
+pub fn Desk.book(mut k: Desk, v: bgit.vault.Vault, ref: str, writes: bool) -> bgit.notes.Book needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let got: Option<Option<bgit.view.revs.Hit>> = try k.d.find.find(v, ref, .Any, false)
+    let .Some(hit) = got ?? .None else { return bgit.notes.Book.new() }
+    if writes && k.d.find.store.id(ref)?.is_none() { fail die("Cannot use notes ref $ref") }
+    let tree: Option<bgit.Id> = try bgit.names.peel(v, mut k.r, hit.id, bgit.vault.TREE)
+    let .Some(top) = tree else { fail die("Failed to read notes tree referenced by $ref (${hit.id.hex()})") }
+    bgit.notes.Book.open(v, mut k.r, top)?
+}
+
+pub fn Desk.aim(mut k: Desk, v: bgit.vault.Vault, word: str) -> Option<bgit.Id> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } { if k.d.find.find(v, word, .Any, false)? is .Some(hit) { .Some(hit.id) } else { .None } }
+
+priv fn Desk.sure(mut k: Desk, v: bgit.vault.Vault, word: str) -> bgit.Id needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } { k.aim(v, word)? ?? { fail die("failed to resolve '$word' as a valid ref.") } }
+
+pub fn Desk.text(mut k: Desk, v: bgit.vault.Vault, id: bgit.Id) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
+    k.r.expect(v, id, bgit.vault.BLOB)?
+    k.r.data.clone()
+}
+
+pub fn Desk.commit(mut k: Desk, v: bgit.vault.Vault, mut b: bgit.notes.Book, parents: Vec<bgit.Id>, words: str) -> bgit.Id needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let items: Vec<bgit.stow.Item> = []
+    let tree = b.tree(v, mut k.r, mut items)?
+    let text = "tree ${tree.hex()}\n"
+    for one in parents { text.push("parent ${one.hex()}\n") }
+    let repo = k.d.home.repo
+    for role in ["AUTHOR", "COMMITTER"] { text.push("${std.text.ascii_lower_str(role)} ${bgit.cli.commit.person(repo, role)?} ${if role == "AUTHOR" { bgit.cli.commit.moment(repo, role)? } else { bgit.cli.commit.moment_now(role)? }}\n") }
+    let raw: Vec<u8> = std.bytes.of_str("$text\n$words")
+    let one = bgit.cli.stand.item(bgit.vault.COMMIT, raw)
+    let id = one.id
+    items.push(one)
+    bgit.cli.stand.keep(repo, v, items)?
+    id
+}
+
+priv fn Desk.settle(mut k: Desk, v: bgit.vault.Vault, mut b: bgit.notes.Book, words: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark, std.sys.Stdio } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if !b.touched { return }
+    let was = k.d.find.store.id(k.ref)?
+    if was is .Some(id) {
+        let kind = k.r.load(v, id)?
+        if kind != bgit.vault.COMMIT { fail bgit.cli.stand.stop(128, "error: Object ${id.hex()} not a commit\nfatal: Failed to find/parse commit ${k.ref}") }
+    }
+    if !bgit.refs.sound(k.ref) { fail die("update_ref failed for ref '${k.ref}': refusing to update ref with bad name '${k.ref}'") }
+    bgit.cli.stand.renames(k.d.home.repo)?
+    let id = k.commit(v, mut b, if was is .Some(one) { [one] } else { [] }, "$words\n")?
+    bgit.refs.move_all(k.d.home.repo, bgit.cli.stand.teller(k.d.home.text)?, [bgit.refs.Change { name: k.ref.clone(), old: .Some(was), new: .Some(id), about: "notes: $words" }])?
+}
+
+priv struct Said {
+    text: Vec<u8>
+    given: bool
+    edits: bool
+    gap: Option<str>
+    empty: bool
+    keeps: bool = false
+}
+
+priv const TELLS: [str; 9] = ["-m --message=", "-F --file=", "-c --reedit-message=", "-C --reuse-message=", "-e --edit", "--allow-empty", "-f --force", "--separator?", "--stripspace"]
+
+priv fn spaced(mut out: Vec<u8>, gap: Option<str>) {
+    let .Some(text) = gap else { return }
+    out.push_str(text)
+    if !text.ends_with("\n") { out.push('\n') }
+}
+
+priv fn Desk.told(mut k: Desk, v: bgit.vault.Vault, g: bgit.view.opts.Given) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let s = Said { text: [], given: false, edits: g.has("-e"), gap: .Some("\n"), empty: g.has("--allow-empty") }
+    let strip: Option<bool> = .None
+    for f in g.flags {
+        if f.name == "--separator" { s.gap = if f.off { .None } else if f.given { .Some(f.value.clone()) } else { .Some("\n") } }
+        if f.name == "--stripspace" { strip = .Some(!f.off) }
+        if f.name == "-c" { s.edits = true }
+    }
+    s.keeps = strip == .Some(false)
+    for f in g.flags {
+        if !["-m", "-F", "-c", "-C"].any({ one => one == f.name }) || f.off { continue }
+        s.given = true
+        if s.text.len() > 0 { spaced(mut s.text, s.gap) }
+        if f.name == "-m" { s.text.push_str(f.value) } else if f.name == "-F" {
+            let raw = try { if f.value == "-" { bgit.disk.input()? } else { std.sys.Fs.read(f.value)? } } catch { std.sys.IoError { kind, .. } => fail die(if f.value == "-" { "cannot read '-': ${kind.message()}" } else { "could not open or read '${f.value}': ${kind.message()}" }) }
+            s.text.push_bytes(raw)
+        } else {
+            let id = k.sure(v, f.value)?
+            if k.r.load(v, id)? != bgit.vault.BLOB { fail die("cannot read note data from non-blob object '${f.value}'.") }
+            s.text.push_bytes(k.r.data)
+        }
+        if strip ?? (f.name == "-m" || f.name == "-F") { s.text = bgit.cli.commit.tidied(s.text, "") }
+    }
+    s
+}
+
+priv fn remarked(mark: str, text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        out.push_str(mark)
+        if end > at && text[at] != '\t' { out.push(' ') }
+        out.push_bytes(text[at..end])
+        out.push('\n')
+        at = end + 1
+    }
+    out
+}
+
+priv fn pictured(id: bgit.Id) -> Vec<u8> needs { bgit.view.look.Screen, bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let held = std.sync.Shared.new(std.sync.Mutex.new(Vec<u8>.new()))
+    let code = provide { Caught(held.share()) } { bgit.view.told(["show", "--stat", "--no-notes", id.hex()], false) }
+    let out = std.sync.Shared.with_mutex(held) { mut b => std.mem.take(mut b) }
+    let _ = std.sync.Shared.release_mutex(move held)
+    if code != 0 { fail bgit.cli.stand.no("the object could not be shown for the editor") }
+    out
+}
+
+priv fn Desk.written(mut k: Desk, v: bgit.vault.Vault, id: bgit.Id, mut s: Said, old: Option<bgit.Id>) needs { bgit.view.look.Screen, bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if !s.edits && s.given { return }
+    let repo = k.d.home.repo
+    let mark = bgit.cli.commit.comment_mark(k.d.home.text)?
+    let note = "${repo.git_dir}/NOTES_EDITMSG"
+    let text: Vec<u8> = if s.given { s.text.clone() } else if old is .Some(was) { k.text(v, was)? } else { [] }
+    if !std.sys.Stdio.is_tty(0) && std.sys.Env.var("GIT_EDITOR").is_none() && bgit.config.get(k.d.home.text, "core", "editor").is_none() && std.sys.Env.var("VISUAL").is_none() && std.sys.Env.var("EDITOR").is_none() { fail bgit.cli.stand.usage("there is no note; use -m") }
+    text.push('\n')
+    text.push_bytes(remarked(mark, "\nWrite/edit the notes for the following object:\n\n"))
+    text.push_bytes(remarked(mark, pictured(id)?))
+    bgit.disk.lay(note, text)?
+    try { bgit.cli.commit.edited(repo, note, "fatal: please supply the note contents using either -m or -F option")? } catch {
+        bgit.Refusal { code, message } => fail if code == "stopped" { bgit.cli.stand.stop(128, message.trim()) } else { bgit.Refusal { code, message } },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path: path.clone() },
+    }
+    s.text = bgit.disk.bytes(note)?
+    if !s.keeps { s.text = bgit.cli.commit.tidied(s.text, mark) }
+    std.sys.Fs.remove(note) ?? ()
+}
+
+priv fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+priv fn list(mut k: Desk, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let g = bgit.view.opts.read("notes list", args, [], false)?
+    if g.words.len() > 1 { fail many() }
+    k.within("list")?
+    let v = k.d.vault()?
+    defer bgit.vault.close(move v)
+    let b = k.book(v, k.ref, false)?
+    let out: Vec<u8> = []
+    if g.words.len() == 1 {
+        let id = k.sure(v, g.words[0])?
+        let .Some(note) = b.get(v, mut k.r, id)? else {
+            bgit.cli.stand.complain("no note found for object ${id.hex()}.")
+            return 1
+        }
+        out.push_str("${note.hex()}\n")
+    } else { for one in b.all(v, mut k.r)? {
+        out.push_str("${one.1.hex()} ${one.0.hex()}\n")
+        bgit.view.ask.brim(mut out)?
+    } }
+    bgit.out.put(out)?
+    0
+}
+
+priv fn show(mut k: Desk, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let g = bgit.view.opts.read("notes show", args, [], false)?
+    if g.words.len() > 1 { fail many() }
+    k.within("show")?
+    let v = k.d.vault()?
+    defer bgit.vault.close(move v)
+    let id = k.sure(v, if g.words.len() == 1 { g.words[0].clone() } else { "HEAD" })?
+    let b = k.book(v, k.ref, false)?
+    let .Some(note) = b.get(v, mut k.r, id)? else {
+        bgit.cli.stand.complain("no note found for object ${id.hex()}.")
+        return 1
+    }
+    bgit.out.put(k.text(v, note)?)?
+    0
+}
+
+priv fn Desk.entered(mut k: Desk, v: bgit.vault.Vault, mut b: bgit.notes.Book, id: bgit.Id, s: Said, verb: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if s.text.len() > 0 || s.empty {
+        let blob = b.stored(s.text.clone())
+        b.put(v, mut k.r, id, blob, .Replace)?
+        k.settle(v, mut b, "Notes added by 'git notes $verb'")?
+        return
+    }
+    warn("Removing note for object ${id.hex()}")
+    let _ = b.drop(v, mut k.r, id)?
+    k.settle(v, mut b, "Notes removed by 'git notes $verb'")?
+}
+
+priv fn add(mut k: Desk, args: [str]) -> u8 needs { bgit.view.look.Screen, bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = bgit.view.opts.read("notes add", args, TELLS, false)?
+    if g.words.len() > 1 { fail many() }
+    let v = k.d.vault()?
+    defer bgit.vault.close(move v)
+    let s = k.told(v, g)?
+    let id = k.sure(v, if g.words.len() == 1 { g.words[0].clone() } else { "HEAD" })?
+    k.within("add")?
+    let b = k.book(v, k.ref, true)?
+    let old = b.get(v, mut k.r, id)?
+    if old.is_some() {
+        if !g.has("-f") {
+            if s.given {
+                bgit.cli.stand.complain("Cannot add notes. Found existing notes for object ${id.hex()}. Use '-f' to overwrite existing notes")
+                return 1
+            }
+            k.written(v, id, mut s, old)?
+            k.entered(v, mut b, id, s, "edit")?
+            return 0
+        }
+        warn("Overwriting existing notes for object ${id.hex()}")
+    }
+    k.written(v, id, mut s, old)?
+    k.entered(v, mut b, id, s, "add")?
+    0
+}
+
+priv fn change(mut k: Desk, verb: str, args: [str]) -> u8 needs { bgit.view.look.Screen, bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = bgit.view.opts.read("notes $verb", args, TELLS, false)?
+    if g.has("-f") { fail bgit.cli.stand.usage("bgit notes $verb does not take -f") }
+    if g.words.len() > 1 { fail many() }
+    let v = k.d.vault()?
+    defer bgit.vault.close(move v)
+    let s = k.told(v, g)?
+    if s.given && verb == "edit" { warn("The -m/-F/-c/-C options have been deprecated for the 'edit' subcommand.\nPlease use 'git notes add -f -m/-F/-c/-C' instead.") }
+    let id = k.sure(v, if g.words.len() == 1 { g.words[0].clone() } else { "HEAD" })?
+    k.within(verb)?
+    let b = k.book(v, k.ref, true)?
+    let old = b.get(v, mut k.r, id)?
+    k.written(v, id, mut s, if verb == "edit" { old } else { .None })?
+    if verb == "append" && old is .Some(note) {
+        let all = k.text(v, note)?
+        if s.text.len() > 0 && all.len() > 0 { spaced(mut all, s.gap) }
+        all.push_bytes(s.text)
+        s.text = all
+    }
+    k.entered(v, mut b, id, s, verb)?
+    0
+}
+
+priv fn every(set: str, key: str) -> Vec<str> { bgit.config.every(set, "notes", key) }
+
+priv fn Desk.follows(mut k: Desk, command: str) -> (Vec<str>, bgit.notes.Mix) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    let set = k.d.home.text.clone()
+    let mode = std.sys.Env.var("GIT_NOTES_REWRITE_MODE") ?? bgit.config.get(set, "notes", "rewritemode") ?? "concatenate"
+    let how: bgit.notes.Mix = match mode {
+        "overwrite" => .Replace,
+        "ignore" => .Keep,
+        "concatenate" => .Join,
+        "cat_sort_uniq" => .Lines,
+        _ => fail bgit.cli.stand.no("'$mode' is not a way to join notes that bgit knows"),
+    }
+    let names: Vec<str> = []
+    let globs: Vec<str> = if std.sys.Env.var("GIT_NOTES_REWRITE_REF") is .Some(text) { text.split(":") } else if bgit.config.yes(set, "notes.rewrite", command, true) { every(set, "rewriteref") } else { [] }
+    for one in globs {
+        if one.is_empty() { continue }
+        if !one.starts_with("refs/notes/") {
+            bgit.view.revs.warn("Refusing to rewrite notes in $one (outside of refs/notes/)")
+            continue
+        }
+        if !(one.contains("*") || one.contains("?") || one.contains("[")) {
+            if !names.contains(one) { names.push(one.clone()) }
+            continue
+        }
+        for t in k.d.find.store.list("refs/notes/")? { if bgit.wild.matches(one, t.name, false, false) && !names.contains(t.name) { names.push(t.name.clone()) } }
+    }
+    (names, how)
+}
+
+priv fn copy(mut k: Desk, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = bgit.view.opts.read("notes copy", args, ["-f --force", "--stdin", "--for-rewrite="], false)?
+    let force = g.has("-f")
+    let v = k.d.vault()?
+    defer bgit.vault.close(move v)
+    if g.has("--stdin") || g.last("--for-rewrite").is_some() {
+        if g.words.len() > 0 { fail many() }
+        return k.streamed(v, g.last("--for-rewrite"), force)?
+    }
+    if g.words.len() == 0 { fail bgit.cli.stand.usage("too few arguments") }
+    if g.words.len() > 2 { fail many() }
+    let from = k.sure(v, g.words[0])?
+    let to = k.sure(v, if g.words.len() == 2 { g.words[1].clone() } else { "HEAD" })?
+    k.within("copy")?
+    let b = k.book(v, k.ref, true)?
+    if b.get(v, mut k.r, to)?.is_some() {
+        if !force {
+            bgit.cli.stand.complain("Cannot copy notes. Found existing notes for object ${to.hex()}. Use '-f' to overwrite existing notes")
+            return 1
+        }
+        warn("Overwriting existing notes for object ${to.hex()}")
+    }
+    let .Some(note) = b.get(v, mut k.r, from)? else {
+        bgit.cli.stand.complain("missing notes on source object ${from.hex()}. Cannot copy.")
+        return 1
+    }
+    b.put(v, mut k.r, to, note, .Replace)?
+    k.settle(v, mut b, "Notes added by 'git notes copy'")?
+    0
+}
+
+priv fn Desk.streamed(mut k: Desk, v: bgit.vault.Vault, command: Option<str>, force: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let how: bgit.notes.Mix = .Replace
+    let names: Vec<str> = [k.ref.clone()]
+    if command is .Some(verb) {
+        let (all, mix) = k.follows(verb)?
+        names = all
+        how = mix
+        if names.len() == 0 { return 0 }
+    } else { k.within("copy")? }
+    let pairs: Vec<(bgit.Id, bgit.Id, str)> = []
+    let text = bgit.disk.input()?
+    for row in std.text.from_utf8_lossy(text).split("\n") {
+        if row.is_empty() { continue }
+        let words = row.split(" ")
+        if words.len() < 2 || words[0].is_empty() || words[1].is_empty() { fail die("malformed input line: '$row'.") }
+        let from = k.sure(v, words[0].trim())?
+        let to = k.sure(v, words[1].trim())?
+        pairs.push((from, to, "from '${words[0].trim()}' to '${words[1].trim()}'"))
+    }
+    let wrong = false
+    for name in names {
+        k.ref = name.clone()
+        let b = k.book(v, name, true)?
+        for one in pairs {
+            let old = b.get(v, mut k.r, one.1)?
+            if command.is_none() && !force && old.is_some() {
+                bgit.cli.stand.complain("failed to copy notes ${one.2}")
+                wrong = true
+                continue
+            }
+            if b.get(v, mut k.r, one.0)? is .Some(note) { b.put(v, mut k.r, one.1, note, how)? } else if command.is_none() && old.is_some() { let _ = b.drop(v, mut k.r, one.1)? }
+        }
+        k.settle(v, mut b, "Notes added by 'git notes copy'")?
+    }
+    if wrong { 1 } else { 0 }
+}
+
+priv fn remove(mut k: Desk, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = bgit.view.opts.read("notes remove", args, ["--ignore-missing", "--stdin"], false)?
+    k.within("remove")?
+    let v = k.d.vault()?
+    defer bgit.vault.close(move v)
+    let b = k.book(v, k.ref, true)?
+    let names = g.words.clone()
+    if names.len() == 0 && !g.has("--stdin") { names.push("HEAD") }
+    if g.has("--stdin") { for row in std.text.from_utf8_lossy(bgit.disk.input()?).split("\n") { if !row.is_empty() { names.push(row.trim_end().clone()) } } }
+    let wrong = false
+    for name in names {
+        let .Some(id) = k.aim(v, name)? else {
+            bgit.cli.stand.complain("Failed to resolve '$name' as a valid ref.")
+            wrong = true
+            continue
+        }
+        if b.drop(v, mut k.r, id)? { warn("Removing note for object $name") } else {
+            warn("Object $name has no note")
+            if !g.has("--ignore-missing") { wrong = true }
+        }
+    }
+    if wrong { return 1 }
+    k.settle(v, mut b, "Notes removed by 'git notes remove'")?
+    0
+}
+
+priv fn prune(mut k: Desk, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = bgit.view.opts.read("notes prune", args, ["-n --dry-run", "-v --verbose"], false)?
+    if g.words.len() > 0 { fail many() }
+    k.within("prune")?
+    let v = k.d.vault()?
+    defer bgit.vault.close(move v)
+    let b = k.book(v, k.ref, true)?
+    let gone: Vec<bgit.Id> = []
+    for one in b.all(v, mut k.r)? { if !v.has(one.0) { gone.push(one.0) } }
+    let out = ""
+    for id in gone {
+        if g.has("-n") || g.has("-v") { out.push("${id.hex()}\n") }
+        if !g.has("-n") { let _ = b.drop(v, mut k.r, id)? }
+    }
+    bgit.out.put(out)?
+    k.settle(v, mut b, "Notes removed by 'git notes prune'")?
+    0
+}
+
+pub fn run(args: [str]) -> u8 needs { bgit.view.look.Screen, bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let lead: u64 = 0
+    while lead < args.len() && args[lead].starts_with("-") { lead += if args[lead] == "--ref" { 2 } else { 1 } }
+    lead = std.num.min(lead, args.len())
+    let g = bgit.view.opts.read("notes", args[0..lead], ["--ref="], false)?
+    let verb = if lead < args.len() { args[lead].clone() } else { "list" }
+    if !VERBS.any({ one => one == verb }) { fail bgit.cli.stand.usage("bgit notes does not know '$verb'") }
+    let rest = args[std.num.min(lead + 1, args.len())..args.len()]
+    let k = opened(g.last("--ref"))?
+    match verb {
+        "list" => list(mut k, rest)?,
+        "show" => show(mut k, rest)?,
+        "add" => add(mut k, rest)?,
+        "append" | "edit" => change(mut k, verb, rest)?,
+        "copy" => copy(mut k, rest)?,
+        "remove" => remove(mut k, rest)?,
+        "prune" => prune(mut k, rest)?,
+        "merge" => bgit.cli.marry.run(mut k, rest)?,
+        _ => {
+            if rest.len() > 0 { fail many() }
+            bgit.out.put("${k.ref}\n")?
+            0
+        },
+    }
+}
