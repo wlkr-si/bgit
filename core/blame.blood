@@ -12,6 +12,34 @@ pub struct Given {
     pub path: str
     pub seg: Seg
     pub before: Option<(u32, str)>
+    pub edge: bool = false
+}
+
+pub struct Hunt {
+    pub moves: bool = false
+    pub copies: u8 = 0
+    pub move_least: u64 = 20
+    pub copy_least: u64 = 40
+    pub over: Set<u32> = Set.new()
+}
+
+priv struct Origin {
+    path: str
+    segs: Vec<Seg>
+}
+
+priv struct Hit {
+    at: u64
+    count: u64
+    from: u64
+    score: u64
+    path: str
+}
+
+priv struct Scan {
+    text: Vec<u8>
+    starts: Vec<u32>
+    work: bgit.lines.Work
 }
 
 priv struct Pair {
@@ -36,13 +64,14 @@ pub fn sort_at(h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.R
     e.0 >> 12
 }
 
-priv fn differ(h: bgit.history.History, v: bgit.vault.Vault, path: str, pairs: [(u32, u32)], way: u8) -> Vec<Pair> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+priv fn differ(h: bgit.history.History, v: bgit.vault.Vault, path: str, pairs: [(u32, u32)], way: u8, ease: u8) -> Vec<Pair> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let size: u64 = std.num.clamp(pairs.len() / 64, 1, 16)
     let parts = std.tasks.run_workers(std.num.clamp(pairs.len() / 2, 1, std.tasks.Tasks.width())) { _n =>
         let r = bgit.vault.Reader.new()
         let w = bgit.lines.Work.new()
         w.way = way
+        w.ease = ease
         let out: Vec<Pair> = []
         let trouble: Option<bgit.Refusal> = .None
         while trouble.is_none() {
@@ -143,11 +172,11 @@ priv fn between(
 }
 
 priv fn whole_table(
-    mut s: bgit.same.Same, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, path: str, from: [u32], first_only: bool, way: u8,
+    mut s: bgit.same.Same, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, path: str, from: [u32], first_only: bool, way: u8, ease: u8, since: Option<i64>,
 ) -> Map<(u32, u32), Vec<bgit.lines.Edit>> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     let pairs: Vec<(u32, u32)> = []
     for n in s.trace(mut h, v, mut r, from)? {
-        if s.verdict_of(n) is .Some(_) { continue }
+        if s.verdict_of(n) is .Some(_) || aged(h, n, since) { continue }
         let many = if first_only { std.num.min(h.parents(n), 1) } else { h.parents(n) }
         for k in 0..many {
             let p = h.parent(n, k)
@@ -158,19 +187,22 @@ priv fn whole_table(
         }
     }
     let table: Map<(u32, u32), Vec<bgit.lines.Edit>> = Map.new()
-    for one in move differ(h, v, path, pairs, way)? {
+    for one in move differ(h, v, path, pairs, way, ease)? {
         let Pair { child, parent, edits } = move one
         table.insert((child, parent), move edits)
     }
     table
 }
 
+priv fn aged(h: bgit.history.History, n: u32, since: Option<i64>) -> bool { if since is .Some(limit) { h.time(n) < limit } else { false } }
+
 pub fn trace(
-    mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, start: u32, path: str, move first: Vec<Seg>, first_only: bool, way: u8,
+    mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, start: u32, path: str, move first: Vec<Seg>, first_only: bool, way: u8, ease: u8 = 0, since: Option<i64> = .None,
 ) -> Vec<Given> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     let done: Vec<Given> = []
     let near = bgit.lines.Work.new()
     near.way = way
+    near.ease = ease
     let groups: Vec<Group> = [Group { path: path.clone(), at: Map.new() }]
     groups[0].at.insert(start, move first)
     while groups.try_pop() is .Some(g) {
@@ -190,12 +222,16 @@ pub fn trace(
                 wide = true
                 let rest = w.queued()
                 rest.push(n)
-                table = whole_table(mut s, mut h, v, mut r, g.path, rest, first_only, way)?
+                table = whole_table(mut s, mut h, v, mut r, g.path, rest, first_only, way, ease, since)?
             }
             if !wide { s.settle(mut h, v, mut r, w, n)? }
             let .Some(segs) = g.at.remove(n) else { continue }
             tidy(mut segs)
             let hand = segs
+            if aged(h, n, since) {
+                for one in hand { done.push(Given { commit: .Some(n), path: g.path.clone(), seg: one, before: .None, edge: true }) }
+                continue
+            }
             let many = if first_only { std.num.min(h.parents(n), 1) } else { h.parents(n) }
             if s.verdict_of(n) is .Some(k) {
                 let p = h.parent(n, k)
@@ -261,6 +297,7 @@ pub fn trace(
                 }
                 let work = bgit.lines.Work.new()
                 work.way = way
+                work.ease = ease
                 pass(compare(mut work, a, b), hand, mut up, mut stay)
                 hand = move stay
                 if up.len() == 0 { continue }
@@ -272,6 +309,217 @@ pub fn trace(
                 groups[i].at.insert(p, move had)
             }
             for one in hand { done.push(Given { commit: .Some(n), path: g.path.clone(), seg: one, before: before.clone() }) }
+        }
+    }
+    done.sort_by { a, b => a.seg.line.cmp(b.seg.line) }
+    done
+}
+
+priv fn Scan.score(s: Scan, line: u64, count: u64) -> u64 {
+    let n: u64 = 1
+    for c in s.text.view_range(s.starts[line].to_u64(), s.starts[line + count].to_u64()) { if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { n += 1 } }
+    n
+}
+
+priv fn Scan.sift(s: Scan, mut hand: Vec<Seg>, mut small: Vec<Seg>, least: u64) {
+    let kept: Vec<Seg> = []
+    for one in hand { if s.score(one.line, one.count) <= least { small.push(one) } else { kept.push(one) } }
+    hand = move kept
+}
+
+priv fn Scan.seek(mut s: Scan, seg: Seg, data: [u8], path: str, mut best: Option<Hit>) {
+    let own = s.text.view_range(s.starts[seg.line].to_u64(), s.starts[seg.line + seg.count].to_u64())
+    let (t, p) = (0u64, 0u64)
+    let edits = compare(mut s.work, data, own)
+    for i in 0..edits.len() + 1 {
+        let end = if i < edits.len() { edits[i].b } else { seg.count }
+        if t < end {
+            let score = s.score(seg.line + t, end - t)
+            let least = if best is .Some(had) { had.score } else { 0 }
+            if score >= least { best = .Some(Hit { at: t, count: end - t, from: p, score, path: path.clone() }) }
+        }
+        if i < edits.len() {
+            t = edits[i].b_end
+            p = edits[i].a_end
+        }
+    }
+}
+
+priv fn parted(seg: Seg, hit: Hit, mut left: Vec<Seg>) -> Seg {
+    if hit.at > 0 { left.push(Seg { line: seg.line, count: hit.at, from: seg.from }) }
+    let end = hit.at + hit.count
+    if end < seg.count { left.push(Seg { line: seg.line + end, count: seg.count - end, from: seg.from + end }) }
+    Seg { line: seg.line + hit.at, count: hit.count, from: hit.from }
+}
+
+priv fn give(mut at: Map<u32, Vec<Origin>>, n: u32, path: str, segs: Vec<Seg>) {
+    if segs.len() == 0 { return }
+    let all = at.remove(n) ?? []
+    let k = all.find_index { one => one.path == path }
+    if k is .Some(i) { for one in segs { all[i].segs.push(one) } } else { all.push(Origin { path: path.clone(), segs: segs.clone() }) }
+    at.insert(n, move all)
+}
+
+priv fn bytes_of(h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, n: u32, path: str) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let .Some(id) = blob_at(h, v, mut r, n, path)? else { return [] }
+    r.expect(v, id, bgit.vault.BLOB)?
+    r.data.clone()
+}
+
+pub fn hunt(
+    mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, start: u32, path: str, move first: Vec<Seg>, first_only: bool, way: u8, ease: u8, since: Option<i64>, how: Hunt, text: [u8], starts: Vec<u32>,
+) -> Vec<Given> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let done: Vec<Given> = []
+    let s = Scan { text: text.to_vec(), starts: starts.clone(), work: bgit.lines.Work.new() }
+    s.work.way = way
+    s.work.ease = ease
+    let near = bgit.lines.Work.new()
+    near.way = way
+    near.ease = ease
+    let at: Map<u32, Vec<Origin>> = Map.new()
+    at.insert(start, [Origin { path: path.clone(), segs: move first }])
+    let w = bgit.history.Walk.new()
+    w.start(mut h, v, mut r, start)?
+    while w.pop() is .Some(n) {
+        let all = at.remove(n) ?? []
+        for o in move all {
+            let hand = o.segs.clone()
+            hand.sort_by { x, y => x.from.cmp(y.from) }
+            if aged(h, n, since) {
+                for one in hand { done.push(Given { commit: .Some(n), path: o.path.clone(), seg: one, before: .None, edge: true }) }
+                continue
+            }
+            let many = if first_only { std.num.min(h.parents(n), 1) } else { h.parents(n) }
+            let own = blob_at(h, v, mut r, n, o.path)?
+            let kind = sort_at(h, v, mut r, n, o.path)?
+            let olds: Vec<Option<str>> = []
+            let ids: Vec<Option<bgit.Id>> = []
+            for k in 0..many {
+                h.load(v, mut r, h.parent(n, k))?
+                olds.push(.None)
+                ids.push(.None)
+            }
+            let whole = false
+            for again in [false, true] {
+                for k in 0..many {
+                    if whole || olds[k].is_some() { continue }
+                    let p = h.parent(n, k)
+                    let name = if !again { o.path.clone() } else if sort_at(h, v, mut r, p, o.path)? != 0 { continue } else {
+                        let .Some(other) = renamed(h, v, p, n, o.path)? else { continue }
+                        other
+                    }
+                    if sort_at(h, v, mut r, p, name)? != kind { continue }
+                    let id = blob_at(h, v, mut r, p, name)?
+                    if id == own {
+                        give(mut at, p, name, hand)
+                        w.push(h, p)
+                        whole = true
+                        continue
+                    }
+                    if ids.any({ one => one == id }) { continue }
+                    olds[k] = .Some(name)
+                    ids[k] = id
+                }
+            }
+            if whole { continue }
+            let before: Option<(u32, str)> = .None
+            let mine = bytes_of(h, v, mut r, n, o.path)?
+            for k in 0..many {
+                let .Some(name) = olds[k].clone() else { continue }
+                let p = h.parent(n, k)
+                if before.is_none() { before = .Some((p, name.clone())) }
+                if hand.len() == 0 { continue }
+                let up: Vec<Seg> = []
+                let stay: Vec<Seg> = []
+                pass(compare(mut near, bytes_of(h, v, mut r, p, name)?, mine), hand, mut up, mut stay)
+                hand = move stay
+                if up.len() > 0 {
+                    give(mut at, p, name, up)
+                    w.push(h, p)
+                }
+            }
+            let small: Vec<Seg> = []
+            if how.moves && !how.over.contains(n) {
+                s.sift(mut hand, mut small, how.move_least)
+                for k in 0..many {
+                    let .Some(name) = olds[k].clone() else { continue }
+                    if hand.len() == 0 { break }
+                    let p = h.parent(n, k)
+                    let data = bytes_of(h, v, mut r, p, name)?
+                    let left: Vec<Seg> = []
+                    let up: Vec<Seg> = []
+                    while hand.len() > 0 {
+                        let next: Vec<Seg> = []
+                        for one in hand {
+                            let best: Option<Hit> = .None
+                            s.seek(one, data, name, mut best)
+                            if best is .Some(hit) { if hit.score > how.move_least {
+                                up.push(parted(one, hit, mut next))
+                                continue
+                            } }
+                            left.push(one)
+                        }
+                        s.sift(mut next, mut small, how.move_least)
+                        hand = move next
+                    }
+                    hand = move left
+                    hand.sort_by { x, y => x.from.cmp(y.from) }
+                    if up.len() > 0 {
+                        give(mut at, p, name, up)
+                        w.push(h, p)
+                    }
+                }
+            }
+            if how.copies > 0 && !how.over.contains(n) {
+                if how.copy_least < how.move_least {
+                    for one in small { hand.push(one) }
+                    small.clear()
+                    hand.sort_by { x, y => x.from.cmp(y.from) }
+                }
+                s.sift(mut hand, mut small, how.copy_least)
+                for k in 0..many {
+                    if hand.len() == 0 { break }
+                    let p = h.parent(n, k)
+                    let known = olds[k].clone() ?? ""
+                    let all_files = how.copies > 2 || (how.copies == 2 && known != o.path)
+                    let walk = bgit.compare.Walker.new([])
+                    let files: Vec<str> = []
+                    for c in walk.trees(v, if all_files { bgit.NONE } else { h.tree(p) }, if all_files { h.tree(p) } else { h.tree(n) })? {
+                        let mode = if all_files { c.new_mode } else { c.old_mode }
+                        if mode == 0 || (mode >> 12) == 14 { continue }
+                        let name = bgit.text_of(c.path) ?? ""
+                        if name.is_empty() { fail bgit.Refusal { code: "unsupported", message: "a file here has a name that is not UTF-8, which bgit blame -C does not look into; use git blame" } }
+                        if name != known { files.push(name) }
+                    }
+                    let left: Vec<Seg> = []
+                    while hand.len() > 0 {
+                        let found: Vec<Option<Hit>> = std.Vec.filled(hand.len(), .None)
+                        for name in files {
+                            let data = bytes_of(h, v, mut r, p, name)?
+                            for j in 0..hand.len() {
+                                let best = std.mem.replace(mut found[j], .None)
+                                s.seek(hand[j], data, name, mut best)
+                                found[j] = move best
+                            }
+                        }
+                        let next: Vec<Seg> = []
+                        for j in 0..hand.len() {
+                            if found[j] is .Some(hit) { if hit.score > how.copy_least {
+                                give(mut at, p, hit.path, [parted(hand[j], hit, mut next)])
+                                w.push(h, p)
+                                continue
+                            } }
+                            left.push(hand[j])
+                        }
+                        s.sift(mut next, mut small, how.copy_least)
+                        hand = move next
+                    }
+                    hand = move left
+                    hand.sort_by { x, y => x.from.cmp(y.from) }
+                }
+            }
+            for one in small { hand.push(one) }
+            for one in hand { done.push(Given { commit: .Some(n), path: o.path.clone(), seg: one, before: before.clone() }) }
         }
     }
     done.sort_by { a, b => a.seg.line.cmp(b.seg.line) }
