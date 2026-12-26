@@ -56,7 +56,7 @@ tools/faults steps commit                        # one command broken at every s
 
 ## Where things are
 
-`core/` is the library and `cli/` is the command. [docs/design.md](docs/design.md) says how it works and why, and ends with a table of which file does what. New flags for `log`, `diff` and `show` are read in `cli/look.blood`. A new command is also listed there, in `run`, and in `cli/guide.blood`.
+`core/` is the library and `cli/` is the command, and `reader/` is a second one that only reads. [docs/design.md](docs/design.md) says how it works and why, and ends with a table of which file does what. A new flag for a reading command goes into the table in `cli/words.blood` and into `cli/look.blood`, once it and its pairs have been compared with Git. A new command is also listed there, in `run`, and in `cli/guide.blood`.
 
 A few rules the code follows, all in [AGENTS.md](AGENTS.md): pure Blood, never run `git` from the program, no comments and no prompts.
 
