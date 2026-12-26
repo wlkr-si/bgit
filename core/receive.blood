@@ -2,6 +2,19 @@ namespace bgit.receive
 
 priv const MANY: u64 = 64
 priv const MOST_CHANGES: u64 = 10_000
+priv const INCOMING: str = "tmp_objdir-incoming-"
+priv const TOLD: u64 = 20
+priv const LOOSE_BYTES: u64 = 8_388_608
+
+pub shareable service Hooks {
+    fn run(repo: git.Repo, rules: bgit.rules.Rules, name: str, args: Vec<str>, input: str, extra: Vec<str>) -> Ran;
+}
+
+pub struct Ran {
+    pub present: bool
+    pub good: bool
+    pub said: Vec<u8>
+}
 
 pub struct Command {
     pub name: str
@@ -18,80 +31,112 @@ pub struct Outcome {
 pub struct Done {
     pub reply: Vec<u8>
     pub outcomes: Vec<Outcome>
+    pub refused: str
 }
 
 pub struct Ask {
     pub commands: Vec<Command>
+    pub options: Vec<str>
+    pub cuts: Vec<bgit.Id>
     pub report: bool
     pub side: bool
     pub atomic: bool
     pub rest: u64
 }
 
+priv struct Row {
+    name: str
+    to: str
+    old: Option<git.Oid>
+    new: Option<git.Oid>
+    kept: Option<str>
+    problem: str
+    twin: bool
+}
+
+priv struct Talk {
+    said: Vec<u8>
+}
+
+priv fn Talk.say(mut t: Talk, line: str) { t.said.push_str("$line\n") }
+
 priv fn bad(why: str) -> bgit.Refusal { bgit.Refusal { code: "bad-request", message: why.clone() } }
 
 priv fn maybe(oid: git.Oid) -> Option<git.Oid> { if oid.is_zero() { .None } else { .Some(oid) } }
 
+priv fn hex(oid: Option<git.Oid>) -> str { if oid is .Some(o) { o.to_hex() } else { bgit.NONE.hex() } }
+
+priv fn zeros(text: [u8]) -> Option<git.Oid> { git.Oid.try_from_hex(text) }
+
 pub fn read(body: [u8]) -> Ask fails { bgit.Refusal } {
-    let a = Ask { commands: [], report: false, side: false, atomic: false, rest: 0 }
+    let a = Ask { commands: [], options: [], cuts: [], report: false, side: false, atomic: false, rest: 0 }
     let at: u64 = 0
+    let first = true
+    let optional = false
     loop {
         match bgit.wire.next(body, mut at)? {
             .Flush | .End => break,
             .Other => fail bad("the message has an unknown part"),
             .Data { from, to } => {
                 let line = body[from..to]
+                if line.starts_with("shallow ") {
+                    let .Some(id) = bgit.Id.from_hex(line[8..std.num.min(line.len(), 48)]) else { fail bad("a shallow line is not readable") }
+                    a.cuts.push(id)
+                    continue
+                }
+                if line.starts_with("push-cert") { fail bad("signed pushes are not taken here") }
                 let cut = std.bytes.find_byte(line, 0, line.len(), 0)
-                if a.commands.len() == 0 && cut < line.len() {
+                if first && cut < line.len() {
                     for word in (bgit.text_of(bgit.wire.chomp(line[cut + 1..line.len()])) ?? "").split(" ") {
                         if word == "report-status" { a.report = true }
                         if word == "side-band-64k" { a.side = true }
                         if word == "atomic" { a.atomic = true }
+                        if word == "push-options" { optional = true }
+                        if word.starts_with("object-format=") && word != "object-format=sha1" { fail bad("this repository uses SHA-1 names") }
                     }
                 }
+                first = false
                 let words = bgit.wire.chomp(line[0..cut])
                 if words.len() < 83 || words[40] != ' ' || words[81] != ' ' { fail bad("a branch change is not readable") }
-                let .Some(old) = git.Oid.try_from_hex(words[0..40]) else { fail bad("a branch change is not readable") }
-                let .Some(new) = git.Oid.try_from_hex(words[41..81]) else { fail bad("a branch change is not readable") }
-                let .Some(name) = bgit.text_of(words[82..words.len()]) else { fail bad("a branch name is not readable") }
+                let .Some(old) = zeros(words[0..40]) else { fail bad("a branch change is not readable") }
+                let .Some(new) = zeros(words[41..81]) else { fail bad("a branch change is not readable") }
+                let .Some(name) = bgit.text_of(words[82..words.len()]) else { fail bad("a branch name is not UTF-8 text, which bgit cannot read") }
                 a.commands.push(Command { name, old: maybe(old), new: maybe(new) })
                 if a.commands.len() > 100_000 { fail bad("too many branch changes at once") }
             },
         }
     }
-    if duplicate(a.commands) { fail bad("one branch is changed twice at once") }
+    if optional && a.commands.len() > 0 {
+        loop {
+            match bgit.wire.next(body, mut at)? {
+                .Flush | .End => break,
+                .Other => fail bad("the message has an unknown part"),
+                .Data { from, to } => {
+                    let .Some(word) = bgit.text_of(bgit.wire.chomp(body[from..to])) else { fail bad("a push option is not UTF-8 text") }
+                    if word.contains("\0") || a.options.len() >= 1000 { fail bad("the push options are not readable") }
+                    a.options.push(word)
+                },
+            }
+        }
+    }
     a.rest = at
     a
 }
 
-priv fn refuse(c: Command, repo: git.Repo, mut store: git.object.Store) -> Option<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    if bgit.refs.is_kept(c.name) { return .Some("kept versions cannot be changed") }
-    if !bgit.refs.valid(c.name) { return .Some("that name is not allowed") }
-    if bgit.refs.read(repo, c.name)? != c.old { return .Some("changed since you last looked; receive first") }
-    if c.new is .Some(to) {
-        if !store.exists(to) { return .Some("its version was not sent") }
-        if c.name.starts_with("refs/heads/") && !(store.read_header(to)?.kind is .Commit) { return .Some("a branch must lead to a version") }
-    }
-    .None
+priv fn fit(name: str, gone: bool) -> bool {
+    if !name.starts_with("refs/") || name.len() > 1000 || !bgit.refs.sound(name) { return false }
+    gone || name.split("/").len() >= 3
 }
 
-priv fn point_head(repo: git.Repo, held: std.os.Fd, commands: Vec<Command>) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let .Some(name) = bgit.upload.head_name(repo)? else { return }
-    if bgit.refs.read(repo, name)? is .Some(_) { return }
-    for c in commands {
-        if c.new is .None || !c.name.starts_with("refs/heads/") || bgit.refs.read(repo, c.name)? is .None { continue }
-        let path = bgit.join(repo.common_dir, "HEAD")
-        let n = std.sys.Fs.size(held)?
-        let lock = bgit.refs.lock_file(repo, held, path)?
-        errdefer bgit.refs.unlock(held, lock)
-        if bgit.upload.head_name(repo)? != .Some(name.clone()) || bgit.refs.read(repo, name)? is .Some(_) {
-            bgit.refs.unlock(held, lock)
-        } else {
-            bgit.refs.seal(lock, path, "ref: ${c.name}\n")?
-        }
-        std.sys.Fs.truncate(held, n)?
-        return
+priv fn resolved(repo: git.Repo, name: str) -> str needs { std.sys.Fs } {
+    let at = name.clone()
+    for _ in 0..5 {
+        let read: Option<git.refs.Ref> = try git.refs.read_ref(repo, at)
+        let .Some(r) = read else { break }
+        let .Symbolic(to) = r.target else { break }
+        at = to.clone()
     }
+    at
 }
 
 priv struct Taken {
@@ -124,196 +169,683 @@ priv fn names_of(repo: git.Repo) -> Taken needs { std.sys.Fs } fails { git.Error
     t
 }
 
-priv fn no_room(t: Taken, name: str) -> Option<str> {
-    if (t.folders.lookup(name) ?? 0) > 0 { return .Some("$name is already a group of branches") }
-    for folder in above(name) { if t.names.contains(folder) { return .Some("$name cannot sit under $folder, which is a branch") } }
-    .None
+priv fn in_the_way(t: Taken, name: str) -> str {
+    if (t.folders.lookup(name) ?? 0) > 0 {
+        let lead = "$name/"
+        let first = ""
+        for one in t.names.items_view() { if one.starts_with(lead) && (first.is_empty() || one.cmp(first) is .Less) { first = one.clone() } }
+        return first
+    }
+    for folder in above(name) { if t.names.contains(folder) { return folder.clone() } }
+    ""
 }
 
-priv fn crowded(t: Taken, commands: Vec<Command>) -> bool {
-    let after = Taken { names: Set.new(), folders: Map.new() }
-    let leaving: Set<str> = Set.new()
-    for c in commands { if c.new is .None { let _ = leaving.insert(c.name.clone()) } }
-    for name in t.names.items_view() { if !leaving.contains(name) { learn(mut after, name) } }
-    for c in commands {
-        if c.new is .None || c.old is .Some(_) { continue }
-        if no_room(after, c.name).is_some() { return true }
-        learn(mut after, c.name)
-    }
-    false
+priv struct Store {
+    dir: str
+    pack: str
+    loose: Vec<str>
 }
 
-pub fn move_all(repo: git.Repo, held: std.os.Fd, a: Ask, holed: Map<str, str>) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let out: Vec<Outcome> = []
-    let store = git.object.Store.open(repo)?
-    let taken = names_of(repo)?
-    let blocked = false
-    if a.atomic {
-        blocked = crowded(taken, a.commands)
-        for c in a.commands { if refuse(c, repo, mut store)? is .Some(_) || holed.contains(c.name) { blocked = true } }
+priv fn file(path: str, bytes: [u8], how: Option<std.os.SyncMode>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o444)?
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        if how is .Some(mode) { std.sys.Fs.sync(fd, mode)? }
     }
-    let births: u64 = 0
-    for c in a.commands { if c.old is .None && c.new is .Some(_) { births += 1 } }
-    let batch: Vec<(str, git.Oid)> = []
-    for turn in 0u8..2u8 {
-        for c in a.commands {
-            if (c.new is .None) != (turn == 0) { continue }
-            let problem = refuse(c, repo, mut store)?
-            if problem is .None { if holed.lookup(c.name) is .Some(why) { problem = .Some(why.clone()) } }
-            let making = c.old is .None && c.new is .Some(_)
-            if problem is .None && making { problem = no_room(taken, c.name) }
-            if problem is .None && blocked { problem = .Some("another change in this group was refused") }
-            let kept: Option<str> = .None
-            if problem is .None && making && births > MANY {
-                if c.new is .Some(to) { batch.push((c.name.clone(), to)) }
-            } else if problem is .None {
-                try { kept = bgit.refs.change_roomed(repo, mut store, held, c.name, c.old, c.new)?.kept } catch {
-                    bgit.Refusal { code: _, message } => problem = .Some(message),
-                    std.sys.IoError { kind, .. } => problem = .Some("the disk refused: ${kind.message()}"),
-                    e => problem = .Some(bgit.wrong(e).message),
-                }
-                if !a.atomic && problem is .Some(_) && c.old != c.new {
-                    let now: Option<Option<git.Oid>> = try bgit.refs.read(repo, c.name)
-                    if now is .Some(there) { if there == c.new { problem = .None } }
-                }
+    std.sys.Fs.close_quiet(move fd)
+    wrote?
+}
+
+priv fn dropped(dir: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(dir) ?? () }
+
+priv fn empty(repo: git.Repo) -> Store needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    let objects = repo.objects_dir()
+    let dir = bgit.mark.draft(objects, INCOMING)
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    errdefer dropped(dir)
+    std.sys.Fs.create_dir_mode("$dir/pack", 0o755)?
+    Store { dir: dir.clone(), pack: "", loose: [] }
+}
+
+priv fn quarantined(repo: git.Repo, pack: [u8], table: bgit.unpack.Table, loose: bool) -> Store needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    let s = empty(repo)?
+    errdefer dropped(s.dir)
+    s.pack = "pack-${table.sum.hex()}"
+    let (idx, rev) = bgit.unpack.index(table)
+    let how: Option<std.os.SyncMode> = if loose { .None } else { .Some(.Stable) }
+    file("${s.dir}/pack/${s.pack}.pack", pack, how)?
+    file("${s.dir}/pack/${s.pack}.rev", rev, how)?
+    file("${s.dir}/pack/${s.pack}.idx", idx, how)?
+    s
+}
+
+priv fn beside(repo: git.Repo, dir: str) -> bgit.vault.Vault needs { std.sys.Fs } fails { bgit.Refusal } {
+    let dirs = bgit.vault.folders(repo.objects_dir())?
+    if !dir.is_empty() { dirs.push(dir.clone()) }
+    bgit.vault.open_dirs(dirs)?
+}
+
+priv fn loosened(mut s: Store, ids: Vec<bgit.Id>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+    let v = bgit.vault.open_own(s.dir)?
+    defer bgit.vault.close(move v)
+    let dirs: Set<str> = Set.new()
+    let list: Vec<bgit.Id> = []
+    let seen: Set<bgit.Id> = Set.new()
+    for id in ids {
+        if !seen.insert(id) { continue }
+        list.push(id)
+        let d = id.hex()[0..2].clone()
+        if dirs.insert(d.clone()) { std.sys.Fs.create_dir_mode("${s.dir}/$d", 0o755)? }
+    }
+    let home = s.dir.clone()
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let parts = std.tasks.run_workers(std.num.clamp(list.len(), 1, std.num.min(std.tasks.Tasks.width(), 8))) { _w =>
+        let r = bgit.vault.Reader.new()
+        let scratch = std.compress.deflate.CompressScratch.new()
+        let trouble: Option<bgit.Refusal> = .None
+        while trouble.is_none() {
+            let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if i >= list.len() { break }
+            try {
+                let kind = r.load(v, list[i])?
+                let raw: Vec<u8> = std.bytes.of_str("${bgit.stow.name_of(kind)} ${r.data.len()}")
+                raw.push(0)
+                raw.push_bytes(r.data)
+                let packed: Vec<u8> = []
+                let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(raw, 4, mut scratch, mut packed)
+                let name = list[i].hex()
+                file("$home/${name[0..2]}/${name[2..40]}", packed, .Some(.Stable))?
+            } catch {
+                bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) },
+                std.sys.IoError { kind, .. } => { trouble = .Some(bgit.Refusal { code: "failed", message: "the disk refused: ${kind.message()}" }) },
             }
-            if problem is .None { if c.new is .None { forget(mut taken, c.name) } else if making { learn(mut taken, c.name) } }
-            out.push(Outcome { name: c.name.clone(), kept, problem })
         }
+        trouble
     }
-    if batch.len() > 0 {
-        let failed = ""
-        try { bgit.refs.add_packed(repo, held, batch.clone())? } catch {
-            bgit.Refusal { code: _, message } => failed = message,
-            std.sys.IoError { kind, .. } => failed = "the disk refused: ${kind.message()}",
-        }
-        if !failed.is_empty() {
-            let lost: Set<str> = Set.new()
-            for one in batch { if (bgit.refs.read(repo, one.0) ?? .None) != .Some(one.1) { let _ = lost.insert(one.0.clone()) } }
-            for o in mut out { if lost.contains(o.name) { o.problem = .Some(failed.clone()) } }
-        }
+    for part in move parts { if part is .Some(t) { fail t } }
+    for d in dirs.items_view() { s.loose.push(d.clone()) }
+    for tail in ["idx", "rev", "pack"] { std.sys.Fs.remove("${s.dir}/pack/${s.pack}.$tail")? }
+    s.pack = ""
+}
+
+priv fn moved_in(from: str, to: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for turn in 0..3 {
+        try {
+            std.sys.Fs.rename(from, "$to/$name")?
+            return
+        } catch { std.sys.IoError { kind, path } => {
+            if !(kind is .NotFound) || turn == 2 { fail std.sys.IoError { kind, path } }
+            std.sys.Fs.make_dir_all(to)?
+        } }
     }
-    if a.atomic && out.any({ o => o.problem.is_some() }) {
-        let i = a.commands.len()
-        while i > 0 {
-            i -= 1
-            let c = a.commands[i]
-            if c.new == c.old { continue }
-            let undone: Option<bool> = try {
-                if bgit.refs.read(repo, c.name)? != c.new { false } else {
-                    bgit.refs.put(repo, held, c.name, c.new, c.old)?
-                    true
-                }
+}
+
+priv fn migrated(repo: git.Repo, s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let objects = repo.objects_dir()
+    let made = false
+    for d in s.loose {
+        let to = bgit.join(objects, d)
+        if !std.sys.Fs.exists(to)? {
+            std.sys.Fs.make_dir_all(to)?
+            made = true
+        }
+        for e in std.sys.Fs.list("${s.dir}/$d")? { moved_in("${s.dir}/$d/${e.name}", to, e.name)? }
+        try { bgit.shelf.durable(to)? } catch { std.sys.IoError { kind, path } => if !(kind is .NotFound) { fail std.sys.IoError { kind, path } } }
+    }
+    if !s.pack.is_empty() {
+        std.sys.Fs.make_dir_all(repo.packs_dir())?
+        file("${s.dir}/pack/${s.pack}.keep", std.bytes.of_str("receive-pack is still moving its branches\n"), .None)?
+        for tail in ["keep", "pack", "rev", "idx"] { std.sys.Fs.rename("${s.dir}/pack/${s.pack}.$tail", "${repo.packs_dir()}/${s.pack}.$tail")? }
+        bgit.shelf.durable(repo.packs_dir())?
+    }
+    if made { bgit.shelf.durable(objects)? }
+}
+
+priv fn released(repo: git.Repo, s: Store) needs { std.sys.Fs } { if !s.pack.is_empty() { std.sys.Fs.remove("${repo.packs_dir()}/${s.pack}.keep") ?? () } }
+
+priv fn unread(why: str) -> str {
+    if why.contains("checksum") { return "final sha1 did not match" }
+    if why.contains("cut short") || why.contains("shorter") { return "early EOF" }
+    why.replace(", so nothing was changed", "")
+}
+
+priv fn taken_in(repo: git.Repo, rules: bgit.rules.Rules, pack: [u8], mut t: Talk) -> (Option<Store>, str) needs { std.sys.Fs, std.tasks.Tasks, bgit.mark.Mark } fails { std.sys.IoError } {
+    if pack.len() < 12 || !pack.starts_with("PACK") { return (.None, "eof before pack header was fully read") }
+    let count = std.bytes.load_u32_be(pack, 8).to_u64()
+    if count == 0 { return (.Some(empty(repo)?), "") }
+    let loose = count < rules.loose && pack.len() <= LOOSE_BYTES
+    let failed = if loose { "unpack-objects abnormal exit" } else { "index-pack abnormal exit" }
+    if rules.most > 0 && pack.len() > rules.most {
+        t.say("fatal: pack exceeds maximum allowed size")
+        return (.None, failed)
+    }
+    let table = bgit.unpack.read(pack) catch { bgit.Refusal { message, .. } => {
+        t.say("fatal: ${unread(message)}")
+        return (.None, failed)
+    } }
+    let s = quarantined(repo, pack, table, loose)?
+    errdefer dropped(s.dir)
+    let why = try {
+        if rules.check {
+            let v = beside(repo, s.dir)?
+            defer bgit.vault.close(move v)
+            let faults = bgit.fsck.every(v, bgit.fsck.Rules.read(rules.text, "receive.fsck", repo.common_dir, rules.world.home)?, table.ids)?
+            let stops = false
+            let n: u64 = 0
+            for f in faults {
+                n += 1
+                if f.stops { stops = true }
+                if n <= TOLD || f.stops { t.say("${if f.stops { "error" } else { "warning" }}: object ${bgit.fsck.told(f)}") }
+                if f.stops { break }
             }
-            for o in mut out {
-                if o.name != c.name { continue }
-                if undone is .Some(_) { if o.problem is .None { o.problem = .Some("another change in this group was refused") } } else { o.problem = .None }
-            }
+            if stops { fail bgit.Refusal { code: "fsck", message: "fsck error in packed object" } }
         }
+        if loose { loosened(mut s, table.ids)? }
+        ""
+    } catch {
+        bgit.Refusal { code: _, message } => message,
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
     }
-    let _: Option<()> = try point_head(repo, held, a.commands)
+    if !why.is_empty() {
+        dropped(s.dir)
+        t.say("fatal: $why")
+        return (.None, failed)
+    }
+    (.Some(s), "")
+}
+
+priv struct Whole {
+    lacking: Map<bgit.Id, str>
+    cuts: Vec<bgit.Id>
+}
+
+priv fn connected(repo: git.Repo, quarantine: str, rules: bgit.rules.Rules, a: Ask, mut t: Talk) -> Whole needs { std.sys.Fs, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let w = Whole { lacking: Map.new(), cuts: [] }
+    let said = Talk { said: [] }
+    let quiet = Talk { said: [] }
+    let have: Vec<bgit.Id> = []
+    for r in git.refs.list_refs(repo, "")? { if r.target is .Direct(oid) { have.push(bgit.Id.of(oid)) } }
+    let tips: Vec<bgit.Id> = []
+    let seen: Set<bgit.Id> = Set.new()
+    for c in a.commands { if c.new is .Some(to) { if seen.insert(bgit.Id.of(to)) { tips.push(bgit.Id.of(to)) } } }
+    if tips.len() == 0 { return w }
+    let v = beside(repo, quarantine)?
+    defer bgit.vault.close(move v)
+    have.retain { id => v.has(id) }
+    seek(v, repo.common_dir, tips, have, mut w.lacking, mut said)?
+    if w.lacking.len() == 0 || a.cuts.len() == 0 {
+        t.said.push_bytes(said.said)
+        return w
+    }
+    let own = bgit.history.cuts(repo.common_dir)?
+    let r = bgit.vault.Reader.new()
+    for id in a.cuts {
+        if own.contains(id) || !v.has(id) { continue }
+        let parents: Vec<bgit.Id> = []
+        r.expect(v, id, bgit.vault.COMMIT)?
+        let _ = bgit.history.facts(r.data, mut parents)?
+        if parents.any({ p => !v.has(p) }) { w.cuts.push(id) }
+    }
+    if w.cuts.len() == 0 {
+        t.said.push_bytes(said.said)
+        return w
+    }
+    let aside = bgit.mark.draft(repo.objects_dir(), INCOMING)
+    std.sys.Fs.create_dir_mode(aside, 0o700)?
+    defer dropped(aside)
+    file("$aside/shallow", std.bytes.of_str(listed(own, w.cuts)), .None)?
+    let left: Map<bgit.Id, str> = Map.new()
+    let sick: Vec<bgit.Id> = []
+    for id in w.lacking.keys_view() { sick.push(id) }
+    seek(v, aside, sick, have, mut left, mut quiet)?
+    let fixed = false
+    for id in sick {
+        if left.contains(id) { continue }
+        if rules.shallow {
+            let _ = w.lacking.remove(id)
+            fixed = true
+        } else { w.lacking.insert(id, "shallow update not allowed") }
+    }
+    if !fixed { w.cuts = [] }
+    w
+}
+
+priv fn listed(own: Vec<bgit.Id>, more: Vec<bgit.Id>) -> str {
+    let all: Vec<str> = []
+    for id in own { all.push(id.hex()) }
+    for id in more { all.push(id.hex()) }
+    all.sort()
+    "${std.text.join(all, "\n")}\n"
+}
+
+priv fn seek(v: bgit.vault.Vault, common: str, tips: Vec<bgit.Id>, have: Vec<bgit.Id>, mut why: Map<bgit.Id, str>, mut t: Talk) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if tips.len() == 0 { return }
+    try { let _ = bgit.fetch.whole(v, common, tips, have)? } catch {
+        bgit.Refusal { code, message } => {
+            if tips.len() == 1 {
+                let at = message.find("such as ") ?? message.len()
+                if at + 48 <= message.len() { t.say("fatal: missing object '${message[at + 8..at + 48]}'") }
+                why.insert(tips[0], if code == "unsupported" { "it holds folders nested too deeply to send back" } else { "missing necessary objects" })
+                return
+            }
+            let near: Vec<bgit.Id> = []
+            let far: Vec<bgit.Id> = []
+            for i in 0..tips.len() { if i < tips.len() / 2 { near.push(tips[i]) } else { far.push(tips[i]) } }
+            seek(v, common, near, have, mut why, mut t)?
+            seek(v, common, far, have, mut why, mut t)?
+        },
+    }
+}
+
+priv const DELETING: [str; 8] = [
+    "error: By default, deleting the current branch is denied, because the next", "'git clone' won't result in any file checked out, causing confusion.", "", "You can set 'receive.denyDeleteCurrent' configuration variable to",
+    "'warn' or 'ignore' in the remote repository to allow deleting the", "current branch, with or without a warning message.", "", "To squelch this message, you can set it to 'refuse'.",
+]
+
+priv const CURRENT: [str; 13] = [
+    "error: By default, updating the current branch in a non-bare repository", "is denied, because it will make the index and work tree inconsistent", "with what you pushed, and will require 'git reset --hard' to match", "the work tree to HEAD.", "",
+    "You can set the 'receive.denyCurrentBranch' configuration variable", "to 'ignore' or 'warn' in the remote repository to allow pushing into", "its current branch; however, this is not recommended unless you", "arranged to update its work tree to match what you pushed in some", "other way.", "",
+    "To squelch this message and still keep the default behaviour, set", "'receive.denyCurrentBranch' configuration variable to 'refuse'.",
+]
+
+priv fn elsewhere(repo: git.Repo) -> Set<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Set<str> = Set.new()
+    for e in bgit.disk.list("${repo.common_dir}/worktrees")? {
+        let head = (bgit.disk.text("${repo.common_dir}/worktrees/${e.name}/HEAD")? ?? "").trim().clone()
+        if head.starts_with("ref: ") { let _ = out.insert(head[5..head.len()].clone()) }
+    }
     out
 }
 
-pub fn report(a: Ask, unpack: str, outcomes: Vec<Outcome>) -> Vec<u8> {
+priv fn judged(repo: git.Repo, rules: bgit.rules.Rules, v: bgit.vault.Vault, mut r: bgit.vault.Reader, row: Row, head: str, used: Set<str>, mut t: Talk) -> str needs { std.sys.Fs, std.tasks.Tasks, Hooks } fails { bgit.Refusal } {
+    if bgit.refs.is_kept(row.name) && row.old != row.new { return "kept versions cannot be changed" }
+    if !fit(row.name, row.new is .None) {
+        t.say("error: refusing to update funny ref '${row.name}' remotely")
+        return "funny refname"
+    }
+    if used.contains(row.to) {
+        match rules.current {
+            bgit.rules.ALLOW => {},
+            bgit.rules.WARN => t.say("warning: updating the current branch"),
+            bgit.rules.FOLLOW => return "receive.denyCurrentBranch=updateInstead is not followed here",
+            _ => {
+                t.say("error: refusing to update checked out branch: ${row.name}")
+                if rules.current == bgit.rules.UNSAID { for i in 0u64..13u64 { t.say(CURRENT[i]) } }
+                return "branch is currently checked out"
+            },
+        }
+    }
+    let branch = row.name.starts_with("refs/heads/")
+    if row.new is .None && row.old is .Some(_) {
+        if !rules.deletes && branch {
+            t.say("error: denying ref deletion for ${row.name}")
+            return "deletion prohibited"
+        }
+        if row.name == head {
+            if rules.delete_current == bgit.rules.WARN { t.say("warning: deleting the current branch") } else if rules.delete_current != bgit.rules.ALLOW {
+                if rules.delete_current == bgit.rules.UNSAID { for i in 0u64..8u64 { t.say(DELETING[i]) } }
+                t.say("error: refusing to delete the current branch: ${row.name}")
+                return "deletion of the current branch prohibited"
+            }
+        }
+    }
+    if row.new is .Some(new) {
+        if branch && r.load(v, bgit.Id.of(new))? != bgit.vault.COMMIT {
+            t.say("error: trying to write non-commit object ${new.to_hex()} to branch '${row.name}'")
+            return "invalid new value provided"
+        }
+        if row.old is .Some(old) && !rules.backwards && branch {
+            let was = bgit.Id.of(old)
+            let kind: Option<u8> = try r.load(v, was)
+            if kind != .Some(bgit.vault.COMMIT) {
+                t.say("error: Bad sha1 objects ${old.to_hex()} and ${new.to_hex()} for ${row.name}")
+                return "bad ref"
+            }
+            let h = bgit.history.History.new()
+            h.shallow(v, repo.common_dir)?
+            if !bgit.choose.reaches(mut h, v, mut r, bgit.Id.of(new), was)? {
+                t.say("error: denying non-fast-forward ${row.name} (you should pull first)")
+                return "non-fast-forward"
+            }
+        }
+    }
+    let ran = Hooks.run(repo, rules, "update", [row.name.clone(), hex(row.old), hex(row.new)], "", [])
+    t.said.push_bytes(ran.said)
+    if ran.present && !ran.good {
+        t.say("error: hook declined to update ${row.name}")
+        return "hook declined"
+    }
+    if row.new is .None && (row.old is .None || bgit.names.read(repo, row.to)? is .None) && row.old is .None { t.say("warning: deleting a non-existent ref") }
+    ""
+}
+
+priv fn stale(repo: git.Repo, row: Row, mut t: Talk) -> str needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let now = bgit.refs.read(repo, row.to)?
+    if now == row.old || (row.new is .None && row.old is .None && now is .None) { return "" }
+    if now is .Some(is) {
+        if row.old is .Some(was) {
+            t.say("error: cannot lock ref '${row.name}': is at ${is.to_hex()} but expected ${was.to_hex()}")
+            return "incorrect old value provided"
+        }
+        t.say("error: cannot lock ref '${row.name}': reference already exists")
+        return "reference already exists"
+    }
+    t.say("error: cannot lock ref '${row.name}': unable to resolve reference '${row.name}'")
+    "reference does not exist"
+}
+
+priv fn signed(rules: bgit.rules.Rules) -> str needs { std.sys.Clock } {
+    let name = bgit.config.get(rules.text, "user", "name") ?? "bgit"
+    let mail = bgit.config.get(rules.text, "user", "email") ?? "bgit@localhost"
+    "$name <$mail> ${std.sys.Clock.wall().ns / 1_000_000_000} +0000"
+}
+
+priv fn id_of(oid: Option<git.Oid>) -> Option<bgit.Id> { if oid is .Some(o) { .Some(bgit.Id.of(o)) } else { .None } }
+
+priv fn wished(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut row: Row) -> Vec<bgit.refs.Change> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Refusal } {
+    let out: Vec<bgit.refs.Change> = []
+    if row.old == row.new { return out }
+    if id_of(row.old) is .Some(was) {
+        let follows = false
+        if id_of(row.new) is .Some(to) {
+            let kind: Option<u8> = try r.load(v, was)
+            if kind == .Some(bgit.vault.COMMIT) && r.load(v, to)? == bgit.vault.COMMIT {
+                let h = bgit.history.History.new()
+                h.shallow(v, repo.common_dir)?
+                follows = bgit.choose.reaches(mut h, v, mut r, to, was)?
+            }
+        }
+        if !follows {
+            let kept = bgit.refs.kept_as(row.to, was.oid())
+            row.kept = .Some(kept.clone())
+            if bgit.names.read(repo, kept)? is .None { out.push(bgit.refs.Change { name: kept, new: .Some(was), quiet: true }) }
+        }
+    }
+    out.push(bgit.refs.Change { name: row.to.clone(), old: .Some(id_of(row.old)), new: id_of(row.new), about: "push" })
+    out
+}
+
+priv fn clashing(mut rows: Vec<Row>, mut t: Talk) {
+    let births: Map<str, u64> = Map.new()
+    for i in 0..rows.len() { if rows[i].problem.is_empty() && rows[i].new is .Some(_) && rows[i].old is .None { births.insert(rows[i].to.clone(), i) } }
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..rows.len() {
+        if births.lookup(rows[i].to) != .Some(i) { continue }
+        for folder in above(rows[i].to) { if births.lookup(folder) is .Some(k) { pairs.push((k, i)) } }
+    }
+    for p in pairs {
+        if !rows[p.0].problem.is_empty() { continue }
+        t.say("error: cannot process '${rows[p.0].name}' and '${rows[p.1].name}' at the same time")
+        rows[p.0].problem = "refname conflict"
+    }
+}
+
+priv fn applied(repo: git.Repo, rules: bgit.rules.Rules, mut rows: Vec<Row>, atomic: bool, mut t: Talk) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark, Hooks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let held = bgit.refs.hold(repo)?
+    defer std.sys.Fs.close_quiet(move held)
+    let taken = names_of(repo)?
+    clashing(mut rows, mut t)
+    let after = Taken { names: Set.new(), folders: Map.new() }
+    let leaving: Set<str> = Set.new()
+    if !atomic { for row in rows { if row.problem.is_empty() && row.new is .None { let _ = leaving.insert(row.to.clone()) } } }
+    for name in taken.names.items_view() { if !leaving.contains(name) { learn(mut after, name) } }
+    let births: u64 = 0
+    for row in mut rows {
+        if !row.problem.is_empty() || row.twin { continue }
+        row.problem = stale(repo, row, mut t)?
+        if row.problem.is_empty() && row.new is .Some(_) && row.old is .None {
+            let other = in_the_way(after, row.to)
+            if !other.is_empty() {
+                t.say("error: cannot lock ref '${row.name}': '$other' exists; cannot create '${row.name}'")
+                row.problem = "refname conflict"
+            } else {
+                births += 1
+            }
+        }
+    }
+    if atomic && rows.any({ row => !row.problem.is_empty() }) {
+        for row in mut rows { row.problem = "atomic transaction failed" }
+        return
+    }
+    let asked = ""
+    for row in rows { if row.problem.is_empty() && !row.twin { asked.push("${hex(row.old)} ${hex(row.new)} ${row.to}\n") } }
+    for stage in ["preparing", "prepared"] {
+        if asked.is_empty() { break }
+        let ran = Hooks.run(repo, rules, "reference-transaction", [stage.clone()], asked, [])
+        t.said.push_bytes(ran.said)
+        if ran.present && !ran.good {
+            t.say("fatal: in '$stage' phase, update aborted by the reference-transaction hook")
+            for row in mut rows { if row.problem.is_empty() { row.problem = "reference-transaction hook declined" } }
+            let _ = Hooks.run(repo, rules, "reference-transaction", ["aborted"], asked, [])
+            return
+        }
+    }
+    let who = signed(rules)
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let all: Vec<bgit.refs.Change> = []
+    let batch: Vec<(str, bgit.Id)> = []
+    let pack = births > MANY && rules.logs.is_empty()
+    for turn in 0u8..2u8 {
+        for row in mut rows {
+            if !row.problem.is_empty() || row.twin || (row.new is .None) != (turn == 0) { continue }
+            if pack && row.old is .None && id_of(row.new) is .Some(to) {
+                batch.push((row.to.clone(), to))
+                continue
+            }
+            let why = try {
+                let some = wished(repo, v, mut r, mut row)?
+                if atomic { for c in move some { all.push(move c) } } else if some.len() > 0 { bgit.refs.reserve_with(repo, rules.text, who, some)?.land()? }
+                ""
+            } catch {
+                bgit.Refusal { code: _, message } => message,
+                std.sys.IoError { kind, .. } => "the disk refused: ${kind.message()}",
+            }
+            if why.is_empty() { continue }
+            if !atomic && (bgit.refs.read(repo, row.to) ?? row.old) == row.new { continue }
+            row.problem = failure(why, mut t)
+            row.kept = .None
+        }
+    }
+    let why = try {
+        if atomic && !rows.any({ row => !row.problem.is_empty() }) && all.len() > 0 { bgit.refs.reserve_with(repo, rules.text, who, all)?.land()? }
+        if batch.len() > 0 && !(atomic && rows.any({ row => !row.problem.is_empty() })) { bgit.refs.pack_new(repo, batch)? }
+        ""
+    } catch {
+        bgit.Refusal { code: _, message } => message,
+        std.sys.IoError { kind, .. } => "the disk refused: ${kind.message()}",
+    }
+    if !why.is_empty() {
+        let problem = failure(why, mut t)
+        if atomic { problem = "atomic transaction failed" }
+        for row in mut rows { if row.problem.is_empty() && !row.twin && (atomic || (pack && row.old is .None)) && row.old != row.new && (bgit.refs.read(repo, row.to) ?? row.old) != row.new { row.problem = problem.clone() } }
+    }
+    if rows.any({ row => row.problem.is_empty() && !row.twin }) {
+        let told = ""
+        for row in rows { if row.problem.is_empty() && !row.twin { told.push("${hex(row.old)} ${hex(row.new)} ${row.to}\n") } }
+        t.said.push_bytes(Hooks.run(repo, rules, "reference-transaction", ["committed"], told, []).said)
+    }
+}
+
+priv fn failure(why: str, mut t: Talk) -> str {
+    t.say("error: $why")
+    "failed to update ref"
+}
+
+pub fn report(a: Ask, unpack: str, said: [u8], outcomes: Vec<Outcome>) -> Vec<u8> {
     let lines: Vec<u8> = []
     if a.report {
         bgit.wire.push(mut lines, "unpack $unpack\n")
-        for o in outcomes {
-            if o.problem is .Some(why) { bgit.wire.push(mut lines, "ng ${o.name} $why\n") } else { bgit.wire.push(mut lines, "ok ${o.name}\n") }
-        }
+        for o in outcomes { if o.problem is .Some(why) { bgit.wire.push(mut lines, "ng ${o.name} $why\n") } else { bgit.wire.push(mut lines, "ok ${o.name}\n") } }
         bgit.wire.flush(mut lines)
     }
     if !a.side { return lines }
     let out: Vec<u8> = []
+    bgit.wire.band(mut out, 2, said)
     for o in outcomes { if o.kept is .Some(name) { bgit.wire.band(mut out, 2, "The earlier version is kept as $name\n") } }
     bgit.wire.band(mut out, 1, lines)
     bgit.wire.flush(mut out)
     out
 }
 
-pub fn answer(root: str, name: str, body: [u8]) -> Done needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let a = read(body)?
-    if a.commands.len() == 0 { return Done { reply: [], outcomes: [] } }
-    if a.commands.len() > MOST_CHANGES {
-        let outcomes: Vec<Outcome> = []
-        for c in a.commands { outcomes.push(Outcome { name: c.name.clone(), kept: .None, problem: .Some("nothing was changed") }) }
-        return Done { reply: report(a, "more than $MOST_CHANGES branches in one push, so nothing was changed; push fewer at a time", outcomes), outcomes }
-    }
-    let brings = false
-    for c in a.commands { if c.new is .Some(_) { brings = true } }
-    let repo = if brings { bgit.house.create(root, name)? } else { bgit.house.open(root, name)? }
-    let trouble: Option<str> = .None
-    let outcomes: Vec<Outcome> = []
-    try {
-        let pack = body[a.rest..body.len()]
-        let checked: Option<bgit.shelf.Checked> = if brings { .Some(bgit.shelf.check(repo, pack)?) } else { .None }
-        outcomes = settle(root, repo, a, pack, checked)?
-    } catch {
-        bgit.Refusal { code: _, message } => trouble = .Some(message),
-        std.sys.IoError { kind, .. } => trouble = .Some("the disk refused: ${kind.message()}"),
-        e => trouble = .Some(bgit.wrong(e).message),
-    }
-    if trouble is .Some(why) {
-        for c in a.commands { outcomes.push(Outcome { name: c.name.clone(), kept: .None, problem: .Some("nothing was changed") }) }
-        return Done { reply: report(a, why, outcomes), outcomes }
-    }
-    Done { reply: report(a, "ok", outcomes), outcomes }
+priv fn every(a: Ask, problem: str) -> Vec<Outcome> {
+    let out: Vec<Outcome> = []
+    for c in a.commands { out.push(Outcome { name: c.name.clone(), kept: .None, problem: .Some(problem.clone()) }) }
+    out
 }
 
-priv fn holed(repo: git.Repo, commands: Vec<Command>) -> Map<str, str> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let bad: Map<str, str> = Map.new()
-    let have: Vec<bgit.Id> = []
-    for r in git.refs.list_refs(repo, "")? { if r.target is .Direct(oid) { have.push(bgit.Id.of(oid)) } }
-    let tips: Vec<bgit.Id> = []
-    let seen: Set<bgit.Id> = Set.new()
-    for c in commands { if c.new is .Some(to) { if seen.insert(bgit.Id.of(to)) { tips.push(bgit.Id.of(to)) } } }
-    if tips.len() == 0 { return bad }
+priv fn first_branch(a: Ask) -> str {
+    let first = ""
+    for c in a.commands {
+        if c.new is .None || !c.name.starts_with("refs/heads/") || !fit(c.name, false) { continue }
+        if c.name == "refs/heads/main" { return c.name.clone() }
+        if first.is_empty() { first = c.name.clone() }
+    }
+    if first.is_empty() { "refs/heads/main" } else { first }
+}
+
+pub fn answer(root: str, name: str, world: bgit.rules.World, body: [u8]) -> Done needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark, Hooks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let a = read(body)?
+    if a.commands.len() == 0 { return Done { reply: [], outcomes: [], refused: "" } }
+    if a.commands.len() > MOST_CHANGES {
+        let outcomes = every(a, "nothing was changed")
+        return Done { reply: report(a, "more than $MOST_CHANGES branches in one push, so nothing was changed; push fewer at a time", [], outcomes), outcomes, refused: "" }
+    }
+    let brings = a.commands.any({ c => c.new is .Some(_) })
+    let repo = if brings { bgit.house.create(root, name, first_branch(a))? } else { bgit.house.open(root, name)? }
+    let rules = bgit.rules.read(repo, world) catch { bgit.Refusal { code: _, message } => {
+        let outcomes = every(a, "nothing was changed")
+        return Done { reply: report(a, "this repository is not served: $message", [], outcomes), outcomes, refused: message.clone() }
+    } }
+    if !rules.closed.is_empty() { fail bad(rules.closed) }
+    if !rules.pushes { fail bgit.Refusal { code: "forbidden", message: "http.receivepack is false there" } }
+    if (a.atomic && !rules.atomic) || (a.options.len() > 0 && !rules.options) { fail bad("the push asks for something this repository does not offer") }
+    let t = Talk { said: [] }
+    let outcomes: Vec<Outcome> = []
+    let unpack = try { settled(repo, rules, a, body[a.rest..body.len()], brings, mut outcomes, mut t)? } catch {
+        bgit.Refusal { code: _, message } => message,
+        std.sys.IoError { kind, .. } => "the disk refused: ${kind.message()}",
+        e => bgit.wrong(e).message,
+    }
+    if unpack != "ok" { outcomes = every(a, "unpacker error") }
+    Done { reply: report(a, unpack, t.said, outcomes), outcomes, refused: "" }
+}
+
+priv fn settled(repo: git.Repo, rules: bgit.rules.Rules, a: Ask, pack: [u8], brings: bool, mut outcomes: Vec<Outcome>, mut t: Talk) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark, Hooks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let store: Option<Store> = .None
+    if brings {
+        let (got, why) = taken_in(repo, rules, pack, mut t)?
+        if !why.is_empty() { return why }
+        store = move got
+    }
+    defer { if store is .Some(s) { dropped(s.dir) } }
+    let whole = connected(repo, if store is .Some(s) { s.dir.clone() } else { "" }, rules, a, mut t)?
+    let head = bgit.upload.head_name(repo)? ?? ""
+    let rows: Vec<Row> = []
+    let places: Map<str, u64> = Map.new()
+    for c in a.commands {
+        let row = Row { name: c.name.clone(), to: if fit(c.name, true) { resolved(repo, c.name) } else { c.name.clone() }, old: c.old, new: c.new, kept: .None, problem: "", twin: false }
+        if c.new is .Some(to) { row.problem = whole.lacking.get_cloned(bgit.Id.of(to)) ?? "" }
+        if row.problem.is_empty() && rules.hides(c.name, true) { row.problem = if c.new is .None { "deny deleting a hidden ref" } else { "deny updating a hidden ref" } }
+        if bgit.refs.is_kept(row.name) { row.old = bgit.refs.read(repo, row.to)? }
+        if places.lookup(row.to) is .Some(k) {
+            let other = rows[k].name.clone()
+            if other == row.name {
+                t.say("error: multiple updates for ref '${row.name}' not allowed")
+                rows[k].problem = "failed to update refs"
+                row.problem = "failed to update refs"
+            } else if rows[k].old == row.old && rows[k].new == row.new { row.twin = true } else {
+                let whole = rows[k].name == row.to
+                t.say("error: refusing inconsistent update between symref '${if whole { row.name } else { other }}' (${if whole { span(row) } else { span(rows[k]) }}) and its target '${row.to}' (${if whole { span(rows[k]) } else { span(row) }})")
+                rows[k].problem = "inconsistent aliased update"
+                row.problem = "inconsistent aliased update"
+            }
+        } else { places.insert(row.to.clone(), rows.len()) }
+        rows.push(move row)
+    }
+    let atomic = a.atomic
+    if !(atomic && rows.any({ row => !row.problem.is_empty() })) { decided(repo, rules, a, store, whole.cuts, head, mut rows, mut t)? }
+    if atomic && rows.any({ row => !row.problem.is_empty() }) { for row in mut rows { if row.problem.is_empty() { row.problem = "atomic push failure" } } }
+    for i in 0..rows.len() { if rows[i].twin { if places.lookup(rows[i].to) is .Some(k) { rows[i].problem = rows[k].problem.clone() } } }
+    let lines = ""
+    let names: Vec<str> = []
+    for row in rows {
+        outcomes.push(Outcome { name: row.name.clone(), kept: if row.problem.is_empty() { row.kept.clone() } else { .None }, problem: if row.problem.is_empty() { .None } else { .Some(row.problem.clone()) } })
+        if row.problem.is_empty() && !(row.old is .None && row.new is .None) {
+            lines.push("${hex(row.old)} ${hex(row.new)} ${row.name}\n")
+            names.push(row.name.clone())
+        }
+    }
+    if names.len() > 0 {
+        t.said.push_bytes(Hooks.run(repo, rules, "post-receive", [], lines, optioned(a)).said)
+        t.said.push_bytes(Hooks.run(repo, rules, "post-update", names, "", []).said)
+    }
+    if rules.listing { catalogue(repo) ?? () }
+    "ok"
+}
+
+priv fn span(row: Row) -> str { "${hex(row.old)[0..7]}..${hex(row.new)[0..7]}" }
+
+priv fn optioned(a: Ask) -> Vec<str> {
+    let out: Vec<str> = ["GIT_PUSH_OPTION_COUNT=${a.options.len()}"]
+    for i in 0..a.options.len() { out.push("GIT_PUSH_OPTION_$i=${a.options[i]}") }
+    out
+}
+
+priv fn decided(repo: git.Repo, rules: bgit.rules.Rules, a: Ask, store: Option<Store>, cuts: Vec<bgit.Id>, head: str, mut rows: Vec<Row>, mut t: Talk) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark, Hooks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let lines = ""
+    for row in rows { if row.problem.is_empty() { lines.push("${hex(row.old)} ${hex(row.new)} ${row.name}\n") } }
+    if lines.is_empty() { return }
+    let extra = optioned(a)
+    if store is .Some(s) { for one in ["GIT_QUARANTINE_PATH=${s.dir}", "GIT_OBJECT_DIRECTORY=${s.dir}", "GIT_ALTERNATE_OBJECT_DIRECTORIES=${repo.objects_dir()}"] { extra.push(one.clone()) } }
+    let ran = Hooks.run(repo, rules, "pre-receive", [], lines, extra)
+    t.said.push_bytes(ran.said)
+    if ran.present && !ran.good {
+        for row in mut rows { if row.problem.is_empty() { row.problem = "pre-receive hook declined" } }
+        return
+    }
+    if store is .Some(s) { migrated(repo, s)? }
+    defer { if store is .Some(s) { released(repo, s) } }
+    let used = elsewhere(repo)?
+    {
+        let v = bgit.vault.open(repo.objects_dir())?
+        defer bgit.vault.close(move v)
+        let r = bgit.vault.Reader.new()
+        for i in 0..rows.len() {
+            if !rows[i].problem.is_empty() || rows[i].twin { continue }
+            let why = judged(repo, rules, v, mut r, rows[i], head, used, mut t)?
+            rows[i].problem = why
+            if a.atomic && !rows[i].problem.is_empty() { return }
+        }
+    }
+    if cuts.len() > 0 { shallowed(repo, cuts)? }
+    applied(repo, rules, mut rows, a.atomic, mut t)?
+}
+
+priv fn shallowed(repo: git.Repo, cuts: Vec<bgit.Id>) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let l = bgit.lock.take("${repo.common_dir}/shallow")?
+    defer l.drop()
+    let own = bgit.history.cuts(repo.common_dir)?
+    let more: Vec<bgit.Id> = []
+    for id in cuts { if !own.contains(id) { more.push(id) } }
+    l.fill(std.bytes.of_str(listed(own, more)))?
+    l.land()?
+}
+
+priv fn catalogue(repo: git.Repo) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let v = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move v)
-    let why: Map<bgit.Id, str> = Map.new()
-    seek(v, repo.common_dir, tips, have, mut why, 0)?
-    for c in commands {
-        let .Some(to) = c.new else { continue }
-        if why.get_cloned(bgit.Id.of(to)) is .Some(reason) { bad.insert(c.name.clone(), reason) }
+    let r = bgit.vault.Reader.new()
+    let refs = ""
+    for one in bgit.names.all(repo, "")? {
+        refs.push("${one.id.hex()}\t${one.name}\n")
+        let under: Option<bgit.Id> = try bgit.names.peel(v, mut r, one.id, 0)
+        if under is .Some(to) { if to != one.id { refs.push("${to.hex()}\t${one.name}^{}\n") } }
     }
-    bad
-}
-
-priv fn seek(v: bgit.vault.Vault, common: str, tips: Vec<bgit.Id>, have: Vec<bgit.Id>, mut why: Map<bgit.Id, str>, depth: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { git.Error, std.sys.IoError } {
-    try { let _ = bgit.fetch.whole(v, common, tips.clone(), have.clone())? } catch {
-        bgit.Refusal { code, message: _ } => {
-            if tips.len() == 1 {
-                why.insert(tips[0], if code == "damaged" { "its history was not sent whole" } else { "it holds folders nested too deeply to send back" })
-                return
-            }
-            let near: Vec<bgit.Id> = []
-            let far: Vec<bgit.Id> = []
-            for i in 0..tips.len() { if i < tips.len() / 2 { near.push(tips[i]) } else { far.push(tips[i]) } }
-            seek(v, common, near, have.clone(), mut why, depth + 1)?
-            seek(v, common, far, have, mut why, depth + 1)?
-        },
-    }
-}
-
-priv fn settle(root: str, repo: git.Repo, a: Ask, pack: [u8], checked: Option<bgit.shelf.Checked>) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let held = bgit.refs.hold(repo)?
-    defer std.sys.Fs.close_quiet(move held)
-    let had = bgit.guard.holding(repo.packs_dir())
-    defer bgit.guard.release(repo.packs_dir(), had)
-    bgit.refs.begin(held)?
-    if checked is .Some(c) {
-        if git.refs.list_refs(repo, "")?.len() == 0 { bgit.shelf.durable(root)? }
-        bgit.shelf.keep(repo, pack, c)?
-    }
-    let n = std.sys.Fs.size(held)?
-    let outcomes = move_all(repo, held, a, holed(repo, a.commands)?)?
-    let _ = try { if std.sys.Fs.size(held)? == n { bgit.refs.finish(held)? } }
-    outcomes
-}
-
-pub fn duplicate(commands: Vec<Command>) -> bool {
-    let names: Set<str> = Set.new()
-    for c in commands { if !names.insert(c.name.clone()) { return true } }
-    false
+    let packs = ""
+    for e in std.sys.Fs.list(repo.packs_dir())? { if e.name.ends_with(".pack") { packs.push("P ${e.name}\n") } }
+    std.sys.Fs.make_dir_all("${repo.common_dir}/info")?
+    bgit.lock.replace("${repo.common_dir}/info/refs", std.bytes.of_str(refs))?
+    bgit.lock.replace("${repo.objects_dir()}/info/packs", std.bytes.of_str("$packs\n"))?
 }

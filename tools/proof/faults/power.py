@@ -156,7 +156,7 @@ def scenario(name,base,out,tool):
         if name=='snapshot-again':
             mnt=os.path.dirname(base)+'/mnt'; os.rmdir(mnt); os.rename(base,mnt); run(mnt,B,'snapshot','--root',mnt+'/srv','--to',mnt+'/copy'); os.rename(mnt,base); os.mkdir(mnt)
         news(out+'/c','news',True); git(out+'/c','push','-q',base+'/srv/s.git','main')
-        S.update(cmds=[[B,'snapshot','--root','srv','--to','copy']],cwd='.',watch=['copy/s.git','srv/s.git'],either=name=='snapshot-again',new=name=='snapshot-first'); return S
+        S.update(cmds=[[B,'snapshot','--root','srv','--to','copy','--keep','1']],cwd='.',watch=['srv/s.git'],copies=1 if name=='snapshot-first' else 2); return S
     r=base+'/r'; repo(r)
     if name.startswith('pull') or name.startswith('receive') or name.startswith('recover'):
         shutil.copytree(r,out+'/src',symlinks=True); news(out+'/src','news','many' in name)
@@ -235,19 +235,21 @@ def one(name,tool,strict=False):
     def judge(job):
         i,op,a,b,model,returned,pic=job; at=tempfile.mkdtemp(dir=W); build(pic,at); bad=[]
         seen={w:look(at,w) for w in S['watch']}
-        if S.get('either'):
-            copies=[look(at,x+'/s.git') for x in sorted(os.listdir(at)) if x=='copy' or x.startswith(('copy.old','copy.new'))]
-            whole=[c for c in copies if c[1] is not None and not c[0] and c[1]['refs'] in (before['copy/s.git']['refs'],final['copy/s.git']['refs'])]
-            if not whole: bad.append('no whole copy is left in copy, copy.old or copy.new: '+str([c[0][:1] for c in copies]))
+        if S.get('copies'):
+            named=sorted(x for x in (os.listdir(at+'/copy') if os.path.isdir(at+'/copy') else []) if x[0]=='2')
+            for x in named:
+                wrong,now=look(at,f'copy/{x}/s.git'); bad+=[f'a named copy: {w}' for w in wrong]
+                if run(at+'/copy/'+x,'sha1sum','-c','--quiet','taken',check=False).returncode: bad.append('a named copy does not hold what its list says')
+            if not named and (S['copies']==2 or returned): bad.append('no named copy is there')
+            if returned and named and look(at,f'copy/{named[-1]}/s.git')[1]['refs']!=final['srv/s.git']['refs']: bad.append('the command had returned, but the newest copy is an old one')
         for w,(wrong,now) in seen.items():
-            if w=='copy/s.git' and not returned: continue
             if S['new'] and w!='srv/s.git' and not returned: continue
             if S['new'] and S['serve'] and now is None and not returned: continue
             bad+=wrong
             if now is None: continue
             if before.get(w):
                 gone=before[w]['objects']-now['objects']
-                if gone and not (w=='copy/s.git'): bad.append(f'{len(gone)} pieces that were there before are gone')
+                if gone: bad.append(f'{len(gone)} pieces that were there before are gone')
             if returned:
                 for k in final[w]:
                     if k=='objects':

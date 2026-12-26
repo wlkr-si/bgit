@@ -1,16 +1,25 @@
 namespace bgit.upload
 
-priv const LEVEL: u8 = 2
-
 pub const FETCH: str = "git-upload-pack"
 pub const PUSH: str = "git-receive-pack"
 
-priv const FETCH_CAN: str = "multi_ack_detailed no-done side-band-64k ofs-delta include-tag no-progress allow-tip-sha1-in-want allow-reachable-sha1-in-want object-format=sha1 agent=bgit/0.1"
-priv const PUSH_CAN: str = "report-status delete-refs side-band-64k quiet atomic ofs-delta no-thin object-format=sha1 agent=bgit/0.1"
+priv const FOREVER: u64 = 0x7FFF_FFFF
 
 pub struct Shown {
     pub oid: git.Oid
     pub name: str
+}
+
+pub struct Reply {
+    pub head: Vec<u8>
+    pub pack: Vec<u8>
+    pub side: bool
+}
+
+priv struct Tip {
+    id: bgit.Id
+    name: str
+    target: str
 }
 
 pub fn refs_of(repo: git.Repo) -> Vec<Shown> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
@@ -28,159 +37,566 @@ pub fn head_name(repo: git.Repo) -> Option<str> needs { std.sys.Fs } fails { git
     }
 }
 
-pub fn advertise(repo: git.Repo, service: str) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let out: Vec<u8> = []
-    bgit.wire.push(mut out, "# service=$service\n")
-    bgit.wire.flush(mut out)
+priv fn shelf_print(repo: git.Repo) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat("${repo.common_dir}/packed-refs") catch { std.sys.IoError { .. } => return "" }
+    "${st.dev} ${st.inode} ${st.len} ${st.changed.ns}"
+}
+
+priv fn tips(repo: git.Repo) -> Vec<Tip> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let out: Vec<Tip> = []
+    let was = shelf_print(repo)
+    let list = git.refs.list_refs(repo, "")?
+    for _ in 0..5 {
+        let now = shelf_print(repo)
+        if now == was { break }
+        was = now
+        list = git.refs.list_refs(repo, "")?
+    }
+    for r in list {
+        match r.target {
+            .Direct(oid) => out.push(Tip { id: bgit.Id.of(oid), name: r.name.clone(), target: "" }),
+            .Symbolic(to) => if bgit.names.read(repo, r.name)? is .Some(id) { out.push(Tip { id, name: r.name.clone(), target: to.clone() }) },
+        }
+    }
+    out
+}
+
+priv fn agent() -> str { "agent=bgit/${bgit.VERSION}" }
+
+priv fn fetch_can(rules: bgit.rules.Rules) -> str {
+    let out = "multi_ack_detailed no-done side-band-64k ofs-delta shallow deepen-since deepen-not deepen-relative include-tag no-progress"
+    if rules.tips { out.push(" allow-tip-sha1-in-want") }
+    if rules.reachable { out.push(" allow-reachable-sha1-in-want") }
+    if rules.filters { out.push(" filter") }
+    out.push(" object-format=sha1 ${agent()}")
+    out
+}
+
+priv fn push_can(rules: bgit.rules.Rules) -> str { "report-status delete-refs side-band-64k quiet ${if rules.atomic { "atomic " } else { "" }}${if rules.options { "push-options " } else { "" }}ofs-delta no-thin object-format=sha1 ${agent()}" }
+
+priv fn under(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> Option<bgit.Id> needs { std.sys.Fs } {
+    let at: Option<bgit.Id> = try bgit.names.peel(v, mut r, id, 0)
+    if at == .Some(id) { .None } else { at }
+}
+
+pub fn advertise(repo: git.Repo, rules: bgit.rules.Rules, service: str, version: u64, session: str) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let fetch = service == FETCH
-    let refs: Vec<Shown> = if fetch { [] } else { refs_of(repo)? }
-    if fetch { for r in bgit.names.all(repo, "")? { refs.push(Shown { oid: r.id.oid(), name: r.name.clone() }) } }
-    let can = if fetch { FETCH_CAN.clone() } else { PUSH_CAN.clone() }
+    if fetch && version == 2 { return abilities(rules, session) }
+    let out = greeting(service, version)
+    let can = if fetch { fetch_can(rules) } else { push_can(rules) }
+    if rules.session { can.push(" session-id=$session") }
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
     let lines: Vec<str> = []
-    if fetch {
-        if head_name(repo)? is .Some(name) {
-            for r in refs { if r.name == name { lines.push("${r.oid.to_hex()} HEAD") } }
-            if lines.len() > 0 { can.push(" symref=HEAD:$name") }
-        }
+    if fetch && bgit.names.read(repo, "HEAD")? is .Some(id) {
+        lines.push("${id.hex()} HEAD")
+        if head_name(repo)? is .Some(name) { can.push(" symref=HEAD:$name") }
     }
-    let store = git.object.Store.open(repo)?
-    for r in refs {
-        lines.push("${r.oid.to_hex()} ${r.name}")
-        if fetch && r.name.starts_with("refs/tags/") {
-            let under: Option<(git.Oid, git.ObjectKind)> = try bgit.graph.peel(mut store, r.oid)
-            if under is .Some(found) { if found.0 != r.oid { lines.push("${found.0.to_hex()} ${r.name}^{}") } }
-        }
+    for t in tips(repo)? {
+        if rules.hides(t.name, !fetch) || (!fetch && bgit.refs.is_kept(t.name)) { continue }
+        lines.push("${t.id.hex()} ${t.name}")
+        if fetch && t.name.starts_with("refs/tags/") { if under(v, mut r, t.id) is .Some(to) { lines.push("${to.hex()} ${t.name}^{}") } }
     }
-    if lines.len() == 0 { lines.push("${git.Oid.zero(.Sha1).to_hex()} capabilities^{}") }
-    for i in 0..lines.len() {
-        let line: Vec<u8> = std.bytes.of_str(lines[i])
-        if i == 0 {
-            line.push(0)
-            line.push_bytes(can)
-        }
-        line.push('\n')
-        bgit.wire.push(mut out, line)
-    }
+    written(mut out, lines, can)
+    for id in bgit.history.cuts(repo.common_dir)? { bgit.wire.push(mut out, "shallow ${id.hex()}") }
     bgit.wire.flush(mut out)
     out
 }
 
-pub fn advertise_none(service: str) -> Vec<u8> {
+priv fn greeting(service: str, version: u64) -> Vec<u8> {
     let out: Vec<u8> = []
+    if version == 2 { return out }
     bgit.wire.push(mut out, "# service=$service\n")
     bgit.wire.flush(mut out)
-    let line: Vec<u8> = std.bytes.of_str("${git.Oid.zero(.Sha1).to_hex()} capabilities^{}")
-    line.push(0)
-    line.push_bytes(std.bytes.of_str(if service == FETCH { FETCH_CAN } else { PUSH_CAN }))
-    line.push('\n')
-    bgit.wire.push(mut out, line)
+    if version == 1 { bgit.wire.push(mut out, "version 1\n") }
+    out
+}
+
+priv fn written(mut out: Vec<u8>, given: Vec<str>, can: str) {
+    let lines = given.clone()
+    if lines.len() == 0 { lines.push("${bgit.NONE.hex()} capabilities^{}") }
+    for i in 0..lines.len() {
+        let line: Vec<u8> = std.bytes.of_str(lines[i])
+        if i == 0 {
+            line.push(0)
+            line.push_str(can)
+        }
+        line.push('\n')
+        bgit.wire.push(mut out, line)
+    }
+}
+
+pub fn advertise_none(rules: bgit.rules.Rules, version: u64) -> Vec<u8> {
+    let out = greeting(PUSH, version)
+    written(mut out, [], push_can(rules))
+    bgit.wire.flush(mut out)
+    out
+}
+
+priv fn abilities(rules: bgit.rules.Rules, session: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let lines: Vec<str> = ["version 2", agent(), if rules.unborn == bgit.rules.REFUSE { "ls-refs=unborn" } else { "ls-refs" }, "fetch=shallow wait-for-done${if rules.filters { " filter" } else { "" }}", "server-option", "object-format=sha1"]
+    if rules.session { lines.push("session-id=$session") }
+    if rules.sizes { lines.push("object-info") }
+    for line in lines { bgit.wire.push(mut out, "$line\n") }
     bgit.wire.flush(mut out)
     out
 }
 
 priv struct Ask {
-    wants: Vec<git.Oid>
-    haves: Vec<git.Oid>
+    wants: Vec<bgit.Id>
+    haves: Vec<bgit.Id>
+    cuts: Vec<bgit.Id>
+    depth: u64
+    relative: bool
+    since: Option<i64>
+    without: Vec<str>
     done: bool
     side: bool
     no_done: bool
     detailed: bool
     tags: bool
+    wait: bool
+    ended: bool
+    filter: str
 }
 
-priv fn read_ask(body: [u8]) -> Ask fails { bgit.Refusal } {
-    let a = Ask { wants: [], haves: [], done: false, side: false, no_done: false, detailed: false, tags: false }
+priv fn bad(why: str) -> bgit.Refusal { bgit.Refusal { code: "bad-request", message: why.clone() } }
+
+priv fn stop(why: str) -> bgit.Refusal { bgit.Refusal { code: "said", message: why.clone() } }
+
+priv fn Ask.new() -> Ask { Ask { wants: [], haves: [], cuts: [], depth: 0, relative: false, since: .None, without: [], done: false, side: false, no_done: false, detailed: false, tags: false, wait: false, ended: false, filter: "" } }
+
+priv fn Ask.deepens(a: Ask) -> bool { a.depth > 0 || a.since is .Some(_) || a.without.len() > 0 }
+
+priv fn named(line: [u8], lead: u64, what: str) -> bgit.Id fails { bgit.Refusal } {
+    if line.len() < lead + 40 { fail bad("a $what id is not readable") }
+    let .Some(id) = bgit.Id.from_hex(line[lead..lead + 40]) else { fail bad("a $what id is not readable") }
+    id
+}
+
+priv fn Ask.take(mut a: Ask, line: [u8]) fails { bgit.Refusal } {
+    if line.starts_with("want ") {
+        a.wants.push(named(line, 5, "wanted")?)
+    } else if line.starts_with("have ") {
+        a.haves.push(named(line, 5, "known")?)
+    } else if line.starts_with("shallow ") {
+        a.cuts.push(named(line, 8, "shallow")?)
+    } else if line.starts_with("deepen ") {
+        let n: Option<u64> = try std.num.parse_u64(bgit.text_of(line[7..line.len()]) ?? "")
+        if n is .None || n == .Some(0) { fail stop("upload-pack: invalid deepen: ${std.text.from_utf8_lossy(line)}") }
+        a.depth = n ?? 0
+    } else if line.starts_with("deepen-since ") {
+        let n: Option<i64> = try std.num.parse_i64(bgit.text_of(line[13..line.len()]) ?? "")
+        if (n ?? 0) <= 0 { fail stop("upload-pack: invalid deepen-since: ${std.text.from_utf8_lossy(line)}") }
+        a.since = n
+    } else if line.starts_with("deepen-not ") {
+        a.without.push(bgit.text_of(line[11..line.len()]) ?? "")
+    } else if line.starts_with("filter ") {
+        a.filter = bgit.text_of(line[7..line.len()]) ?? "?"
+    } else {
+        fail bad("the message has a line bgit does not know")
+    }
+}
+
+priv fn read_old(body: [u8]) -> Ask fails { bgit.Refusal } {
+    let a = Ask.new()
     let at: u64 = 0
+    let flushes: u64 = 0
     loop {
         match bgit.wire.next(body, mut at)? {
             .End => break,
-            .Flush | .Other => continue,
+            .Other => continue,
+            .Flush => {
+                flushes += 1
+                if flushes > 1 { a.ended = true }
+            },
             .Data { from, to } => {
                 let line = bgit.wire.chomp(body[from..to])
-                if std.bytes.eq(line, b"done") {
+                if line.eq("done") {
                     a.done = true
                     break
                 }
-                if line.len() >= 45 && std.bytes.eq(line[0..5], b"want ") {
-                    let .Some(oid) = git.Oid.try_from_hex(line[5..45]) else { fail bgit.Refusal { code: "bad-request", message: "a wanted id is not readable" } }
-                    if a.wants.len() == 0 && line.len() > 46 {
-                        for word in (bgit.text_of(line[46..line.len()]) ?? "").split(" ") {
-                            if word == "side-band-64k" { a.side = true }
-                            if word == "no-done" { a.no_done = true }
-                            if word == "multi_ack_detailed" { a.detailed = true }
-                            if word == "include-tag" { a.tags = true }
-                        }
+                if a.wants.len() == 0 && line.starts_with("want ") && line.len() > 46 {
+                    for word in (bgit.text_of(line[46..line.len()]) ?? "").split(" ") {
+                        if word == "side-band-64k" { a.side = true }
+                        if word == "no-done" { a.no_done = true }
+                        if word == "multi_ack_detailed" { a.detailed = true }
+                        if word == "include-tag" { a.tags = true }
+                        if word == "deepen-relative" { a.relative = true }
                     }
-                    a.wants.push(oid)
-                } else if line.len() >= 45 && std.bytes.eq(line[0..5], b"have ") {
-                    let .Some(oid) = git.Oid.try_from_hex(line[5..45]) else { fail bgit.Refusal { code: "bad-request", message: "a known id is not readable" } }
-                    a.haves.push(oid)
-                } else {
-                    fail bgit.Refusal { code: "unsupported", message: "bgit sends whole histories; shallow and partial copies are not supported" }
                 }
+                a.take(line)?
             },
         }
     }
     a
 }
 
-pub fn answer(repo: git.Repo, body: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn rows(body: [u8]) -> (str, Vec<Vec<u8>>) fails { bgit.Refusal } {
+    let command = ""
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    let inside = false
+    loop {
+        match bgit.wire.next(body, mut at)? {
+            .End | .Flush => break,
+            .Other => { inside = true },
+            .Data { from, to } => {
+                let line = bgit.wire.chomp(body[from..to])
+                if inside {
+                    let one: Vec<u8> = []
+                    one.push_bytes(line)
+                    out.push(move one)
+                } else if line.starts_with("command=") {
+                    if !command.is_empty() { fail stop("a request can hold one command") }
+                    command = bgit.text_of(line[8..line.len()]) ?? ""
+                } else if line.starts_with("object-format=") && !line.eq("object-format=sha1") {
+                    fail stop("mismatched object format: server sha1; client ${std.text.from_utf8_lossy(line[14..line.len()])}")
+                }
+            },
+        }
+    }
+    (command, out)
+}
+
+priv fn read_new(lines: Vec<Vec<u8>>) -> Ask fails { bgit.Refusal } {
+    let a = Ask.new()
+    a.side = true
+    for line in lines {
+        if line.view_of().eq("done") { a.done = true } else if line.view_of().eq("include-tag") { a.tags = true } else if line.view_of().eq("deepen-relative") { a.relative = true } else if line.view_of().eq("wait-for-done") { a.wait = true } else if ["thin-pack", "no-progress", "ofs-delta"].any({ w => line.view_of().eq(std.bytes.of_str(w)) }) { continue } else { a.take(line)? }
+    }
+    a
+}
+
+priv fn told(why: str) -> Reply {
     let out: Vec<u8> = []
-    let a = try { read_ask(body)? } catch {
-        bgit.Refusal { code: _, message } => {
-            bgit.wire.push(mut out, "ERR $message\n")
-            return out
+    bgit.wire.push(mut out, "ERR $why")
+    Reply { head: out, pack: [], side: false }
+}
+
+pub fn answer(repo: git.Repo, rules: bgit.rules.Rules, version: u64, body: [u8]) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    try {
+        if version != 2 { return sent(repo, rules, false, read_old(body)?)? }
+        let (command, lines) = rows(body)?
+        if command == "ls-refs" { return Reply { head: listed(repo, rules, lines)?, pack: [], side: false } }
+        if command == "object-info" && rules.sizes { return Reply { head: sizes(repo, lines)?, pack: [], side: false } }
+        if command != "fetch" { return told(if command.is_empty() { "no command requested" } else { "invalid command '$command'" }) }
+        sent(repo, rules, true, read_new(lines)?)?
+    } catch {
+        bgit.Refusal { code, message } => {
+            if code != "said" && code != "bad-request" { fail bgit.Refusal { code, message } }
+            told(message)
         },
+        _ => ?,
     }
-    if a.wants.len() == 0 { return out }
-    let store = git.object.Store.open(repo)?
-    for w in a.wants {
-        if !store.exists(w) {
-            bgit.wire.push(mut out, "ERR ${w.to_hex()} is not here\n")
-            return out
-        }
+}
+
+priv fn listed(repo: git.Repo, rules: bgit.rules.Rules, asked: Vec<Vec<u8>>) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let peel = false
+    let links = false
+    let unborn = false
+    let leads: Vec<str> = []
+    for line in asked {
+        let word = bgit.text_of(line) ?? ""
+        if word == "peel" { peel = true } else if word == "symrefs" { links = true } else if word == "unborn" { unborn = rules.unborn != bgit.rules.ALLOW } else if word.starts_with("ref-prefix ") { leads.push(word[11..word.len()].clone()) } else { fail stop("unexpected line: '$word'") }
     }
-    let common: Vec<git.Oid> = []
-    for h in a.haves {
-        if !store.exists(h) { continue }
-        common.push(h)
-        if a.detailed { bgit.wire.push(mut out, "ACK ${h.to_hex()} common\n") }
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let out: Vec<u8> = []
+    if leads.len() == 0 || leads.any({ lead => "HEAD".starts_with(lead) }) {
+        let to = head_name(repo)?
+        let tail = if links && to is .Some(name) { " symref-target:$name" } else { "" }
+        if bgit.names.read(repo, "HEAD")? is .Some(id) { bgit.wire.push(mut out, "${id.hex()} HEAD$tail\n") } else if unborn && to.is_some() { bgit.wire.push(mut out, "unborn HEAD$tail\n") }
     }
-    if common.len() == 0 {
-        bgit.wire.push(mut out, "NAK\n")
-        if !a.done { return out }
-    } else {
-        let last = common[common.len() - 1].to_hex()
-        if !a.done {
-            if !a.detailed || !a.no_done {
-                if a.detailed { bgit.wire.push(mut out, "ACK $last ready\n") }
-                bgit.wire.push(mut out, "NAK\n")
-                return out
-            }
-            bgit.wire.push(mut out, "ACK $last ready\n")
-            bgit.wire.push(mut out, "NAK\n")
-        }
-        bgit.wire.push(mut out, "ACK $last\n")
+    for t in tips(repo)? {
+        if rules.hides(t.name, false) || !(leads.len() == 0 || leads.any({ lead => t.name.starts_with(lead) })) { continue }
+        let line = "${t.id.hex()} ${t.name}"
+        if links && !t.target.is_empty() { line.push(" symref-target:${t.target}") }
+        if peel { if under(v, mut r, t.id) is .Some(to) { line.push(" peeled:${to.hex()}") } }
+        bgit.wire.push(mut out, "$line\n")
     }
-    let need = bgit.graph.missing(repo, a.wants, common)?
-    if a.tags { add_tags(repo, mut store, mut need)? }
-    let b = bgit.shelf.bundle(repo, need, LEVEL)?
-    if a.side {
-        bgit.wire.band(mut out, 1, b.bytes)
-        bgit.wire.flush(mut out)
-    } else {
-        out.push_bytes(b.bytes)
+    bgit.wire.flush(mut out)
+    out
+}
+
+priv fn sizes(repo: git.Repo, asked: Vec<Vec<u8>>) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let out: Vec<u8> = []
+    let size = asked.any({ line => line.view_of().eq("size") })
+    if size { bgit.wire.push(mut out, "size") }
+    for line in asked {
+        if line.view_of().eq("size") { continue }
+        if !line.view_of().starts_with("oid ") { fail stop("object-info: unexpected line: '${std.text.from_utf8_lossy(line)}'") }
+        let id = named(line, 4, "wanted")?
+        let told = id.hex()
+        if size { if v.has(id) { told.push(" ${r.size(v, id)?}") } else { told.push(" ") } }
+        bgit.wire.push(mut out, told)
+    }
+    bgit.wire.flush(mut out)
+    out
+}
+
+priv struct Depth {
+    edge: Vec<bgit.Id>
+    freed: Vec<bgit.Id>
+    parents: Vec<bgit.Id>
+}
+
+priv fn commits(v: bgit.vault.Vault, mut r: bgit.vault.Reader, ids: Vec<bgit.Id>) -> Vec<bgit.Id> needs { std.sys.Fs } {
+    let out: Vec<bgit.Id> = []
+    for id in ids {
+        let at: Option<bgit.Id> = try bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)
+        if at is .Some(c) { if !out.contains(c) { out.push(c) } }
     }
     out
 }
 
-priv fn add_tags(repo: git.Repo, mut store: git.object.Store, mut need: Vec<git.Oid>) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let going: Set<git.Oid> = Set.new()
-    for n in need { let _ = going.insert(n) }
-    for r in refs_of(repo)? {
-        if !r.name.starts_with("refs/tags/") || going.contains(r.oid) { continue }
-        let under: Option<(git.Oid, git.ObjectKind)> = try bgit.graph.peel(mut store, r.oid)
-        let .Some(found) = under else { continue }
-        if found.0 != r.oid && going.contains(found.0) && going.insert(r.oid) { need.push(r.oid) }
+priv fn deepened(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, a: Ask) -> Depth needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let own = bgit.history.cuts(repo.common_dir)?
+    let h = bgit.history.History.new()
+    h.cut(v, own)
+    let starts = commits(v, mut r, a.wants)
+    let through: Set<bgit.Id> = Set.new()
+    let edge: Set<bgit.Id> = Set.new()
+    if a.since is .Some(_) || a.without.len() > 0 {
+        let hide: Vec<bgit.Id> = []
+        for name in a.without {
+            let full = if name.starts_with("refs/") { name.clone() } else { bgit.names.only(repo, name)? ?? "refs/tags/$name" }
+            let .Some(id) = bgit.names.read(repo, full)? else { fail stop("upload-pack: deepen-not is not a ref: $name") }
+            hide.push(id)
+        }
+        let none = bgit.same.Same.new([], false)
+        let below = commits(v, mut r, hide)
+        let open: Set<u32> = Set.new()
+        for n in bgit.choose.between(mut h, v, mut r, starts, below, false, .None, mut none)? { if h.time(n) >= (a.since ?? std.i64.MIN) { let _ = open.insert(n) } }
+        let list: Vec<u32> = []
+        let line: Vec<u32> = []
+        let seen: Set<u32> = Set.new()
+        for id in starts { line.push(h.number(v, id)) }
+        while line.try_pop() is .Some(n) {
+            if !open.contains(n) || !seen.insert(n) { continue }
+            list.push(n)
+            for k in 0..h.parents(n) { line.push(h.parent(n, k)) }
+        }
+        if list.len() == 0 { fail stop("no commits selected for shallow requests") }
+        let inside: Set<u32> = Set.new()
+        for n in list { let _ = inside.insert(n) }
+        for n in list {
+            let whole = true
+            for k in 0..h.parents(n) { if !inside.contains(h.parent(n, k)) { whole = false } }
+            let _ = if whole { through.insert(h.id(v, n)) } else { edge.insert(h.id(v, n)) }
+        }
+    } else {
+        let line: Vec<u32> = []
+        let seen: Set<u32> = Set.new()
+        let limit = if a.relative { FOREVER } else { a.depth }
+        let theirs: Set<u32> = Set.new()
+        for id in a.cuts { let _ = theirs.insert(h.number(v, id)) }
+        for id in starts { if seen.insert(h.number(v, id)) { line.push(h.number(v, id)) } }
+        let level: u64 = 1
+        while line.len() > 0 {
+            let next: Vec<u32> = []
+            if a.relative && limit == FOREVER && line.any({ n => theirs.contains(n) }) { limit = level + a.depth }
+            for n in line {
+                h.load(v, mut r, n)?
+                if level >= limit && limit < FOREVER {
+                    let _ = edge.insert(h.id(v, n))
+                    continue
+                }
+                let _ = through.insert(h.id(v, n))
+                for k in 0..h.parents(n) { if seen.insert(h.parent(n, k)) { next.push(h.parent(n, k)) } }
+            }
+            line = next
+            level += 1
+        }
+        if a.relative && limit == FOREVER { through = Set.new() }
+    }
+    for id in own { if through.remove(id) { let _ = edge.insert(id) } }
+    if a.depth >= FOREVER && own.len() == 0 { for id in a.cuts { if v.has(id) { let _ = through.insert(id) } } }
+    let d = Depth { edge: [], freed: [], parents: [] }
+    for id in edge.items_view() { d.edge.push(id) }
+    for id in a.cuts {
+        if !through.contains(id) { continue }
+        d.freed.push(id)
+        let n = h.number(v, id)
+        h.load(v, mut r, n)?
+        for k in 0..h.parents(n) { d.parents.push(h.id(v, h.parent(n, k))) }
+    }
+    d
+}
+
+priv fn reached(mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, starts: Vec<bgit.Id>, sought: Vec<bgit.Id>) -> Vec<bgit.Id> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let out: Vec<bgit.Id> = []
+    let want: Set<bgit.Id> = Set.new()
+    for id in sought { let _ = want.insert(id) }
+    let none = bgit.same.Same.new([], false)
+    for n in bgit.choose.between(mut h, v, mut r, starts, [], false, .None, mut none)? { if want.contains(h.id(v, n)) { out.push(h.id(v, n)) } }
+    out
+}
+
+priv fn grounded(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, wants: Vec<bgit.Id>, common: Vec<bgit.Id>) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let h = bgit.history.History.new()
+    h.shallow(v, repo.common_dir)?
+    let known: Set<u32> = Set.new()
+    let oldest: i64 = std.i64.MAX
+    for id in commits(v, mut r, common) {
+        let n = h.number(v, id)
+        h.load(v, mut r, n)?
+        let _ = known.insert(n)
+        oldest = std.num.min(oldest, h.time(n))
+    }
+    if known.len() == 0 { return false }
+    for id in commits(v, mut r, wants) {
+        let line: Vec<u32> = [h.number(v, id)]
+        let seen: Set<u32> = Set.new()
+        let found = false
+        while !found && line.try_pop() is .Some(n) {
+            if known.contains(n) { found = true }
+            if !seen.insert(n) { continue }
+            h.load(v, mut r, n)?
+            if h.time(n) < oldest { continue }
+            for k in 0..h.parents(n) { line.push(h.parent(n, k)) }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn allowed(repo: git.Repo, rules: bgit.rules.Rules, v: bgit.vault.Vault, mut r: bgit.vault.Reader, wants: Vec<bgit.Id>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if rules.any { return }
+    let open: Set<bgit.Id> = Set.new()
+    if bgit.names.read(repo, "HEAD")? is .Some(id) { let _ = open.insert(id) }
+    for t in tips(repo)? { if rules.tips || !rules.hides(t.name, false) { let _ = open.insert(t.id) } }
+    let left: Vec<bgit.Id> = []
+    for w in wants { if !open.contains(w) { left.push(w) } }
+    if left.len() == 0 { return }
+    if rules.reachable {
+        let from: Vec<bgit.Id> = []
+        for id in open.items_view() { from.push(id) }
+        let h = bgit.history.History.new()
+        h.shallow(v, repo.common_dir)?
+        let starts = commits(v, mut r, from)
+        let found = reached(mut h, v, mut r, starts, left)?
+        left.retain { id => !found.contains(id) }
+        if left.len() == 0 { return }
+    }
+    fail stop("upload-pack: not our ref ${left[0].hex()}")
+}
+
+priv fn sent(repo: git.Repo, rules: bgit.rules.Rules, new: bool, a: Ask) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let head: Vec<u8> = []
+    let nothing = Reply { head: [], pack: [], side: false }
+    if a.wants.len() == 0 { return nothing }
+    if !a.filter.is_empty() && !rules.filters { fail stop("upload-pack: filtering is not allowed here") }
+    for w in a.wants { if !v.has(w) { fail stop("upload-pack: not our ref ${w.hex()}") } }
+    if !new { allowed(repo, rules, v, mut r, a.wants)? }
+    let own = bgit.history.cuts(repo.common_dir)?
+    let depth: Option<Depth> = if a.deepens() { .Some(deepened(repo, v, mut r, a)?) } else if own.len() > 0 { .Some(deepened(repo, v, mut r, Ask { depth: FOREVER, wants: a.wants.clone(), cuts: a.cuts.clone(), ..Ask.new() })?) } else { .None }
+    let notes: Vec<str> = []
+    if depth is .Some(d) {
+        for id in d.edge { if !a.cuts.contains(id) { notes.push("shallow ${id.hex()}") } }
+        for id in d.freed { notes.push("unshallow ${id.hex()}") }
+    }
+    let common: Vec<bgit.Id> = []
+    for one in a.haves { if v.has(one) { common.push(one) } }
+    let ready = !a.wait && common.len() > 0 && !a.done && grounded(repo, v, mut r, a.wants, common)?
+    if new {
+        if !a.done && (a.haves.len() > 0 || a.wait) {
+            bgit.wire.push(mut head, "acknowledgments\n")
+            if common.len() == 0 { bgit.wire.push(mut head, "NAK\n") }
+            for one in common { bgit.wire.push(mut head, "ACK ${one.hex()}\n") }
+            if !ready {
+                bgit.wire.flush(mut head)
+                return Reply { head, pack: [], side: false }
+            }
+            bgit.wire.push(mut head, "ready\n")
+            head.push_str("0001")
+        }
+        if notes.len() > 0 || a.deepens() {
+            bgit.wire.push(mut head, "shallow-info\n")
+            for one in notes { bgit.wire.push(mut head, one) }
+            head.push_str("0001")
+        }
+        bgit.wire.push(mut head, "packfile\n")
+    } else {
+        if a.deepens() {
+            for one in notes { bgit.wire.push(mut head, one) }
+            bgit.wire.flush(mut head)
+        }
+        if !a.done && !a.ended { return Reply { head, pack: [], side: false } }
+        if a.detailed { for one in common { bgit.wire.push(mut head, "ACK ${one.hex()} common\n") } }
+        let last = if common.len() > 0 { common[common.len() - 1].hex() } else { "" }
+        if !a.done {
+            if ready && a.detailed { bgit.wire.push(mut head, "ACK $last ready\n") }
+            bgit.wire.push(mut head, "NAK\n")
+            if !ready || !a.detailed || !a.no_done { return Reply { head, pack: [], side: false } }
+            bgit.wire.push(mut head, "ACK $last\n")
+        } else {
+            bgit.wire.push(mut head, if last.is_empty() { "NAK\n" } else { "ACK $last\n" })
+        }
+    }
+    Reply { head, pack: bgit.bundle.pack(v, needed(repo, rules, v, mut r, a, common, depth)?, false)?, side: a.side }
+}
+
+priv fn needed(repo: git.Repo, rules: bgit.rules.Rules, v: bgit.vault.Vault, mut r: bgit.vault.Reader, a: Ask, common: Vec<bgit.Id>, depth: Option<Depth>) -> Vec<bgit.bundle.Row> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let h = bgit.history.History.new()
+    h.shallow(v, repo.common_dir)?
+    h.cut(v, a.cuts)
+    let from = a.wants.clone()
+    let known: Set<bgit.Id> = Set.new()
+    if depth is .Some(d) {
+        h.cut(v, d.edge)
+        for p in d.parents { from.push(p) }
+        if a.cuts.len() > 0 {
+            let flat = bgit.history.History.new()
+            let ends = commits(v, mut r, common)
+            let view = bgit.history.History.new()
+            view.shallow(v, repo.common_dir)?
+            view.cut(v, a.cuts)
+            for one in reached(mut view, v, mut r, ends, a.cuts)? { ends.push(one) }
+            flat.cut(v, ends)
+            for one in bgit.bundle.lacking(mut flat, v, mut r, ends, [])? { if one.kind != bgit.vault.COMMIT { let _ = known.insert(one.id) } }
+        }
+    }
+    let list = bgit.bundle.lacking(mut h, v, mut r, from, common)?
+    let asked: Set<bgit.Id> = Set.new()
+    for w in a.wants { let _ = asked.insert(w) }
+    if known.len() > 0 { list.retain { one => !known.contains(one.id) || asked.contains(one.id) } }
+    if !a.filter.is_empty() {
+        if a.filter == "blob:none" { list.retain { one => one.kind != bgit.vault.BLOB || asked.contains(one.id) } } else {
+            let most: Option<i64> = if a.filter.starts_with("blob:limit=") { bgit.rules.number(a.filter[11..a.filter.len()].clone()) } else { .None }
+            let .Some(limit) = most else { fail stop("upload-pack: the filter '${a.filter}' is not supported") }
+            let small: Vec<bgit.bundle.Row> = []
+            for one in list { if one.kind != bgit.vault.BLOB || asked.contains(one.id) || r.size(v, one.id)? < std.num.max(limit, 0).to_u64() { small.push(one) } }
+            list = small
+        }
+    }
+    if a.tags { add_tags(repo, rules, v, mut r, mut list)? }
+    list
+}
+
+priv fn add_tags(repo: git.Repo, rules: bgit.rules.Rules, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut list: Vec<bgit.bundle.Row>) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let going: Set<bgit.Id> = Set.new()
+    for one in list { let _ = going.insert(one.id) }
+    for t in tips(repo)? {
+        if !t.name.starts_with("refs/tags/") || rules.hides(t.name, false) || going.contains(t.id) { continue }
+        let chain: Vec<bgit.Id> = []
+        let at = t.id
+        while chain.len() < 64 {
+            let kind = r.load(v, at) catch { bgit.Refusal { .. } => break }
+            if kind != bgit.vault.TAG { break }
+            chain.push(at)
+            let .Some(to) = bgit.names.target(r.data) else { break }
+            at = to.0
+        }
+        if going.contains(at) { for id in chain { if going.insert(id) { list.push(bgit.bundle.Row { id, kind: bgit.vault.TAG, base: bgit.NONE }) } } }
     }
 }
