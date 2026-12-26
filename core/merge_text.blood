@@ -1,0 +1,295 @@
+namespace bgit.merge.text
+
+@derive(Copy, Eq)
+pub enum Style { Merge, Diff3, Zdiff3 }
+
+@derive(Copy, Eq)
+pub enum Favor { Neither, Ours, Theirs, Union }
+
+@derive(Copy, Eq)
+pub enum Blanks { Count, CrAtEnd, AtEnd, Amount, All }
+
+@derive(Copy)
+pub struct Rules {
+    pub style: Style = .Merge
+    pub favor: Favor = .Neither
+    pub blanks: Blanks = .Count
+    pub way: u8 = bgit.lines.MYERS
+    pub marker: u64 = 7
+    pub bridge: bool = false
+}
+
+pub struct Names {
+    pub base: Vec<u8>
+    pub ours: Vec<u8>
+    pub theirs: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv enum Take { Ours, Theirs, Clash, Same }
+
+@derive(Copy)
+priv struct Hunk {
+    take: Take
+    base: u64
+    base_end: u64
+    ours: u64
+    ours_end: u64
+    theirs: u64
+    theirs_end: u64
+}
+
+priv const NEAR: u64 = 3
+
+pub fn style_of(name: str) -> Option<Style> {
+    match name {
+        "merge" => .Some(.Merge),
+        "diff3" => .Some(.Diff3),
+        "zdiff3" => .Some(.Zdiff3),
+        _ => .None,
+    }
+}
+
+priv fn key(line: [u8], how: Blanks, mut out: Vec<u8>) {
+    let whole = line.len() > 0 && line[line.len() - 1] == '\n'
+    let end = if whole { line.len() - 1 } else { line.len() }
+    match how {
+        .Count => out.push_bytes(line[0..end]),
+        .CrAtEnd => out.push_bytes(line[0..if whole && end > 0 && line[end - 1] == '\r' { end - 1 } else { end }]),
+        .All => for i in 0..end { if !bgit.blank(line[i]) { out.push(line[i]) } },
+        .AtEnd | .Amount => {
+            while end > 0 && bgit.blank(line[end - 1]) { end -= 1 }
+            if how is .AtEnd {
+                out.push_bytes(line[0..end])
+            } else {
+                for i in 0..end {
+                    if !bgit.blank(line[i]) { out.push(line[i]) } else if i == 0 || !bgit.blank(line[i - 1]) { out.push(' ') }
+                }
+            }
+        },
+    }
+    out.push('\n')
+}
+
+priv fn keyed(d: [u8], how: Blanks) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len() + 1)
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.num.min(std.bytes.find_byte(d, at, d.len(), '\n') + 1, d.len())
+        key(d[at..end], how, mut out)
+        at = end
+    }
+    out
+}
+
+priv fn alike(a: [u8], a_at: [u32], i: u64, b: [u8], b_at: [u32], j: u64) -> bool { a[a_at[i].to_u64()..a_at[i + 1].to_u64()].eq(b[b_at[j].to_u64()..b_at[j + 1].to_u64()]) }
+
+priv fn less(a: u64, b: u64) -> u64 { a - std.num.min(a, b) }
+
+priv fn join(mut hunks: Vec<Hunk>, h: Hunk) {
+    let n = hunks.len()
+    if n > 0 && (h.ours <= hunks[n - 1].ours_end || h.theirs <= hunks[n - 1].theirs_end) {
+        if hunks[n - 1].take != h.take { hunks[n - 1].take = .Clash }
+        hunks[n - 1].base_end = h.base_end
+        hunks[n - 1].ours_end = h.ours_end
+        hunks[n - 1].theirs_end = h.theirs_end
+    } else {
+        hunks.push(h)
+    }
+}
+
+priv fn sorted(ours: [bgit.lines.Edit], theirs: [bgit.lines.Edit], o: [u8], o_at: [u32], t: [u8], t_at: [u32], many: u64) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < ours.len() || j < theirs.len() {
+        if j == theirs.len() || (i < ours.len() && ours[i].a_end < theirs[j].a) {
+            let x = ours[i]
+            let end = if j == theirs.len() { x.a_end + t_at.len() - 1 - many } else { theirs[j].b + x.a_end - theirs[j].a }
+            join(mut out, Hunk { take: .Ours, base: x.a, base_end: x.a_end, ours: x.b, ours_end: x.b_end, theirs: less(end, x.a_end - x.a), theirs_end: end })
+            i += 1
+            continue
+        }
+        if i == ours.len() || theirs[j].a_end < ours[i].a {
+            let y = theirs[j]
+            let end = if i == ours.len() { y.a_end + o_at.len() - 1 - many } else { ours[i].b + y.a_end - ours[i].a }
+            join(mut out, Hunk { take: .Theirs, base: y.a, base_end: y.a_end, ours: less(end, y.a_end - y.a), ours_end: end, theirs: y.b, theirs_end: y.b_end })
+            j += 1
+            continue
+        }
+        let x = ours[i]
+        let y = theirs[j]
+        let same = x.a == y.a && x.a_end == y.a_end && x.b_end - x.b == y.b_end - y.b
+        let k: u64 = 0
+        while same && k < x.b_end - x.b {
+            same = alike(o, o_at, x.b + k, t, t_at, y.b + k)
+            k += 1
+        }
+        if !same {
+            let from = std.num.min(x.a, y.a)
+            let to = std.num.max(x.a_end, y.a_end)
+            join(mut out, Hunk { take: .Clash, base: from, base_end: to, ours: less(x.b + from, x.a), ours_end: x.b_end + to - x.a_end, theirs: less(y.b + from, y.a), theirs_end: y.b_end + to - y.a_end })
+        }
+        if x.a_end >= y.a_end { j += 1 }
+        if y.a_end >= x.a_end { i += 1 }
+    }
+    out
+}
+
+priv fn split(mut w: bgit.lines.Work, hunks: [Hunk], o: [u8], o_at: [u32], t: [u8], t_at: [u32]) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    for h in hunks {
+        if !(h.take is .Clash) || h.ours == h.ours_end || h.theirs == h.theirs_end {
+            out.push(h)
+            continue
+        }
+        bgit.lines.compare(mut w, o[o_at[h.ours].to_u64()..o_at[h.ours_end].to_u64()], t[t_at[h.theirs].to_u64()..t_at[h.theirs_end].to_u64()])
+        if w.edits.len() == 0 { out.push(Hunk { take: .Same, ..h }) }
+        for e in w.edits { out.push(Hunk { take: .Clash, base: h.base, base_end: h.base_end, ours: h.ours + e.a, ours_end: h.ours + e.a_end, theirs: h.theirs + e.b, theirs_end: h.theirs + e.b_end }) }
+    }
+    out
+}
+
+priv fn wordless(d: [u8]) -> bool { !d.any({ c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }) }
+
+priv fn bridged(hunks: [Hunk], o: [u8], o_at: [u32], over: bool) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    for h in hunks {
+        let n = out.len()
+        if n > 0 && out[n - 1].take is .Clash && h.take is .Clash {
+            let from = out[n - 1].ours_end
+            if h.ours - from <= NEAR || (over && wordless(o[o_at[from].to_u64()..o_at[h.ours].to_u64()])) {
+                out[n - 1].ours_end = h.ours_end
+                out[n - 1].theirs_end = h.theirs_end
+                continue
+            }
+        }
+        out.push(h)
+    }
+    out
+}
+
+priv fn trimmed(mut hunks: Vec<Hunk>, o: [u8], o_at: [u32], t: [u8], t_at: [u32]) {
+    for h in mut hunks {
+        if !(h.take is .Clash) { continue }
+        while h.ours < h.ours_end && h.theirs < h.theirs_end && alike(o, o_at, h.ours, t, t_at, h.theirs) {
+            h.ours += 1
+            h.theirs += 1
+        }
+        while h.ours < h.ours_end && h.theirs < h.theirs_end && alike(o, o_at, h.ours_end - 1, t, t_at, h.theirs_end - 1) {
+            h.ours_end -= 1
+            h.theirs_end -= 1
+        }
+    }
+}
+
+priv fn returns(d: [u8], at: [u32], i: u64) -> Option<bool> {
+    let many = at.len() - 1
+    if many == 0 { return .None }
+    let k = i
+    if i + 1 == many && d[d.len() - 1] != '\n' {
+        if i == 0 { return .None }
+        k = i - 1
+    }
+    let end = at[k + 1].to_u64()
+    .Some(end - at[k].to_u64() > 1 && d[end - 2] == '\r')
+}
+
+priv fn lay(mut out: Vec<u8>, d: [u8], at: [u32], from: u64, to: u64) { if from < to { out.push_bytes(d[at[from].to_u64()..at[to].to_u64()]) } }
+
+priv fn close(mut out: Vec<u8>, crs: bool) {
+    if crs { out.push('\r') }
+    out.push('\n')
+}
+
+priv fn lay_whole(mut out: Vec<u8>, d: [u8], at: [u32], from: u64, to: u64, crs: bool) {
+    if from >= to { return }
+    lay(mut out, d, at, from, to)
+    if at[to].to_u64() == at[to - 1].to_u64() || d[at[to].to_u64() - 1] != '\n' { close(mut out, crs) }
+}
+
+priv fn fence(mut out: Vec<u8>, c: u8, many: u64, name: [u8], crs: bool) {
+    for _ in 0..many { out.push(c) }
+    if name.len() > 0 {
+        out.push(' ')
+        out.push_bytes(name)
+    }
+    close(mut out, crs)
+}
+
+priv fn write(mut out: Vec<u8>, hunks: [Hunk], base: [u8], b_at: [u32], ours: [u8], o_at: [u32], theirs: [u8], t_at: [u32], r: Rules, n: Names) -> u64 {
+    let clashes: u64 = 0
+    let done: u64 = 0
+    for h in hunks {
+        if h.take is .Same { continue }
+        lay(mut out, ours, o_at, done, h.ours)
+        done = h.ours_end
+        if h.take is .Ours || (h.take is .Clash && r.favor is .Ours) {
+            lay(mut out, ours, o_at, h.ours, h.ours_end)
+            continue
+        }
+        if h.take is .Theirs || (h.take is .Clash && r.favor is .Theirs) {
+            lay(mut out, theirs, t_at, h.theirs, h.theirs_end)
+            continue
+        }
+        let crs = returns(ours, o_at, if h.ours > 0 { h.ours - 1 } else { 0 }) != .Some(false) && returns(theirs, t_at, if h.theirs > 0 { h.theirs - 1 } else { 0 }) != .Some(false) && returns(base, b_at, 0) == .Some(true)
+        if r.favor is .Union {
+            lay_whole(mut out, ours, o_at, h.ours, h.ours_end, crs)
+            lay(mut out, theirs, t_at, h.theirs, h.theirs_end)
+            continue
+        }
+        clashes += 1
+        fence(mut out, '<', r.marker, n.ours, crs)
+        lay_whole(mut out, ours, o_at, h.ours, h.ours_end, crs)
+        if !(r.style is .Merge) {
+            fence(mut out, '|', r.marker, n.base, crs)
+            lay_whole(mut out, base, b_at, h.base, h.base_end, crs)
+        }
+        fence(mut out, '=', r.marker, "", crs)
+        lay_whole(mut out, theirs, t_at, h.theirs, h.theirs_end, crs)
+        fence(mut out, '>', r.marker, n.theirs, crs)
+    }
+    lay(mut out, ours, o_at, done, o_at.len() - 1)
+    clashes
+}
+
+priv fn starts(d: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    bgit.lines.split(d, mut out)
+    out
+}
+
+priv fn weave(mut w: bgit.lines.Work, base: [u8], ours: [u8], theirs: [u8], b: [u8], o: [u8], t: [u8], plain: bool, r: Rules, n: Names, mut out: Vec<u8>) -> u64 {
+    bgit.lines.compare(mut w, b, o)
+    let mine = std.mem.take(mut w.edits)
+    if mine.len() == 0 {
+        out.push_bytes(theirs)
+        return 0
+    }
+    let o_at = std.mem.take(mut w.b)
+    bgit.lines.compare(mut w, b, t)
+    let other = std.mem.take(mut w.edits)
+    if other.len() == 0 {
+        out.push_bytes(ours)
+        return 0
+    }
+    let b_at = std.mem.take(mut w.a)
+    let t_at = std.mem.take(mut w.b)
+    let hunks = sorted(mine, other, o, o_at, t, t_at, b_at.len() - 1)
+    if hunks.any({ h => h.take is .Clash }) {
+        match r.style {
+            .Merge => { hunks = bridged(split(mut w, hunks, o, o_at, t, t_at), ours, if plain { o_at.clone() } else { starts(ours) }, r.bridge) },
+            .Zdiff3 => trimmed(mut hunks, o, o_at, t, t_at),
+            .Diff3 => {},
+        }
+    }
+    if plain { return write(mut out, hunks, base, b_at, ours, o_at, theirs, t_at, r, n) }
+    write(mut out, hunks, base, starts(base), ours, starts(ours), theirs, starts(theirs), r, n)
+}
+
+pub fn merge(mut w: bgit.lines.Work, base: [u8], ours: [u8], theirs: [u8], r: Rules, n: Names, mut out: Vec<u8>) -> u64 {
+    w.way = r.way
+    w.leave = true
+    if r.blanks is .Count { return weave(mut w, base, ours, theirs, base, ours, theirs, true, r, n, mut out) }
+    weave(mut w, base, ours, theirs, keyed(base, r.blanks), keyed(ours, r.blanks), keyed(theirs, r.blanks), false, r, n, mut out)
+}
