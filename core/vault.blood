@@ -36,6 +36,7 @@ pub linear struct Vault {
     priv dirs: Vec<str>
     priv roughly: u64
     priv loose: std.sync.Mutex<Vec<(bool, Vec<bgit.Id>)>>
+    priv loose_state: Vec<std.sync.Atomic<u32>>
     priv renewed: Vec<std.sync.Atomic<u32>>
     pub asked: u64
 }
@@ -92,7 +93,7 @@ pub fn Reader.new() -> Reader {
 }
 
 pub fn close(move v: Vault) {
-    let Vault { packs, layers, dirs: _, roughly: _, loose, renewed: _, asked: _ } = move v
+    let Vault { packs, layers, dirs: _, roughly: _, loose, loose_state: _, renewed: _, asked: _ } = move v
     let _ = std.sync.Mutex.into_inner(move loose)
     layers.drain_with { move x => {
         let Layer { map, base: _, count: _, fan: _, ids: _, rows: _, edges: _ } = move x
@@ -222,7 +223,8 @@ priv fn open_dirs(dirs: Vec<str>) -> Vault needs { std.sys.Fs } fails { bgit.Ref
     for dir in dirs { roughly += covered("$dir/pack/multi-pack-index", mut listed) }
     for i in 0..packs.len_linear() { if !listed.contains(packs[i].name) { roughly += packs[i].count } }
     let renewed = std.Vec.zeroed_atomic_u32(packs.len_linear())
-    let out = Vault { packs, layers: open_layers(dirs[0]), dirs: dirs.clone(), roughly, loose: std.sync.Mutex.new(unlisted()), renewed, asked: 0 }
+    let loose_state = std.Vec.zeroed_atomic_u32(256)
+    let out = Vault { packs, layers: open_layers(dirs[0]), dirs: dirs.clone(), roughly, loose: std.sync.Mutex.new(unlisted()), loose_state, renewed, asked: 0 }
     if !lost.is_empty() {
         close(move out)
         fail bgit.Refusal { code: "failed", message: "$lost, so nothing was changed" }
@@ -766,8 +768,58 @@ priv fn Reader.walk(mut r: Reader, v: Vault, spot: Spot, careful: bool) -> u8 ne
 }
 
 priv const HEADER: u64 = 640
+priv const ONELINE: u64 = 1024
 
-pub fn Reader.header(mut r: Reader, v: Vault, spot: Spot) needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn subject_done(d: [u8]) -> bool {
+    let at: u64 = 0
+    let body = false
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end == d.len() { return false }
+        if end == at {
+            at = end + 1
+            body = true
+            break
+        }
+        if d[at..end].starts_with("encoding ") { return false }
+        at = end + 1
+    }
+    if !body { return false }
+    let started = false
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end == d.len() { return false }
+        let stop = end
+        while stop > at && bgit.blank(d[stop - 1]) { stop -= 1 }
+        if stop == at {
+            if started { return true }
+        } else {
+            started = true
+        }
+        at = end + 1
+    }
+    false
+}
+
+pub fn Reader.oneline(mut r: Reader, v: Vault, spot: Spot) -> u8 needs { std.sys.Fs } fails { bgit.Refusal } {
+    let body = v.packs[spot.pack].bytes()
+    let h = head(body, spot.offset)?
+    if h.code == COMMIT && h.size > ONELINE {
+        r.data.clear()
+        let opts = std.compress.deflate.Options { max_out: ONELINE, size_hint: ONELINE }
+        let _ = try {
+            std.compress.deflate.inflate_zlib_prefix_with_scratch_into(body[h.body..body.len() - 20], opts, mut r.scratch, mut r.data)?
+        } catch { _ => fail damaged("a saved piece cannot be unpacked") }
+        if subject_done(r.data) { return COMMIT }
+    }
+    if h.code == COMMIT {
+        unzip(body[h.body..body.len() - 20], h.size, mut r.scratch, mut r.data)?
+        return COMMIT
+    }
+    r.unpack(v, spot)?
+}
+
+pub fn Reader.header_whole(mut r: Reader, v: Vault, spot: Spot) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     let body = v.packs[spot.pack].bytes()
     let h = head(body, spot.offset)?
     if h.code == COMMIT && h.size > HEADER {
@@ -776,13 +828,18 @@ pub fn Reader.header(mut r: Reader, v: Vault, spot: Spot) needs { std.sys.Fs } f
         let _ = try {
             std.compress.deflate.inflate_zlib_prefix_with_scratch_into(body[h.body..body.len() - 20], opts, mut r.scratch, mut r.data)?
         } catch { _ => fail damaged("a saved piece cannot be unpacked") }
-        if finished(r.data) { return }
+        if finished(r.data) { return false }
     }
     if h.code == COMMIT {
         unzip(body[h.body..body.len() - 20], h.size, mut r.scratch, mut r.data)?
-        return
+        return true
     }
     let _ = r.unpack(v, spot)?
+    true
+}
+
+pub fn Reader.header(mut r: Reader, v: Vault, spot: Spot) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let _ = r.header_whole(v, spot)?
 }
 
 priv fn finished(d: [u8]) -> bool {
@@ -991,6 +1048,29 @@ priv fn Pack.floor(p: Pack, id: bgit.Id) -> u64 {
     let first = id.a >> 56
     let lo: u64 = if first == 0 { 0 } else { std.bytes.load_u32_be(raw, 4 + first * 4).to_u64() }
     let hi: u64 = std.bytes.load_u32_be(raw, 8 + first * 4).to_u64()
+    let low_key: u64 = first << 56
+    let high_key: u64 = low_key | 0x00FF_FFFF_FFFF_FFFF
+    let tries: u64 = 0
+    while hi - lo > 12 && tries < 6 {
+        tries += 1
+        let step = (high_key - low_key) / (hi - lo)
+        if step == 0 { break }
+        let guess = std.num.min(lo + (id.a - low_key) / step, hi - 1)
+        let got = std.bytes.load_u64_be(raw, 1032 + guess * 20)
+        if got < id.a {
+            lo = guess + 1
+            low_key = got
+        } else if got > id.a {
+            hi = guess
+            high_key = got
+        } else {
+            lo = guess
+            hi = guess + 1
+            while lo > 0 && std.bytes.load_u64_be(raw, 1032 + (lo - 1) * 20) == id.a { lo -= 1 }
+            while hi < p.count && std.bytes.load_u64_be(raw, 1032 + hi * 20) == id.a { hi += 1 }
+            break
+        }
+    }
     while lo < hi {
         let mid = lo + ((hi - lo) >> 1)
         if p.id(mid).cmp(id) is .Less { lo = mid + 1 } else { hi = mid }
@@ -1060,24 +1140,43 @@ pub fn Vault.short(v: Vault) -> u64 {
     std.num.max((64 - n.leading_zeros() + 1) / 2, 7)
 }
 
-pub fn Vault.digits(v: Vault, id: bgit.Id, least: u64) -> u64 needs { std.sys.Fs } {
-    let need = least
-    for i in 0..v.packs.len_linear() {
-        let p = v.pack(i)
-        let n = p.floor(id)
-        if n > 0 { need = std.num.max(need, shared(p.id(n - 1), id) + 1) }
-        if n < p.count && p.id(n) == id { n += 1 }
-        if n < p.count { need = std.num.max(need, shared(p.id(n), id) + 1) }
-    }
+@inline
+priv fn state_get(row: [std.sync.Atomic<u32>], i: u64) -> u32 { row[i].load(std.sync.Ordering.Acquire) }
+
+@inline
+priv fn state_set(row: [std.sync.Atomic<u32>], i: u64, x: u32) { row[i].store(x, std.sync.Ordering.Release) }
+
+priv fn Vault.loose_digits(v: Vault, id: bgit.Id) -> u64 needs { std.sys.Fs } {
     let first = id.a >> 56
-    let near = v.loose.with { mut shelf =>
-        if !shelf[first].0 { shelf[first] = (true, unpacked(v.dirs, id.hex()[0..2])) }
+    if state_get(v.loose_state, first) == 1 { return 0 }
+    v.loose.with { mut shelf =>
+        if !shelf[first].0 {
+            let list = unpacked(v.dirs, id.hex()[0..2])
+            let next: u32 = if list.len() == 0 { 1 } else { 2 }
+            shelf[first] = (true, move list)
+            state_set(v.loose_state, first, next)
+        }
         let most: u64 = 0
         for one in shelf[first].1 { if one != id { most = std.num.max(most, shared(one, id) + 1) } }
         most
     }
-    need = std.num.max(need, near)
+}
+
+pub fn Vault.digits_at(v: Vault, id: bgit.Id, pack: u64, place: u64, least: u64) -> u64 needs { std.sys.Fs } {
+    let need = least
+    for i in 0..v.packs.len_linear() {
+        let p = v.pack(i)
+        let n = if i == pack && place < p.count { place } else { p.floor(id) }
+        if n > 0 { need = std.num.max(need, shared(p.id(n - 1), id) + 1) }
+        if n < p.count && p.id(n) == id { n += 1 }
+        if n < p.count { need = std.num.max(need, shared(p.id(n), id) + 1) }
+    }
+    need = std.num.max(need, v.loose_digits(id))
     std.num.min(need, 40)
+}
+
+pub fn Vault.digits(v: Vault, id: bgit.Id, least: u64) -> u64 needs { std.sys.Fs } {
+    v.digits_at(id, std.u64.MAX, 0, least)
 }
 
 priv fn touched(path: str) -> bool needs { std.sys.Fs } {

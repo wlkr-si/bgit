@@ -19,6 +19,7 @@ priv struct Node {
     b: u32
     many: u32
     flags: u32
+    title: u64
 }
 
 pub struct History {
@@ -34,8 +35,10 @@ pub struct History {
     priv chart: Vec<std.sync.Atomic<u32>>
     priv plain: bool
     pub keep: bool
+    pub keep_titles: bool
     priv held: u64
     priv texts: Map<u32, Vec<u8>>
+    priv title_chunks: Vec<Vec<u8>>
     pub patience: u64
 }
 
@@ -46,9 +49,9 @@ pub struct Facts {
     pub parents: u64
 }
 
-priv const NEW: Node = Node { time: 0, offset: 0, tree: bgit.NONE, pack: NOWHERE, place: 0, a: NOWHERE, b: NOWHERE, many: 0, flags: 0 }
+priv const NEW: Node = Node { time: 0, offset: 0, tree: bgit.NONE, pack: NOWHERE, place: 0, a: NOWHERE, b: NOWHERE, many: 0, flags: 0, title: 0 }
 
-pub fn History.new() -> History { History { nodes: [], back: [], small: Map.new(), sparse: true, loose: Map.new(), loose_ids: [], more: Map.new(), misses: 0, whole: false, chart: [], plain: false, keep: false, held: 0, texts: Map.new(), patience: std.u64.MAX } }
+pub fn History.new() -> History { History { nodes: [], back: [], small: Map.new(), sparse: true, loose: Map.new(), loose_ids: [], more: Map.new(), misses: 0, whole: false, chart: [], plain: false, keep: false, keep_titles: false, held: 0, texts: Map.new(), title_chunks: [], patience: std.u64.MAX } }
 
 pub fn History.len(h: History) -> u64 { h.nodes.len() }
 
@@ -125,6 +128,34 @@ pub fn History.id(h: History, v: bgit.vault.Vault, n: u32) -> bgit.Id {
 pub fn History.spot(h: History, n: u32) -> Option<bgit.vault.Spot> {
     let x = h.nodes[n.to_u64()]
     if x.pack == NOWHERE || x.pack == CHART { .None } else { .Some(bgit.vault.Spot { pack: x.pack.to_u64(), offset: x.offset }) }
+}
+
+pub fn History.location(h: History, n: u32) -> (u64, u64) {
+    let x = h.nodes[n.to_u64()]
+    if x.pack == NOWHERE || x.pack == CHART { (std.u64.MAX, 0) } else { (x.pack.to_u64(), x.place.to_u64()) }
+}
+
+pub fn History.has_title(h: History, n: u32) -> bool { h.nodes[n.to_u64()].title != 0 }
+
+pub fn History.push_title(h: History, n: u32, mut out: Vec<u8>) {
+    let tag = h.nodes[n.to_u64()].title
+    let chunk = (tag >> 44) - 1
+    let off = (tag >> 16) & 0x0FFF_FFFF
+    let len = tag & 0xFFFF
+    out.push_bytes(h.title_chunks[chunk].view_range(off, off + len))
+}
+
+pub fn History.read_oneline(h: History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, n: u32) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if h.keep && h.texts.get_view(n) is .Some(text) {
+        r.data.clear()
+        r.data.push_bytes(text.view_of())
+        return
+    }
+    if h.spot(n) is .Some(s) {
+        if r.oneline(v, s)? != bgit.vault.COMMIT { fail bgit.Refusal { code: "damaged", message: "a version is malformed" } }
+    } else {
+        r.expect(v, h.id(v, n), bgit.vault.COMMIT)?
+    }
 }
 
 pub fn History.read(h: History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, n: u32) needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -379,11 +410,57 @@ priv fn known(v: bgit.vault.Vault, back: [Vec<std.sync.Atomic<u32>>], id: bgit.I
     if had == 0 { NOWHERE } else { had - 1 }
 }
 
+priv fn extract_title(d: [u8], whole: bool, mut buf: Vec<u8>) -> Option<u64> {
+    let at: u64 = 46
+    let body = false
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end == d.len() { return .None }
+        if end == at {
+            at = end + 1
+            body = true
+            break
+        }
+        if d[at..end].starts_with("encoding ") { return .None }
+        at = end + 1
+    }
+    if !body { return .None }
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end == d.len() && !whole { return .None }
+        let stop = end
+        while stop > at && bgit.blank(d[stop - 1]) { stop -= 1 }
+        if stop > at { break }
+        at = std.num.min(end + 1, d.len())
+    }
+    let start = buf.len()
+    let first = true
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end == d.len() && !whole {
+            buf.truncate(start)
+            return .None
+        }
+        let stop = end
+        while stop > at && bgit.blank(d[stop - 1]) { stop -= 1 }
+        if stop == at { return .Some(buf.len() - start) }
+        if !first { buf.push(' ') }
+        first = false
+        buf.push_bytes(d[at..stop])
+        at = std.num.min(end + 1, d.len())
+    }
+    if whole { return .Some(buf.len() - start) }
+    buf.truncate(start)
+    .None
+}
+
 priv fn parse(
-    v: bgit.vault.Vault, k: u64, body: [u8], order: Order, base: u64, at: u64, back: [Vec<std.sync.Atomic<u32>>], todo: std.sync.Mutex<Vec<Left>>, mut out: [Node],
+    v: bgit.vault.Vault, k: u64, body: [u8], order: Order, base: u64, at: u64, back: [Vec<std.sync.Atomic<u32>>], todo: std.sync.Mutex<Vec<Left>>,
+    keep_titles: bool, chunk_id: u64, bag: std.sync.Mutex<Vec<(u64, Vec<u8>)>>, mut out: [Node],
 ) needs { std.sys.Fs } {
     let r = bgit.vault.Reader.new()
     let parents: Vec<bgit.Id> = []
+    let buf: Vec<u8> = if keep_titles { Vec.with_capacity(out.len() * 56) } else { [] }
     for j in 0..out.len() {
         let i = at + j
         let place = order.number(v.pack(k), i)
@@ -392,14 +469,24 @@ priv fn parse(
         out[j].place = place.to_u32()
         out[j].offset = offset
         if bgit.vault.kind_at(body, offset) != bgit.vault.COMMIT { continue }
-        let good = try { r.header(v, bgit.vault.Spot { pack: k, offset })?; true } catch { bgit.Refusal { .. } => false }
-        if !good { continue }
+        let got: Option<bool> = try { .Some(r.header_whole(v, bgit.vault.Spot { pack: k, offset })?) } catch { bgit.Refusal { .. } => .None }
+        let .Some(whole) = got else { continue }
         parents.clear()
         let f = try { facts(r.data, mut parents)? } catch { bgit.Refusal { .. } => continue }
         out[j].tree = f.tree
         out[j].time = f.time
         out[j].many = parents.len().to_u32()
         out[j].flags = LOADED
+        if keep_titles && chunk_id < 1_000_000 {
+            let start = buf.len()
+            if extract_title(r.data, whole, mut buf) is .Some(len) {
+                if start < 268_435_456 && len < 65_536 {
+                    out[j].title = ((chunk_id + 1) << 44) | (start << 16) | len
+                } else {
+                    buf.truncate(start)
+                }
+            }
+        }
         let open = parents.len() > 2
         if parents.len() > 0 {
             out[j].a = known(v, back, parents[0])
@@ -411,6 +498,7 @@ priv fn parse(
         }
         if open { note(todo, base + i, parents) }
     }
+    if keep_titles { bag.with { mut b => b.push((chunk_id, move buf)) } }
 }
 
 pub fn History.sweep(mut h: History, v: bgit.vault.Vault) needs { std.sys.Fs, std.tasks.Tasks } {
@@ -434,19 +522,29 @@ pub fn History.sweep(mut h: History, v: bgit.vault.Vault) needs { std.sys.Fs, st
     }
     let twins = std.sync.Mutex.into_inner(move shared)
     let todo: std.sync.Mutex<Vec<Left>> = std.sync.Mutex.new([])
+    let bag: std.sync.Mutex<Vec<(u64, Vec<u8>)>> = std.sync.Mutex.new([])
     let grown: Vec<Node> = std.Vec.filled(total, NEW)
     for i in 0..h.nodes.len() { grown[i] = h.nodes[i] }
     let back = std.mem.take(mut h.back)
+    let keep_titles = h.keep_titles
+    let chunk_base: u64 = 0
     for k in 0..orders.len() {
         let many = orders[k].many
         if many == 0 { continue }
         let base = bases[k]
         let body = v.pack(k).bytes()
         let part = grown.slice_mut(base, base + many)
-        std.tasks.par_for_chunks_mut(mut part, CHUNK) { c, mut some => parse(v, k, body, orders[k], base, c * CHUNK, back, todo, mut some) }
+        std.tasks.par_for_chunks_mut(mut part, CHUNK) { c, mut some => parse(v, k, body, orders[k], base, c * CHUNK, back, todo, keep_titles, chunk_base + c, bag, mut some) }
+        chunk_base += (many + CHUNK - 1) / CHUNK
     }
     h.back = move back
     h.nodes = move grown
+    let got = std.sync.Mutex.into_inner(move bag)
+    if keep_titles {
+        h.title_chunks = Vec.with_capacity(chunk_base)
+        for _ in 0..chunk_base { h.title_chunks.push([]) }
+        for one in move got { h.title_chunks[one.0] = move one.1 }
+    }
     for t in twins {
         let (to, from) = t
         if (h.nodes[to].flags & LOADED) != 0 || (h.nodes[from].flags & LOADED) == 0 { continue }
