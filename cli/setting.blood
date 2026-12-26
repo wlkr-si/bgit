@@ -1,0 +1,231 @@
+namespace bgit.cli.setting
+
+priv fn die(text: str) -> bgit.Refusal { bgit.cli.stand.die(text) }
+
+priv fn off(text: str) -> bgit.Refusal { bgit.cli.stand.stop(129, "error: $text") }
+
+priv const DEEDS: [str; 6] = ["--add", "--replace-all", "--unset", "--unset-all", "--rename-section", "--remove-section"]
+
+priv enum Pick {
+    Any
+    None
+    Exact { text: str }
+    Like { trial: bgit.view.pattern.Pattern, not: bool }
+}
+
+priv fn Pick.takes(p: Pick, value: [u8], bare: bool) -> bool {
+    match p {
+        .Any => true,
+        .None => false,
+        .Exact { text } => !bare && value.eq(text),
+        .Like { trial, not } => (!bare && trial.hits(value)) != not,
+    }
+}
+
+priv fn picked(text: Option<str>, fixed: bool) -> Pick needs { std.sys.Env } fails { bgit.Refusal } {
+    let .Some(one) = text else { return .Any }
+    if fixed { return .Exact { text: one.clone() } }
+    let not = one.starts_with("!")
+    let body: str = if not { one[1..one.len()].clone() } else { one.clone() }
+    .Like { trial: bgit.view.pattern.Pattern.whole(body)?, not }
+}
+
+priv fn aimed(name: str) -> (bgit.config.Aim, str) fails { bgit.Refusal } {
+    let .Some((section, key)) = bgit.view.setting.known(name)? else { fail die("the name of the setting is empty") }
+    let first = name.find(".") ?? 0
+    let last = name.len() - key.len() - 1
+    (bgit.config.Aim { head: name[0..first].clone(), sub: if first == last { .None } else { .Some(name[first + 1..last].clone()) }, key: name[last + 1..name.len()].clone() }, "$section.$key")
+}
+
+priv fn titled(name: str) -> bgit.config.Aim fails { bgit.Refusal } {
+    let cut = name.find(".") ?? name.len()
+    let head = name[0..cut].clone()
+    let d: [u8] = head
+    let fine = d.len() > 0 && d.all({ c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' }) && !name.contains("\n")
+    if !fine { fail bgit.cli.stand.stop(255, "error: invalid section name: $name") }
+    bgit.config.Aim { head, sub: if cut < name.len() { .Some(name[cut + 1..name.len()].clone()) } else { .None }, key: "" }
+}
+
+priv fn normal(kind: str, name: str, value: str) -> str fails { bgit.Refusal } {
+    let truth: Option<str> = if bgit.view.setting.yes(value) is .Some(yes) { .Some(if yes { "true" } else { "false" }) } else { .None }
+    let number: Option<str> = if bgit.view.setting.numeric(value) is .Some(n) { .Some("$n") } else { .None }
+    let odd = value.len() > 18
+    match kind {
+        "bool" => truth ?? { fail die("bad boolean config value '$value' for '$name'") },
+        "int" => number ?? { fail if odd { bgit.cli.stand.no("'$value' is a number bgit does not read") } else { die("bad numeric config value '$value' for '$name': invalid unit") } },
+        "bool-or-int" => number ?? truth ?? { fail if odd { bgit.cli.stand.no("'$value' is a number bgit does not read") } else { die("bad numeric config value '$value' for '$name': invalid unit") } },
+        "bool-or-str" => truth ?? value.clone(),
+        "color" => {
+            if bgit.pretty.paint(value).is_none() { fail bgit.cli.stand.stop(128, "error: invalid color value: $value\nfatal: cannot parse color '$value'") }
+            value.clone()
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn noted(g: bgit.view.opts.Given) -> str fails { bgit.Refusal } {
+    let .Some(text) = g.last("--comment") else { return "" }
+    if text.contains("\n") { fail die("no multi-line comment allowed: '$text'") }
+    if text.starts_with("#") { return " $text" }
+    let bare = text.clone()
+    while bare.starts_with(" ") || bare.starts_with("\t") { bare = bare[1..bare.len()].clone() }
+    if bare != text && bare.starts_with("#") { text } else { " # $text" }
+}
+
+priv fn counted(n: u64, least: u64, most: u64) fails { bgit.Refusal } {
+    if n >= least && n <= most { return }
+    fail off(if least == most { "wrong number of arguments, should be $least" } else { "wrong number of arguments, should be from $least to $most" })
+}
+
+pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if args.len() == 0 { fail bgit.cli.stand.usage("bgit config needs something to do") }
+    let modern = ["set", "unset", "rename-section", "remove-section", "edit"].any({ one => one == args[0] })
+    let g = bgit.view.opts.read("config", if modern { args[1..args.len()] } else { args }, bgit.view.setting.TABLE, false)?
+    for f in g.flags { if f.off && f.name != "-t" { fail bgit.cli.stand.usage("bgit config does not take --no-${f.name.replace("--", "")} here; use git for this one") } }
+    let deed = ""
+    let deeds: u64 = 0
+    if modern {
+        deed = args[0].clone()
+        for one in DEEDS { if g.has(one) { fail bgit.cli.stand.usage("bgit config $deed does not take $one") } }
+    } else {
+        for one in DEEDS { if g.has(one) {
+            deed = one[2..one.len()].clone()
+            deeds += 1
+        } }
+        if g.has("-e") {
+            deed = "edit"
+            deeds += 1
+        }
+        if deed.is_empty() { deed = "set" }
+    }
+    if deeds > 1 || ["--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--get-color", "--get-colorbool", "--url", "--regexp", "--show-names"].any({ one => g.has(one) }) { fail bgit.cli.stand.usage("bgit config does one thing at a time") }
+    if !modern { for one in ["--all", "--value", "--append"] { if g.has(one) { fail bgit.cli.stand.usage("$one belongs to bgit config set and unset") } } }
+    let places: u64 = 0
+    for one in ["--global", "--system", "--local", "--worktree", "-f", "--blob"] { if g.has(one) { places += 1 } }
+    if places > 1 { fail bgit.cli.stand.usage("only one config file at a time") }
+    let kind = ""
+    for f in g.flags {
+        let one = match f.name {
+            "-t" => if f.off { "" } else { f.value.clone() },
+            "--bool" | "--int" | "--bool-or-int" | "--bool-or-str" | "--path" | "--expiry-date" => f.name[2..f.name.len()].clone(),
+            _ => continue,
+        }
+        if !f.off && !["bool", "int", "bool-or-int", "bool-or-str", "path", "expiry-date", "color"].any({ w => w == one }) { fail die("unrecognized --type argument, $one") }
+        if !kind.is_empty() && !one.is_empty() && kind != one { fail off("only one type at a time") }
+        kind = one
+    }
+    let changes = deed == "set" || deed == "add" || deed == "replace-all"
+    if g.last("--comment").is_some() && !changes { fail off("--comment is only applicable to add/set/replace operations") }
+    if g.last("--default").is_some() { fail off("--default is only applicable to --get") }
+    if g.has("--show-origin") { fail off("--show-origin is only applicable to --get, --get-all, --get-regexp, and --list") }
+    if g.has("--name-only") { fail off("--name-only is only applicable to --list or --get-regexp") }
+    if g.has("--show-scope") { fail bgit.cli.stand.usage("--show-scope belongs to reading") }
+    if std.sys.Env.var("GIT_CONFIG").is_some() { fail bgit.cli.stand.no("GIT_CONFIG is set, which bgit does not follow") }
+    if g.last("--blob").is_some() { fail die("writing config blobs is not supported") }
+    let words = g.words.clone()
+    let n = words.len()
+    let value: Option<str> = if modern { g.last("--value") } else { .None }
+    match deed {
+        "set" => {
+            if n == 1 { fail bgit.view.setting.halved(words[0]) }
+            if modern {
+                counted(n, 2, 2)?
+                if g.has("--append") && value.is_some() { fail die("--append cannot be used with --value=<pattern>") }
+            } else {
+                if n > 3 { fail off("no action specified") }
+                if n == 3 { value = .Some(words[2].clone()) }
+            }
+        },
+        "add" => counted(n, 2, 2)?,
+        "replace-all" => {
+            counted(n, 2, 3)?
+            if n == 3 { value = .Some(words[2].clone()) }
+        },
+        "unset" | "unset-all" => {
+            counted(n, 1, if modern { 1 } else { 2 })?
+            if n == 2 { value = .Some(words[1].clone()) }
+        },
+        "rename-section" => counted(n, 2, 2)?,
+        "remove-section" => counted(n, 1, 1)?,
+        _ => counted(n, 0, 0)?,
+    }
+    let fixed = g.has("--fixed-value")
+    if fixed && value.is_none() { fail if modern { die("--fixed-value only applies with --value=<pattern>") } else { off("--fixed-value only applies with 'value-pattern'") } }
+    bgit.view.guard.readable()?
+    bgit.settings.surrounded(["always", "config"])?
+    let p = bgit.view.setting.placed_for(g, true)?
+    if p.at.is_empty() { fail die("not in a git directory") }
+    let shown = if p.from.is_empty() { p.shown.clone() } else { p.from.clone() }
+    if deed == "edit" { return edited(p, shown)? }
+    let set = if p.home is .Some(h) { bgit.config.all(h.repo) } else { bgit.config.outside() }
+    let wait = std.num.parse_i64(bgit.config.get(set, "core", "configlocktimeout") ?? "1000") catch { std.Malformed { .. } => 1000, std.Overflow { .. } => 1000 }
+    if deed == "rename-section" || deed == "remove-section" {
+        let from = words[0].clone()
+        let to: Option<bgit.config.Aim> = if n == 2 { .Some(titled(words[1])?) } else { .None }
+        let l = locked(p.at, shown, wait)?
+        defer l.drop()
+        let cut = from.find(".") ?? from.len()
+        if longer(bgit.config.whole(l.path)?) is .Some(line) { fail bgit.cli.stand.stop(255, "error: refusing to work with overly long line in '$shown' on line $line") }
+        let (text, met) = bgit.config.moved(bgit.config.whole(l.path)?, bgit.config.Aim { head: from[0..cut].clone(), sub: if cut < from.len() { .Some(from[cut + 1..from.len()].clone()) } else { .None }, key: "" }, to, false)?
+        if !met {
+            if bgit.view.home.seen(l.path).is_none() {
+                l.fill("")?
+                l.land()?
+            }
+            fail die("no such section: $from")
+        }
+        let _ = bgit.config.land(l, text)?
+        return 0
+    }
+    let (aim, name) = aimed(words[0])?
+    let new: Option<str> = if changes { .Some(normal(kind, words[0], words[1])?) } else { .None }
+    let note = noted(g)?
+    let pick = if deed == "add" || g.has("--append") { Pick.None } else { picked(value, fixed)? }
+    let all = deed == "replace-all" || deed == "unset-all" || g.has("--all")
+    let l = locked(p.at, shown, wait)?
+    defer l.drop()
+    match bgit.config.written(bgit.config.whole(l.path)?, aim, new, note, all, { v, bare => pick.takes(v, bare) })? {
+        .Text { bytes } => {
+            let _ = bgit.config.land(l, bytes)?
+            0
+        },
+        .Nothing => 5,
+        .Many => {
+            let how = if modern { "--value=<pattern>, --append or --all" } else { "a regexp, --add or --replace-all" }
+            fail bgit.cli.stand.stop(5, "warning: $name has multiple values${if changes { "\nerror: cannot overwrite multiple values with a single value\n       Use $how to change $name." } else { "" }}")
+        },
+    }
+}
+
+priv fn longer(data: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    let line: u64 = 1
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        if end - at >= 524_288 { return .Some(line) }
+        at = end + 1
+        line += 1
+    }
+    .None
+}
+
+priv fn locked(at: str, shown: str, wait: i64) -> bgit.lock.Lock needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal } {
+    try { bgit.lock.exact(bgit.lock.followed(at), wait)? } catch {
+        bgit.Refusal { .. } => fail bgit.cli.stand.stop(255, "error: could not lock config file $shown: File exists"),
+        std.sys.IoError { kind, .. } => fail bgit.cli.stand.stop(255, "error: could not lock config file $shown: ${kind.message()}"),
+    }
+}
+
+priv fn edited(p: bgit.view.setting.Placing, shown: str) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let _ = shown
+    let repo = if p.home is .Some(h) { h.repo.clone() } else { git.Repo { root: "", git_dir: ".", common_dir: ".", prefix: "", bare: false } }
+    let set = if p.home is .Some(h) { bgit.config.all(h.repo) } else { bgit.config.outside() }
+    let absent = bgit.view.home.seen(p.at).is_none()
+    if p.scope == "global" && absent {
+        let who = bgit.ident.loose(set, "COMMITTER")
+        let cut = who.find(" <") ?? who.len()
+        bgit.disk.lay(p.at, "# This is Git's per-user configuration file.\n[user]\n# Please adapt and uncomment the following lines:\n#\tname = ${who[0..cut]}\n#\temail = ${who[cut + 2..who.len() - 1]}\n")?
+    }
+    bgit.cli.commit.edited(repo, p.at, "")?
+    0
+}

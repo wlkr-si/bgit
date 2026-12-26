@@ -5,6 +5,8 @@ priv const TABLE: [str; 5] = ["-v --verbose", "-n --dry-run", "-f --force", "-k"
 @derive(Copy, Eq)
 priv enum Way { File, Folder, Inner, Away, Hollow }
 
+priv const ABSENT: str = "destination directory does not exist"
+
 priv struct Step {
     from: str
     to: str
@@ -45,7 +47,7 @@ priv fn barrier(root: str, to: str) -> str needs { std.sys.Fs } {
         if to.byte(i) != '/' { continue }
         let above: str = to[0..i].clone()
         if above.is_empty() || above.ends_with("/") { continue }
-        let .Some(st) = seen("$root/$above") else { return if to.byte(to.len() - 1) == '/' || i < to.len() { "destination directory does not exist" } else { "" } }
+        let .Some(st) = seen("$root/$above") else { return ABSENT }
         if st.kind is .Symlink { return "destination is beyond a symbolic link" }
         if !(st.kind is .Dir) { return "destination is not a directory" }
     }
@@ -107,6 +109,7 @@ pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env,
     let taken: Set<str> = Set.new()
     let beyond: Vec<str> = []
     let moving: Map<str, str> = Map.new()
+    let stuck: Option<u64> = .None
     let i: u64 = 0
     while i < steps.len() {
         let s = Step { from: steps[i].from.clone(), to: steps[i].to.clone(), way: steps[i].way }
@@ -148,7 +151,16 @@ pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env,
                     more.push(Step { from: path.clone(), to: "${s.to}/${path[s.from.len() + 1..path.len()]}", way: .Inner })
                 }
             }
-            if bad.is_empty() && !(s.way is .Inner) && !outward { bad = barrier(root, s.to) }
+            if bad.is_empty() && !(s.way is .Inner) && !outward {
+                let wall = barrier(root, s.to)
+                if wall == ABSENT {
+                    if skips { continue }
+                    if stuck.is_none() { stuck = .Some(good.len()) }
+                } else if !wall.is_empty() {
+                    if !skips && more.len() > 0 { fail told(said, "$wall, source=${more[0].from}, destination=${more[0].to}") }
+                    bad = wall
+                }
+            }
         } else if at is .Some(n) {
             if x.entries[n].stage() != 0 { bad = "conflicted" } else if seen("$root/${s.to}") is .Some(there) && !same_name(s.from, s.to, fold) {
                 bad = "destination exists"
@@ -178,11 +190,15 @@ pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env,
         if !bgit.look.safe_path(plain(s.to)) { fail bgit.cli.stand.no("Git will not store anything called ${s.to}") }
         for one in more { steps.push(Step { from: one.from.clone(), to: one.to.clone(), way: one.way }) }
         if !(s.way is .Folder | .Hollow) {
-            if moving.contains(s.from) { fail told(said, "cannot move both '${s.from}' and its parent directory '${above(good, s.from)}'") }
+            if moving.contains(s.from) { continue }
             moving.insert(s.from.clone(), s.to.clone())
         }
         let _ = taken.insert(s.to.clone())
         good.push(s)
+    }
+    for s in good {
+        let up = if s.way is .Inner { "" } else { above(good, s.from) }
+        if !up.is_empty() { fail told(said, "cannot move both '${s.from}' and its parent directory '$up'") }
     }
     if beyond.len() > 0 {
         bgit.cli.add.beyond(repo, beyond)
@@ -191,7 +207,10 @@ pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env,
             return 1
         }
     }
-    for s in good { if dry || loud { said.push("Renaming ${s.from} to ${s.to}\n") } }
+    for n in 0..good.len() {
+        if dry || loud { said.push("Renaming ${good[n].from} to ${good[n].to}\n") }
+        if !dry && stuck == .Some(n) { fail told(said, "renaming '${good[n].from}' to '${good[n].to}' failed: No such file or directory") }
+    }
     if dry || good.len() == 0 {
         bgit.out.put(said)?
         return 0
@@ -250,7 +269,7 @@ priv fn carry(mut d: bgit.view.ask.Desk, mut k: bgit.cli.add.Desk, x: bgit.index
                 let back = moved[moved.len() - 1 - n]
                 std.sys.Fs.rename("$root/${back.1}", "$root/${back.0}") ?? ()
             }
-            fail bgit.cli.stand.die("renaming '${s.from}' failed: ${kind.message()}")
+            fail bgit.cli.stand.die("renaming '${s.from}' to '${s.to}' failed: ${kind.message()}")
         } }
         moved.push((s.from.clone(), s.to.clone()))
     } } else { for n in 0..all.len() {

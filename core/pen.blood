@@ -1,0 +1,273 @@
+namespace bgit.config
+
+pub enum Edit {
+    Put { head: str, sub: str, key: str, value: str }
+    Fill { head: str, sub: str, key: str, value: str }
+    Renew { head: str, sub: str, key: str, value: str }
+    Drop { head: str, sub: str }
+    Move { head: str, sub: str, to: str }
+    Copy { head: str, sub: str, to: str }
+    Unset { head: str, sub: str, key: str }
+    Set { section: str, key: str, value: str }
+}
+
+pub struct Aim {
+    pub head: str
+    pub sub: Option<str>
+    pub key: str
+}
+
+pub enum Written {
+    Text { bytes: Vec<u8> }
+    Nothing
+    Many
+}
+
+@derive(Copy)
+priv struct Event {
+    kind: u8
+    from: u64
+    to: u64
+    ours: bool
+    hit: bool
+}
+
+priv fn pair(mut out: Vec<u8>, key: str, value: str, note: str) {
+    let raw: [u8] = value
+    let wrap = raw.len() > 0 && (raw[0] == ' ' || raw[raw.len() - 1] == ' ')
+    for c in raw { if c == '#' || c == ';' || c == '\r' { wrap = true } }
+    out.push('\t')
+    out.push_str(key)
+    out.push_str(" = ")
+    if wrap { out.push('"') }
+    for c in raw {
+        if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else {
+            if c == '"' || c == '\\' { out.push('\\') }
+            out.push(c)
+        }
+    }
+    if wrap { out.push('"') }
+    out.push_str(note)
+    out.push('\n')
+}
+
+priv fn heads(mut out: Vec<u8>, head: str, sub: Option<str>) {
+    out.push('[')
+    out.push_str(head)
+    if sub is .Some(name) {
+        out.push_str(" \"")
+        for c in std.bytes.of_str(name) {
+            if c == '"' || c == '\\' { out.push('\\') }
+            out.push(c)
+        }
+        out.push('"')
+    }
+    out.push(']')
+}
+
+pub fn line(key: str, value: str) -> str {
+    let out: Vec<u8> = []
+    pair(mut out, key, value, "")
+    lossy(out)
+}
+
+pub fn heading(head: str, sub: str) -> str {
+    let out: Vec<u8> = []
+    heads(mut out, head, .Some(sub.clone()))
+    lossy(out)
+}
+
+pub fn Aim.section(a: Aim) -> str { if a.sub is .Some(sub) { "${std.text.ascii_lower_str(a.head)}.$sub" } else { std.text.ascii_lower_str(a.head) } }
+
+priv fn events(data: [u8], a: Aim, pick: ([u8], bool) -> bool) -> Vec<Event> fails { bgit.Refusal } {
+    let s = scan(data, true)
+    if s.bad > 0 { fail strange() }
+    let want = a.section()
+    let key = std.text.ascii_lower_str(a.key)
+    let out: Vec<Event> = []
+    let n: u64 = 0
+    let ours = false
+    let exact = false
+    for item in s.items {
+        while n < s.notes.len() && s.notes[n] < item.from {
+            out.push(Event { kind: '#', from: s.notes[n], to: s.notes[n], ours: false, hit: false })
+            n += 1
+        }
+        if item.header {
+            exact = joined(item) == want
+            ours = exact || (item.dotted && joined(item) == std.text.ascii_lower_str(want))
+        }
+        out.push(Event { kind: if item.header { '[' } else { '=' }, from: item.from, to: item.to, ours, hit: exact && !item.header && lossy(item.key) == key && pick(item.value, item.bare) })
+    }
+    while n < s.notes.len() {
+        out.push(Event { kind: '#', from: s.notes[n], to: s.notes[n], ours: false, hit: false })
+        n += 1
+    }
+    out
+}
+
+priv fn hollowed(all: Vec<Event>, i: u64) -> Option<(u64, u64, u64)> {
+    let first: Option<u64> = .None
+    let k = i
+    while k > 0 {
+        let one = all[k - 1]
+        if one.kind == '#' || (one.kind == '=' && first.is_none()) { return .None }
+        if one.kind == '=' || !one.ours { break }
+        first = .Some(one.from)
+        k -= 1
+    }
+    let .Some(from) = first else { return .None }
+    let last = i
+    let j = i + 1
+    while j < all.len() {
+        let one = all[j]
+        if one.kind == '#' { return .None }
+        if one.kind == '[' {
+            if one.ours {
+                j += 1
+                continue
+            }
+            break
+        }
+        if !one.hit { return .None }
+        last = j
+        j += 1
+    }
+    .Some((from, if j < all.len() { all[j].from } else { std.u64.MAX }, last))
+}
+
+pub fn written(data: [u8], a: Aim, value: Option<str>, note: str, all: bool, pick: ([u8], bool) -> bool) -> Written fails { bgit.Refusal } {
+    let list = events(data, a, pick)?
+    let hits: Vec<u64> = []
+    let last: Option<u64> = .None
+    for i in 0..list.len() {
+        if list[i].hit { hits.push(i) }
+        if list[i].ours { last = .Some(i) }
+    }
+    if hits.len() == 0 && value.is_none() { return .Nothing }
+    if hits.len() > 1 && !all { return .Many }
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 128)
+    let at: u64 = 0
+    if hits.len() == 0 {
+        if last is .Some(i) {
+            at = list[i].to
+            if at > 0 && at < data.len() && data[at - 1] != '\n' && data[at] == '\n' { at += 1 }
+        } else { at = data.len() }
+        out.push_bytes(data[0..at])
+        if at > 0 && data[at - 1] != '\n' { out.push('\n') }
+        if last.is_none() {
+            heads(mut out, a.head, a.sub)
+            out.push('\n')
+        }
+    }
+    let n: u64 = 0
+    while n < hits.len() {
+        let i = hits[n]
+        let cut = list[i].from
+        let next = list[i].to
+        if value.is_none() && hollowed(list, i) is .Some((from, to, end)) {
+            cut = from
+            next = std.num.min(to, data.len())
+            while n + 1 < hits.len() && hits[n + 1] <= end { n += 1 }
+        }
+        while cut > at && (data[cut - 1] == ' ' || data[cut - 1] == '\t' || data[cut - 1] == '\r' || data[cut - 1] == 11 || data[cut - 1] == 12) { cut -= 1 }
+        if cut > at {
+            out.push_bytes(data[at..cut])
+            if data[cut - 1] != '\n' { out.push('\n') }
+        }
+        at = next
+        n += 1
+    }
+    if value is .Some(text) { pair(mut out, a.key, text, note) }
+    out.push_bytes(data[at..data.len()])
+    .Text { bytes: out }
+}
+
+priv fn strange() -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "the settings file has a line bgit cannot read, so it was left alone" } }
+
+priv fn has_section(data: [u8], head: str, sub: str) -> bool {
+    scan(data, true).items.any({ item => item.header && item.named && lossy(item.head) == head && lossy(item.sub) == sub })
+}
+
+pub fn moved(data: [u8], from: Aim, to: Option<Aim>, copy: bool) -> (Vec<u8>, bool) fails { bgit.Refusal } {
+    if scan(data, true).bad > 0 { fail strange() }
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 64)
+    let at: u64 = 0
+    let gone = false
+    let met = false
+    let second: Vec<u8> = []
+    let sub = from.sub ?? ""
+    while at < data.len() {
+        let end = std.num.min(std.bytes.find_byte(data, at, data.len(), '\n') + 1, data.len())
+        let i = at
+        while i < end && space(data[i]) { i += 1 }
+        let ours = false
+        let past: u64 = 0
+        if i < end && data[i] == '[' && !sub.contains("]") {
+            gone = false
+            out.push_bytes(second)
+            second.clear()
+            let item = blank()
+            let j = i + 1
+            if header(data, mut j, mut item) {
+                let text = lossy(item.written)
+                let plain: [u8] = item.written
+                let dotted = std.bytes.find_byte(plain, 0, plain.len(), '.') < plain.len()
+                ours = if dotted { text == "${from.head}.$sub" } else if from.sub is .Some(_) { item.named && text == from.head && lossy(item.sub) == sub } else { !item.named && text == from.head }
+                past = j
+            }
+        }
+        if ours { met = true }
+        if ours && copy {
+            out.push_bytes(data[at..end])
+            if to is .Some(new) { heads(mut second, new.head, new.sub) }
+            second.push_bytes(data[past..end])
+        } else if ours {
+            if to is .Some(new) {
+                heads(mut out, new.head, new.sub)
+                out.push('\n')
+                let rest = past
+                while rest < end && (data[rest] == ' ' || data[rest] == '\t') { rest += 1 }
+                if rest < end && data[rest] != '\n' && data[rest] != '\r' {
+                    out.push('\t')
+                    out.push_bytes(data[rest..end])
+                }
+            } else {
+                gone = true
+            }
+        } else if !gone {
+            out.push_bytes(data[at..end])
+            if second.len() > 0 { second.push_bytes(data[at..end]) }
+        }
+        at = end
+    }
+    if second.len() > 0 && data.len() > 0 && data[data.len() - 1] != '\n' { out.push('\n') }
+    out.push_bytes(second)
+    (out, met)
+}
+
+priv fn one(data: [u8], a: Aim, value: Option<str>, all: bool) -> Vec<u8> fails { bgit.Refusal } {
+    match written(data, a, value, "", all, { _v, _bare => true })? {
+        .Text { bytes } => bytes.clone(),
+        .Nothing => data.to_vec(),
+        .Many => fail bgit.Refusal { code: "unsupported", message: "${a.section()}.${a.key} has more than one value in the settings; use git for this one" },
+    }
+}
+
+priv fn of(head: str, sub: str, key: str) -> Aim { Aim { head: head.clone(), sub: .Some(sub.clone()), key: key.clone() } }
+
+pub fn edited(data: [u8], edit: Edit) -> Vec<u8> fails { bgit.Refusal } {
+    match edit {
+        .Put { head, sub, key, value } | .Fill { head, sub, key, value } => one(data, of(head, sub, key), .Some(value.clone()), false)?,
+        .Renew { head, sub, key, value } => one(one(data, of(head, sub, key), .None, false)?, of(head, sub, key), .Some(value.clone()), false)?,
+        .Drop { head, sub } => moved(data, of(head, sub, ""), .None, false)?.0.clone(),
+        .Move { head, sub, to } => moved(data, of(head, sub, ""), .Some(of(head, to, "")), false)?.0.clone(),
+        .Copy { head, sub, to } => moved(data, of(head, sub, ""), .Some(of(head, to, "")), true)?.0.clone(),
+        .Unset { head, sub, key } => one(data, of(head, sub, key), .None, false)?,
+        .Set { section, key, value } => one(data, Aim { head: section.clone(), sub: .None, key: key.clone() }, .Some(value.clone()), false)?,
+    }
+}

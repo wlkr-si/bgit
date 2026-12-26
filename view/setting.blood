@@ -4,7 +4,7 @@ priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
 
 priv fn usage(text: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: text.clone() } }
 
-priv const TABLE: [str; 41] = [
+pub const TABLE: [str; 41] = [
     "--global", "--system", "--local", "--worktree", "-f --file=", "--blob=", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--replace-all", "--add", "--unset", "--unset-all", "--rename-section", "--remove-section", "-l --list", "-e --edit", "--get-color", "--get-colorbool",
     "-t --type=", "--bool", "--int", "--bool-or-int", "--bool-or-str", "--path", "--expiry-date", "-z --null", "--name-only", "--show-origin", "--show-scope", "--show-names", "--includes", "--default=", "--fixed-value", "--comment=", "--all", "--regexp", "--value=", "--url=", "--append",
 ]
@@ -32,27 +32,54 @@ priv struct Shape {
     origin: bool
     scope: bool
     shown: str
+    home: str
 }
 
-priv fn placed(s: Shape, l: bgit.config.Row) -> str { if l.from.is_empty() { if l.line == 0 { "" } else { s.shown.clone() } } else { l.from.clone() } }
+priv fn placed(s: Shape, l: bgit.config.Row) -> str {
+    if l.from.is_empty() { return if l.line == 0 { "" } else { s.shown.clone() } }
+    if !s.shown.starts_with("/") && !s.home.is_empty() && l.from.starts_with("${s.home}/") { return "${std.path.parent(s.shown) ?? "."}${l.from[s.home.len()..l.from.len()]}" }
+    l.from.clone()
+}
 
-priv fn name(l: bgit.config.Row) -> str { "${l.section}.${l.key}" }
+priv fn name(l: bgit.config.Row) -> str { if l.section.is_empty() { l.key.clone() } else { "${l.section}.${l.key}" } }
 
-priv fn numeric(text: str) -> Option<i64> {
-    if text.is_empty() { return .None }
-    let last = std.text.ascii_lower(text.byte(text.len() - 1))
-    let times: i64 = if last == 'k' { 1024 } else if last == 'm' { 1_048_576 } else if last == 'g' { 1_073_741_824 } else { 1 }
-    let digits: str = if times > 1 { text[0..text.len() - 1].clone() } else { text.clone() }
-    let bare: str = if digits.starts_with("-") || digits.starts_with("+") { digits[1..digits.len()].clone() } else { digits.clone() }
-    let d: [u8] = bare
-    if d.len() == 0 || d.len() > 9 || (d[0] == '0' && d.len() > 1) || !d.all({ c => c >= '0' && c <= '9' }) { return .None }
-    let n = bgit.count(bare, 0).to_i64() * times
-    .Some(if digits.starts_with("-") { -n } else { n })
+pub fn numeric(text: str) -> Option<i64> {
+    let d: [u8] = text
+    let at: u64 = 0
+    while at < d.len() && (bgit.blank(d[at]) || d[at] == 11 || d[at] == 12) { at += 1 }
+    let less = at < d.len() && d[at] == '-'
+    if at < d.len() && (d[at] == '-' || d[at] == '+') { at += 1 }
+    let base: i64 = if at + 2 < d.len() && d[at] == '0' && (d[at + 1] == 'x' || d[at + 1] == 'X') { 16 } else if at + 1 < d.len() && d[at] == '0' { 8 } else { 10 }
+    if base == 16 { at += 2 }
+    let n: i64 = 0
+    let many: u64 = 0
+    while at < d.len() {
+        let c = std.text.ascii_lower(d[at])
+        let v: i64 = if c >= '0' && c <= '9' { (c - '0').to_i64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_i64() + 10 } else { 99 }
+        if v >= base { break }
+        if n > (std.i64.MAX - v) / base { return .None }
+        n = n * base + v
+        many += 1
+        at += 1
+    }
+    if many == 0 { return .None }
+    let times: i64 = 1
+    if at < d.len() {
+        let unit = std.text.ascii_lower(d[at])
+        times = if unit == 'k' { 1024 } else if unit == 'm' { 1_048_576 } else if unit == 'g' { 1_073_741_824 } else { return .None }
+        if at + 1 < d.len() || n > std.i64.MAX / times { return .None }
+    }
+    .Some(if less { -(n * times) } else { n * times })
+}
+
+pub fn yes(text: str) -> Option<bool> {
+    if bgit.config.truth(text) is .Some(on) { return .Some(on) }
+    if numeric(text) is .Some(n) && n >= -2_147_483_648 && n <= 2_147_483_647 { .Some(n != 0) } else { .None }
 }
 
 priv fn oddly(text: str) -> bool {
     let d: [u8] = text
-    d.len() > 1 && d.any({ c => c >= '0' && c <= '9' }) && (d[0] == '0' || d[0] == ' ' || d.len() > 9)
+    d.len() > 18 && d.any({ c => c >= '0' && c <= '9' })
 }
 
 priv fn Shape.value(s: Shape, l: bgit.config.Row, soft: bool) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
@@ -63,14 +90,14 @@ priv fn Shape.value(s: Shape, l: bgit.config.Row, soft: bool) -> Option<Vec<u8>>
         "" => return .Some(l.value.clone()),
         "bool" => {
             if l.bare { return .Some(std.bytes.of_str("true")) }
-            if bgit.config.truth(text) is .Some(yes) { return .Some(std.bytes.of_str(if yes { "true" } else { "false" })) }
+            if yes(text) is .Some(yes) { return .Some(std.bytes.of_str(if yes { "true" } else { "false" })) }
             if soft { return .None }
             fail die("bad boolean config value '$text' for '${name(l)}'")
         },
         "int" | "bool-or-int" => {
             if s.kind == "bool-or-int" {
                 if l.bare { return .Some(std.bytes.of_str("true")) }
-                if numeric(text).is_none() && bgit.config.truth(text) is .Some(yes) { return .Some(std.bytes.of_str(if yes { "true" } else { "false" })) }
+                if numeric(text).is_none() && yes(text) is .Some(yes) { return .Some(std.bytes.of_str(if yes { "true" } else { "false" })) }
             }
             if numeric(text) is .Some(n) { return .Some(std.bytes.of_str("$n")) }
             if oddly(text) { fail bgit.view.home.no("the number '$text' is written in a way bgit does not read") }
@@ -80,7 +107,7 @@ priv fn Shape.value(s: Shape, l: bgit.config.Row, soft: bool) -> Option<Vec<u8>>
         },
         "bool-or-str" => {
             if l.bare { return .Some(std.bytes.of_str("true")) }
-            if bgit.config.truth(text) is .Some(yes) { return .Some(std.bytes.of_str(if yes { "true" } else { "false" })) }
+            if yes(text) is .Some(yes) { return .Some(std.bytes.of_str(if yes { "true" } else { "false" })) }
             return .Some(l.value.clone())
         },
         _ => {},
@@ -143,7 +170,7 @@ priv fn Shape.put(s: Shape, mut out: Vec<u8>, l: bgit.config.Row, soft: bool, li
     out.push(if s.nul { 0 } else { '\n' })
 }
 
-priv fn known(text: str) -> Option<(str, str)> fails { bgit.Refusal } {
+pub fn known(text: str) -> Option<(str, str)> fails { bgit.Refusal } {
     let last: Option<u64> = .None
     let first: Option<u64> = .None
     for i in 0..text.len() { if text.byte(i) == '.' {
@@ -168,6 +195,77 @@ priv fn known(text: str) -> Option<(str, str)> fails { bgit.Refusal } {
 }
 
 pub fn attributes() -> str needs { std.sys.Fs, std.sys.Env } { bgit.config.system_usual().replace("gitconfig", "gitattributes") }
+
+pub fn halved(name: str) -> bgit.Refusal {
+    let cut = name.find("=") ?? name.len()
+    let bare: str = name[0..cut].clone()
+    let fine = try { let _ = known(bare)?; true } catch { bgit.Refusal { .. } => false }
+    let text = if !fine { "missing value to set to a variable with an invalid name '$name'" } else if cut == name.len() { "missing value to set to the variable '$name'" } else { "missing value to set to the variable '$name'\nhint: did you mean \"git config set $bare ${name[cut + 1..name.len()]}\"?" }
+    bgit.view.home.stop(129, "error: $text\n")
+}
+
+pub struct Placing {
+    pub home: Option<bgit.view.home.Home>
+    pub dir: str
+    pub common: str
+    pub shown: str
+    pub from: str
+    pub scope: str
+    pub at: str
+}
+
+pub fn placing(g: bgit.view.opts.Given) -> Placing needs { bgit.view.Owners, std.sys.Fs, std.sys.Env } fails { bgit.Refusal } { placed_for(g, false)? }
+
+pub fn placed_for(g: bgit.view.opts.Given, writes: bool) -> Placing needs { bgit.view.Owners, std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let found = bgit.view.home.seek()?
+    let home: Option<bgit.view.home.Home> = match found {
+        .Ok(h) => .Some(h.clone()),
+        .Err(_) => .None,
+    }
+    if home is .Some(h) {
+        bgit.view.trusted(h.repo)?
+        h.fit()?
+    }
+    let dir = if home is .Some(h) { h.repo.git_dir.clone() } else { "" }
+    let common = if home is .Some(h) { h.repo.common_dir.clone() } else { "" }
+    let shown = if home is .Some(h) { if h.repo.git_dir == h.repo.common_dir { if h.shown == "." { "config" } else { "${h.shown}/config" } } else { "${h.repo.common_dir}/config" } } else { "" }
+    let p = Placing { home: home.clone(), dir: dir.clone(), common: common.clone(), shown, from: "", scope: "", at: "" }
+    let from = ""
+    if g.last("-f") is .Some(f) {
+        if f == "-" {
+            if writes { fail die("writing to stdin is not supported") }
+            fail usage("bgit config does not read standard input yet; use git for this one")
+        }
+        let lead = if home is .Some(h) { h.repo.prefix.clone() } else { "" }
+        from = if f.starts_with("/") { f.clone() } else { "$lead$f" }
+        p.scope = "command"
+    } else if g.has("--global") {
+        let own = std.sys.Env.var_non_empty("GIT_CONFIG_GLOBAL") ?? {
+            let top = std.sys.Env.var_non_empty("HOME") ?? fail die("$$HOME not set")
+            let base = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$top/.config"
+            if bgit.view.home.seen("$top/.gitconfig").is_none() && bgit.view.home.seen("$base/git/config").is_some() { "$base/git/config" } else { "$top/.gitconfig" }
+        }
+        from = own
+        p.scope = "global"
+    } else if g.has("--system") {
+        from = bgit.config.system_file()
+        p.scope = "system"
+    } else if g.has("--local") || g.has("--worktree") {
+        if home.is_none() { fail die("${if g.has("--local") { "--local" } else { "--worktree" }} can only be used inside a git repository") }
+        from = p.shown.clone()
+        p.scope = if g.has("--local") { "local" } else { "worktree" }
+        let linked = p.scope == "worktree" && (dir != common || (bgit.disk.list("$common/worktrees")?).len() > 0)
+        if linked && !bgit.config.yes(bgit.config.local(git.Repo { root: "", git_dir: dir.clone(), common_dir: common.clone(), prefix: "", bare: false }), "extensions", "worktreeconfig", false) { fail bgit.view.home.stop(128, "fatal: --worktree cannot be used with multiple working trees unless the config\nextension worktreeConfig is enabled. Please read \"CONFIGURATION FILE\"\nsection in \"git help worktree\" for details\n") }
+        if p.scope == "worktree" && bgit.config.yes(bgit.config.local(git.Repo { root: "", git_dir: dir.clone(), common_dir: common.clone(), prefix: "", bare: false }), "extensions", "worktreeconfig", false) {
+            from = if p.shown.starts_with("/") || dir != common { "$dir/config.worktree" } else { "${p.shown}.worktree" }
+        }
+    }
+    p.from = from
+    let base = if home is .Some(h) && !h.repo.root.is_empty() && !h.outside() { h.repo.root.clone() } else { std.path.resolve(".") catch { std.sys.IoError { .. } => fail die("Unable to read current working directory: No such file or directory") } }
+    let file = if p.from.is_empty() { p.shown.clone() } else { p.from.clone() }
+    p.at = if file.starts_with("/") || file.is_empty() { file.clone() } else { "$base/$file" }
+    p
+}
 
 pub fn run(given: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
     if !reads(given) { fail usage(if given.len() == 0 { "bgit config needs something to look for" } else { "bgit config only reads settings; use git to change them" }) }
@@ -199,61 +297,25 @@ pub fn run(given: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.s
     }
     bgit.view.guard.readable()?
     bgit.settings.surrounded(["always", "config"])?
-    let found = bgit.view.home.seek()?
-    let home: Option<bgit.view.home.Home> = match found {
-        .Ok(h) => .Some(h.clone()),
-        .Err(_) => .None,
-    }
-    if home is .Some(h) {
-        bgit.view.trusted(h.repo)?
-        h.fit()?
-    }
-    let dir = if home is .Some(h) { h.repo.git_dir.clone() } else { "" }
-    let common = if home is .Some(h) { h.repo.common_dir.clone() } else { "" }
-    let shown = if home is .Some(h) { if h.repo.git_dir == h.repo.common_dir { if h.shown == "." { "config" } else { "${h.shown}/config" } } else { "${h.repo.common_dir}/config" } } else { "" }
-    let s = Shape { kind, names: g.has("--show-names"), only: g.has("--name-only"), nul: g.has("-z"), origin: g.has("--show-origin"), scope: g.has("--show-scope"), shown }
+    let p = placing(g)?
+    let dir = p.dir.clone()
+    let common = p.common.clone()
+    let s = Shape { kind, names: g.has("--show-names"), only: g.has("--name-only"), nul: g.has("-z"), origin: g.has("--show-origin"), scope: g.has("--show-scope"), shown: p.shown.clone(), home: std.path.parent(p.at) ?? "" }
     let deep = g.has("--includes")
     let listing = given[0] == "list" || g.has("-l")
-    let from = ""
-    let scope = ""
-    if g.last("-f") is .Some(f) {
-        if f == "-" { fail usage("bgit config does not read standard input yet; use git for this one") }
-        let lead = if home is .Some(h) { h.repo.prefix.clone() } else { "" }
-        from = if f.starts_with("/") { f.clone() } else { "$lead$f" }
-        scope = "command"
-    } else if g.has("--global") {
-        let own = std.sys.Env.var_non_empty("GIT_CONFIG_GLOBAL") ?? {
-            let top = std.sys.Env.var_non_empty("HOME") ?? fail die("$$HOME not set")
-            let base = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$top/.config"
-            if bgit.view.home.seen("$top/.gitconfig").is_none() && bgit.view.home.seen("$base/git/config").is_some() { "$base/git/config" } else { "$top/.gitconfig" }
-        }
-        from = own
-        scope = "global"
-    } else if g.has("--system") {
-        from = bgit.config.system_file()
-        scope = "system"
-    } else if g.has("--local") || g.has("--worktree") {
-        if home.is_none() { fail die("${if g.has("--local") { "--local" } else { "--worktree" }} can only be used inside a git repository") }
-        from = s.shown.clone()
-        scope = if g.has("--local") { "local" } else { "worktree" }
-        let linked = scope == "worktree" && (dir != common || (bgit.disk.list("$common/worktrees")?).len() > 0)
-        if linked && !bgit.config.yes(bgit.config.local(git.Repo { root: "", git_dir: dir.clone(), common_dir: common.clone(), prefix: "", bare: false }), "extensions", "worktreeconfig", false) { fail bgit.view.home.stop(128, "fatal: --worktree cannot be used with multiple working trees unless the config\nextension worktreeConfig is enabled. Please read \"CONFIGURATION FILE\"\nsection in \"git help worktree\" for details\n") }
-        if scope == "worktree" && bgit.config.yes(bgit.config.local(git.Repo { root: "", git_dir: dir.clone(), common_dir: common.clone(), prefix: "", bare: false }), "extensions", "worktreeconfig", false) {
-            from = if s.shown.starts_with("/") || dir != common { "$dir/config.worktree" } else { "${s.shown}.worktree" }
-        }
-    }
+    let from = p.from.clone()
     let (rows, why) = if from.is_empty() { bgit.config.rows(dir, common) } else {
-        let base = if home is .Some(h) && !h.repo.root.is_empty() && !h.outside() { h.repo.root.clone() } else { std.path.resolve(".") catch { std.sys.IoError { .. } => fail die("Unable to read current working directory: No such file or directory") } }
-        let at = if from.starts_with("/") { from.clone() } else { "$base/$from" }
+        let at = p.at.clone()
         if listing && bgit.view.home.seen(at).is_none() && from != "/dev/null" { fail die("unable to read config file '$from': No such file or directory") }
         s.shown = from.clone()
-        bgit.config.rows_of(at, scope, deep, dir)
+        bgit.config.rows_of(at, p.scope, deep, dir)
     }
     if !why.is_empty() { fail bgit.view.home.no("the settings cannot be read the way Git would read them: $why") }
     if g.flags.any({ f => f.name == "--includes" && f.off }) && from.is_empty() { fail usage("bgit config does not know --no-includes here yet; use git for this one") }
     if g.has("--get-color") { return colour(g, rows, mut out)? }
     if g.has("--get-colorbool") { return truth(g, rows, mut out)? }
     if listing {
+        if g.has("--fixed-value") { fail bgit.view.home.stop(129, "error: --fixed-value only applies with 'value-pattern'\n") }
         if g.words.len() > 0 { fail usage("listing the settings takes no names") }
         s.names = true
         for l in rows {
@@ -289,7 +351,9 @@ pub fn run(given: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.s
         while last > 0 && d[last - 1] != '.' { last -= 1 }
         for i in 0..d.len() { low.push(if i < first || i >= last { std.text.ascii_lower(d[i]) } else { d[i] }) }
         names = .Some(bgit.view.pattern.Pattern.whole(std.text.from_utf8_lossy(low))?)
-    } else { sought = known(g.words[0])? }
+    } else if g.words[0].is_empty() && s.kind == "color" && g.last("--default").is_some() { sought = .Some(("", "")) } else {
+        sought = known(g.words[0]) catch { bgit.Refusal { code, message } => fail if !modern && !given.any({ a => a.starts_with("--get") }) && g.words[0].contains("=") { halved(g.words[0]) } else { bgit.Refusal { code, message } } }
+    }
     for i in 0..rows.len() {
         let l = rows[i]
         if names is .Some(p) { if !p.hits(name(l)) { continue } } else if sought is .Some(one) { if l.section != one.0 || l.key != one.1 { continue } }
@@ -301,7 +365,7 @@ pub fn run(given: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.s
         if g.last("--default") is .Some(d) {
             let row = bgit.config.Row { section: if sought is .Some(one) { one.0.clone() } else { "" }, key: if sought is .Some(one) { one.1.clone() } else { "" }, value: std.bytes.of_str(d), bare: false, from: "", scope: "command", line: 0 }
             if s.value(row, true)?.is_none() { fail bgit.view.home.no("the default does not fit its type") }
-            s.put(mut out, row, false, false)?
+            if g.words[0].is_empty() { out.push_bytes(s.value(row, true)? ?? []) } else { s.put(mut out, row, false, false)? }
             return 0
         }
         return 1

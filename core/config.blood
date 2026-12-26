@@ -26,6 +26,7 @@ priv struct Item {
 
 priv struct Scan {
     items: Vec<Item>
+    notes: Vec<u64>
     bad: u64
 }
 
@@ -134,7 +135,7 @@ priv fn value(d: [u8], mut at: u64, mut out: Vec<u8>) -> bool {
 }
 
 priv fn scan(d: [u8], strict: bool) -> Scan {
-    let s = Scan { items: [], bad: 0 }
+    let s = Scan { items: [], notes: [], bad: 0 }
     let at: u64 = if d.len() >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF { 3 } else { 0 }
     let comment = false
     let line: u64 = 1
@@ -149,6 +150,7 @@ priv fn scan(d: [u8], strict: bool) -> Scan {
         if comment || space(c) { continue }
         if c == '#' || c == ';' {
             comment = true
+            s.notes.push(from)
             continue
         }
         let item = blank()
@@ -322,12 +324,20 @@ priv fn absolute(path: str) -> str needs { std.sys.Env } {
     std.path.normalize("${std.sys.Env.var("PWD") ?? "."}/$path")
 }
 
+priv fn told(dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("GIT_DIR") is .Some(given) && given.starts_with("/") && (std.path.resolve(given) ?? "") == (std.path.resolve(dir) ?? dir) { return given }
+    let here = std.sys.Env.var("PWD") ?? ""
+    let real = std.path.resolve(".") ?? ""
+    if here.starts_with("/") && !real.is_empty() && dir == "$real/.git" && (std.path.resolve(here) ?? "") == real { return "$here/.git" }
+    absolute(dir)
+}
+
 priv fn Reading.matches(mut r: Reading, cond: str, from: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if cond.starts_with("gitdir:") || cond.starts_with("gitdir/i:") {
         let fold = cond.starts_with("gitdir/i:")
         let want: str = cond[(if fold { 9u64 } else { 7 })..cond.len()].clone()
         if r.git_dir.is_empty() { return false }
-        if want.starts_with("~/") { want = bgit.join(r.home, want[2..want.len()]) }
+        if want.starts_with("~/") { want = bgit.join(std.path.resolve(r.home) ?? r.home, want[2..want.len()]) }
         if want.starts_with("./") {
             if from.is_empty() {
                 r.stop("relative config include conditionals must come from files")
@@ -342,7 +352,7 @@ priv fn Reading.matches(mut r: Reading, cond: str, from: str) -> bool needs { st
         }
         if want.ends_with("/") { want.push("**") }
         let real = std.path.resolve(r.git_dir) catch { std.sys.IoError { .. } => absolute(r.git_dir) }
-        let plain = absolute(r.git_dir)
+        let plain = told(r.git_dir)
         if fold {
             return bgit.attrs.wild(low(want), low(real)) || bgit.attrs.wild(low(want), low(plain))
         }
@@ -782,253 +792,9 @@ pub fn trouble(text: str, writing: bool) fails { bgit.Refusal } {
     if !why.is_empty() { fail bgit.Refusal { code: "unsupported", message: "the settings cannot be read the way Git would read them, so nothing was done: $why" } }
 }
 
-pub enum Edit {
-    Put { head: str, sub: str, key: str, value: str }
-    Fill { head: str, sub: str, key: str, value: str }
-    Renew { head: str, sub: str, key: str, value: str }
-    Drop { head: str, sub: str }
-    Move { head: str, sub: str, to: str }
-    Copy { head: str, sub: str, to: str }
-    Unset { head: str, sub: str, key: str }
-    Set { section: str, key: str, value: str }
-}
-
-priv fn pair(mut out: Vec<u8>, key: str, value: str) {
-    let raw: [u8] = value
-    let wrap = raw.len() > 0 && (raw[0] == ' ' || raw[raw.len() - 1] == ' ')
-    for c in raw { if c == '#' || c == ';' || c == '\r' { wrap = true } }
-    out.push('\t')
-    out.push_str(key)
-    out.push_str(" = ")
-    if wrap { out.push('"') }
-    for c in raw {
-        if c == '\n' {
-            out.push_str("\\n")
-        } else if c == '\t' {
-            out.push_str("\\t")
-        } else {
-            if c == '"' || c == '\\' { out.push('\\') }
-            out.push(c)
-        }
-    }
-    if wrap { out.push('"') }
-    out.push('\n')
-}
-
-pub fn title(mut out: Vec<u8>, head: str, sub: str) {
-    out.push('[')
-    out.push_str(head)
-    out.push_str(" \"")
-    for c in std.bytes.of_str(sub) {
-        if c == '"' || c == '\\' { out.push('\\') }
-        out.push(c)
-    }
-    out.push_str("\"]")
-}
-
-pub fn line(key: str, value: str) -> str {
-    let out: Vec<u8> = []
-    pair(mut out, key, value)
-    lossy(out)
-}
-
-pub fn heading(head: str, sub: str) -> str {
-    let out: Vec<u8> = []
-    title(mut out, head, sub)
-    lossy(out)
-}
-
-priv fn start_of(data: [u8], at: u64) -> u64 {
-    let i = at
-    while i > 0 && data[i - 1] != '\n' { i -= 1 }
-    i
-}
-
-priv fn without(data: [u8], head: str, sub: str, key: str) -> Vec<u8> fails { bgit.Refusal } {
-    let exact = false
-    let found: Vec<(u64, u64)> = []
-    for item in scan(data, true).items {
-        if item.header { exact = item.named && lossy(item.head) == head && lossy(item.sub) == sub } else if exact && lossy(item.key) == key { found.push((item.from, item.to)) }
-    }
-    if found.len() > 1 { fail bgit.Refusal { code: "unsupported", message: "$head.$sub.$key has more than one value in the settings; use git for this one" } }
-    let out: Vec<u8> = Vec.with_capacity(data.len())
-    if found.len() == 0 || start_of(data, found[0].0) + 1 > found[0].1 || data[start_of(data, found[0].0)] == '[' {
-        out.push_bytes(data)
-        return out
-    }
-    out.push_bytes(data[0..start_of(data, found[0].0)])
-    out.push_bytes(data[found[0].1..data.len()])
-    out
-}
-
-priv fn put_plain(data: [u8], section: str, key: str, value: str) -> Vec<u8> fails { bgit.Refusal } { put_in(data, section, .None, key, value)? }
-
-priv fn put(data: [u8], head: str, sub: str, key: str, value: str) -> Vec<u8> fails { bgit.Refusal } { put_in(data, head, .Some(sub.clone()), key, value)? }
-
-priv fn put_in(data: [u8], head: str, named: Option<str>, key: str, value: str) -> Vec<u8> fails { bgit.Refusal } {
-    let sub = named ?? ""
-    let s = scan(data, true)
-    if s.bad > 0 { fail strange() }
-    let inside = false
-    let exact = false
-    let found: Vec<(u64, u64)> = []
-    let spot: Option<u64> = .None
-    for item in s.items {
-        if item.header {
-            exact = item.named == named.is_some() && !(named.is_none() && item.dotted) && lossy(item.head) == head && lossy(item.sub) == sub
-            inside = exact || (named.is_some() && item.dotted && lossy(item.head) == head && lossy(item.sub) == low(std.bytes.of_str(sub)))
-            if inside { spot = .Some(item.to) }
-            continue
-        }
-        if !inside { continue }
-        spot = .Some(item.to)
-        if exact && lossy(item.key) == key { found.push((item.from, item.to)) }
-    }
-    if found.len() > 1 { fail bgit.Refusal { code: "unsupported", message: "$head.$sub.$key has more than one value in the settings; use git for this one" } }
-    let out: Vec<u8> = Vec.with_capacity(data.len() + 128)
-    if found.len() == 1 {
-        let (from, to) = found[0]
-        let cut = from
-        while cut > 0 && (data[cut - 1] == ' ' || data[cut - 1] == '\t') { cut -= 1 }
-        out.push_bytes(data[0..cut])
-        if cut > 0 && data[cut - 1] != '\n' { out.push('\n') }
-        pair(mut out, key, value)
-        out.push_bytes(data[to..data.len()])
-        return out
-    }
-    if spot is .Some(at) {
-        out.push_bytes(data[0..at])
-        let ended = at > 0 && data[at - 1] == '\n'
-        if !ended && at < data.len() && (data[at] == '\n' || data[at] == '\r') {
-            let past = at + (if data[at] == '\r' && at + 1 < data.len() { 2u64 } else { 1 })
-            out.push_bytes(data[at..past])
-            pair(mut out, key, value)
-            out.push_bytes(data[past..data.len()])
-            return out
-        }
-        if !ended { out.push('\n') }
-        pair(mut out, key, value)
-        out.push_bytes(data[at..data.len()])
-        return out
-    }
-    out.push_bytes(data)
-    if data.len() > 0 && data[data.len() - 1] != '\n' { out.push('\n') }
-    if named.is_some() { title(mut out, head, sub) } else { out.push_str("[$head]") }
-    out.push('\n')
-    pair(mut out, key, value)
-    out
-}
-
-priv fn strange() -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "the settings file has a line bgit cannot read, so it was left alone" } }
-
-priv fn has_section(data: [u8], head: str, sub: str) -> bool {
-    scan(data, true).items.any({ item => item.header && item.named && lossy(item.head) == head && lossy(item.sub) == sub })
-}
-
-priv fn moved(data: [u8], head: str, sub: str, to: Option<str>, copy: bool) -> Vec<u8> fails { bgit.Refusal } {
-    if scan(data, true).bad > 0 { fail strange() }
-    if sub.contains("]") {
-        let same: Vec<u8> = []
-        same.push_bytes(data)
-        return same
-    }
-    let out: Vec<u8> = Vec.with_capacity(data.len() + 64)
-    let at: u64 = 0
-    let gone = false
-    let second: Vec<u8> = []
-    while at < data.len() {
-        let end = std.num.min(std.bytes.find_byte(data, at, data.len(), '\n') + 1, data.len())
-        let i = at
-        while i < end && space(data[i]) { i += 1 }
-        let ours = false
-        let past: u64 = 0
-        if i < end && data[i] == '[' {
-            gone = false
-            out.push_bytes(second)
-            second.clear()
-            let item = blank()
-            let j = i + 1
-            if header(data, mut j, mut item) {
-                let written = lossy(item.written)
-                let plain: [u8] = item.written
-                let dotted = std.bytes.find_byte(plain, 0, plain.len(), '.') < plain.len()
-                ours = if dotted { written == "$head.$sub" } else { item.named && written == head && lossy(item.sub) == sub }
-                past = j
-            }
-        }
-        if ours && copy {
-            out.push_bytes(data[at..end])
-            title(mut second, head, to ?? sub)
-            second.push_bytes(data[past..end])
-        } else if ours {
-            if to is .Some(new) {
-                title(mut out, head, new)
-                out.push('\n')
-                let rest = past
-                while rest < end && (data[rest] == ' ' || data[rest] == '\t') { rest += 1 }
-                if rest < end && data[rest] != '\n' && data[rest] != '\r' {
-                    out.push('\t')
-                    out.push_bytes(data[rest..end])
-                }
-            } else {
-                gone = true
-            }
-        } else if !gone {
-            out.push_bytes(data[at..end])
-            if second.len() > 0 { second.push_bytes(data[at..end]) }
-        }
-        at = end
-    }
-    if second.len() > 0 && data.len() > 0 && data[data.len() - 1] != '\n' { out.push('\n') }
-    out.push_bytes(second)
-    out
-}
-
-priv fn unset(data: [u8], head: str, sub: str, key: str) -> Vec<u8> fails { bgit.Refusal } {
-    let out = without(data, head, sub, key)?
-    let inside = false
-    let bare = false
-    let filled = false
-    for item in scan(out, true).items {
-        if item.header {
-            inside = item.named && lossy(item.head) == head && lossy(item.sub) == sub
-            if inside { bare = true }
-        } else if inside { filled = true }
-    }
-    if !bare || filled { return out }
-    let kept: Vec<u8> = []
-    let at: u64 = 0
-    let ours = false
-    while at < out.len() {
-        let end = std.num.min(std.bytes.find_byte(out, at, out.len(), '\n') + 1, out.len())
-        let i = at
-        while i < end && space(out[i]) { i += 1 }
-        if i < end && out[i] == '[' {
-            let item = blank()
-            let j = i + 1
-            ours = header(out, mut j, mut item) && item.named && lossy(item.head) == head && lossy(item.sub) == sub
-        } else if ours && i < end && (out[i] == '#' || out[i] == ';') { return out }
-        if !ours { kept.push_bytes(out.view_of()[at..end]) }
-        at = end
-    }
-    kept
-}
-
-pub fn edited(data: [u8], edit: Edit) -> Vec<u8> fails { bgit.Refusal } {
-    match edit {
-        .Put { head, sub, key, value } | .Fill { head, sub, key, value } => put(data, head, sub, key, value)?,
-        .Renew { head, sub, key, value } => put(without(data, head, sub, key)?, head, sub, key, value)?,
-        .Drop { head, sub } => moved(data, head, sub, .None, false)?,
-        .Move { head, sub, to } => moved(data, head, sub, .Some(to.clone()), false)?,
-        .Copy { head, sub, to } => moved(data, head, sub, .Some(to.clone()), true)?,
-        .Unset { head, sub, key } => unset(data, head, sub, key)?,
-        .Set { section, key, value } => put_plain(data, section, key, value)?,
-    }
-}
-
 priv fn unread(path: str, why: str) -> bgit.Refusal { bgit.Refusal { code: "failed", message: "$path $why, so it was left alone" } }
 
-priv fn whole(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
+pub fn whole(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
     let raw = try { std.sys.Fs.read_regular_bounded(path, MOST)? } catch {
         std.sys.IoError { kind, .. } => {
             if kind is .NotFound { return [] }
