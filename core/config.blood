@@ -796,23 +796,6 @@ priv fn start_of(data: [u8], at: u64) -> u64 {
     i
 }
 
-priv fn without(data: [u8], head: str, sub: str, key: str) -> Vec<u8> fails { bgit.Refusal } {
-    let exact = false
-    let found: Vec<(u64, u64)> = []
-    for item in scan(data, true).items {
-        if item.header { exact = item.named && lossy(item.head) == head && lossy(item.sub) == sub } else if exact && lossy(item.key) == key { found.push((item.from, item.to)) }
-    }
-    if found.len() > 1 { fail bgit.Refusal { code: "unsupported", message: "$head.$sub.$key has more than one value in the settings; use git for this one" } }
-    let out: Vec<u8> = Vec.with_capacity(data.len())
-    if found.len() == 0 || start_of(data, found[0].0) + 1 > found[0].1 || data[start_of(data, found[0].0)] == '[' {
-        out.push_bytes(data)
-        return out
-    }
-    out.push_bytes(data[0..start_of(data, found[0].0)])
-    out.push_bytes(data[found[0].1..data.len()])
-    out
-}
-
 priv fn put_plain(data: [u8], section: str, key: str, value: str) -> Vec<u8> fails { bgit.Refusal } { put_in(data, section, .None, key, value, false)? }
 
 priv fn put(data: [u8], head: str, sub: str, key: str, value: str) -> Vec<u8> fails { bgit.Refusal } { put_in(data, head, if sub.is_empty() { .None } else { .Some(sub.clone()) }, key, value, false)? }
@@ -911,7 +894,10 @@ priv fn moved(data: [u8], head: str, sub: str, to: Option<str>, copy: bool) -> V
         if ours && copy {
             out.push_bytes(data[at..end])
             title(mut second, head, to ?? sub)
-            second.push_bytes(data[past..end])
+            let rest = past
+            while rest < end && space(data[rest]) { rest += 1 }
+            if rest < end && data[rest] != '#' && data[rest] != ';' { fail crowded(head, sub) }
+            second.push('\n')
         } else if ours {
             if to is .Some(new) {
                 title(mut out, head, new)
@@ -931,46 +917,63 @@ priv fn moved(data: [u8], head: str, sub: str, to: Option<str>, copy: bool) -> V
         }
         at = end
     }
-    if second.len() > 0 && data.len() > 0 && data[data.len() - 1] != '\n' { out.push('\n') }
+    if second.len() > 0 && data[data.len() - 1] != '\n' { fail bgit.Refusal { code: "unsupported", message: "the settings file ends without a newline, and Git would run the copy of [$head \"$sub\"] into its last line; end the file with a newline, or use git for this one" } }
     out.push_bytes(second)
     out
 }
 
+priv fn Item.heads(item: Item, head: str, sub: str) -> bool { item.header && item.named && lossy(item.head) == head && lossy(item.sub) == sub }
+
+priv fn remarked(data: [u8], from: u64, to: u64) -> bool { data[from..std.num.max(from, to)].any({ c => c == '#' || c == ';' }) }
+
 priv fn unset(data: [u8], head: str, sub: str, key: str) -> Vec<u8> fails { bgit.Refusal } {
-    let out = without(data, head, sub, key)?
+    let s = scan(data, true)
+    if s.bad > 0 { fail strange() }
+    let hits: Vec<u64> = []
     let inside = false
-    let bare = false
-    let filled = false
-    for item in scan(out, true).items {
-        if item.header {
-            inside = item.named && lossy(item.head) == head && lossy(item.sub) == sub
-            if inside { bare = true }
-        } else if inside { filled = true }
+    for i in 0..s.items.len() {
+        if s.items[i].header { inside = s.items[i].heads(head, sub) } else if inside && lossy(s.items[i].key) == key { hits.push(i) }
     }
-    if !bare || filled { return out }
-    let kept: Vec<u8> = []
-    let at: u64 = 0
-    let ours = false
-    while at < out.len() {
-        let end = std.num.min(std.bytes.find_byte(out, at, out.len(), '\n') + 1, out.len())
-        let i = at
-        while i < end && space(out[i]) { i += 1 }
-        if i < end && out[i] == '[' {
-            let item = blank()
-            let j = i + 1
-            ours = header(out, mut j, mut item) && item.named && lossy(item.head) == head && lossy(item.sub) == sub
-        } else if ours && i < end && (out[i] == '#' || out[i] == ';') { return out }
-        if !ours { kept.push_bytes(out.view_of()[at..end]) }
-        at = end
+    if hits.len() > 1 { fail bgit.Refusal { code: "unsupported", message: "$head.$sub.$key has more than one value in the settings; use git for this one" } }
+    if hits.len() == 0 { return data.to_vec() }
+    let k = hits[0]
+    let first = k
+    while first > 0 && s.items[first - 1].heads(head, sub) { first -= 1 }
+    let past = k + 1
+    while past < s.items.len() && s.items[past].heads(head, sub) { past += 1 }
+    let from = if first == 0 { 0 } else { s.items[first - 1].to }
+    let to = if past == s.items.len() { data.len() } else { s.items[past].from }
+    let empty = first < k && (past == s.items.len() || s.items[past].header) && !remarked(data, from, s.items[first].from) && !remarked(data, s.items[past - 1].to, to)
+    for i in first..past - 1 { if remarked(data, s.items[i].to, s.items[i + 1].from) { empty = false } }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    if empty {
+        out.push_bytes(data[0..from])
+        if first > 0 && s.items[first - 1].header && start_of(data, s.items[first].from) > from { out.push('\n') }
+        out.push_bytes(data[to..data.len()])
+        return out
     }
-    kept
+    let line = start_of(data, s.items[k].from)
+    if line < s.items[k - 1].to {
+        out.push_bytes(data[0..s.items[k - 1].to])
+        out.push('\n')
+    } else { out.push_bytes(data[0..line]) }
+    out.push_bytes(data[s.items[k].to..data.len()])
+    out
+}
+
+priv fn crowded(head: str, sub: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "the settings hold a key on the same line as [$head \"$sub\"], where Git would write it another way; put it on a line of its own, or use git for this one" } }
+
+priv fn apart(data: [u8], head: str, sub: str) -> [u8] fails { bgit.Refusal } {
+    let s = scan(data, true)
+    for i in 1..std.num.max(s.items.len(), 1) { if !s.items[i].header && s.items[i - 1].heads(head, sub) && start_of(data, s.items[i].from) < s.items[i - 1].to { fail crowded(head, sub) } }
+    data
 }
 
 pub fn edited(data: [u8], edit: Edit) -> Vec<u8> fails { bgit.Refusal } {
     match edit {
-        .Put { head, sub, key, value } | .Fill { head, sub, key, value } => put(data, head, sub, key, value)?,
-        .Add { head, sub, key, value } => put_in(data, head, if sub.is_empty() { .None } else { .Some(sub.clone()) }, key, value, true)?,
-        .Renew { head, sub, key, value } => put(without(data, head, sub, key)?, head, sub, key, value)?,
+        .Put { head, sub, key, value } | .Fill { head, sub, key, value } => put(apart(data, head, sub)?, head, sub, key, value)?,
+        .Add { head, sub, key, value } => put_in(if sub.is_empty() { data } else { apart(data, head, sub)? }, head, if sub.is_empty() { .None } else { .Some(sub.clone()) }, key, value, true)?,
+        .Renew { head, sub, key, value } => put(unset(apart(data, head, sub)?, head, sub, key)?, head, sub, key, value)?,
         .Drop { head, sub } => moved(data, head, sub, .None, false)?,
         .Move { head, sub, to } => moved(data, head, sub, .Some(to.clone()), false)?,
         .Copy { head, sub, to } => moved(data, head, sub, .Some(to.clone()), true)?,

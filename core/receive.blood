@@ -146,9 +146,9 @@ priv fn fit(name: str, gone: bool) -> bool {
 priv fn resolved(repo: git.Repo, name: str) -> str needs { std.sys.Fs } {
     let at = name.clone()
     for _ in 0..5 {
-        let read: Option<git.refs.Ref> = try git.refs.read_ref(repo, at)
-        let .Some(r) = read else { break }
-        let .Symbolic(to) = r.target else { break }
+        let said: Option<bgit.names.Told> = try bgit.names.told(repo, at)
+        let .Some(.Aim { name: to }) = said else { break }
+        if !bgit.refs.sound(to) { break }
         at = to.clone()
     }
     at
@@ -178,9 +178,12 @@ priv fn forget(mut t: Taken, name: str) {
     }
 }
 
-priv fn names_of(repo: git.Repo) -> Taken needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+priv fn names_of(repo: git.Repo) -> Taken needs { std.sys.Fs } fails { bgit.Refusal } {
     let t = Taken { names: Set.new(), folders: Map.new() }
-    for r in git.refs.list_refs(repo, "")? { learn(mut t, r.name) }
+    let found = bgit.names.census(repo)?
+    for r in found.refs { learn(mut t, r.name) }
+    for name in found.links.keys_view() { learn(mut t, name) }
+    for name in found.broken { learn(mut t, name) }
     t
 }
 
@@ -433,7 +436,8 @@ priv fn connected(repo: git.Repo, quarantine: str, rules: bgit.rules.Rules, a: A
     let said = Talk { said: [], live: ASIDE }
     let quiet = Talk { said: [], live: ASIDE }
     let have: Vec<bgit.Id> = []
-    for r in git.refs.list_refs(repo, "")? { if r.target is .Direct(oid) { have.push(bgit.Id.of(oid)) } }
+    let found = bgit.names.census(repo)?
+    for r in found.refs { have.push(r.id) }
     for id in bgit.upload.lent(repo)? { have.push(id) }
     let tips: Vec<bgit.Id> = []
     let seen: Set<bgit.Id> = Set.new()
@@ -441,6 +445,16 @@ priv fn connected(repo: git.Repo, quarantine: str, rules: bgit.rules.Rules, a: A
     if tips.len() == 0 { return w }
     let v = beside(repo, quarantine)?
     defer bgit.vault.close(move v)
+    let sick: Vec<(str, bool)> = []
+    for name in found.broken { if rules.hides(name, true) { t.say("warning: ignoring broken ref $name") } else { sick.push((name.clone(), false)) } }
+    for r in found.refs { if !v.has(r.id) && !rules.hides(r.name, true) { sick.push((r.name.clone(), !r.id.is_none())) } }
+    if sick.len() > 0 {
+        sick.sort_by { x, y => x.0.cmp(y.0) }
+        t.say("fatal: bad object ${sick[0].0}")
+        for one in sick { if one.1 { t.say("error: ${one.0} does not point to a valid object!") } }
+        for id in tips { w.lacking.insert(id, "missing necessary objects") }
+        return w
+    }
     have.retain { id => v.has(id) }
     seek(v, repo.common_dir, tips, have, mut w.lacking, mut said)?
     if w.lacking.len() == 0 || a.cuts.len() == 0 {
@@ -537,6 +551,11 @@ priv fn judged(repo: git.Repo, rules: bgit.rules.Rules, v: bgit.vault.Vault, mut
         t.say("error: refusing to update funny ref '${row.name}' remotely")
         return "funny refname"
     }
+    let said = bgit.names.told(repo, row.to)?
+    if said is .Aim { name: to } && !bgit.refs.sound(to) {
+        t.say("error: refusing update to broken symref '${row.name}'")
+        return "broken symref"
+    }
     if used.contains(row.to) {
         match rules.current {
             bgit.rules.ALLOW => {},
@@ -593,11 +612,18 @@ priv fn judged(repo: git.Repo, rules: bgit.rules.Rules, v: bgit.vault.Vault, mut
         t.say("error: hook declined to update ${row.name}")
         return "hook declined"
     }
-    if row.new is .None && (row.old is .None || bgit.names.read(repo, row.to)? is .None) && row.old is .None { t.say("warning: deleting a non-existent ref") }
+    if row.new is .None {
+        if row.old is .Some(was) { if !v.has(bgit.Id.of(was)) { t.say("warning: allowing deletion of corrupt ref") } } else { t.say("warning: deleting a non-existent ref") }
+    }
     ""
 }
 
-priv fn stale(repo: git.Repo, row: Row, mut t: Talk) -> str needs { std.sys.Fs, std.sys.Stdio } fails { git.Error, std.sys.IoError } {
+priv fn stale(repo: git.Repo, row: Row, mut t: Talk) -> str needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    let said = bgit.names.told(repo, row.to)?
+    if said is .Broken || (said is .At { id } && id.is_none()) {
+        t.say("error: cannot lock ref '${row.name}': unable to resolve reference '${row.name}': reference broken")
+        return "failed to update refs"
+    }
     let now = bgit.refs.read(repo, row.to)?
     if now == row.old || (row.new is .None && row.old is .None && now is .None) { return "" }
     if now is .Some(is) {
@@ -634,7 +660,7 @@ priv fn wished(repo: git.Repo, rules: bgit.rules.Rules, v: bgit.vault.Vault, mut
                 follows = bgit.choose.reaches(mut h, v, mut r, to, was)?
             }
         }
-        if !follows && rules.keeps {
+        if !follows && rules.keeps && v.has(was) {
             let kept = bgit.refs.kept_as(row.to, was.oid())
             row.kept = .Some(kept.clone())
             if bgit.names.read(repo, kept)? is .None { out.push(bgit.refs.Change { name: kept, new: .Some(was), quiet: true }) }
@@ -834,6 +860,7 @@ priv fn finished(repo: git.Repo, a: Ask, mut w: Work, mut later: Later) -> Vec<O
         released(repo, s)
         dropped(s.dir)
     }
+    w.ended = w.ended.replace("${repo.common_dir}/", "")
     if w.ended != "ok" { return every(a, "unpacker error") }
     let outcomes: Vec<Outcome> = []
     for row in w.rows {
