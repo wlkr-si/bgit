@@ -222,3 +222,12 @@ $G branch -c topic new
 seed; git branch -q topic; git branch -q up; printf '[branch "topic"] rebase = true\n' >> .git/config
 --- then
 $G branch -u up topic
+
+=== check word-dash state
+seed; git branch -q topic; git branch -q other; git update-ref refs/remotes/far/x HEAD; git switch -q topic; git switch -qc cur; git branch -q -u main topic; git branch -q -u topic cur; for a in '-d -' '-D -' '--unset-upstream -' '-d far/x' '-d nope'; do $G branch $a 2>&1; echo "$a rc=$?"; done
+
+=== check word-head state
+seed; git branch -q topic; git branch -q other; git update-ref refs/remotes/far/x HEAD; git switch -q topic; git switch -qc cur; git branch -q -u main topic; git branch -q -u topic cur; $G branch -u other HEAD 2>&1; echo rc=$?; cat .git/config; $G branch --unset-upstream HEAD 2>&1; echo rc=$?; cat .git/config
+
+=== check word-earlier-upstream state
+seed; git branch -q topic; git branch -q other; git update-ref refs/remotes/far/x HEAD; git switch -q topic; git switch -qc cur; git branch -q -u main topic; git branch -q -u topic cur; $G branch -u other '@{-1}@{u}' 2>&1; echo rc=$?; $G branch --unset-upstream '@{-1}@{upstream}' 2>&1; echo rc=$?; $G branch -c '@{-1}' copy 2>&1; echo rc=$?; cat .git/config; $G switch -q '@{-1}@{u}' 2>&1; echo rc=$?; $G branch -m '@{-1}@{u}' new 2>&1; echo rc=$?; cat .git/config; git status -sb
