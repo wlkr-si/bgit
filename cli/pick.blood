@@ -1,0 +1,604 @@
+namespace bgit.cli.pick
+
+priv fn fatal(message: str) -> bgit.Refusal { bgit.cli.switch.fatal(message) }
+
+priv fn plain(message: str) -> bgit.Refusal { bgit.Refusal { code: "fatal", message: message.clone() } }
+
+pub struct Options {
+    pub back: bool = false
+    pub bare: bool = false
+    pub edit: Option<bool> = .None
+    pub cleanup: str = ""
+    pub origin: bool = false
+    pub signoff: bool = false
+    pub mainline: u64 = 0
+    pub fast: bool = false
+    pub empty: bool = false
+    pub wordless: bool = false
+    pub drops: bool = false
+    pub keeps: bool = false
+    pub options: Vec<str> = []
+    pub way: str = ""
+    pub sign: Option<str> = .None
+    pub unsigned: bool = false
+    pub rerere: Option<bool> = .None
+    pub reference: bool = false
+}
+
+pub fn Options.name(o: Options) -> str { if o.back { "revert" } else { "cherry-pick" } }
+
+pub fn Options.failed(o: Options, why: str) -> bgit.Refusal { plain("$why\nfatal: ${o.name()} failed") }
+
+pub struct Task {
+    pub id: bgit.Id
+    pub back: bool
+}
+
+pub fn dir(repo: git.Repo) -> str { "${repo.git_dir}/sequencer" }
+
+pub fn tidied(repo: git.Repo) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("${repo.git_dir}/CHERRY_PICK_HEAD") ?? false) && !(std.sys.Fs.exists("${repo.git_dir}/REVERT_HEAD") ?? false) { return }
+    for name in ["CHERRY_PICK_HEAD", "REVERT_HEAD"] { bgit.cli.made.gone(repo, name) }
+    let left: u64 = 0
+    for line in (bgit.disk.maybe("${dir(repo)}/todo") ?? "").lines() { if !line.trim().is_empty() && !line.starts_with("#") { left += 1 } }
+    if left <= 1 { over(repo) }
+}
+
+pub fn over(repo: git.Repo) needs { std.sys.Fs } {
+    for name in ["todo", "opts", "head", "abort-safety"] { std.sys.Fs.remove("${dir(repo)}/$name") ?? () }
+    std.sys.Fs.remove(dir(repo)) ?? ()
+}
+
+pub fn first_of(said: [u8]) -> str fails { bgit.Refusal } {
+    let at = bgit.pretty.parts(said)?.message
+    while at < said.len() {
+        let end = std.bytes.find_byte(said, at, said.len(), '\n')
+        let blank = true
+        for i in at..end { if !bgit.blank(said[i]) { blank = false } }
+        if !blank { return std.text.from_utf8_lossy(said[at..end]) }
+        at = end + 1
+    }
+    ""
+}
+
+pub fn body_of(said: [u8]) -> Vec<u8> fails { bgit.Refusal } {
+    let at = bgit.pretty.parts(said)?.message
+    while at < said.len() {
+        let end = std.bytes.find_byte(said, at, said.len(), '\n')
+        let blank = true
+        for i in at..end { if !bgit.blank(said[i]) { blank = false } }
+        if !blank { return said[at..said.len()].to_vec() }
+        at = end + 1
+    }
+    []
+}
+
+pub struct Read {
+    pub id: bgit.Id
+    pub said: Vec<u8>
+    pub tree: bgit.Id
+    pub parents: Vec<bgit.Id>
+    pub author: str
+    pub title: str
+    pub short: str
+}
+
+pub fn opened(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> Read needs { std.sys.Fs } fails { bgit.Refusal } {
+    r.expect(v, id, bgit.vault.COMMIT)?
+    let said = bgit.cli.made.spoken(r.data, id.hex())?
+    let p = bgit.pretty.parts(said)?
+    Read { id, tree: p.tree, parents: p.parents.clone(), author: bgit.cli.commit.authored(said), title: first_of(said)?, short: bgit.cli.made.short(v, id), said }
+}
+
+pub fn author_fit(line: str, id: bgit.Id) fails { bgit.Refusal } {
+    let open = line.find(" <") ?? 0
+    let shut = line.find("> ") ?? 0
+    if open == 0 || shut < open || line.starts_with("<") { fail bgit.Refusal { code: "unsupported", message: "the author of ${id.hex()} is not written the way Git wants it, so it cannot be used again: $line" } }
+}
+
+pub fn text_for(o: Options, c: Read, parent: bgit.Id, set: str, v: bgit.vault.Vault) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let out: Vec<u8> = []
+    if !o.back {
+        out = body_of(c.said)?
+        if o.origin { out = with_line(out, "(cherry picked from commit ${c.id.hex()})", set)? }
+    } else {
+        let mark = bgit.cli.commit.comment_mark(set)?
+        if o.reference { out.push_str(bgit.cli.commit.commented(mark, "*** SAY WHY WE ARE REVERTING ON THE TITLE LINE ***")) } else if c.title.starts_with("Revert \"") && !c.title[8..c.title.len()].starts_with("Revert \"") { out.push_str("Reapply \"${c.title[8..c.title.len()]}\n") } else { out.push_str("Revert \"${c.title}\"\n") }
+        out.push_str("\nThis reverts commit ${if o.reference { named(v, c) } else { c.id.hex() }}")
+        if c.parents.len() > 1 { out.push_str(", reversing\nchanges made to ${if o.reference { named(v, opened_again(v, parent)?) } else { parent.hex() }}") }
+        out.push_str(".\n")
+    }
+    out
+}
+
+priv fn opened_again(v: bgit.vault.Vault, id: bgit.Id) -> Read needs { std.sys.Fs } fails { bgit.Refusal } {
+    let r = bgit.vault.Reader.new()
+    opened(v, mut r, id)?
+}
+
+priv fn named(v: bgit.vault.Vault, c: Read) -> str needs { std.sys.Fs } {
+    let _ = v.count()
+    let date: Vec<u8> = []
+    let p: Option<bgit.pretty.Parts> = try bgit.pretty.parts(c.said)
+    if p is .Some(one) { bgit.when.push(mut date, one.author.when, .Short, 0) }
+    "${c.short} (${c.title}, ${std.text.from_utf8_lossy(date)})"
+}
+
+pub fn with_line(text: [u8], line: str, set: str) -> Vec<u8> fails { bgit.Refusal } {
+    let words = bgit.text_of(text) ?? { fail bgit.Refusal { code: "unsupported", message: "a commit message here is not UTF-8 text, so bgit cannot add a line to it; use git for this one" } }
+    if words.trim().is_empty() { return std.bytes.of_str("$words\n$line\n") }
+    let mine = line.starts_with("Signed-off-by: ")
+    let body = bgit.cli.commit.bared(words)
+    let whole = if words.ends_with("\n") { words } else { "$words\n" }
+    let block = bgit.cli.commit.blocked(body, set)
+    if block && mine && body.ends_with("\n$line") { return std.bytes.of_str(whole) }
+    std.bytes.of_str("$whole${if block || (mine && whole.ends_with("\n\n")) { "" } else { "\n" }}$line\n")
+}
+
+pub fn advise(set: str, o: Options) needs { std.sys.Env, std.sys.Stdio } {
+    if !bgit.config.yes(set, "advice", "mergeconflict", true) { return }
+    let off = "hint: Disable this message with \"git config set advice.mergeConflict false\""
+    if std.sys.Env.var("GIT_CHERRY_PICK_HELP") is .Some(help) {
+        std.sys.Stdio.eprintln(help)
+        return
+    }
+    let verb = o.name()
+    bgit.cli.add.advise(set, if o.bare { "hint: after resolving the conflicts, mark the corrected paths\nhint: with 'git add <paths>' or 'git rm <paths>'\n$off" } else { "hint: After resolving the conflicts, mark them with\nhint: \"git add/rm <pathspec>\", then run\nhint: \"git $verb --continue\".\nhint: You can instead skip this commit with \"git $verb --skip\".\nhint: To abort and get back to the state before \"git $verb\",\nhint: run \"git $verb --abort\".\n$off" })
+}
+
+pub fn tangled(set: str, o: Options) -> str { "error: ${if o.back { "Reverting" } else { "Cherry-picking" }} is not possible because you have unmerged files.${if bgit.config.yes(set, "advice", "resolveconflict", true) { "\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit." } else { "" }}" }
+
+pub fn messy(set: str, verb: str) -> str {
+    "error: your local changes would be overwritten by $verb.${if bgit.config.yes(set, "advice", "commitbeforemerge", true) { "\nhint: commit your changes or stash them to proceed." } else { "" }}"
+}
+
+pub fn conflicts_told(repo: git.Repo, how: str, mark: str) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    let text = "\n"
+    if how == "scissors" { text.push("${bgit.cli.commit.cut_line(mark)}$mark\n") }
+    text.push(bgit.cli.commit.commented(mark, bgit.cli.weave.clash_list(bgit.index.read(repo.git_dir)?)))
+    text
+}
+
+pub fn cleaning(set: str, o: Options) -> str {
+    let how = if o.cleanup.is_empty() { bgit.config.get(set, "commit", "cleanup") ?? "" } else { o.cleanup.clone() }
+    if how.is_empty() && !o.back && (o.origin || o.signoff) && o.edit != .Some(true) { return "whitespace" }
+    if how == "default" { "" } else { how }
+}
+
+priv enum Went {
+    Made
+    Dropped
+    Stopped { code: u8 }
+}
+
+priv fn done(at: bgit.view.look.Where, set: str, o: Options, id: bgit.Id) -> Went needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let begun = false
+    let went = doing(at, set, o, id, mut begun) catch {
+        bgit.Refusal { code, message } => {
+            if begun && (code == "fatal" || code == "stopped") && bgit.disk.there(dir(at.repo))? { kept_safe(at.repo)? }
+            fail bgit.Refusal { code, message }
+        },
+        _ => ?,
+    }
+    if bgit.disk.there(dir(at.repo))? { kept_safe(at.repo)? }
+    went
+}
+
+priv fn doing(at: bgit.view.look.Where, set: str, o: Options, id: bgit.Id, mut begun: bool) -> Went needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    let v = bgit.cli.weave.opened(repo, set)?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let action = std.sys.Env.var("GIT_REFLOG_ACTION") ?? o.name()
+    let head = bgit.names.read(repo, "HEAD")?
+    let old = head ?? bgit.NONE
+    let d = bgit.cli.add.take(repo)?
+    defer d.leave()
+    let torn = bgit.turn.calm(d.index)
+    if torn.len() > 0 && o.bare {
+        for i in 0..d.index.entries.len() { if d.index.entries[i].stage() > 0 { std.sys.Stdio.eprintln("${std.text.from_utf8_lossy(d.index.path(i))}: unmerged (${d.index.entries[i].id.hex()})") } }
+        fail o.failed("error: your index file is unmerged.")
+    }
+    if torn.len() > 0 { fail o.failed(tangled(set, o)) }
+    let top = if head is .Some(one) { bgit.names.peel(v, mut r, one, bgit.vault.TREE)? } else { bgit.vault.NO_FILES }
+    let from = top
+    if o.bare {
+        let items: Vec<bgit.stow.Item> = []
+        from = bgit.tree.build(mut d.cache, v, d.index, mut items)?
+        bgit.stow.keep(repo, items)?
+    } else if bgit.cli.merging.changed_in(at, v, d.index, if head.is_some() { top } else { bgit.NONE })?.len() > 0 { fail o.failed(messy(set, o.name())) }
+    let c = opened(v, mut r, id)?
+    let parent = bgit.NONE
+    if c.parents.len() > 1 {
+        if o.mainline == 0 { fail o.failed("error: commit ${id.hex()} is a merge but no -m option was given.") }
+        if o.mainline > c.parents.len() { fail o.failed("error: commit ${id.hex()} does not have parent ${o.mainline}") }
+        parent = c.parents[o.mainline - 1]
+    } else {
+        if o.mainline > c.parents.len() && c.parents.len() > 0 { fail o.failed("error: commit ${id.hex()} does not have parent ${o.mainline}") }
+        if c.parents.len() == 1 { parent = c.parents[0] }
+    }
+    begun = true
+    let under = if parent.is_none() { bgit.vault.NO_FILES } else { bgit.names.peel(v, mut r, parent, bgit.vault.TREE)? }
+    let who = bgit.cli.commit.teller(repo)?
+    if o.fast && !o.bare && !o.back && parent == old && !(parent.is_none() && head.is_some()) {
+        let plan = bgit.turn.between(repo, v, d.index, if head.is_some() { top } else { bgit.NONE }, c.tree, false)?
+        if plan.blocked.any() { fail o.failed(plan.blocked.told("merge")) }
+        plan.ready(repo, v)?
+        let held = bgit.refs.reserve(repo, who, [bgit.refs.Change { name: "HEAD", old: .Some(head), new: .Some(id), about: "$action: fast-forward" }])?
+        errdefer held.drop()
+        let fresh = plan.carry(repo, v, d.index)?
+        d.index = plan.entered(repo.root, d.index, move fresh, mut d.cache)
+        bgit.cli.add.give(repo, mut d, true)?
+        held.land()?
+        return .Made
+    }
+    let text = text_for(o, c, parent, set, v)?
+    let label = "${c.short} (${c.title})"
+    let above = if parent.is_none() { "(empty tree)" } else { "parent of $label" }
+    if o.signoff { text = with_line(text, "Signed-off-by: ${bgit.cli.commit.person_or(repo, "COMMITTER", false)?}", set)? }
+    let k = bgit.cli.weave.kit(repo, set, if o.back { label.clone() } else { above.clone() }, "HEAD", if o.back { above.clone() } else { label.clone() }, o.options)?
+    let a = if o.way == "ours" { bgit.merge.Answer { tree: from, clean: true, clashes: [], notes: [], stuck: [], wanted: 0, warnings: [] } } else if o.back { bgit.merge.trees(mut k, v, c.tree, from, under)? } else { bgit.merge.trees(mut k, v, under, from, c.tree)? }
+    let ready = bgit.cli.weave.ready(repo, set, v, d.index, mut k, if head.is_some() || o.bare { from } else { bgit.NONE }, a, true)?
+    if !ready.stopped.is_empty() { fail o.failed("${ready.stopped[0..ready.stopped.len() - 1]}") }
+    let idle = a.clean && a.tree == (if o.bare { top } else { from })
+    let was_empty = c.tree == under
+    let keep = false
+    let drop = false
+    if idle { if o.bare { drop = o.drops && !was_empty } else if o.keeps { keep = true } else if was_empty { keep = o.empty } else { drop = o.drops } }
+    let notes = bgit.outcome.notes(a, bgit.cli.weave.loudness(set))
+    let editing = o.edit ?? (o.back && std.sys.Stdio.is_tty(0))
+    let hooked = bgit.cli.made.hooked(repo, "prepare-commit-msg")
+    let plain = a.clean && !o.bare && !editing && !(idle && !keep)
+    let straight = plain && !hooked
+    let new = bgit.NONE
+    let raw: Vec<u8> = []
+    let author = ""
+    let me = bgit.cli.commit.person_or(repo, "COMMITTER", false)?
+    let how = cleaning(set, o)
+    if straight {
+        author = if o.back { bgit.cli.made.person(repo, "AUTHOR")?.line() } else { c.author.clone() }
+        if !o.back { author_fit(author, id)? }
+        if !how.is_empty() && how != "verbatim" { text = std.bytes.of_str(bgit.cli.commit.cleaned(std.text.from_utf8_lossy(text), if how == "scissors" { "whitespace" } else { how }, bgit.cli.commit.comment_mark(set)?, false)) }
+        if std.text.from_utf8_lossy(text).trim().is_empty() && !o.wordless && !body_of(c.said)?.is_empty() { straight = false } else {
+            raw = bgit.cli.made.raw_of(repo, set, bgit.cli.made.Draft { tree: a.tree, parents: if head.is_some() { [old] } else { [] }, author: author.clone(), committer: "$me ${bgit.cli.commit.moment(repo, "COMMITTER")?}", text: text.clone(), key: bgit.cli.sign.asked(set, o.sign.clone(), o.unsigned) }) catch {
+                bgit.Refusal { code, message } => {
+                    if code != "fatal" { fail bgit.Refusal { code, message } }
+                    ready.carry(repo, set, mut d)?
+                    bgit.cli.add.give(repo, mut d, true)?
+                    bgit.disk.lay("${repo.git_dir}/MERGE_MSG", text)?
+                    if !o.back { bgit.lock.replace("${repo.git_dir}/CHERRY_PICK_HEAD", "${id.hex()}\n")? }
+                    bgit.out.put(notes)?
+                    std.sys.Stdio.eprintln(message.replace("fatal: failed to write commit object", "error: failed to write commit object"))
+                    return .Stopped { code: 1 }
+                },
+                _ => ?,
+            }
+            new = bgit.cli.made.kept(repo, set, raw, a.tree, if head.is_some() { top } else { bgit.NONE }, if head.is_some() { [old] } else { [] }, [])?
+        }
+    }
+    let held: Option<bgit.refs.Reserved> = if new.is_none() { .None } else { .Some(bgit.refs.reserve(repo, who, [bgit.refs.Change { name: "HEAD", old: .Some(head), new: .Some(new), about: "$action: ${bgit.cli.made.first_line(text)}" }])?) }
+    errdefer if held is .Some(one) { one.drop() }
+    ready.carry(repo, set, mut d)?
+    bgit.cli.add.give(repo, mut d, true)?
+    if held is .Some(one) { one.land()? }
+    if !ready.unlike().is_empty() { std.sys.Stdio.eprintln(ready.unlike()) }
+    bgit.out.put(notes)?
+    bgit.cli.weave.worries(a, set)
+    let mark = bgit.cli.commit.comment_mark(set)?
+    if !new.is_none() {
+        return made(at, set, bgit.cli.commit.Made { id: new, raw, text: std.text.from_utf8_lossy(text), author, me, base_tree: top, tree: a.tree, root: head.is_none(), many: false, dated: true })?
+    }
+    bgit.disk.lay("${repo.git_dir}/MERGE_MSG", text)?
+    if !a.clean {
+        if o.back { bgit.lock.replace("${repo.git_dir}/REVERT_HEAD", "${id.hex()}\n")? } else if !o.bare && std.sys.Env.var("GIT_CHERRY_PICK_HELP").is_none() { bgit.lock.replace("${repo.git_dir}/CHERRY_PICK_HEAD", "${id.hex()}\n")? }
+        text.push_str(conflicts_told(repo, how, mark)?)
+        bgit.disk.lay("${repo.git_dir}/MERGE_MSG", text)?
+        std.sys.Stdio.eprintln("error: could not ${if o.back { "revert" } else { "apply" }} ${c.short}... ${c.title}")
+        advise(set, o)
+        bgit.cli.rerere.noticed(repo, set, o.rerere)?
+        return .Stopped { code: 1 }
+    }
+    if o.bare && !drop {
+        if o.back { bgit.lock.replace("${repo.git_dir}/REVERT_HEAD", "${id.hex()}\n")? }
+        return .Made
+    }
+    if drop {
+        for name in ["MERGE_MSG", "CHERRY_PICK_HEAD", "AUTO_MERGE"] { bgit.cli.made.gone(repo, name) }
+        std.sys.Stdio.eprintln("dropping ${id.hex()} ${c.title} -- patch contents already upstream")
+        return .Dropped
+    }
+    if !o.back { bgit.lock.replace("${repo.git_dir}/CHERRY_PICK_HEAD", "${id.hex()}\n")? }
+    if plain {
+        author = if o.back { bgit.cli.made.person(repo, "AUTHOR")?.line() } else { c.author.clone() }
+        if !o.back { author_fit(author, id)? }
+        let path = "${repo.git_dir}/COMMIT_EDITMSG"
+        bgit.disk.lay(path, text)?
+        if !bgit.cli.hook.run_on(repo, "prepare-commit-msg", [bgit.cli.hook.near(repo, path), "message"], bgit.cli.hook.near(repo, "${repo.git_dir}/index"), ["GIT_EDITOR=:"])? {
+            std.sys.Stdio.eprintln("error: 'prepare-commit-msg' hook failed")
+            return .Stopped { code: 1 }
+        }
+        text = bgit.disk.bytes(path)?
+        if !how.is_empty() && how != "verbatim" { text = std.bytes.of_str(bgit.cli.commit.cleaned(std.text.from_utf8_lossy(text), if how == "scissors" { "whitespace" } else { how }, mark, false)) }
+        raw = bgit.cli.made.raw_of(repo, set, bgit.cli.made.Draft { tree: a.tree, parents: if head.is_some() { [old] } else { [] }, author: author.clone(), committer: "$me ${bgit.cli.commit.moment(repo, "COMMITTER")?}", text: text.clone(), key: bgit.cli.sign.asked(set, o.sign.clone(), o.unsigned) }) catch {
+            bgit.Refusal { code, message } => {
+                if code != "fatal" { fail bgit.Refusal { code, message } }
+                std.sys.Stdio.eprintln(message.replace("fatal: failed to write commit object", "error: failed to write commit object"))
+                return .Stopped { code: 1 }
+            },
+            _ => ?,
+        }
+        new = bgit.cli.made.kept(repo, set, raw, a.tree, if head.is_some() { top } else { bgit.NONE }, if head.is_some() { [old] } else { [] }, [])?
+        bgit.refs.move_all(repo, who, [bgit.refs.Change { name: "HEAD", old: .Some(head), new: .Some(new), about: "$action: ${bgit.cli.made.first_line(text)}" }])?
+        return made(at, set, bgit.cli.commit.Made { id: new, raw, text: std.text.from_utf8_lossy(text), author, me, base_tree: top, tree: a.tree, root: head.is_none(), many: false, dated: true })?
+    }
+    let args: Vec<str> = if editing { ["-n"] } else { ["-n", "-F", "${repo.git_dir}/MERGE_MSG"] }
+    if o.sign is .Some(key) { args.push("-S$key") }
+    if o.unsigned { args.push("--no-gpg-sign") }
+    if editing { args.push("-e") } else { args.push("--no-edit") }
+    if !how.is_empty() { args.push("--cleanup=$how") } else if !editing { args.push("--cleanup=verbatim") }
+    if keep || (idle && o.empty && was_empty) { args.push("--allow-empty") }
+    if o.wordless { args.push("--allow-empty-message") }
+    let code = bgit.cli.commit.run_for(at, args, false, action)?
+    if code == 0 { .Made } else { .Stopped { code: 1 } }
+}
+
+priv fn made(at: bgit.view.look.Where, set: str, m: bgit.cli.commit.Made) -> Went needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    for name in ["MERGE_MSG", "CHERRY_PICK_HEAD"] { bgit.cli.made.gone(at.repo, name) }
+    let _ = bgit.cli.hook.run_on(at.repo, "post-commit", [], bgit.cli.hook.near(at.repo, "${at.repo.git_dir}/index"), ["GIT_EDITOR=:"])?
+    bgit.cli.commit.summary(at, set, m)?
+    .Made
+}
+
+priv fn listed(repo: git.Repo, v: bgit.vault.Vault, list: Vec<Task>) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    let _ = repo.root.len()
+    let r = bgit.vault.Reader.new()
+    let out = ""
+    for one in list {
+        let c = opened(v, mut r, one.id)?
+        out.push("${if one.back { "revert" } else { "pick" }} ${c.short} ${c.title}\n")
+    }
+    out
+}
+
+priv fn saved(o: Options) -> str {
+    let out = ""
+    let put = [("no-commit", o.bare), ("edit", o.edit == .Some(true)), ("allow-empty", o.empty), ("allow-empty-message", o.wordless), ("drop-redundant-commits", o.drops), ("keep-redundant-commits", o.keeps), ("signoff", o.signoff), ("record-origin", o.origin), ("allow-ff", o.fast)]
+    for one in put { if one.1 { out.push("\t${one.0} = true\n") } else if one.0 == "edit" && o.edit == .Some(false) { out.push("\tedit = false\n") } }
+    if o.mainline > 0 { out.push("\tmainline = ${o.mainline}\n") }
+    if !o.way.is_empty() { out.push("\tstrategy = ${o.way}\n") }
+    if o.sign is .Some(key) { if !o.unsigned { out.push("\tgpg-sign = $key\n") } }
+    for one in o.options { out.push("\tstrategy-option = $one\n") }
+    if o.rerere is .Some(on) { out.push("\tallow-rerere-auto = $on\n") }
+    if !o.cleanup.is_empty() { out.push("\tdefault-msg-cleanup = ${o.cleanup}\n") }
+    if out.is_empty() { "" } else { "[options]\n$out" }
+}
+
+priv fn recalled(repo: git.Repo, mut o: Options) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let text = bgit.disk.text("${dir(repo)}/opts")? ?? ""
+    o.bare = o.bare || bgit.config.yes(text, "options", "no-commit", false)
+    if bgit.config.get(text, "options", "edit") is .Some(one) { o.edit = .Some(one == "true") }
+    o.empty = o.empty || bgit.config.yes(text, "options", "allow-empty", false)
+    o.wordless = o.wordless || bgit.config.yes(text, "options", "allow-empty-message", false)
+    o.drops = o.drops || bgit.config.yes(text, "options", "drop-redundant-commits", false)
+    o.keeps = o.keeps || bgit.config.yes(text, "options", "keep-redundant-commits", false)
+    o.signoff = o.signoff || bgit.config.yes(text, "options", "signoff", false)
+    o.origin = o.origin || bgit.config.yes(text, "options", "record-origin", false)
+    o.fast = o.fast || bgit.config.yes(text, "options", "allow-ff", false)
+    if bgit.config.get(text, "options", "mainline") is .Some(one) { o.mainline = bgit.count(one, 0) }
+    if bgit.config.get(text, "options", "strategy") is .Some(one) { o.way = one }
+    if bgit.config.get(text, "options", "gpg-sign") is .Some(one) { o.sign = .Some(one) }
+    o.options = bgit.config.every(text, "options", "strategy-option")
+    if bgit.config.get(text, "options", "allow-rerere-auto") is .Some(one) { o.rerere = .Some(one == "true") }
+    if bgit.config.get(text, "options", "default-msg-cleanup") is .Some(one) { o.cleanup = one }
+}
+
+priv fn read_list(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, o: Options) -> Vec<Task> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let out: Vec<Task> = []
+    for line in (bgit.disk.text("${dir(repo)}/todo")? ?? "").lines() {
+        let words = line.trim().split(" ").filter { one => !one.is_empty() }
+        if words.len() == 0 || words[0].starts_with("#") { continue }
+        let back = words[0] == "revert"
+        if words.len() < 2 || !(back || words[0] == "pick" || words[0] == "p") { fail o.failed("error: unusable instruction sheet: '${dir(repo)}/todo'") }
+        if back != o.back { fail o.failed(if back { "error: cannot cherry-pick during a revert." } else { "error: cannot revert during a cherry-pick." }) }
+        let id = bgit.names.parse(repo, v, mut r, words[1])?
+        out.push(Task { id: bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)?, back })
+    }
+    out
+}
+
+priv fn kept_safe(repo: git.Repo) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+    let head = bgit.names.read(repo, "HEAD")?
+    bgit.disk.lay("${dir(repo)}/abort-safety", if head is .Some(id) { "${id.hex()}\n" } else { "\n" })?
+}
+
+priv fn all_of(at: bgit.view.look.Where, set: str, o: Options, list: Vec<Task>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    let v = bgit.cli.weave.opened(repo, set)?
+    defer bgit.vault.close(move v)
+    for i in 0..list.len() {
+        bgit.lock.replace("${dir(repo)}/todo", listed(repo, v, list.slice(i, list.len()))?)?
+        let went = done(at, set, o, list[i].id)?
+        if went is .Stopped { code } { return code }
+    }
+    over(repo)
+    0
+}
+
+priv fn amid(repo: git.Repo) -> bool needs { std.sys.Fs } fails { bgit.Refusal } { bgit.cli.made.there(repo, "CHERRY_PICK_HEAD")? || bgit.cli.made.there(repo, "REVERT_HEAD")? }
+
+priv fn one_committed(at: bgit.view.look.Where, o: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if !amid(at.repo)? { fail o.failed("error: no cherry-pick or revert in progress") }
+    let args: Vec<str> = []
+    if !(o.edit ?? std.sys.Stdio.is_tty(0)) { for one in ["--no-edit", "--cleanup=strip"] { args.push(one.clone()) } }
+    bgit.cli.commit.run_for(at, args, false, "")?
+}
+
+priv fn rewound(at: bgit.view.look.Where, o: Options, to: str, more: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let args: Vec<str> = ["--merge"]
+    if !to.is_empty() { args.push(to.clone()) }
+    bgit.cli.reset.run(at, args) catch {
+        bgit.Refusal { code, message } => fail if code == "fatal" { o.failed("$message$more") } else { bgit.Refusal { code, message } },
+        _ => ?,
+    }
+}
+
+priv fn managed(at: bgit.view.look.Where, set: str, mut o: Options, verb: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    let several = bgit.disk.there("${dir(repo)}/todo")? || bgit.disk.there("${dir(repo)}/head")?
+    let head = bgit.names.read(repo, "HEAD")?
+    if verb == "--quit" {
+        over(repo)
+        bgit.cli.switch.let_go(repo)?
+        return 0
+    }
+    if verb == "--abort" {
+        let start = (bgit.disk.text("${dir(repo)}/head")? ?? "").trim().clone()
+        if start.is_empty() {
+            if !amid(repo)? { fail o.failed("error: no cherry-pick or revert in progress") }
+            let .Some(id) = head else { fail o.failed("error: cannot abort from a branch yet to be born") }
+            return bgit.cli.reset.run(at, ["--merge", id.hex()])?
+        }
+        let safe = (bgit.disk.text("${dir(repo)}/abort-safety")? ?? "").trim().clone()
+        let code: u8 = 0
+        if safe != (if head is .Some(id) { id.hex() } else { "" }) { std.sys.Stdio.eprintln("warning: You seem to have moved HEAD. Not rewinding, check your HEAD!") } else {
+            if bgit.Id.from_hex(start) is .Some(id) && id.is_none() { fail o.failed("error: cannot abort from a branch yet to be born") }
+            code = rewound(at, o, start, "")?
+        }
+        over(repo)
+        return code
+    }
+    if verb == "--skip" {
+        let mine = if o.back { "REVERT_HEAD" } else { "CHERRY_PICK_HEAD" }
+        if !bgit.cli.made.there(repo, mine)? {
+            if !several || (bgit.disk.text("${dir(repo)}/todo")? ?? "").starts_with(if o.back { "pick" } else { "revert" }) { fail o.failed("error: no ${o.name()} in progress") }
+            let safe = (bgit.disk.text("${dir(repo)}/abort-safety")? ?? "").trim().clone()
+            if safe != (if head is .Some(id) { id.hex() } else { "" }) { fail o.failed("error: there is nothing to skip\nhint: have you committed already?\nhint: try \"git ${o.name()} --continue\"") }
+        }
+        let code = rewound(at, o, if head is .Some(id) { id.hex() } else { "" }, "\nerror: failed to skip the commit")?
+        if code != 0 { return code }
+        if !bgit.disk.there("${dir(repo)}/todo")? { return 0 }
+    } else if !bgit.disk.there("${dir(repo)}/todo")? { return one_committed(at, o)? }
+    recalled(repo, mut o)?
+    let v = bgit.cli.weave.opened(repo, set)?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let list = read_list(repo, v, mut r, o)?
+    if amid(repo)? {
+        let code = one_committed(at, o)?
+        if code != 0 { return code }
+    }
+    if bgit.turn.calm(bgit.index.read(repo.git_dir)?).len() > 0 { fail o.failed(tangled(set, o)) }
+    if bgit.names.read(repo, "HEAD")? is .Some(id) {
+        let w = bgit.cli.weave.opened(repo, set)?
+        defer bgit.vault.close(move w)
+        if bgit.cli.merging.changed_in(at, w, bgit.index.read(repo.git_dir)?, bgit.names.peel(w, mut r, id, bgit.vault.TREE)?)?.len() > 0 { fail o.failed(messy(set, o.name())) }
+    }
+    if list.len() > 0 { let _ = list.remove(0) ?? Task { id: bgit.NONE, back: false } }
+    std.sys.Fs.make_dir_all(dir(repo))?
+    all_of(at, set, o, list)?
+}
+
+priv fn tasks(at: bgit.view.look.Where, v: bgit.vault.Vault, mut r: bgit.vault.Reader, o: Options, words: Vec<str>) -> (Vec<Task>, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let repo = at.repo
+    let walking = words.any({ one => one.starts_with("^") || (one.contains("..") && !one.contains(":")) || one.ends_with("^!") || one.ends_with("^@") })
+    let out: Vec<Task> = []
+    if !walking {
+        for one in words {
+            let word = if one == "-" { "@{-1}" } else { one.clone() }
+            let real = if word.starts_with("@{-") { "refs/heads/${bgit.cli.switch.spoken(repo, word)?}" } else { word.clone() }
+            let id = bgit.view.look.version(repo, v, mut r, real) catch { bgit.Refusal { code, message } => fail if code == "not-found" { fatal("bad revision '$word'") } else { bgit.Refusal { code, message } } }
+            let whole = bgit.names.peel(v, mut r, id, 0)?
+            let kind = r.load(v, whole)?
+            if kind != bgit.vault.COMMIT { fail o.failed("error: $one: can't ${o.name()} a ${bgit.stow.name_of(kind)}") }
+            if !out.any({ had => had.id == whole }) { out.push(Task { id: whole, back: o.back }) }
+        }
+        return (out, words.len() == 1)
+    }
+    let q = bgit.view.look.Asked { revs: words.clone(), ..bgit.view.look.read_args("rev-list", bgit.view.words.read("rev-list", ["HEAD"])?, false, at.set)? }
+    q.dashed = true
+    bgit.view.look.gather(repo, v, mut r, mut q) catch { bgit.Refusal { code, message } => fail if code == "not-found" { fatal("bad revision '${words[words.len() - 1]}'") } else { bgit.Refusal { code, message } } }
+    let h = bgit.history.History.new()
+    h.shallow(v, repo.common_dir)?
+    let s = bgit.choose.Stream.open(q.choice, mut h, v, mut r)?
+    while s.next(q.choice, mut h, v, mut r)? is .Some(n) { out.push(Task { id: h.id(v, n), back: o.back }) }
+    if !o.back { out.reverse() }
+    (out, false)
+}
+
+pub fn run(at: bgit.view.look.Where, args: [str], back: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    if repo.root.is_empty() { fail fatal("this operation must be run in a work tree") }
+    bgit.cli.switch.unnested(repo)?
+    let set = bgit.config.all(repo)
+    let verb = if back { "revert" } else { "cherry-pick" }
+    let said = bgit.view.words.read(verb, args)?
+    let o = Options { back, reference: back && bgit.config.yes(set, "revert", "reference", false) }
+    for one in said.flags {
+        match one.0 {
+            "-n" => { o.bare = true },
+            "-e" => { o.edit = .Some(true) },
+            "--no-edit" => { o.edit = .Some(false) },
+            "--cleanup" => { o.cleanup = one.1.clone() },
+            "-x" => { o.origin = true },
+            "-s" => { o.signoff = true },
+            "--no-signoff" => { o.signoff = false },
+            "-m" => { o.mainline = bgit.count(one.1, 0) },
+            "--ff" => { o.fast = true },
+            "--allow-empty" => { o.empty = true },
+            "--allow-empty-message" => { o.wordless = true },
+            "--keep-redundant-commits" => { o.keeps = true },
+            "--empty" => {
+                o.keeps = one.1 == "keep" || said.has("--keep-redundant-commits")
+                o.drops = one.1 == "drop"
+            },
+            "-X" => o.options.push(one.1.clone()),
+            "--strategy" => { o.way = one.1.clone() },
+            "-S" => {
+                o.sign = .Some(one.1.clone())
+                o.unsigned = false
+            },
+            "--no-gpg-sign" => {
+                o.unsigned = true
+                o.sign = .None
+            },
+            "--rerere-autoupdate" => { o.rerere = .Some(true) },
+            "--no-rerere-autoupdate" => { o.rerere = .Some(false) },
+            "--reference" => { o.reference = true },
+            "--no-reference" => { o.reference = false },
+            _ => {},
+        }
+    }
+    for one in ["--abort", "--continue", "--skip", "--quit"] {
+        if !said.has(one) { continue }
+        for other in said.flags { if other.0 != one { fail fatal("$verb: ${other.0} cannot be used with $one") } }
+        if said.words.len() > 0 { fail bgit.Refusal { code: "usage", message: "bgit $verb $one takes no name" } }
+        return managed(at, set, mut o, one)?
+    }
+    if o.edit == .Some(true) && !bgit.cli.commit.editable(repo) { fail bgit.Refusal { code: "usage", message: "there is no terminal for an editor; leave -e out, or set GIT_EDITOR" } }
+    if said.words.len() == 0 { fail bgit.Refusal { code: "usage", message: "say which commit to ${if back { "revert" } else { "pick" }}" } }
+    if o.keeps { o.empty = true }
+    if o.fast { for one in [("--signoff", o.signoff), ("--no-commit", o.bare), ("-x", o.origin), ("--edit", o.edit == .Some(true))] { if one.1 { fail fatal("$verb: ${one.0} cannot be used with --ff") } } }
+    if !o.way.is_empty() && !["ort", "recursive", "ours"].any({ one => one == o.way }) { fail bgit.Refusal { code: "unsupported", message: "bgit $verb does not do --strategy=${o.way}; leave it out, or use git" } }
+    let v = bgit.cli.weave.opened(repo, set)?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let (list, single) = tasks(at, v, mut r, o, said.words)?
+    if list.len() == 0 { fail o.failed("error: empty commit set passed") }
+    if single {
+        let went = done(at, set, o, list[0].id)?
+        return if went is .Stopped { code } { code } else { 0 }
+    }
+    if bgit.disk.there(dir(repo))? {
+        let other = if (bgit.disk.text("${dir(repo)}/todo")? ?? "").starts_with("revert") { "revert" } else { "cherry-pick" }
+        std.sys.Stdio.eprintln("error: $other is already in progress")
+        if bgit.config.yes(set, "advice", "sequencerinuse", true) { bgit.cli.add.advise(set, "hint: try \"git $other (--continue | ${if amid(repo)? { "--skip | " } else { "" }}--abort | --quit)\"") }
+        fail plain("fatal: $verb failed")
+    }
+    let head = bgit.names.read(repo, "HEAD")?
+    std.sys.Fs.create_dir(dir(repo))?
+    bgit.disk.lay("${dir(repo)}/head", "${(head ?? bgit.NONE).hex()}\n")?
+    let opts = saved(o)
+    if !opts.is_empty() { bgit.disk.lay("${dir(repo)}/opts", opts)? }
+    kept_safe(repo)?
+    all_of(at, set, o, list)?
+}

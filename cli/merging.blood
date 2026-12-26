@@ -391,12 +391,24 @@ pub fn put_aside(repo: git.Repo, set: str, name: str) -> Option<Auto> needs { st
     .Some(Auto { id: t.id, short })
 }
 
+priv fn set_aside(repo: git.Repo, set: str, old: bgit.Id) -> Option<Auto> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
+    let auto = put_aside(repo, set, "MERGE_AUTOSTASH") catch {
+        bgit.Refusal { code, message } => {
+            if code == "fatal" || code == "stopped" { before(repo, old)? }
+            fail bgit.Refusal { code, message }
+        },
+        _ => ?,
+    }
+    before(repo, old)?
+    auto
+}
+
 pub fn bring_back(repo: git.Repo, set: str, id: bgit.Id) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
     let v = bgit.cli.weave.opened(repo, set)?
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
     let e = bgit.cli.stash.read_as(v, mut r, id, id.hex())?
-    let p = bgit.cli.stash.put_back(repo, set, e, bgit.config.yes(set, "stash", "index", false), bgit.cli.stash.Labels {})?
+    let p = bgit.cli.stash.put_back(repo, set, e, bgit.config.yes(set, "stash", "index", false), bgit.cli.stash.Labels { mute: true })?
     if p.clean {
         std.sys.Stdio.eprintln("Applied autostash.")
         return
@@ -564,13 +576,13 @@ priv fn merged(at: bgit.view.look.Where, set: str, a: Ask, words: Vec<str>, acti
     if left.len() == 0 {
         before(repo, old)?
         if !quiet { bgit.out.put("Already up to date.${if a.squash { " (nothing to squash)" } else { "" }}\n")? }
+        saved_auto(repo, "MERGE_AUTOSTASH")?
         over(repo)
         return 0
     }
     if !apart && left.len() == 1 && ff != 0 {
-        if a.stash { before(repo, old)? }
-        if !quiet { bgit.out.put("Updating ${bgit.cli.made.short(v, old)}..${bgit.cli.made.short(v, left[0].commit)}\n")? }
-        let auto: Option<Auto> = if a.stash { put_aside(repo, set, "MERGE_AUTOSTASH")? } else { .None }
+            if !quiet { bgit.out.put("Updating ${bgit.cli.made.short(v, old)}..${bgit.cli.made.short(v, left[0].commit)}\n")? }
+        let auto: Option<Auto> = if a.stash { set_aside(repo, set, old)? } else { .None }
         if auto is .Some(one) { bgit.out.put("Created autostash: ${one.short}\n")? }
         let stuck = forward(repo, set, old, left[0].commit, !a.stash)?
         if !stuck.is_empty() {
@@ -631,8 +643,7 @@ priv fn merged(at: bgit.view.look.Where, set: str, a: Ask, words: Vec<str>, acti
     }
     let answer: view bgit.merge.Answer = sum.answer
     let tree = if how == "ours" { from } else { answer.tree }
-    if a.stash { before(repo, old)? }
-    let auto: Option<Auto> = if a.stash { put_aside(repo, set, "MERGE_AUTOSTASH")? } else { .None }
+    let auto: Option<Auto> = if a.stash { set_aside(repo, set, old)? } else { .None }
     if auto is .Some(one) { bgit.out.put("Created autostash: ${one.short}\n")? }
     let d = bgit.cli.add.take(repo)?
     defer d.leave()
@@ -652,11 +663,16 @@ priv fn merged(at: bgit.view.look.Where, set: str, a: Ask, words: Vec<str>, acti
     }
     let landing: Option<bgit.cli.weave.Ready> = .None
     if !halted && how != "ours" {
-        let laid = bgit.cli.weave.ready(repo, set, v, d.index, mut k, from, answer, how != "octopus") catch { e => {
-            d.leave()
-            if auto.is_some() { bring_back_from(repo, set, "MERGE_AUTOSTASH")? }
-            fail e
-        } }
+        let laid = bgit.cli.weave.ready(repo, set, v, d.index, mut k, from, answer, how != "octopus") catch {
+            bgit.Refusal { code, message } => {
+                d.leave()
+                if auto.is_none() { fail bgit.Refusal { code, message } }
+                let ended = bgit.view.sorry(code, message, false)
+                bring_back_from(repo, set, "MERGE_AUTOSTASH")?
+                return ended
+            },
+            _ => ?,
+        }
         blocked = laid.stopped.clone()
         halted = !blocked.is_empty()
         if halted && how == "octopus" {
@@ -681,12 +697,18 @@ priv fn merged(at: bgit.view.look.Where, set: str, a: Ask, words: Vec<str>, acti
             _ => ?,
         }
         d.leave()
+        let shifted = false
         if put_by is .Some(t) {
-            if t.index != from { head_line(repo, old, "$said: updating HEAD")? }
+            if t.index != from {
+                shifted = true
+                bgit.cli.switch.over_with(repo)
+                head_line(repo, old, "$said: updating HEAD")?
+            }
             if t.work != from { bgit.lock.replace("${repo.git_dir}/AUTO_MERGE", "${t.work.hex()}\n")? } else { notes.push_str("Already up to date.\n") }
         }
         if notes.len() > 0 { bgit.out.put(notes)? }
         std.sys.Stdio.write_err_bytes(blocked) ?? ()
+        if shifted { saved_auto(repo, "MERGE_AUTOSTASH")? }
         std.sys.Stdio.eprintln("Merge with strategy $how failed.")
         if auto.is_some() { bring_back_from(repo, set, "MERGE_AUTOSTASH")? }
         return 2
