@@ -174,12 +174,15 @@ pub fn set_down(repo: git.Repo, path: str, sum: str, idx: Vec<u8>, rev: Vec<u8>)
 
 priv fn gone(id: bgit.Id) -> bgit.Refusal { bgit.Refusal { code: "damaged", message: "pieces of that history are not here, such as ${id.hex()}, so nothing was moved or written${bgit.MEND}" } }
 
+priv fn unlike(id: bgit.Id) -> bgit.Refusal { bgit.Refusal { code: "damaged", message: "${id.hex()} is not what the piece that leads to it says, or cannot be made out, so nothing was moved or written${bgit.MEND}" } }
+
 priv fn there(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, before: Vec<bgit.Id>, mut seen: Set<bgit.Id>, depth: u64) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     if depth > 512 { fail bgit.Refusal { code: "unsupported", message: "folders are nested too deeply" } }
     if before.contains(tree) { return false }
     if seen.contains(tree) { return true }
     let all = true
-    try { r.expect(v, tree, bgit.vault.TREE)? } catch { bgit.Refusal { .. } => fail gone(tree) }
+    let kind = r.load(v, tree) catch { bgit.Refusal { .. } => fail gone(tree) }
+    if kind != bgit.vault.TREE || bgit.fsck.broken(kind, r.data) { fail unlike(tree) }
     let data: Vec<u8> = []
     data.push_bytes(r.data)
     let old: Vec<Vec<u8>> = []
@@ -194,7 +197,6 @@ priv fn there(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, befo
     let at: u64 = 0
     while at < data.len() {
         let e = bgit.compare.row(data, mut at)
-        if e.end + 21 > data.len() { fail gone(tree) }
         if (e.mode >> 12) == 14 { continue }
         let id = bgit.Id.at(data, e.end + 1)
         let known = false
@@ -209,7 +211,7 @@ priv fn there(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, befo
                 reached[i] = next
                 if side is .Equal {
                     let was = bgit.Id.at(old[i], f.end + 1)
-                    if was == id { known = true }
+                    if was == id && f.mode == e.mode { known = true }
                     if bgit.compare.is_tree(f.mode) { under.push(was) }
                     break
                 }
@@ -219,7 +221,10 @@ priv fn there(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, befo
             all = false
             continue
         }
-        if bgit.compare.is_tree(e.mode) { if !there(v, mut r, id, under, mut seen, depth + 1)? { all = false } } else if !v.has(id) { fail gone(id) }
+        if bgit.compare.is_tree(e.mode) { if !there(v, mut r, id, under, mut seen, depth + 1)? { all = false } } else {
+            let kind = r.kind(v, id) catch { bgit.Refusal { .. } => fail gone(id) }
+            if kind != bgit.vault.BLOB { fail unlike(id) }
+        }
     }
     if all { let _ = seen.insert(tree) }
     all
@@ -238,12 +243,15 @@ pub fn whole(v: bgit.vault.Vault, common: str, tips: Vec<bgit.Id>, old: Vec<bgit
     let work: Vec<Commit> = []
     for tip in tips {
         let at = tip
-        for _ in 0u64..64u64 {
+        let said: u8 = 0
+        while true {
             let kind = r.load(v, at) catch { bgit.Refusal { .. } => fail gone(at) }
+            if (said != 0 && kind != said) || bgit.fsck.broken(kind, r.data) { fail unlike(at) }
             let _ = fresh.insert(at)
             if kind == bgit.vault.TAG {
-                let .Some(t) = bgit.names.target(r.data) else { fail gone(at) }
+                let .Some(t) = bgit.names.target(r.data) else { fail unlike(at) }
                 at = t.0
+                said = t.1
                 continue
             }
             if kind == bgit.vault.COMMIT { starts.push(at) }
@@ -262,7 +270,9 @@ pub fn whole(v: bgit.vault.Vault, common: str, tips: Vec<bgit.Id>, old: Vec<bgit
     let found = bgit.choose.between(mut h, v, mut r, starts, hide, false, .None, mut none)?
     for n in found {
         let id = h.id(v, n)
-        if !v.has(id) { fail gone(id) }
+        let kind = r.load(v, id) catch { bgit.Refusal { .. } => fail gone(id) }
+        if kind != bgit.vault.COMMIT || bgit.fsck.broken(kind, r.data) { fail unlike(id) }
+        let .Some(tree) = bgit.Id.from_hex(r.data[5..45]) else { fail unlike(id) }
         let _ = fresh.insert(id)
         let before: Vec<bgit.Id> = []
         for k in 0..h.parents(n) {
@@ -270,7 +280,6 @@ pub fn whole(v: bgit.vault.Vault, common: str, tips: Vec<bgit.Id>, old: Vec<bgit
             let tree: Option<bgit.Id> = try bgit.names.peel(v, mut r, up, bgit.vault.TREE)
             if tree is .Some(t) { before.push(t) }
         }
-        let tree = bgit.names.peel(v, mut r, id, bgit.vault.TREE) catch { bgit.Refusal { .. } => fail gone(id) }
         work.push(Commit { tree, before })
     }
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
