@@ -30,7 +30,7 @@ The server reads the settings of a repository again for every request, and those
 - **It refuses a repository** with `receive.procReceiveRefs`, `receive.certNonceSeed`, `uploadpack.packObjectsHook` or `blobPackfileUri`, with `include` in its own settings, with a working folder, with a setting Git does not accept or a `receive` or `transfer` setting it does not know. The person asking is told why, and so is the log, also when the server starts. The other repositories are served. One with `core.sharedRepository` can be read and not written.
 - **Hooks run as Git runs them:** `pre-receive`, `update`, `post-receive`, `post-update` and `reference-transaction`, from the folder `hooks`, from `core.hooksPath` and from `hook.NAME.command`. A `pre-receive` hook sees what was sent before it is taken in, and what it refuses leaves nothing behind. A hook may run for 10 minutes, and is then stopped and counts as a no.
 - **`HEAD` is told as it is,** attached, on one version, or naming a branch that does not exist yet. Only the send that makes a repository chooses it: `main` if that is sent, else the first branch.
-- **What is sent is checked** as with `receive.fsckObjects=true`, unless the repository says otherwise. An old history with a fault Git would name today is turned away. `git config receive.fsck.NAME ignore` in the repository on the server lets it in, and the same with `fsck.NAME` lets it be backed up.
+- **What is sent is checked** as with `receive.fsckObjects=true`, unless the repository says otherwise. An old history with a fault Git would name today is turned away. `git config receive.fsck.NAME ignore` in the repository on the server lets it in. The backup is not that strict: it copies what is odd and says so.
 - Both versions of Git's protocol work, with `--depth`, `--shallow-since`, `--shallow-exclude`, `--deepen` and, where `uploadpack.allowFilter` is on, `--filter=blob:none` and `blob:limit`.
 
 It differs from `git http-backend` in four ways. What a forced change or a deleted branch replaced is kept, and names under `refs/kept/` cannot be changed. A version can be asked for by its id even where no branch leads to it, unless the settings say no. A `reference-transaction` hook that says no is reported, where Git breaks the connection. `receive.autogc` and `receive.keepAlive` have no effect: nothing is tidied unless you run `bgit gc`.
@@ -77,17 +77,30 @@ COPIES/2026-12-25T03-42-10Z/taken
 COPIES/2026-12-26T03-42-11Z/notes.git
 ```
 
-- **A copy gets its name only once it is whole.** It is made as `.new-…`, written to the disk, read back and checked, and then renamed. No other copy is touched by that, so a kill or a power cut leaves every earlier one as it was.
-- **Whole means what Git means.** The settings and the shallow list are ones Git accepts. Every piece is unpacked and compared with its name. Every branch, tag and `HEAD` opens with all its history, folders and files. `git fsck --full --strict` would find no fault.
-- **Seven copies stay,** or as many as `--keep` says. The oldest goes only after that many newer ones have passed the same check again in this run, and only if the newest holds everything the branches and tags of the oldest lead to.
-- **What is gone is said, every time.** If any earlier copy has a repository, branch, tag or `HEAD` whose history the server no longer holds in full, the new copy is still made, the command names what is lost and which copies still have it, ends with 3 and removes nothing. So a copy that holds something the server lost is never removed by bgit. If it was meant to go, remove those copies by hand.
-- **A damaged copy is named** as well, and ends with 3. A copy with anything added, changed or missing counts as damaged.
+- **A copy gets its name only once it is whole.** It is made as `.new-…`, written to the disk, read back and checked, and then renamed. No other copy is touched by that, so a kill, a power cut or a full disk leaves every earlier one as it was.
+- **Whole means that Git opens it.** The settings and the shallow list are ones Git accepts. Every piece is unpacked and compared with its name. Every branch, tag and `HEAD` opens with all its history, folders and files.
+- **Odd is not damaged.** What `git fsck` finds fault with in a piece that opens is printed after `odd:`, once for each kind with an example and a count. The copy is made and the command ends with 0. `git config fsck.NAME ignore` in the repository silences a line, as in Git.
+- **Seven copies stay,** or as many as `--keep` says. The oldest goes only after that many newer ones have passed the same check again in this run. Before the first one goes, the new copy is opened once more under its own name and every file and folder in it is compared with its list.
+- **A version without a name is told until it is gone.** If you delete a branch, or move it back, the copies made before still have what it led to. Each run says so after `gone:`, with the name, the id and the night on which the last copy with it goes. It ends with 0. Nothing on the server is lost that way if the change was sent through bgit, which keeps what it replaced under `refs/kept/`.
+- **What nobody can have meant stops the cleaning up.** If a repository is missing, or has no branch, tag or `HEAD` left, or its history is cut off where an earlier copy has it all, the new copy is still made, the command says `LOST:`, names the copies that still have it, ends with 3 and removes nothing. If it was meant to go, remove those copies by hand.
+- **A damaged copy is named** as well, after `DAMAGED:`, and ends with 3. A copy with anything added, changed or missing counts as damaged.
 - **A damaged server makes no copy.** The command names the repository and the fault and ends with 1 or 3. Nothing else changes.
-- **The copies share no files with the server.** A piece that has not changed is shared between the copies, so each night costs only what is new. `COPIES` may be on another disk. A disk that fails takes all of them, so back up `COPIES` somewhere else too.
+- **The copies share no files with the server.** A piece that has not changed is shared between the copies, so each night costs only what is new. If a file of an earlier copy is also a file of the server, the new copy gets one of its own. `COPIES` may be on another disk. A disk that fails takes all of them, so back up `COPIES` somewhere else too.
 
-To bring everything back, stop the service, copy the `.git` folders of the newest copy into the root and start it again. Each one is an ordinary Git repository, and `sha1sum -c taken` in a copy checks it without bgit.
+To bring everything back, put the newest copy into an empty root:
 
-- **It holds** every folder of the root whose name ends in `.git`, hidden ones too: the branches, tags and kept versions, every piece, `HEAD`, the settings, the shallow list, the hooks, the description and what is under `info`. Reflogs and what Git can make again, such as the commit-graph, are left out. Anything else in the root is named as not copied, and so is a link among the hooks.
+```sh
+sudo systemctl stop bgit
+mv /srv/bgit/data /srv/bgit/data-before
+install -d -m 700 /srv/bgit/data
+cp -R /srv/bgit/backup/2026-12-26T03-42-11Z/. /srv/bgit/data
+rm /srv/bgit/data/taken
+sudo systemctl start bgit
+```
+
+`cp` makes files of its own. `git clone` from a copy on the same disk and `cp -l` do not: they give the server the very files of the copy, and damage to one is then damage to both. Each folder in a copy is an ordinary Git repository, and `sha1sum -c taken` in a copy checks its files without bgit.
+
+- **It holds** every folder of the root whose name ends in `.git`, hidden ones too: the branches, tags and kept versions, every piece, `HEAD`, the settings, the shallow list, the hooks, the description and what is under `info`. Hooks in a folder that `core.hooksPath` names are copied if it is inside the repository, and named as not copied if it is not. A program that `hook.NAME.command` starts is not looked for. Reflogs and what Git can make again, such as the commit-graph, are left out. Anything else in the root is named as not copied, and so is a link among the hooks.
 - **It refuses** repositories with SHA-256 names, reftable, borrowed or missing pieces, grafts, a partial history from `--filter` or `include` in the settings. It also stops at anything called `NAME.git` that is not a folder.
 - **It writes nothing in the root** and waits for nobody. Pushes and `git gc` can go on.
 - **`.new-…` and `.old-…`** in `COPIES` are left by a run that was killed. bgit names them each time and never removes them. You can. A run that is told to stop takes its own away.

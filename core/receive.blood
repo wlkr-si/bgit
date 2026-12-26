@@ -1,6 +1,5 @@
 namespace bgit.receive
 
-priv const MANY: u64 = 64
 priv const MOST_CHANGES: u64 = 10_000
 priv const INCOMING: str = "tmp_objdir-incoming-"
 priv const TOLD: u64 = 20
@@ -589,7 +588,6 @@ priv fn applied(repo: git.Repo, rules: bgit.rules.Rules, mut rows: Vec<Row>, ato
     let leaving: Set<str> = Set.new()
     if !atomic { for row in rows { if row.problem.is_empty() && row.new is .None { let _ = leaving.insert(row.to.clone()) } } }
     for name in taken.names.items_view() { if !leaving.contains(name) { learn(mut after, name) } }
-    let births: u64 = 0
     for row in mut rows {
         if !row.problem.is_empty() || row.twin { continue }
         row.problem = stale(repo, row, mut t)?
@@ -598,8 +596,6 @@ priv fn applied(repo: git.Repo, rules: bgit.rules.Rules, mut rows: Vec<Row>, ato
             if !other.is_empty() {
                 t.say("error: cannot lock ref '${row.name}': '$other' exists; cannot create '${row.name}'")
                 row.problem = "refname conflict"
-            } else {
-                births += 1
             }
         }
     }
@@ -625,46 +621,47 @@ priv fn applied(repo: git.Repo, rules: bgit.rules.Rules, mut rows: Vec<Row>, ato
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
     let all: Vec<bgit.refs.Change> = []
-    let batch: Vec<(str, bgit.Id)> = []
-    let pack = births > MANY && rules.logs.is_empty()
+    let parts: Vec<(u64, Vec<bgit.refs.Change>)> = []
     for turn in 0u8..2u8 {
-        for row in mut rows {
-            if !row.problem.is_empty() || row.twin || (row.new is .None) != (turn == 0) { continue }
-            if pack && row.old is .None && id_of(row.new) is .Some(to) {
-                batch.push((row.to.clone(), to))
-                continue
-            }
+        for i in 0..rows.len() {
+            if !rows[i].problem.is_empty() || rows[i].twin || (rows[i].new is .None) != (turn == 0) { continue }
             let why = try {
-                let some = wished(repo, v, mut r, mut row)?
-                if atomic { for c in move some { all.push(move c) } } else if some.len() > 0 { bgit.refs.reserve_with(repo, rules.text, who, some)?.land()? }
+                let some = wished(repo, v, mut r, mut rows[i])?
+                for c in some { all.push(c.clone()) }
+                if some.len() > 0 { parts.push((i, move some)) }
                 ""
-            } catch {
-                bgit.Refusal { code: _, message } => message,
-                std.sys.IoError { kind, .. } => "the disk refused: ${kind.message()}",
-            }
-            if why.is_empty() { continue }
-            if !atomic && (bgit.refs.read(repo, row.to) ?? row.old) == row.new { continue }
-            row.problem = failure(why, mut t)
-            row.kept = .None
+            } catch { bgit.Refusal { code: _, message } => message }
+            if !why.is_empty() { rows[i].problem = failure(why, mut t) }
         }
     }
-    let why = try {
-        if atomic && !rows.any({ row => !row.problem.is_empty() }) && all.len() > 0 { bgit.refs.reserve_with(repo, rules.text, who, all)?.land()? }
-        if batch.len() > 0 && !(atomic && rows.any({ row => !row.problem.is_empty() })) { bgit.refs.pack_new(repo, batch)? }
-        ""
-    } catch {
-        bgit.Refusal { code: _, message } => message,
-        std.sys.IoError { kind, .. } => "the disk refused: ${kind.message()}",
-    }
-    if !why.is_empty() {
-        let problem = failure(why, mut t)
-        if atomic { problem = "atomic transaction failed" }
-        for row in mut rows { if row.problem.is_empty() && !row.twin && (atomic || (pack && row.old is .None)) && row.old != row.new && (bgit.refs.read(repo, row.to) ?? row.old) != row.new { row.problem = problem.clone() } }
+    let stuck = if atomic && rows.any({ row => !row.problem.is_empty() }) { "" } else { moved(repo, rules, who, all) }
+    if atomic && !stuck.is_empty() { let _ = failure(stuck, mut t) }
+    if atomic && rows.any({ row => !row.problem.is_empty() || (!row.twin && row.old != row.new && (bgit.refs.read(repo, row.to) ?? row.old) != row.new) }) { for row in mut rows { if row.problem.is_empty() && !row.twin { row.problem = "atomic transaction failed" } } }
+    if !atomic && !stuck.is_empty() {
+        for part in parts {
+            let i = part.0
+            if (bgit.refs.read(repo, rows[i].to) ?? rows[i].old) == rows[i].new { continue }
+            let why = if parts.len() == 1 { stuck.clone() } else { moved(repo, rules, who, part.1) }
+            if why.is_empty() || (bgit.refs.read(repo, rows[i].to) ?? rows[i].old) == rows[i].new { continue }
+            rows[i].problem = failure(why, mut t)
+            rows[i].kept = .None
+        }
     }
     if rows.any({ row => row.problem.is_empty() && !row.twin }) {
         let told = ""
         for row in rows { if row.problem.is_empty() && !row.twin { told.push("${hex(row.old)} ${hex(row.new)} ${row.to}\n") } }
         t.said.push_bytes(Hooks.run(repo, rules, "reference-transaction", ["committed"], told, []).said)
+    }
+}
+
+priv fn moved(repo: git.Repo, rules: bgit.rules.Rules, who: str, changes: Vec<bgit.refs.Change>) -> str needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } {
+    if changes.len() == 0 { return "" }
+    try {
+        bgit.refs.reserve_with(repo, rules.text, who, changes)?.land()?
+        ""
+    } catch {
+        bgit.Refusal { code: _, message } => message,
+        std.sys.IoError { kind, .. } => "the disk refused: ${kind.message()}",
     }
 }
 
@@ -713,7 +710,19 @@ pub fn answer(root: str, name: str, world: bgit.rules.World, body: [u8]) -> Done
         return Done { reply: report(a, "more than $MOST_CHANGES branches in one push, so nothing was changed; push fewer at a time", [], outcomes), outcomes, refused: "" }
     }
     let brings = a.commands.any({ c => c.new is .Some(_) })
-    let repo = if brings { bgit.house.create(root, name, first_branch(a))? } else { bgit.house.open(root, name)? }
+    let repo = try { if brings { bgit.house.create(root, name, first_branch(a))? } else { bgit.house.open(root, name)? } } catch {
+        std.sys.IoError { kind, .. } => {
+            let why = "${bgit.house.stem(name)} could not be made or opened: ${kind.message()}"
+            let outcomes = every(a, "unpacker error")
+            return Done { reply: report(a, why, [], outcomes), outcomes, refused: why }
+        },
+        bgit.Refusal { code, message } => {
+            if code != "failed" { fail bgit.Refusal { code, message } }
+            let outcomes = every(a, "unpacker error")
+            return Done { reply: report(a, message, [], outcomes), outcomes, refused: message.clone() }
+        },
+        _ => ?,
+    }
     let rules = bgit.rules.read(repo, world) catch { bgit.Refusal { code: _, message } => {
         let outcomes = every(a, "nothing was changed")
         return Done { reply: report(a, "this repository is not served: $message", [], outcomes), outcomes, refused: message.clone() }
@@ -729,7 +738,7 @@ pub fn answer(root: str, name: str, world: bgit.rules.World, body: [u8]) -> Done
         e => bgit.wrong(e).message,
     }
     if unpack != "ok" { outcomes = every(a, "unpacker error") }
-    Done { reply: report(a, unpack, t.said, outcomes), outcomes, refused: "" }
+    Done { reply: report(a, unpack, t.said, outcomes), outcomes, refused: if unpack.starts_with("the disk refused") { unpack.clone() } else { "" } }
 }
 
 priv fn settled(repo: git.Repo, rules: bgit.rules.Rules, a: Ask, pack: [u8], brings: bool, mut outcomes: Vec<Outcome>, mut t: Talk) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark, Hooks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
