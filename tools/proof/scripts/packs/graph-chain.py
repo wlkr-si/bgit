@@ -34,7 +34,7 @@ for i in range(150):
     g2=subprocess.Popen(['git','commit-graph','write','--reachable','--split'],cwd=r,env=E,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     g.wait(); p.wait(); g2.wait()
     if os.path.exists(lock) and not stray:
-        stray.append((i,g.returncode,p.returncode,g2.returncode,os.stat(lock).st_size,oct(os.stat(lock).st_mode),os.stat(lock).st_nlink,[f for f in os.listdir(r+'/.git') if f.startswith('bgit')], open(r+'/.git/bgit.lock').read()[:300]))
+        stray.append((i,g.returncode,p.returncode,g2.returncode,os.stat(lock).st_size,oct(os.stat(lock).st_mode),os.stat(lock).st_nlink,[f for f in os.listdir(r+'/.git') if f.startswith('bgit')]))
         print('     lock left after a round:', stray[0])
     v=run(['git','commit-graph','verify'])
     if v.returncode or 'warning' in v.stderr:

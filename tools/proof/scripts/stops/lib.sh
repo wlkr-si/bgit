@@ -5,5 +5,5 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); export HERE
 steps() { : > "$Z/steps"; LD_PRELOAD=$Z/fault.so FAULT_PROG=bgit FAULT_AT=0 FAULT_LOG=$Z/steps "$@"; }
 die_at() { local k=$1; shift; LD_PRELOAD=$Z/fault.so FAULT_PROG=bgit FAULT_AT=$k FAULT_HOW=kill "$@"; }
 export -f fault steps die_at
-locks() { find "${1:-.}/.git" \( -name '*.lock' ! -name bgit.lock -o -name 'bgit-draft*' -o -name 'bgit-paused*' -o -name '.bgit-moving*' -o -name '*_bgit_*' \) | sort; }
+locks() { find "${1:-.}/.git" \( -name '*.lock' -o -name '*bgit*' \) | sort; }
 export -f locks

@@ -88,7 +88,7 @@ def snap(d):
     for r,ds,fs in os.walk(d):
         for f in fs:
             p=os.path.join(r,f)
-            if f not in ('bgit.lock','index'): out[os.path.relpath(p,d)]=open(p,'rb').read()
+            if f!='index': out[os.path.relpath(p,d)]=open(p,'rb').read()
     return out
 root=T+'/srv'; os.makedirs(root)
 s=socket.socket(); s.bind(('127.0.0.1',0)); port=s.getsockname()[1]; s.close()

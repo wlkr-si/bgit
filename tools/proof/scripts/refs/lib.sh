@@ -30,7 +30,7 @@ state() {
   echo "--reflog"; git reflog show --format='%h %gs' HEAD 2>&1
   for r in $(git for-each-ref --format='%(refname)' refs/heads refs/remotes 2>/dev/null); do echo "[$r]"; git reflog show --format='%h %gs' "$r" 2>&1; done
   echo "--config"; cat .git/config 2>&1
-  echo "--left"; find .git -name '*.lock' -o -name '*_HEAD' -o -name 'MERGE_*' -o -name 'SQUASH_MSG' | grep -v 'FETCH_HEAD\|bgit.lock' | sort
+  echo "--left"; find .git -name '*.lock' -o -name '*_HEAD' -o -name 'MERGE_*' -o -name 'SQUASH_MSG' | grep -v FETCH_HEAD | sort
   git fsck --full 2>&1 | grep -v '^dangling\|^notice\|^Checking\|^Verifying'
 }
 
