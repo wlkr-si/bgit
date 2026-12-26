@@ -45,6 +45,7 @@ pub struct Asked {
     pub within: bool = false
     pub tinted: bool = false
     pub follow: bool = false
+    pub steps: bool = false
     priv roads: Vec<Road> = []
     priv lies: Vec<u32> = []
     priv road_now: u32 = 0
@@ -286,6 +287,7 @@ priv fn Asked.chosen(mut q: Asked, name: str, value: str) -> bool needs { std.sy
         "--simplify-merges" => q.choice.simpler = true,
         "--show-pulls" => q.choice.pulls = true,
         "--follow" => q.follow = true,
+        "-g" => q.steps = true,
         "--ancestry-path" => {
             q.choice.along = true
             if !value.is_empty() { q.through.push(value.clone()) }
@@ -1198,7 +1200,7 @@ priv fn empty(kind: bgit.pretty.Kind) -> bool {
 
 priv fn write_text(mut out: Vec<u8>, mut r: bgit.vault.Reader, v: bgit.vault.Vault, h: bgit.history.History, q: Asked, n: u32) needs { std.sys.Fs } fails { bgit.Refusal } {
     let id = h.id(v, n)
-    if q.look.kind is .Oneline && !q.look.show_parents && !q.look.listed {
+    if q.look.kind is .Oneline && !q.look.show_parents && !q.look.listed && q.look.step.is_none() {
         let (pk, pl) = h.location(n)
         if h.has_title(n) {
             bgit.pretty.render_title_at(mut out, q.look, v, h, n, id, pk, pl)
@@ -1210,7 +1212,7 @@ priv fn write_text(mut out: Vec<u8>, mut r: bgit.vault.Reader, v: bgit.vault.Vau
         h.read(v, mut r, n)?
         bgit.pretty.render(mut out, q.look, v, id, r.data)?
     }
-    if q.show.nul && q.look.kind is .Oneline {
+    if q.show.nul && q.look.kind is .Oneline && q.look.step.is_none() {
         out.truncate(out.len() - 1)
         out.push(0)
     }
@@ -1474,7 +1476,7 @@ priv fn print(
 
 pub fn mapped(kind: bgit.pretty.Kind, asked: bool) -> bool {
     if asked { return true }
-    if kind is .Custom { format, ends: _ } { return ["%aN", "%aE", "%aL", "%cN", "%cE", "%cL"].any({ w => format.contains(w) }) }
+    if kind is .Custom { format, ends: _ } { return ["%aN", "%aE", "%aL", "%cN", "%cE", "%cL", "%gN", "%gE"].any({ w => format.contains(w) }) }
     false
 }
 
@@ -1499,6 +1501,70 @@ pub fn heeded(v: bgit.vault.Vault, h: bgit.history.History, q: Asked, list: Vec<
     for one in parts { if one is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } } }
 }
 
+priv fn stepping(
+    at: Where, v: bgit.vault.Vault, mut h: bgit.history.History, mut r: bgit.vault.Reader, mut q: Asked, named: Vec<str>, bare: bool, dated: bool, most: Option<u64>, skip: u64,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    if named.len() > 1 { fail usage("bgit log -g goes through one record at a time; use git for this one") }
+    let typed = if named.len() == 0 { "HEAD" } else { named[0].clone() }
+    let from: u64 = 0
+    let counted = false
+    let cut = typed.find("@{") ?? typed.len()
+    if cut < typed.len() {
+        let inner: str = if typed.ends_with("}") { typed[cut + 2..typed.len() - 1].clone() } else { "" }
+        if cut == 0 || !digits_only(inner) || inner.len() > 9 { fail usage("bgit log -g reads a name such as main or main@{2}; use git for '$typed'") }
+        from = number(inner)?
+        counted = true
+        typed = typed[0..cut].clone()
+    }
+    let .Some(whole) = bgit.names.full(at.repo, typed)? else { fail usage("bgit log -g goes through the record of HEAD or of a branch, and '$typed' is neither; use git for this one") }
+    if typed == "@" || !(whole == "HEAD" || whole == "refs/stash" || whole.starts_with("refs/heads/")) { fail usage("bgit log -g goes through the record of HEAD or of a branch, and '$typed' is neither; use git for this one") }
+    let list = bgit.names.record(at.repo, whole)? ?? []
+    if counted && from >= list.len() { fail bgit.Refusal { code: "not-found", message: "the record of '$typed' has only ${list.len()} entries" } }
+    let short = if typed == whole { bgit.names.brief(at.repo, whole, true)? } else { typed.clone() }
+    let rows: Vec<(u32, u64)> = []
+    let once: Set<u32> = Set.new()
+    let some: Vec<u32> = []
+    for i in from..list.len() {
+        let one = list[list.len() - 1 - i].new
+        if one.is_none() { continue }
+        if r.proven(v, one)? != bgit.vault.COMMIT { fail bgit.Refusal { code: "unsupported", message: "the record of '$typed' names something that is not a commit; use git for this one" } }
+        let n = h.number(v, one)
+        h.load(v, mut r, n)?
+        for k in 0..h.parents(n) { h.load(v, mut r, h.parent(n, k))? }
+        if q.choice.merges is .Some(want) { if (h.parents(n) > 1) != want { continue } }
+        rows.push((n, i))
+        if once.insert(n) { some.push(n) }
+    }
+    if q.words.len() > 0 { some = sift(v, h, q, some, at.repo.root, false)? }
+    let fits: Set<u32> = Set.new()
+    for n in some { let _ = fits.insert(n) }
+    rows.retain { row => fits.contains(row.0) }
+    rows.drop_front(std.num.min(skip, rows.len()))
+    if q.picky() {
+        let hit: Set<u32> = Set.new()
+        for n in sift(v, h, q, some, at.repo.root, true)? { let _ = hit.insert(n) }
+        rows.retain { row => hit.contains(row.0) }
+    }
+    if most is .Some(m) { rows.truncate(std.num.min(m, rows.len())) }
+    if q.show.any() {
+        let shown: Vec<u32> = []
+        for row in rows { shown.push(row.0) }
+        heeded(v, h, q, shown, at.repo.root)?
+    }
+    let first = true
+    for row in rows {
+        let (n, i) = row
+        let e = list[list.len() - 1 - i].clone()
+        let spot: Vec<u8> = []
+        if dated && !counted { bgit.when.shown(mut spot, e.when, q.look.date, q.look.here) } else { spot.push_u64(i) }
+        let where_at = std.text.from_utf8_lossy(spot)
+        q.look.step = .Some(bgit.pretty.Step { spot: "$typed@{$where_at}", short: "$short@{$where_at}", name: e.name.clone(), mail: e.mail.clone(), said: e.said.clone() })
+        if bare { ids_only(v, h, q.look, [n])? } else { write_log(v, h, q, [n], at.repo.root, mut first)? }
+    }
+    q.told()?
+    if q.flawed.load(std.sync.Ordering.Relaxed) > 0 { 2 } else { 0 }
+}
+
 pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showing: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let q = read_args(if plain { "rev-list" } else if showing { "show" } else { "log" }, said, tty, if plain { bgit.settings.Settings { pretty: "", short_ids: false, date: "", decorate: .Some(false), whole_names: false, ..at.set.clone() } } else { at.set.clone() })?
     q.folders = at.folders.clone()
@@ -1517,7 +1583,11 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
         if framed && !q.words.is_empty() && !q.look.tint.selected.is_empty() { fail bgit.Refusal { code: "unsupported", message: "color.grep.selected is set, which bgit does not color by; add --no-color, or use git" } }
         for w in q.words { q.look.bright.push(bgit.pretty.Bright { color: q.look.tint.matched.clone(), kind: w.0, pattern: bgit.seek.Pattern.new(w.1, q.fold, q.wide, q.fixed, q.narrow, false)? }) }
     }
-    gather(at.repo, v, mut r, mut q)?
+    let named = q.revs.clone()
+    if q.steps {
+        if showing || q.follow || q.graph || q.joined || q.groups.len() > 0 || q.paths.len() > 0 || q.choice.woven() || q.choice.reverse || q.choice.since.is_some() || q.choice.until.is_some() || q.choice.still != 0 || q.count { fail usage("bgit log -g goes through the record of one branch or of HEAD, and does not know these options with it yet; use git for this one") }
+        q.revs.clear()
+    } else { gather(at.repo, v, mut r, mut q)? }
     if q.follow {
         if q.choice.paths.len() != 1 { fail usage("--follow needs exactly one file") }
         if plain || showing || bgit.compare.patterned(q.choice.paths[0]) || q.choice.paths[0].is_empty() || q.choice.paths[0].ends_with("/") { fail usage("bgit log --follow follows one file named in full; use git for this one") }
@@ -1594,6 +1664,7 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
         for one in q.choice.starts { sides += if one.how == bgit.choose.SIDE { 1 } else if one.how == bgit.choose.TIP { 2 } else { 0 } }
         if sides != 1 && q.choice.starts.any({ one => one.how == bgit.choose.SIDE }) { fail usage("bgit tells the two sides of A...B apart only when no other version is named beside it; use git for this one") }
     }
+    if q.steps { return stepping(at, v, mut h, mut r, mut q, named, bare, said.has("--date"), most, skip)? }
     let s = bgit.choose.Stream.open(q.choice, mut h, v, mut r)?
     let given: u64 = 0
     let round: u64 = if q.count || q.choice.reverse { std.u64.MAX } else { 64 }
