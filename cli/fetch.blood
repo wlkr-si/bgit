@@ -53,6 +53,7 @@ pub struct Order {
     pub open_up: bool = false
     pub edges: bool = false
     pub wide: u64 = 80
+    pub widen: bool = false
     pub keep_to: u8 = 0
     pub replay: str = ""
     pub tips: Vec<str> = []
@@ -426,7 +427,7 @@ pub fn fit(repo: git.Repo, settings: str, m: bgit.remote.Remote, url: str) needs
     if road is .Web { bgit.cli.pipe.settled(settings, url)? }
     bgit.cli.pipe.allowed(settings, road)?
     bgit.cli.pipe.secrets(settings, url)?
-    if road is .Local { path } { if (std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => std.sys.Stat { kind: .Dir, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }).kind is .File && !path.ends_with(".git") { fail no("$path is a file, such as a bundle, which bgit does not read; use git for this one") } }
+    if road is .Local { path } { if (std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => std.sys.Stat { kind: .Dir, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }).kind is .File && !path.ends_with(".git") && !bgit.cli.pipe.paper(url) { fail fatal("invalid gitfile format: $path\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.") } }
 }
 
 priv fn restricted(repo: git.Repo, q: Order, usual: Vec<str>, v: bgit.vault.Vault) -> Option<Vec<bgit.Id>> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
@@ -479,6 +480,14 @@ pub fn run_one(repo: git.Repo, given: bgit.remote.Remote, asked: Order) -> Done 
     let q = asked.clone()
     let url = given.urls[0].clone()
     fit(repo, settings, given, url)?
+    if bgit.cli.pipe.paper(url) {
+        if q.depth > 0 { std.sys.Stdio.eprintln("warning: option \"depth\" is ignored for $url") }
+        if !q.since.is_empty() { std.sys.Stdio.eprintln("warning: option \"deepen-since\" is ignored for $url") }
+        for _ in q.apart { std.sys.Stdio.eprintln("warning: option \"deepen-not\" is ignored for $url") }
+        q.depth = 0
+        q.since = ""
+        q.apart = []
+    }
     let section = "remote.${given.name}"
     let who = bgit.cli.commit.teller(repo)?
     for l in bgit.config.entries(settings) { if l.section == "branch." || (l.section == section && l.bare && l.key == "serveroption") { fail no("${l.section}.${l.key} is set, which Git does not accept") } }
@@ -568,8 +577,9 @@ pub fn run_one(repo: git.Repo, given: bgit.remote.Remote, asked: Order) -> Done 
     let wants = needed(q, takes, had, v, repo, mine)
     let cuts = bgit.history.cuts(repo.common_dir)?
     let limited = q.depth > 0 || !q.since.is_empty() || q.apart.len() > 0
-    if o.cut.len() > 0 && o.cut.any({ id => !cuts.contains(id) }) && !q.open_up { fail no("that repository is only part of its history, which bgit does not fetch from; use git for this one") }
+    let short_of = if limited { [] } else { o.cut.clone() }
     let keep = ""
+    let widened = false
     if limited {
         wants = []
         let seen: Set<bgit.Id> = Set.new()
@@ -598,26 +608,49 @@ pub fn run_one(repo: git.Repo, given: bgit.remote.Remote, asked: Order) -> Done 
         }
         let base = if tips_only is .Some(some) { some } else if q.again || asks(settings) == "noop" { Vec.new<bgit.Id>() } else { mine.clone() }
         let least = if q.pack { 0 } else { limit(settings)? }
-        let got = bgit.cli.deal.bring(mut road, o, w, v, repo.common_dir, base, fd, least)?
+        let got = bgit.cli.deal.bring(mut road, o, w, v, repo.common_dir, base, fd, least) catch { bgit.Refusal { code, message } => {
+            if code != "lacking" { fail bgit.Refusal { code, message } }
+            std.sys.Stdio.eprintln(message)
+            return Done { code: 1, takes, url: url.clone(), later: .None }
+        } }
         if got.bytes > 0 { keep = bgit.cli.deal.landed(repo, path, fd, v, host, least, q.loud)?.keep }
         if !road.finished() { fail bgit.Refusal { code: "failed", message: "the other side ended with an error, so nothing was moved; what it said is above" } }
         for one in got.named {
             o.settle(one.0, one.1)
             for i in 0..takes.len() { if takes[i].from == one.0 { takes[i].id = one.1 } }
         }
-        for id in got.shut { if !cuts.contains(id) { cuts.push(id) } }
+        for id in got.shut { if limited { if !cuts.contains(id) { cuts.push(id) } } else if !short_of.contains(id) { short_of.push(id) } }
         cuts = cuts.filter { id => !got.opened.contains(id) }
     } else { bgit.cli.deal.leave(mut road, o) }
     left = true
-    let later: Option<bgit.Id> = .None
-    if q.pulling && !q.dry && !branch.is_empty() {
-        for t in takes { if t.to == "refs/heads/$branch" && had.lookup(t.to) != .Some(t.id) { later = .Some(t.id) } }
-    }
     defer if !keep.is_empty() { bgit.mark.Mark.drop(keep) }
     let _ = std.mem.trim_heap()
     let fresh = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move fresh)
     fresh.asked = v.asked
+    let roots = open_roots(fresh, short_of, cuts)?
+    let lame = cut_through(fresh, cuts, roots)
+    if roots.len() > 0 {
+        let r = bgit.vault.Reader.new()
+        let kept: Vec<Take> = []
+        let taken_on: Vec<bgit.Id> = []
+        for t in takes {
+            let under = rooted(mut lame, fresh, mut r, t.id, roots)?
+            if under.len() > 0 && !q.widen {
+                std.sys.Stdio.eprintln(UNROOTED.replace("%s", if t.to.is_empty() { t.from.clone() } else { t.to.clone() }))
+                continue
+            }
+            for id in under { if !taken_on.contains(id) { taken_on.push(id) } }
+            kept.push(taken(t))
+        }
+        takes = kept
+        for id in taken_on { cuts.push(id) }
+        if taken_on.len() > 0 { widened = true }
+    }
+    let later: Option<bgit.Id> = .None
+    if q.pulling && !q.dry && !branch.is_empty() {
+        for t in takes { if t.to == "refs/heads/$branch" && had.lookup(t.to) != .Some(t.id) { later = .Some(t.id) } }
+    }
     let tips: Vec<bgit.Id> = []
     for t in takes { tips.push(t.id) }
     let sure: Result<bgit.fetch.Sure, bgit.Refusal> = try bgit.fetch.connected(fresh, cuts, tips, if limited { [] } else { mine.clone() })
@@ -637,7 +670,7 @@ pub fn run_one(repo: git.Repo, given: bgit.remote.Remote, asked: Order) -> Done 
         }
     }
     if q.nested && sure is .Ok(all) { if all.links { fail no("what was fetched moves a submodule that is checked out here, and git would fetch into it too; add --no-recurse-submodules, or use git for this one") } }
-    if limited { bgit.cli.settle.shallow(repo, cuts)? }
+    if limited || widened { bgit.cli.settle.shallow(repo, cuts)? }
     let h = bgit.history.History.new()
     if cuts.len() > 0 { h.cut(fresh, cuts) }
     let r = bgit.vault.Reader.new()
@@ -667,6 +700,12 @@ pub fn run_one(repo: git.Repo, given: bgit.remote.Remote, asked: Order) -> Done 
         for t in near_tags(o, had, fresh, takes, also) {
             if !q.dry && takes.any({ k => k.to == t.to }) { continue }
             twofold = true
+            if roots.len() > 0 && !q.widen {
+                if rooted(mut lame, fresh, mut r, t.id, roots)?.len() > 0 {
+                    std.sys.Stdio.eprintln(UNROOTED.replace("%s", t.to))
+                    continue
+                }
+            }
             if !fresh.has(t.id) { fail no("the server left out tags that belong to what it sent; use git for this one") }
             notes.push(noted(t, APART, clean_url))
             takes.push(taken(t))
@@ -750,6 +789,36 @@ pub fn run_one(repo: git.Repo, given: bgit.remote.Remote, asked: Order) -> Done 
         return Done { code: if halted.contains(" exists; cannot create ") { 254 } else if halted.starts_with("cannot lock ref ") { 253 } else { 255 }, takes, url: clean_url, later: .None }
     }
     Done { code: if wrong || short { 1 } else { 0 }, takes, url: clean_url, later, about: moving }
+}
+
+priv const UNROOTED: str = "warning: rejected %s because shallow roots are not allowed to be updated"
+
+priv fn open_roots(v: bgit.vault.Vault, theirs: Vec<bgit.Id>, mine: Vec<bgit.Id>) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Vec<bgit.Id> = []
+    let r = bgit.vault.Reader.new()
+    for id in theirs {
+        if mine.contains(id) || out.contains(id) || !v.has(id) { continue }
+        let parents: Vec<bgit.Id> = []
+        r.expect(v, id, bgit.vault.COMMIT)?
+        let _ = bgit.history.facts(r.data, mut parents)?
+        if parents.any({ p => !v.has(p) }) { out.push(id) }
+    }
+    out
+}
+
+priv fn cut_through(v: bgit.vault.Vault, mine: Vec<bgit.Id>, more: Vec<bgit.Id>) -> bgit.history.History needs { std.sys.Fs, std.tasks.Tasks } {
+    let h = bgit.history.History.new()
+    let all = mine.clone()
+    for id in more { all.push(id) }
+    if all.len() > 0 { h.cut(v, all) }
+    h
+}
+
+priv fn rooted(mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id, roots: Vec<bgit.Id>) -> Vec<bgit.Id> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let .Some(tip) = bgit.names.tip(v, mut r, id, "")? else { return [] }
+    let out: Vec<bgit.Id> = []
+    for one in roots { if one == tip || bgit.choose.reaches(mut h, v, mut r, tip, one)? { out.push(one) } }
+    out
 }
 
 priv fn straight(repo: git.Repo, v: bgit.vault.Vault, mut h: bgit.history.History, mut r: bgit.vault.Reader, takes: Vec<Take>, how: u8) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
@@ -1029,6 +1098,7 @@ pub fn order(settings: str, said: bgit.view.words.Read, about: str, wide: u64, l
     let depth = latest(said, "--depth", "")
     let further = latest(said, "--deepen", "")
     q.open_up = said.has("--unshallow")
+    q.widen = switched(said, "--update-shallow", "--no-update-shallow") ?? false
     if depth.is_some() && further.is_some() { fail fatal("options '--deepen' and '--depth' cannot be used together") }
     if q.open_up && depth.is_some() { fail fatal("options '--depth' and '--unshallow' cannot be used together") }
     if depth is .Some(n) { q.depth = deep(n)? }
