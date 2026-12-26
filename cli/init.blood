@@ -3,14 +3,23 @@ namespace bgit.cli.init
 pub fn plain_start(verb: str) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
     let own = bgit.config.personal("")
     bgit.config.trouble(own, true)?
-    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_TEMPLATE_DIR"] {
-        if !bgit.cli.guard.given(name).is_empty() { fail bgit.Refusal { code: "unsupported", message: "$name is set, which bgit $verb does not follow; use git $verb" } }
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_REFERENCE_BACKEND"] {
+        if std.sys.Env.var(name).is_some() { fail bgit.Refusal { code: "unsupported", message: "$name is set, which bgit $verb does not follow; use git $verb" } }
     }
     let hash = bgit.cli.guard.given("GIT_DEFAULT_HASH")
     let style = bgit.cli.guard.given("GIT_DEFAULT_REF_FORMAT")
     let other = !(hash.is_empty() || hash == "sha1") || !(style.is_empty() || style == "files")
         || (bgit.config.get(own, "init", "defaultobjectformat") ?? "sha1") != "sha1" || (bgit.config.get(own, "init", "defaultrefformat") ?? "files") != "files"
-    if other || bgit.config.get(own, "init", "templatedir").is_some() { fail bgit.Refusal { code: "unsupported", message: "settings ask for a repository bgit $verb does not make; use git $verb" } }
+        || bgit.config.get(own, "init", "defaultsubmodulepathconfig").is_some() || bgit.config.yes(own, "feature", "experimental", false)
+    if other { fail bgit.Refusal { code: "unsupported", message: "settings ask for a repository bgit $verb does not make; use git $verb" } }
+    if verb != "init" && (!bgit.cli.guard.given("GIT_TEMPLATE_DIR").is_empty() || bgit.config.get(own, "init", "templatedir").is_some()) { fail bgit.Refusal { code: "unsupported", message: "a folder of templates is set, which bgit $verb does not copy; use git $verb" } }
+}
+
+priv fn template(said: bgit.cli.words.Read, own: str) -> Option<str> needs { std.sys.Env } {
+    if said.value("--template") is .Some(one) { return .Some(one) }
+    if std.sys.Env.var("GIT_TEMPLATE_DIR") is .Some(one) { return .Some(one) }
+    let .Some(set) = bgit.config.get(own, "init", "templatedir") else { return .None }
+    .Some(if set.starts_with("~/") { "${std.sys.home_dir() ?? ""}/${set[2..set.len()]}" } else { set })
 }
 
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -27,35 +36,34 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
     if branch.is_empty() { branch = named.clone() ?? (if server.is_empty() { "master" } else { "main" }) }
     if !bgit.refs.sound("refs/heads/$branch") || branch.starts_with("-") || branch == "HEAD" { fail bgit.Refusal { code: "usage", message: "'$branch' is not a name a branch can have" } }
     let to = if server.is_empty() { "" } else { bgit.cli.address(server)? }
+    let from = template(given, own)
+    if from is .Some(one) { if !one.is_empty() && !one.starts_with("/") { from = .Some("${bgit.place.here()?}/$one") } }
     let spot = bgit.place.folder(place)?
     errdefer bgit.place.unmade(spot)
-    let marks: Vec<bgit.ledger.Mark> = []
-    errdefer bgit.ledger.undo(marks)
     place = spot.path.clone()
-    let made = false
-    if bare {
-        if !std.sys.Fs.exists("$place/HEAD")? {
-            for name in ["config", "description", "objects", "refs", "info"] { if std.sys.Fs.exists("$place/$name")? { fail bgit.Refusal { code: "refused", message: "$place already has something called $name, which a bare repository would write over; nothing was changed" } } }
-            bgit.house.lay(place, "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n", .None, mut marks)?
-            bgit.house.written("$place/HEAD", "ref: refs/heads/$branch\n", true, .None, mut marks)?
-            bgit.house.suit(place, .None, mut marks)?
-            made = true
-        }
-    } else {
-        made = bgit.work.init(place, branch, .None)?.is_some()
+    let dir = if bare { place.clone() } else { "$place/.git" }
+    if !bare && std.sys.Fs.exists(dir)? && !(std.sys.Fs.lstat(dir)?.kind is .Dir) {
+        let linked = git.open(place) catch { _ => fail bgit.Refusal { code: "refused", message: "$dir is a file and does not lead to a repository, so nothing was changed" } }
+        dir = linked.git_dir.clone()
+        if linked.common_dir != linked.git_dir { fail bgit.Refusal { code: "unsupported", message: "this is a second worktree, which bgit init leaves alone; use git init" } }
     }
+    if bare && !std.sys.Fs.exists("$dir/HEAD")? {
+        for name in ["config", "description", "objects", "refs", "info", "hooks"] { if std.sys.Fs.exists("$dir/$name")? { fail bgit.Refusal { code: "refused", message: "$place already has something called $name, which a bare repository would mix with; nothing was changed" } } }
+    }
+    let old: Option<git.Repo> = if std.sys.Fs.exists("$dir/HEAD")? { try { if bare { git.open_bare(place)? } else { git.open(place)? } } } else { .None }
+    if old is .Some(repo) { bgit.config.trouble(bgit.config.all(repo), true)? }
+    let again = bgit.house.build(dir, bgit.house.Plot { bare, branch, template: from })?
     let repo = if bare { git.open_bare(place)? } else { git.open(place)? }
     bgit.cli.guard.format(repo)?
     if !to.is_empty() {
         let p = bgit.work.open(place)?
         let _ = bgit.work.set_server(p.repo, to, p.branch)?
     }
-    if !made && !asked.is_empty() { std.sys.Stdio.eprintln("warning: re-init: ignored --initial-branch=$asked") }
-    if !quiet {
-        if made && asked.is_empty() && named.is_none() && server.is_empty() && bgit.config.yes(own, "advice", "defaultbranchname", true) {
-            bgit.cli.add.advise(own, "hint: Using 'master' as the name for the initial branch. This default branch name\nhint: will change to \"main\" in Git 3.0. To configure the initial branch name\nhint: to use in all of your new repositories, which will suppress this warning,\nhint: call:\nhint:\nhint: \tgit config --global init.defaultBranch <name>\nhint:\nhint: Names commonly chosen instead of 'master' are 'main', 'trunk' and\nhint: 'development'. The just-created branch can be renamed via this command:\nhint:\nhint: \tgit branch -m <name>\nhint:\nhint: Disable this message with \"git config set advice.defaultBranchName false\"")
-        }
-        std.sys.Stdio.write_out("${if made { "Initialized empty" } else { "Reinitialized existing" }} Git repository in ${repo.git_dir}/\n${if to.is_empty() { "" } else { "bgit send puts this folder on $to\n" }}")?
+    if again && !asked.is_empty() { std.sys.Stdio.eprintln("warning: re-init: ignored --initial-branch=$asked") }
+    if quiet { return 0 }
+    if !again && asked.is_empty() && named.is_none() && server.is_empty() && bgit.config.yes(own, "advice", "defaultbranchname", true) {
+        bgit.cli.add.advise(own, "hint: Using 'master' as the name for the initial branch. This default branch name\nhint: will change to \"main\" in Git 3.0. To configure the initial branch name\nhint: to use in all of your new repositories, which will suppress this warning,\nhint: call:\nhint:\nhint: \tgit config --global init.defaultBranch <name>\nhint:\nhint: Names commonly chosen instead of 'master' are 'main', 'trunk' and\nhint: 'development'. The just-created branch can be renamed via this command:\nhint:\nhint: \tgit branch -m <name>\nhint:\nhint: Disable this message with \"git config set advice.defaultBranchName false\"")
     }
+    bgit.out.put("${if again { "Reinitialized existing" } else { "Initialized empty" }} Git repository in ${repo.git_dir}/\n${if to.is_empty() { "" } else { "bgit send puts this folder on $to\n" }}")?
     0
 }

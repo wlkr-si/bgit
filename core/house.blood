@@ -134,6 +134,166 @@ pub fn suit(dir: str, book: Option<bgit.ledger.Ledger>, mut made: Vec<bgit.ledge
     written(at, text, true, book, mut made)?
 }
 
+priv fn shipped() -> str needs { std.sys.Fs, std.sys.Env } {
+    let likely: Vec<str> = []
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if dir.is_empty() || !(std.sys.Fs.exists("$dir/git") ?? false) { continue }
+        let real = std.path.resolve("$dir/git") catch { std.sys.IoError { .. } => continue }
+        likely.push("${std.path.parent(std.path.parent(real) ?? "/") ?? "/"}/share/git-core/templates")
+    }
+    for base in ["/usr", "/usr/local", "/opt/homebrew", "/Library/Developer/CommandLineTools/usr", "/Applications/Xcode.app/Contents/Developer/usr"] { likely.push("$base/share/git-core/templates") }
+    for one in likely { if std.sys.Fs.exists(one) ?? false { return one.clone() } }
+    ""
+}
+
+pub struct Plot {
+    pub bare: bool = false
+    pub branch: str
+    pub template: Option<str> = .None
+}
+
+priv struct Build {
+    dir: str
+    made: Vec<str>
+}
+
+priv fn Build.folder(mut b: Build, path: str) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    try { std.sys.Fs.create_dir_mode(path, 0o777)? } catch { std.sys.IoError { kind, path: at } => {
+        if kind is .Exists && (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)))?.kind is .Dir { return }
+        fail std.sys.IoError { kind, path: at.clone() }
+    } }
+    bgit.mark.Mark.adopt(path)
+    b.made.push(path.clone())
+}
+
+priv fn Build.copied(mut b: Build, from: str, under: str) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(from)? {
+        if e.name.starts_with(".") { continue }
+        let name = if under.is_empty() { e.name.clone() } else { "$under/${e.name}" }
+        let to = "${b.dir}/$name"
+        let source = "$from/${e.name}"
+        let st = std.sys.Fs.lstat(source)?
+        if st.kind is .Dir {
+            b.folder(to)?
+            b.copied(source, name)?
+            continue
+        }
+        if std.sys.Fs.exists(to)? { continue }
+        if st.kind is .Symlink {
+            std.sys.Fs.symlink(std.sys.Fs.read_link(source)?, to)?
+            bgit.mark.Mark.adopt(to)
+        } else if st.kind is .File {
+            let text = std.sys.Fs.read(source)?
+            let fd = bgit.mark.Mark.make(to, if (st.mode & 0o100) != 0 { 0o777 } else { 0o666 })?
+            let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, text)
+            std.sys.Fs.close(move fd)?
+            wrote?
+        }
+        b.made.push(to)
+    }
+}
+
+priv fn Build.furnish(mut b: Build, template: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, bgit.mark.Mark } fails { std.sys.IoError } {
+    let from = template ?? shipped()
+    if template is .Some(_) && from.is_empty() { return }
+    if from.is_empty() {
+        b.folder("${b.dir}/hooks")?
+        b.folder("${b.dir}/info")?
+        b.written("info/exclude", "# Names listed here are left out of this repository on this machine only, as in .gitignore.\n")?
+        b.written("description", "Unnamed repository; edit this file 'description' to name the repository.\n")?
+        return
+    }
+    let there = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(from))?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    if !there {
+        std.sys.Stdio.eprintln("warning: templates not found in $from")
+        return
+    }
+    let version = bgit.count(bgit.config.get(bgit.disk.maybe("$from/config") ?? "", "core", "repositoryformatversion") ?? "0", 0)
+    if version > 1 {
+        std.sys.Stdio.eprintln("warning: not copying templates from '${std.path.resolve(from) ?? from}': Expected git repo version <= 1, found $version")
+        return
+    }
+    b.copied(from, "")?
+}
+
+priv fn Build.written(mut b: Build, name: str, text: str) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    let path = "${b.dir}/$name"
+    if std.sys.Fs.exists(path)? { return }
+    let fd = bgit.mark.Mark.make(path, 0o666)?
+    let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close(move fd)?
+    wrote?
+    b.made.push(path)
+}
+
+priv fn exec_bits(dir: str) -> bool needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    let bits: Vec<bool> = []
+    for mode in [0o600u32, 0o700] {
+        let at = bgit.mark.draft(dir, "tmp_mode_")
+        std.sys.Fs.close(bgit.mark.Mark.make(at, mode)?)?
+        bits.push((std.sys.Fs.lstat(at)?.mode & 0o100) != 0)
+        bgit.mark.Mark.drop(at)
+    }
+    !bits[0] && bits[1]
+}
+
+priv fn links(dir: str) -> bool needs { std.sys.Fs, bgit.mark.Mark } {
+    let at = bgit.mark.draft(dir, "tmp_link_")
+    let made: Option<()> = try std.sys.Fs.symlink("testing", at)
+    if made.is_none() { return false }
+    bgit.mark.Mark.adopt(at)
+    let fine = try { std.sys.Fs.lstat(at)?.kind is .Symlink } catch { std.sys.IoError { .. } => false }
+    bgit.mark.Mark.drop(at)
+    fine
+}
+
+priv fn Build.settings(mut b: Build, p: Plot, again: bool) needs { std.sys.Fs, std.sys.Env, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let path = "${b.dir}/config"
+    let fresh = !std.sys.Fs.exists(path)?
+    let own = bgit.disk.text(path)? ?? ""
+    let version = bgit.config.get(own, "core", "repositoryformatversion") ?? "0"
+    let edits: Vec<bgit.config.Edit> = [
+        .Set { section: "core", key: "repositoryformatversion", value: version },
+        .Set { section: "core", key: "filemode", value: if exec_bits(b.dir)? { "true" } else { "false" } },
+        .Set { section: "core", key: "bare", value: if p.bare { "true" } else { "false" } },
+    ]
+    if !p.bare && bgit.config.get(own, "core", "logallrefupdates").is_none() && bgit.config.get(bgit.config.outside(), "core", "logallrefupdates").is_none() { edits.push(.Set { section: "core", key: "logallrefupdates", value: "true" }) }
+    if !again {
+        if !links(b.dir) { edits.push(.Set { section: "core", key: "symlinks", value: "false" }) }
+        let one = try { std.sys.Fs.lstat("${b.dir}/CoNfIg")?.inode == std.sys.Fs.lstat(path)?.inode } catch { std.sys.IoError { .. } => false }
+        let fold = one || (fresh && bgit.plant.alike(b.dir))
+        if fold { edits.push(.Set { section: "core", key: "ignorecase", value: "true" }) }
+        if fold && std.os.target() is .MacOs { edits.push(.Set { section: "core", key: "precomposeunicode", value: "true" }) }
+    }
+    let l = bgit.lock.take(path)?
+    defer l.drop()
+    let _ = bgit.config.land(l, bgit.config.drafted(l, edits)?)?
+    if fresh {
+        bgit.mark.Mark.adopt(path)
+        b.made.push(path)
+    }
+}
+
+pub fn build(dir: str, p: Plot) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let was = bgit.disk.text("$dir/config")? ?? ""
+    for name in ["refstorage", "objectformat", "compatobjectformat"] { if bgit.config.get(was, "extensions", name) is .Some(how) { if how != "files" && how != "sha1" { fail bgit.Refusal { code: "unsupported", message: "this repository is kept another way (extensions.$name is $how), which bgit does not do; use git for this one" } } } }
+    let b = Build { dir: dir.clone(), made: [] }
+    b.folder(dir)?
+    b.furnish(p.template)?
+    let head = "$dir/HEAD"
+    let again = std.sys.Fs.exists(head)?
+    b.settings(p, again)?
+    for name in ["refs", "refs/heads", "refs/tags", "objects", "objects/pack", "objects/info"] { b.folder("$dir/$name")? }
+    if !again {
+        bgit.lock.replace(head, "ref: refs/heads/${p.branch}\n")?
+        bgit.mark.Mark.adopt(head)
+        b.made.push(head)
+    }
+    for name in ["objects", "refs", ""] { bgit.shelf.sync_dir(bgit.join(dir, name))? }
+    for path in b.made { bgit.mark.Mark.leave(path) }
+    again
+}
+
 pub fn sweep(root: str) -> u64 needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let n: u64 = 0
     let _ = bgit.mark.run()

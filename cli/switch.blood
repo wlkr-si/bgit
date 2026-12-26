@@ -56,6 +56,10 @@ priv fn free_to_go(repo: git.Repo, t: Trip) needs { std.sys.Fs } fails { bgit.Re
     if t.birth.is_none() && !t.orphan && !bgit.refs.spelled(repo, whole)? { fail bgit.Refusal { code: "not-found", message: "there is no branch spelled exactly ${t.branch}, and this disk would take it for another one" } }
 }
 
+pub fn unnested(repo: git.Repo) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    if bgit.config.yes(bgit.config.all(repo), "submodule", "recurse", false) && bgit.disk.there("${repo.root}/.gitmodules")? { fail bgit.Refusal { code: "unsupported", message: "submodule.recurse is set, and bgit does not change the files inside submodules; use git for this one" } }
+}
+
 pub fn go(repo: git.Repo, v: bgit.vault.Vault, t: Trip, route: Route) -> Set<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     free_to_go(repo, t)?
     let wrote: Set<Vec<u8>> = Set.new()
@@ -69,7 +73,7 @@ pub fn go(repo: git.Repo, v: bgit.vault.Vault, t: Trip, route: Route) -> Set<Vec
     if messy.len() > 0 && !t.force && !t.keep { fail bgit.Refusal { code: "conflict", message: "${messy[0]} still has a conflict; settle it first" } }
     let plan = bgit.turn.nothing()
     if !t.keep {
-        let from = if old is .Some(o) { bgit.names.peel(v, mut r, o, bgit.vault.TREE)? } else { bgit.NONE }
+        let from = if old is .Some(o) && !o.is_none() { bgit.names.peel(v, mut r, o, bgit.vault.TREE)? } else { bgit.NONE }
         let to = if t.orphan && t.bare { bgit.NONE } else { bgit.names.peel(v, mut r, t.commit, bgit.vault.TREE)? }
         plan = bgit.turn.between(repo, v, d.index, from, to, t.force)?
         if plan.blocked.any() { fail stopped(plan.blocked.told(t.verb)) }
@@ -89,7 +93,7 @@ pub fn go(repo: git.Repo, v: bgit.vault.Vault, t: Trip, route: Route) -> Set<Vec
     if !t.keep {
         for w in plan.writes { if w.mode != bgit.index.LINK { let _ = wrote.insert(w.path.clone()) } }
         let fresh = plan.carry(repo, v, d.index)?
-        d.index = plan.entered(d.index, move fresh, mut d.cache)
+        d.index = plan.entered(repo.root, d.index, move fresh, mut d.cache)
         bgit.cli.add.give(repo, mut d, true)?
     } else { d.leave() }
     reserved.land()?
@@ -118,7 +122,7 @@ pub fn forward(repo: git.Repo, v: bgit.vault.Vault, old: Option<bgit.Id>, to: bg
     let reserved = bgit.refs.reserve(repo, bgit.cli.commit.teller(repo)?, [bgit.refs.Change { name: "HEAD", old: .Some(old), new: .Some(to), about: about.clone() }])?
     errdefer reserved.drop()
     let fresh = plan.carry(repo, v, d.index)?
-    d.index = plan.entered(d.index, move fresh, mut d.cache)
+    d.index = plan.entered(repo.root, d.index, move fresh, mut d.cache)
     bgit.cli.add.give(repo, mut d, true)?
     reserved.land()?
     over_with(repo)
@@ -148,18 +152,26 @@ priv fn carried(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id, wrote: Set<Vec
     let out: Vec<u8> = []
     let x = bgit.index.read(repo.git_dir)?
     let marked: Set<Vec<u8>> = Set.new()
-    for i in 0..x.entries.len() { if x.entries[i].promised() { let _ = marked.insert(key(x.path(i))) } }
+    let hidden: Set<Vec<u8>> = Set.new()
+    for i in 0..x.entries.len() {
+        if x.entries[i].promised() { let _ = marked.insert(key(x.path(i))) }
+        if x.entries[i].skipped() { let _ = hidden.insert(key(x.path(i))) }
+    }
     let listed: Vec<(Vec<u8>, u8)> = []
+    let staged: Set<Vec<u8>> = Set.new()
+    if hidden.len() > 0 { for c in bgit.state.staged(v, x, tree)? { let _ = staged.insert(c.path.clone()) } }
     let now: Option<Vec<bgit.compare.Change>> = try bgit.cli.diff.live(repo, v, x, .Some(tree))
     let .Some(differing) = now else {
         std.sys.Stdio.eprintln("warning: what differs from here could not be listed; bgit status says why")
         return []
     }
     for c in differing {
-        if wrote.contains(c.path) || (c.status() == 'D' && marked.contains(c.path)) { continue }
+        if wrote.contains(c.path) || (hidden.contains(c.path) && !staged.contains(c.path)) || (c.status() == 'D' && marked.contains(c.path)) { continue }
         listed.push((c.path.clone(), c.status()))
     }
-    for name in bgit.state.muddied(repo, x, 0) {
+    let nests = bgit.state.stirred(repo, x)
+    listed.retain { one => !nests.hidden.contains(std.text.from_utf8_lossy(one.0)) }
+    for name in nests.dirty {
         let path: Vec<u8> = []
         path.push_str(name)
         if !listed.any({ one => one.0.view_of().eq(path) }) { listed.push((path, 'M')) }
@@ -176,9 +188,10 @@ priv fn carried(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id, wrote: Set<Vec
 
 priv fn advised(repo: git.Repo, key: str) -> bool needs { std.sys.Fs, std.sys.Env } { bgit.config.yes(bgit.config.all(repo), "advice", key, true) }
 
-priv fn subject(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn subject(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
     let line: Vec<u8> = []
     id.push_hex(mut line, v.digits(id, v.short()))
+    if (std.sys.Env.var("GIT_PRINT_SHA1_ELLIPSIS") ?? "") == "yes" { line.push_str("...") }
     line.push(' ')
     r.expect(v, id, bgit.vault.COMMIT)?
     let p = bgit.pretty.parts(r.data)?
@@ -222,6 +235,7 @@ priv fn left(repo: git.Repo, v: bgit.vault.Vault, was: bgit.Id, now: bgit.Id) ->
 
 priv fn leaving(repo: git.Repo, v: bgit.vault.Vault, was: Option<bgit.Id>, now: bgit.Id, quiet: bool) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal } {
     let .Some(old) = was else { return "" }
+    if old.is_none() { return "" }
     if quiet || old == now || bgit.names.branch(repo).is_some() { return "" }
     left(repo, v, old, now)?
 }
@@ -243,11 +257,13 @@ priv struct Ask {
     logged: bool
     anywhere: bool
     alone: bool
+    typed: str = ""
 }
 
 pub fn run(at: bgit.cli.look.Where, args: [str], old_style: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
     if repo.root.is_empty() { fail bad(bgit.cli.front.nowhere(repo)) }
+    unnested(repo)?
     let old = bgit.names.read(repo, "HEAD")? ?? bgit.NONE
     let words = Words {}
     let files = move_to(at, args, old_style, mut words)?
@@ -274,6 +290,18 @@ priv fn spelt_back(repo: git.Repo, word: str) -> str needs { std.sys.Fs } fails 
     if word == "@" { return "HEAD" }
     if word.starts_with("@{-") && word.ends_with("}") { return earlier(repo, bgit.count(word[3..word.len() - 1], 0))? }
     word.clone()
+}
+
+pub fn spoken(repo: git.Repo, word: str) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let plain = spelt_back(repo, word)?
+    let brace = plain.find("@{") ?? plain.len()
+    if brace == plain.len() || !plain.ends_with("}") { return plain }
+    let what = std.text.lower(plain[brace + 2..plain.len() - 1])
+    if what != "u" && what != "upstream" { return plain }
+    let from: str = plain[0..brace].clone()
+    if from.is_empty() || from == "HEAD" { from = bgit.names.branch(repo) ?? { fail bad("HEAD is not on a branch, so it follows none") } }
+    let .Some(up) = bgit.names.tracked(repo, from)? else { fail bad("$from follows no other branch") }
+    up
 }
 
 priv fn asked_of(said: bgit.cli.words.Read, args: [str], old_style: bool) -> Ask {
@@ -308,7 +336,7 @@ priv fn move_to(at: bgit.cli.look.Where, args: [str], old_style: bool, mut out: 
         files = list.clone()
     }
     let picking = said.has("--ours") || said.has("--theirs")
-    let how = Taking { names: [], overlay: !said.has("--no-overlay"), stage: if said.has("--ours") { 2 } else if said.has("--theirs") { 3 } else { 0 }, force: a.force, hidden: said.has("--ignore-skip-worktree-bits") }
+    let how = Taking { names: [], overlay: !said.has("--no-overlay"), stage: if said.has("--ours") { 2 } else if said.has("--theirs") { 3 } else { 0 }, force: a.force, warns: true, hidden: said.has("--ignore-skip-worktree-bits") }
     if files.len() > 0 || (listed.is_some() && words.len() < 2) {
         if words.len() > 1 { fail bad("only one version can come before the file names") }
         how.names = files
@@ -324,10 +352,15 @@ priv fn move_to(at: bgit.cli.look.Where, args: [str], old_style: bool, mut out: 
     v.asked = v_least
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
-    if words.len() > 0 { words[0] = spelt_back(repo, words[0])? }
+    let typed = if words.len() > 0 { words[0].clone() } else { "" }
+    if words.len() > 0 {
+        words[0] = spoken(repo, words[0])?
+        if words[0].starts_with("refs/heads/") && typed != words[0] { words[0] = words[0][11..words[0].len()].clone() }
+    }
     let busy = underway(repo)?
     if !busy.is_empty() && !old_style { fail bgit.Refusal { code: "refused", message: "$busy is under way, so nothing was touched; finish it first" } }
     if a.create.is_empty() && !a.track.is_empty() && a.track != "no" && words.len() == 1 { a.create = far_name(bgit.names.full(repo, words[0])? ?? words[0].clone())? }
+    if typed.contains("@{") { a.typed = typed }
     if !a.create.is_empty() || a.orphan {
         begun(repo, v, mut r, a, if words.len() > 0 { words[0].clone() } else { "" }, mut out)?
         return false
@@ -340,7 +373,8 @@ priv fn move_to(at: bgit.cli.look.Where, args: [str], old_style: bool, mut out: 
         return false
     }
     if old_style && !a.detach && !said.dashed && (words.len() > 1 || picking) {
-        let known: Option<bgit.Id> = if words.len() > 1 { try bgit.names.parse(repo, v, mut r, words[0]) } else { .None }
+        let known: Option<bgit.Id> = try bgit.names.parse(repo, v, mut r, words[0])
+        if known.is_some() && words.len() == 1 && !there("${repo.root}/${bgit.cli.look.clean(repo.prefix, words[0])}") { fail bad("--ours and --theirs are for files, and ${words[0]} is a version") }
         if known.is_some() && there("${repo.root}/${bgit.cli.look.clean(repo.prefix, words[0])}") { fail bad("${words[0]} is both a version and a file; put -- before the file names") }
         if known.is_some() {
             how.source = .Some(words[0].clone())
@@ -376,6 +410,7 @@ priv fn move_to(at: bgit.cli.look.Where, args: [str], old_style: bool, mut out: 
         if hits.len() == 1 && file { fail bad("$name is both a file here and a branch of a remote, so nothing was changed; put -- before a file name") }
         if hits.len() == 1 {
             a.create = name.clone()
+            a.typed = ""
             a.alone = false
             begun(repo, v, mut r, a, hits[0], mut out)?
             return false
@@ -410,11 +445,19 @@ priv fn remote_ones(repo: git.Repo, name: str, asked: Option<bool>) -> Vec<str> 
     let all = bgit.config.all(repo)
     if !(asked ?? bgit.config.yes(all, "checkout", "guess", true)) { return hits }
     let usual = bgit.config.get(all, "checkout", "defaultremote") ?? ""
-    for f in bgit.names.all(repo, "refs/remotes/")? {
-        for one in bgit.names.sources(all, f.name)? {
-            if one.1 != "refs/heads/$name" { continue }
-            if !usual.is_empty() && one.0 == usual { return [f.name.clone()] }
-            hits.push(f.name.clone())
+    let seen: Set<str> = Set.new()
+    for l in bgit.config.entries(all) {
+        if l.key != "fetch" || !l.section.starts_with("remote.") || !seen.insert(l.section.clone()) { continue }
+        let remote: str = l.section[7..l.section.len()].clone()
+        let rules = bgit.names.rules(all, remote)?
+        if rules.any({ r => r.barred && bgit.names.swap(r.from, r.to, "refs/heads/$name").is_some() }) { continue }
+        for r in rules {
+            if r.barred || r.to.is_empty() { continue }
+            let .Some(to) = bgit.names.swap(r.from, r.to, "refs/heads/$name") else { continue }
+            if bgit.names.read(repo, to)?.is_none() { continue }
+            if !usual.is_empty() && remote == usual { return [to] }
+            if !hits.contains(to) { hits.push(to) }
+            break
         }
     }
     hits
@@ -433,8 +476,8 @@ priv fn stay(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id, a: Ask, mut out: 
     if plan.blocked.any() { fail stopped(plan.blocked.told("checkout")) }
     plan.ready(repo, v)?
     let fresh = plan.carry(repo, v, d.index)?
-    if a.force || plan.writes.len() + plan.gone.len() + plan.edits.len() > 0 {
-        d.index = plan.entered(d.index, move fresh, mut d.cache)
+    if a.force || plan.writes.len() + plan.gone.len() + plan.edits.len() + plan.dated.len() > 0 {
+        d.index = plan.entered(repo.root, d.index, move fresh, mut d.cache)
         bgit.cli.add.give(repo, mut d, true)?
     } else { d.leave() }
     if a.force { over_with(repo) }
@@ -467,6 +510,7 @@ priv fn begun(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, a: 
         if !a.old_style && !word.is_empty() { fail bad("bgit switch --orphan takes no starting point") }
         if !a.track.is_empty() { fail bad("a branch with no commit cannot follow another one") }
         let wrote = go(repo, v, Trip { commit: id, branch: name.clone(), shown: name.clone(), force: a.force, orphan: true, bare: !a.old_style }, Route.none())?
+        if a.logged { bgit.refs.append(bgit.refs.log_of(repo, whole), "")? }
         if !a.quiet {
             if a.old_style && !a.force { out.before = carried(repo, v, id, wrote)? }
             out.note = "Switched to a new branch '$name'"
@@ -479,7 +523,7 @@ priv fn begun(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, a: 
     if !a.quiet { tellable(repo, name)? }
     let parting = leaving(repo, v, before, id, a.quiet)?
     let keep = word.is_empty() && a.alone && !a.force && std.sys.Fs.exists(repo.index_path())?
-    let shown = if from.starts_with("refs/remotes/") && !word.starts_with("refs/") { word.clone() } else { from.clone() }
+    let shown = if a.typed.is_empty() { from.clone() } else { a.typed.clone() }
     let wrote = go(repo, v, Trip {
         commit: id, branch: name.clone(), shown: name.clone(), force: a.force, keep, birth: .Some(Birth { had, about: "branch: ${if had.is_some() { "Reset to" } else { "Created from" }} $shown", logged: a.logged }),
     }, route)?
@@ -625,11 +669,13 @@ priv struct Taking {
     stage: u16 = 0
     force: bool = false
     hidden: bool = false
+    warns: bool = false
     names: Vec<str>
 }
 
 pub fn restore(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     if at.repo.root.is_empty() { fail bad(bgit.cli.front.nowhere(at.repo)) }
+    unnested(at.repo)?
     let asked = bgit.cli.words.read("restore", args)?
     let names = asked.words.clone()
     let listed = bgit.cli.paths.given(asked)?
@@ -637,7 +683,7 @@ pub fn restore(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, s
         if names.len() > 0 { fail bad("--pathspec-from-file and names on the command line do not go together") }
         names = list.clone()
     }
-    if names.len() == 0 && listed.is_none() { fail bad("say which files to restore, or . for all of them") }
+    if names.len() == 0 { fail bad("say which files to restore, or . for all of them") }
     let staged = asked.has("-S")
     let stage: u16 = if asked.has("--ours") { 2 } else if asked.has("--theirs") { 3 } else { 0 }
     if stage != 0 && (staged || asked.has("-s")) { fail bad("--ours and --theirs take the files from the list of conflicts, so they do not go with --source or --staged") }
@@ -679,6 +725,7 @@ priv fn restore_some(at: bgit.cli.look.Where, t: Taking, counting: bool, mut out
     let edits: Vec<bgit.stage.Edit> = []
     let empty = std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
     let changed: Set<Vec<u8>> = Set.new()
+    let sparse = bgit.state.returning(bgit.config.all(repo))
     if files {
         let seeing = bgit.state.shared(repo)
         seeing.habits.spare = bgit.plant.books(v, d.index, [])?
@@ -696,10 +743,7 @@ priv fn restore_some(at: bgit.cli.look.Where, t: Taking, counting: bool, mut out
             if !specs.has(one.path) { continue }
             for w in 0..each.len() { if !met[w] && each[w].has(one.path) { met[w] = true } }
             let _ = there.insert(one.path.clone())
-            if d.index.find(one.path) is .Some(k) && d.index.entries[k].skipped() && !hidden {
-                if d.index.entries[k].id != one.id || d.index.entries[k].mode != one.mode { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(one.path)} is marked skip-worktree; nothing was touched, use git for this one" } }
-                continue
-            }
+            if d.index.find(one.path) is .Some(k) && bgit.state.away(d.index.entries[k], "${repo.root}/${std.text.from_utf8_lossy(one.path)}", sparse) && !hidden && d.index.entries[k].id == one.id && d.index.entries[k].mode == one.mode { continue }
             if files && !(d.index.find(one.path) is .Some(k) && untouched(d.index.entries[k], one, changed)) { writes.push(bgit.plant.Leaf { path: one.path.clone(), mode: one.mode, id: one.id }) }
             if staged && !files {
                 let same = if d.index.find(one.path) is .Some(k) { d.index.entries[k].stage() == 0 && d.index.entries[k].id == one.id && d.index.entries[k].mode == one.mode && !d.index.entries[k].promised() } else { false }
@@ -712,7 +756,7 @@ priv fn restore_some(at: bgit.cli.look.Where, t: Taking, counting: bool, mut out
             if !specs.has(path) || path.view_of().eq(last) { continue }
             last = path.clone()
             for w in 0..each.len() { if !met[w] && each[w].has(path) { met[w] = true } }
-            if overlay || there.contains(path) { continue }
+            if overlay || there.contains(path) || (!hidden && bgit.state.away(d.index.entries[k], "${repo.root}/${std.text.from_utf8_lossy(path)}", sparse)) { continue }
             if d.index.entries[k].stage() != 0 && !staged { fail bgit.Refusal { code: "conflict", message: "${std.text.from_utf8_lossy(path)} has a conflict that is not settled, and that version does not have it, so nothing was touched; settle it first" } }
             if files { gone.push(path.clone()) }
             if staged { edits.push(.Cut { path }) }
@@ -723,14 +767,14 @@ priv fn restore_some(at: bgit.cli.look.Where, t: Taking, counting: bool, mut out
         for k in 0..d.index.entries.len() {
             let e = d.index.entries[k]
             let path = key(d.index.path(k))
-            if !specs.has(path) || (e.skipped() && !hidden) { continue }
+            if !specs.has(path) || (!hidden && bgit.state.away(e, "${repo.root}/${std.text.from_utf8_lossy(path)}", sparse)) { continue }
             for w in 0..each.len() { if !met[w] && each[w].has(path) { met[w] = true } }
             let name = std.text.from_utf8_lossy(path)
             if e.stage() != 0 {
                 if path.view_of().eq(last) { continue }
                 last = path.clone()
                 if stage == 0 {
-                    if force { std.sys.Stdio.eprintln("warning: path '$name' is unmerged") } else { torn.push("error: path '$name' is unmerged\n") }
+                    if force { if t.warns { std.sys.Stdio.eprintln("warning: path '$name' is unmerged") } } else { torn.push("error: path '$name' is unmerged\n") }
                     continue
                 }
                 let found = false
@@ -742,7 +786,7 @@ priv fn restore_some(at: bgit.cli.look.Where, t: Taking, counting: bool, mut out
                     }
                     j += 1
                 }
-                if !found { torn.push("error: path '$name' does not have ${if stage == 2 { "our" } else { "their" }} version\n") }
+                if !found && t.warns && !overlay { gone.push(path.clone()) } else if !found { torn.push("error: path '$name' does not have ${if stage == 2 { "our" } else { "their" }} version\n") }
                 continue
             }
             if changed.contains(path) || e.skipped() { writes.push(bgit.plant.Leaf { path, mode: e.mode, id: e.id }) }
