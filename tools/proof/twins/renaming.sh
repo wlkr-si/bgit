@@ -46,15 +46,13 @@ $G branch -M zz
 === check M-packed state
 seed; git branch -q other; echo n > f; git commit -qam n; git pack-refs --all; $G branch -M other 2>&1; git gc -q; [ $? = 0 ] && echo rc=0 || echo rc=bad
 
-=== refuse M-into-folder
-seed; git branch -q other; echo n > f; git commit -qam n
---- then
-$G branch -M other other/deep
+=== check M-into-folder state
+{ seed; git branch -q other; echo n > f; git commit -qam n; } >/dev/null 2>&1
+$G branch -M other other/deep 2>&1; echo rc=$?
 
-=== refuse M-folder-to-parent
-seed; git branch -q other; echo n > f; git commit -qam n; git branch a/b
---- then
-$G branch -M a/b a
+=== check M-folder-to-parent state
+{ seed; git branch -q other; echo n > f; git commit -qam n; git branch a/b; } >/dev/null 2>&1
+$G branch -M a/b a 2>&1; echo rc=$?
 
 === refuse M-under-taken
 seed; git branch -q other; echo n > f; git commit -qam n; git branch a
@@ -202,3 +200,53 @@ git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > 
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; h=$(git rev-parse HEAD); for x in 351b 350c 352a; do git update-ref "refs/heads/$(printf "x\\$x")" $h; done; git pack-refs --all; (cd ../s; for i in $(seq 30); do git branch b$i; done; git push -q ../far --all)
 --- then
 $G fetch -q
+
+=== check layout-unset state
+seed; git branch -q topic; git branch -q up; printf '[branch "topic"]\n\tremote = .\n\t[branch "main"]\n  \n[branch "topic"]\n\tmerge = refs/heads/up\n[merge]\n\tff = true\n' >> .git/config; $G branch --unset-upstream topic 2>&1; echo rc=$?; cat .git/config
+
+=== check layout-half state
+seed; git branch -q topic; git branch -q up; printf '[branch "topic"]\n\tremote = .\n' >> .git/config; $G branch --unset-upstream topic 2>&1; echo rc=$?; git switch -q --detach; $G branch --unset-upstream 2>&1; echo rc=$?; cat .git/config
+
+=== check layout-follow state
+seed; git branch -q topic; git branch -q up; printf '[branch "topic"]\n\trebase = true\n[merge]\n\tff = true\n[branch "topic"]\n\tmerge = refs/heads/main\n[branch "topic"]\n\tdescription = d\n' >> .git/config; $G branch -u up topic 2>&1; echo rc=$?; cat .git/config
+
+=== check layout-copy state
+seed; git branch -q topic; git branch -q up; printf '[branch "topic"] # why\n\tremote = .\n[merge]\n\tff = true\n[branch "topic"]\n\tmerge = refs/heads/up\n' >> .git/config; $G branch -c topic new 2>&1; echo rc=$?; cat .git/config
+
+=== refuse layout-open-end
+seed; git branch -q topic; git branch -q up; printf '[branch "topic"]\n\tdescription = d' >> .git/config
+--- then
+$G branch -c topic new
+
+=== refuse layout-crowded
+seed; git branch -q topic; git branch -q up; printf '[branch "topic"] rebase = true\n' >> .git/config
+--- then
+$G branch -u up topic
+
+=== check word-dash state
+seed; git branch -q topic; git branch -q other; git update-ref refs/remotes/far/x HEAD; git switch -q topic; git switch -qc cur; git branch -q -u main topic; git branch -q -u topic cur; for a in '-d -' '-D -' '--unset-upstream -' '-d far/x' '-d nope'; do $G branch $a 2>&1; echo "$a rc=$?"; done
+
+=== check word-head state
+seed; git branch -q topic; git branch -q other; git update-ref refs/remotes/far/x HEAD; git switch -q topic; git switch -qc cur; git branch -q -u main topic; git branch -q -u topic cur; $G branch -u other HEAD 2>&1; echo rc=$?; cat .git/config; $G branch --unset-upstream HEAD 2>&1; echo rc=$?; cat .git/config
+
+=== check word-earlier-upstream state
+seed; git branch -q topic; git branch -q other; git update-ref refs/remotes/far/x HEAD; git switch -q topic; git switch -qc cur; git branch -q -u main topic; git branch -q -u topic cur; $G branch -u other '@{-1}@{u}' 2>&1; echo rc=$?; $G branch --unset-upstream '@{-1}@{upstream}' 2>&1; echo rc=$?; $G branch -c '@{-1}' copy 2>&1; echo rc=$?; cat .git/config; $G switch -q '@{-1}@{u}' 2>&1; echo rc=$?; $G branch -m '@{-1}@{u}' new 2>&1; echo rc=$?; cat .git/config; git status -sb
+
+=== check word-reflog state
+seed; git branch -q other; git switch -qc topic; echo t > g; git add g; git commit -qm t; git update-ref refs/remotes/far/x main; git config remote.far.url x; git config remote.far.fetch '+refs/heads/*:refs/remotes/far/*'; git switch -q other; git branch -q -u main; git switch -q main; git branch -q -u far/x topic; for c in 'switch -d @{-1}' 'switch -q topic' 'switch -q main' 'checkout @{-1}@{u}' 'switch -c n1 topic@{u}' 'switch -q main' 'switch -C main' 'checkout -B main' 'switch -t -c n2 @{-2}'; do $G $c 2>&1; echo "$c rc=$?"; done; cut -f2 .git/logs/HEAD; tail -n 1 .git/logs/refs/heads/n1 .git/logs/refs/heads/n2 | cut -f2
+
+=== check word-follow-before state
+seed; git branch -q other; git switch -qc topic; echo t > g; git add g; git commit -qm t; git update-ref refs/remotes/far/x main; git config remote.far.url x; git config remote.far.fetch '+refs/heads/*:refs/remotes/far/*'; git switch -q other; git branch -q -u main; git switch -q main; for c in 'switch -C other topic' 'switch -C other far/x' 'switch -C topic main' 'checkout --orphan zz'; do git config branch.zz.remote .; git config branch.zz.merge refs/heads/main; $G $c 2>&1; echo "$c rc=$?"; done; cat .git/config
+
+=== check word-track-nothing state
+seed; git branch -q other; git switch -qc topic; echo t > g; git add g; git commit -qm t; git update-ref refs/remotes/far/x main; git config remote.far.url x; git config remote.far.fetch '+refs/heads/*:refs/remotes/far/*'; git switch -q other; git branch -q -u main; git switch -q main; $G checkout -t 2>&1; echo rc=$?; $G checkout -t -- 2>&1; echo rc=$?
+
+=== refuse word-by-date
+seed; git branch -q other; git switch -qc topic; echo t > g; git add g; git commit -qm t; git update-ref refs/remotes/far/x main; git config remote.far.url x; git config remote.far.fetch '+refs/heads/*:refs/remotes/far/*'; git switch -q other; git branch -q -u main; git switch -q main; 
+--- then
+$G checkout 'topic@{yesterday}' f
+
+=== refuse word-base-of-two
+seed; git branch -q other; git switch -qc topic; echo t > g; git add g; git commit -qm t; git update-ref refs/remotes/far/x main; git config remote.far.url x; git config remote.far.fetch '+refs/heads/*:refs/remotes/far/*'; git switch -q other; git branch -q -u main; git switch -q main; 
+--- then
+$G switch -d main...topic

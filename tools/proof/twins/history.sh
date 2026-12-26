@@ -160,10 +160,9 @@ $G commit -qam two
 === check bare-with-worktrees
 seed; far; cd ..; git clone -q --bare "ssh://x$PWD/far" p.git; cd p.git; git worktree add -q ../p1 main; cd ../p1; echo 2 > f; $G commit -qam two; [ $? = 0 ] && echo rc=0 || echo rc=bad; git log --format=%s; $G push -q origin main; [ $? = 0 ] && echo rc=0 || echo rc=bad; git reflog main | wc -l
 
-=== refuse branch-delete-then-remake-reflog
-seed; git branch a; $G branch -m a b; git reflog b --format=%gs; $G branch -m b a/c; echo rc=$?
---- then
-$G branch -m a/c a
+=== check branch-delete-then-remake-reflog state
+{ seed; git branch a; $G branch -m a b; git reflog b --format=%gs; $G branch -m b a/c; echo rc=$?; } >/dev/null 2>&1
+$G branch -m a/c a 2>&1; echo rc=$?
 
 === refuse rename-merge-config
 seed; far; git switch -qc t; git push -q -u origin t 2>/dev/null; $G branch -m t u; git config branch.u.merge; git config --get-regexp "branch.t"
@@ -239,10 +238,9 @@ seed; far; cd ..; git clone -q --bare "ssh://x$PWD/far" m.git; cd m.git; $G fetc
 === check fetch-middle-star
 seed; far; git config remote.origin.fetch "+refs/heads/ma*:refs/remotes/origin/ma*"; git update-ref -d refs/remotes/origin/main; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git for-each-ref --format="%(refname)"
 
-=== refuse branch-list-name
-seed
---- then
-$G branch --list topic
+=== check branch-list-name state
+{ seed; } >/dev/null 2>&1
+$G branch --list topic 2>&1; echo rc=$?
 
 === refuse branch-remote-name
 seed; far

@@ -10,7 +10,7 @@ for sig in INT TERM HUP; do
       kill -$sig -- -$pid 2>/dev/null; wait $pid 2>/dev/null; rc=$?
       why=
       [ $rc != 0 ] || why="$why said-done"
-      [ -z "$(find .git -name '*.lock' ! -name bgit.lock)" ] || why="$why lock-left"
+      [ -z "$(find .git -name '*.lock')" ] || why="$why lock-left"
       [ "$(git log -1 --format=%s)" = base ] || why="$why committed"
       rm .git/hooks/$hook; git commit -qam next >/dev/null 2>&1 || why="$why git-blocked"
       if [ -z "$why" ]; then echo "ok    $sig during $hook, commit $flags (rc $rc)"; else echo "FAIL  $sig during $hook, commit $flags:$why rc $rc $(head -2 "$Z/out")"; FAILED=1; fi

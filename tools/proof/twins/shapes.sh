@@ -98,7 +98,6 @@ seed; git switch -qc o; echo 1 > d; git add .; git commit -qm d; git switch -q m
 --- then
  "$G" switch o
 
-=== refuse untracked-ignored
-seed; git switch -qc o; echo 1 > i; git add i; git commit -qm i; git switch -q main; echo i > .git/info/exclude; echo mine > i 
---- then
- "$G" switch o
+=== check untracked-ignored state
+{ seed; git switch -qc o; echo 1 > i; git add i; git commit -qm i; git switch -q main; echo i > .git/info/exclude; echo mine > i; } >/dev/null 2>&1
+"$G" switch o 2>&1; echo rc=$?

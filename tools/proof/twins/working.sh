@@ -58,25 +58,21 @@ seed; echo 1 > g; git add g; git commit -qm g; git switch -qc o; echo o > f; git
 === check restore-staged-unmerged state 
 seed; git switch -qc o; echo o > f; git commit -qam o; git switch -q main; echo m > f; git commit -qam m; git merge o >/dev/null 2>&1; "$G" restore --staged f >/dev/null 2>&1; rc
 
-=== refuse restore-staged-unborn
-git init -q -b main .; echo v > f; git add f; echo w > f 
---- then
- "$G" restore --staged f
+=== check restore-staged-unborn state
+{ git init -q -b main .; echo v > f; git add f; echo w > f; } >/dev/null 2>&1
+"$G" restore --staged f 2>&1; echo rc=$?
 
-=== refuse restore-staged-sparse
-seed; echo v2 > f; git commit -qam two; git update-index --skip-worktree f 
---- then
- "$G" restore --source=HEAD~ --staged f
+=== check restore-staged-sparse state
+{ seed; echo v2 > f; git commit -qam two; git update-index --skip-worktree f; } >/dev/null 2>&1
+"$G" restore --source=HEAD~ --staged f 2>&1; echo rc=$?
 
-=== refuse restore-gone-assumed
-seed; echo n > n; git add n; git commit -qm n; git update-index --assume-unchanged n; echo draft > n 
---- then
- "$G" restore --source=HEAD~ -- n
+=== check restore-gone-assumed state
+{ seed; echo n > n; git add n; git commit -qm n; git update-index --assume-unchanged n; echo draft > n; } >/dev/null 2>&1
+"$G" restore --source=HEAD~ -- n 2>&1; echo rc=$?
 
-=== refuse restore-gone-skipped
-seed; echo n > n; git add n; git commit -qm n; git update-index --skip-worktree n; echo draft > n 
---- then
- "$G" restore --source=HEAD~ -- n
+=== check restore-gone-skipped state
+{ seed; echo n > n; git add n; git commit -qm n; git update-index --skip-worktree n; echo draft > n; } >/dev/null 2>&1
+"$G" restore --source=HEAD~ -- n 2>&1; echo rc=$?
 
 === refuse add-outside
 seed; echo secret > ../k 
@@ -167,10 +163,9 @@ seed; git switch -qc o; echo o > o; git add o; git commit -qm o; git switch -q m
 --- then
  "$G" switch third
 
-=== refuse checkout-new-merging
-seed; git switch -qc o; echo o > o; git add o; git commit -qm o; git switch -q main; git branch third; echo m > m; git add m; git commit -qm m; git merge --no-commit o >/dev/null 2>&1 
---- then
- "$G" checkout -b new
+=== check checkout-new-merging state
+{ seed; git switch -qc o; echo o > o; git add o; git commit -qm o; git switch -q main; git branch third; echo m > m; git add m; git commit -qm m; git merge --no-commit o >/dev/null 2>&1; } >/dev/null 2>&1
+"$G" checkout -b new 2>&1; echo rc=$?
 
 === refuse switch-picking
 seed; git switch -qc o; echo o > o; git add o; git commit -qm o; git switch -q main; git branch third; echo m > m; git add m; git commit -qm m; git cherry-pick -n o >/dev/null 2>&1; git rev-parse o > .git/CHERRY_PICK_HEAD 
@@ -182,10 +177,9 @@ seed; git switch -qc o; echo o > o; git add o; git commit -qm o; git switch -q m
 --- then
  "$G" switch third
 
-=== refuse force-conflict
-seed; git switch -qc o; echo o > o; git add o; git commit -qm o; git switch -q main; git branch third; echo m > m; git add m; git commit -qm m; echo other > o; git add o; git commit -qm c; git merge o >/dev/null 2>&1 
---- then
- "$G" checkout -f third
+=== check force-conflict state
+{ seed; git switch -qc o; echo o > o; git add o; git commit -qm o; git switch -q main; git branch third; echo m > m; git add m; git commit -qm m; echo other > o; git add o; git commit -qm c; git merge o >/dev/null 2>&1; } >/dev/null 2>&1
+"$G" checkout -f third 2>&1; echo rc=$?
 
 === refuse ita-switch-f
 seed; git branch o; echo precious > n; git add -N n 
@@ -200,10 +194,9 @@ seed; git switch -qc o; echo o > n; git add n; git commit -qm n; git switch -q m
 === check ita-switch-elsewhere state 
 seed; git branch o; echo precious > n; git add -N n; "$G" switch o >/dev/null 2>&1; rc
 
-=== refuse sparse-switch
-seed; git branch o; mkdir a b; echo 1 > a/1; echo 2 > b/2; git add .; git commit -qm ab; git switch -q o; git sparse-checkout set a >/dev/null 2>&1 
---- then
- "$G" switch main
+=== check sparse-switch state
+{ seed; git branch o; mkdir a b; echo 1 > a/1; echo 2 > b/2; git add .; git commit -qm ab; git switch -q o; git sparse-checkout set a >/dev/null 2>&1; } >/dev/null 2>&1
+"$G" switch main 2>&1; echo rc=$?
 
 === refuse sparse-add
 seed; mkdir a b; echo 1 > a/1; echo 2 > b/2; git add .; git commit -qm ab; git sparse-checkout set a >/dev/null 2>&1; mkdir -p b; echo n > b/new 
@@ -265,3 +258,6 @@ seed; git branch o; echo n > n; git add n; git commit -qm n; git worktree add -q
 seed; echo v > f; git add f; touch .git/index.lock 
 --- then
  "$G" restore --staged --worktree f
+
+=== check old-gc-log state
+for v in 5.days 2.days never now; do rm -rf .git; git init -q -b main; echo a > a; git add a; git commit -qm a; git repack -q; echo b > b; git add b; git commit -qm b; git repack -q; echo why > .git/gc.log; python3 -c "import os, time; t = time.time() - 345600; os.utime('.git/gc.log', (t, t))"; "$G" -c gc.autopacklimit=1 -c gc.logexpiry="$v" gc --auto 2>&1 | grep -v "Auto\|See" | head -3; sleep 1; ls .git/objects/pack/*.pack | wc -l; done; rm -rf .git; git init -q -b main; git commit -q --allow-empty -m x

@@ -20,7 +20,7 @@ print(rc)
 sys.exit(0 if ok else 1)
 PY
     ok=$?
-    [ $ok = 0 ] && [ -z "$(find .git -name '*.lock' ! -name bgit.lock)" ] && [ "$(git branch --show-current)" = o ] && echo "ok    $sig $how" || { echo "FAIL  $sig $how: $(git branch --show-current) $(find .git -name '*.lock')"; FAILED=1; }
+    [ $ok = 0 ] && [ -z "$(find .git -name '*.lock')" ] && [ "$(git branch --show-current)" = o ] && echo "ok    $sig $how" || { echo "FAIL  $sig $how: $(git branch --show-current) $(find .git -name '*.lock')"; FAILED=1; }
     cd "$Z"
   done
 done

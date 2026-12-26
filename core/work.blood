@@ -20,11 +20,6 @@ pub struct Saved {
     pub skipped: Vec<str>
 }
 
-pub struct Restored {
-    pub from: git.Oid
-    pub saved: Saved
-}
-
 pub fn Place.ref_name(p: Place) -> str { "refs/heads/${p.branch}" }
 
 pub fn open(dir: str) -> Place needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -35,7 +30,7 @@ pub fn open(dir: str) -> Place needs { std.sys.Fs, std.sys.Env } fails { bgit.Re
     }
     if repo.root.is_empty() { fail bgit.Refusal { code: "not-found", message: "$named is inside a bare repository, which has no folder of files to keep" } }
     if !(repo.object_format()? is .Sha1) { fail bgit.Refusal { code: "unsupported", message: "this repository uses SHA-256 names, which bgit does not write" } }
-    let .Some(branch) = git.refs.head_branch(repo)? else { fail bgit.Refusal { code: "detached", message: "this folder is on an old version, not a branch; switch to a branch first" } }
+    let .Some(branch) = bgit.names.branch(repo) else { fail bgit.Refusal { code: "detached", message: "this folder is on an old version, not a branch; switch to a branch first" } }
     let config = bgit.config.local(repo)
     if std.sys.Fs.exists(bgit.join(repo.common_dir, "shallow"))? || bgit.config.get(config, "extensions", "partialclone") is .Some(_) {
         fail bgit.Refusal { code: "unsupported", message: "this folder holds only part of its history; run git fetch --unshallow first" }
@@ -90,147 +85,77 @@ pub fn set_server(repo: git.Repo, url: str, branch: str) -> bool needs { std.sys
 
 pub fn server_of(repo: git.Repo) -> Option<str> needs { std.sys.Fs, std.sys.Env } { bgit.config.get(bgit.config.all(repo), "remote.origin", "url") }
 
-priv fn claim(repo: git.Repo, held: std.os.Fd) -> str needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { bgit.refs.lock_file(repo, held, repo.index_path())? }
-
-priv fn fill(
-    p: Place, held: std.os.Fd, lock: str, mut store: git.object.Store, plan: bgit.lay.Plan, new: Vec<bgit.folder.File>, x: bgit.index.Index,
-) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    errdefer bgit.refs.unlock(held, lock)
-    whole(mut store, plan.changes, new)?
-    if bgit.refs.read(p.repo, p.ref_name())? != p.head { fail bgit.Refusal { code: "conflict", message: "Git moved ${p.branch} while bgit was working; nothing was changed, so try again" } }
-    bgit.lay.apply(p.repo, held, mut store, plan, new)?
-    relisted(p.repo, x, plan, new)?
-}
-
-priv fn bytes(path: str) -> Vec<u8> {
-    let out: Vec<u8> = []
-    out.push_str(path)
-    out
-}
-
-priv fn relisted(repo: git.Repo, x: bgit.index.Index, plan: bgit.lay.Plan, new: Vec<bgit.folder.File>) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
-    let unmade = !std.sys.Fs.exists(repo.index_path())?
-    let edits: Vec<bgit.stage.Edit> = []
-    let coming: Set<str> = Set.new()
-    for c in plan.changes { if c.what == "removed" { edits.push(.Cut { path: bytes(c.path) }) } else { let _ = coming.insert(c.path.clone()) } }
-    let wrote = plan.written()
-    for i in 0..new.len() {
-        if !unmade && !coming.contains(new[i].path) { continue }
-        let st = std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
-        if wrote.contains(i) { st = std.sys.Fs.lstat(bgit.join(repo.root, new[i].path))? }
-        edits.push(.Put { fresh: bgit.stage.Fresh { path: bytes(new[i].path), id: bgit.Id.of(new[i].oid), mode: new[i].mode, st } })
-    }
-    let cache = bgit.tree.Cache.read(x.cache)
-    let next = bgit.stage.apply(x, move edits, mut cache)
-    next.sound()?
-    bgit.stage.owned(repo.root, mut next)
-    bgit.stage.smudge(repo, mut next)
-    next.write(cache.bytes())
-}
-
 priv fn alone(path: str) -> bgit.Refusal {
     bgit.Refusal { code: "unsaved", message: "$path is staged in a version that is in no commit, so nothing was changed; commit it with git commit, or drop it with git restore --staged" }
 }
 
-priv fn undisturbed(x: bgit.index.Index, folds: bool, changes: Vec<bgit.folder.Change>, old: Vec<bgit.folder.File>, new: Vec<bgit.folder.File>) fails { bgit.Refusal } {
-    let versions: Map<str, Vec<bgit.folder.File>> = Map.new()
-    let leaving: Set<str> = Set.new()
-    for c in changes {
-        versions.insert(c.path.clone(), [])
-        if c.what == "removed" { let _ = leaving.insert(c.path.clone()) }
-    }
-    for i in 0..old.len() + new.len() {
-        let f = if i < old.len() { old[i].clone() } else { new[i - old.len()].clone() }
-        let .Some(list) = versions.remove(f.path) else { continue }
-        list.push(f.clone())
-        versions.insert(f.path.clone(), move list)
-    }
-    let alike: Map<str, str> = Map.new()
-    if folds {
-        for i in 0..x.entries.len() {
-            let name = std.text.from_utf8_lossy(x.path(i))
-            if !leaving.contains(name) { alike.insert(std.text.ascii_lower_str(name), name.clone()) }
-        }
-    }
-    for c in changes {
-        let known = versions.get_cloned(c.path) ?? []
-        if x.find(c.path) is .Some(k) {
-            let e = x.entries[k]
-            if e.assumed() || e.skipped() { fail bgit.Refusal { code: "unsupported", message: "${c.path} is marked assume-unchanged or skip-worktree, so nothing was changed; use git for this one" } }
-            if !known.any({ f => f.mode == e.mode && bgit.Id.of(f.oid) == e.id }) { fail alone(c.path) }
-        } else if known.len() == 2 {
-            fail bgit.Refusal { code: "unsaved", message: "${c.path} is staged to be removed, so nothing was changed; commit that with git commit, or drop it with git restore --staged" }
-        }
-        if c.what == "removed" { continue }
-        if alike.lookup(std.text.ascii_lower_str(c.path)) is .Some(name) { if name != c.path { fail alone(name) } }
-        for i in 0..c.path.len() { if c.path.byte(i) == '/' && !leaving.contains(c.path[0..i]) && x.find(c.path[0..i]).is_some() { fail alone(c.path[0..i]) } }
-        let j = x.floor("${c.path}/")
-        while j < x.entries.len() && x.path(j).starts_with("${c.path}/") {
-            let name = std.text.from_utf8_lossy(x.path(j))
-            if !leaving.contains(name) { fail alone(name) }
-            j += 1
-        }
-    }
+priv fn tree_of(v: bgit.vault.Vault, mut r: bgit.vault.Reader, version: Option<git.Oid>) -> bgit.Id needs { std.sys.Fs } fails { bgit.Refusal } {
+    let .Some(id) = version else { return bgit.NONE }
+    bgit.names.peel(v, mut r, bgit.Id.of(id), bgit.vault.TREE)?
 }
 
-priv fn planned(repo: git.Repo, x: bgit.index.Index, old: Vec<bgit.folder.File>, new: Vec<bgit.folder.File>) -> bgit.lay.Plan needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
-    if x.entries.any({ e => e.stage() != 0 }) { fail bgit.Refusal { code: "merging", message: "Git is in the middle of a merge here; finish or abort it first" } }
-    let plan = bgit.lay.plan(repo.root, old, new)?
-    if plan.blocked.len() > 0 { fail bgit.Refusal { code: "unsaved", message: blocked_text(plan.blocked) } }
-    if std.sys.Fs.exists(repo.index_path())? { undisturbed(x, bgit.plant.folds(repo.root), plan.changes, old, new)? }
+priv fn settled(plan: bgit.turn.Plan, x: bgit.index.Index, known: Vec<bgit.folder.File>) fails { bgit.Refusal } {
+    let mine = plan.blocked.staged.clone()
+    for name in plan.blocked.edited { mine.push(name.clone()) }
+    for name in mine {
+        let .Some(k) = x.find(name) else { fail bgit.Refusal { code: "unsaved", message: "$name is staged to be removed, so nothing was changed; commit that with git commit, or drop it with git restore --staged" } }
+        if !known.any({ f => f.path == name && f.mode == x.entries[k].mode && bgit.Id.of(f.oid) == x.entries[k].id }) { fail alone(name) }
+    }
+    let n = plan.blocked.count()
+    if n > 0 { fail bgit.Refusal { code: "unsaved", message: "${plan.blocked.first()}${if n > 1 { " and ${n - 1} more" } else { "" }} has changes that are not saved; run bgit save first" } }
+}
+
+priv fn planned(p: Place, v: bgit.vault.Vault, mut r: bgit.vault.Reader, x: bgit.index.Index, to: git.Oid, old: Vec<bgit.folder.File>, new: Vec<bgit.folder.File>) -> bgit.turn.Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    if bgit.turn.calm(x).len() > 0 { fail bgit.Refusal { code: "merging", message: "Git is in the middle of a merge here; finish or abort it first" } }
+    let plan = bgit.turn.between(p.repo, v, x, tree_of(v, mut r, p.head)?, tree_of(v, mut r, .Some(to))?, false)?
+    let known = old.clone()
+    for f in new { known.push(f.clone()) }
+    settled(plan, x, known)?
     plan
 }
 
-priv fn whole(mut store: git.object.Store, changes: Vec<bgit.folder.Change>, files: Vec<bgit.folder.File>) needs { std.sys.Fs } fails { bgit.Refusal } {
-    let coming: Set<str> = Set.new()
-    for c in changes { let _ = coming.insert(c.path.clone()) }
-    for f in files {
-        if f.mode != bgit.folder.NESTED && !store.exists(f.oid) { fail bgit.Refusal { code: "damaged", message: "the saved copy of ${f.path} is missing (${f.oid.to_hex()}), so nothing was recorded or changed${bgit.MEND}" } }
-        if f.mode == bgit.folder.NESTED || !coming.contains(f.path) { continue }
-        let got = try { store.read(f.oid)? } catch {
-            std.sys.IoError { kind, path } => fail bgit.Refusal { code: "failed", message: "$path: ${kind.message()}, so nothing was recorded or changed" },
-            e => fail bgit.Refusal { code: "damaged", message: "the saved copy of ${f.path} cannot be used (${bgit.wrong(e).message}), so nothing was recorded or changed" },
-        }
-        if !(got.kind is .Blob) || git.Oid.hash_object(.Sha1, .Blob, got.data) != f.oid { fail bgit.Refusal { code: "damaged", message: "the saved copy of ${f.path} is damaged (${f.oid.to_hex()}), so nothing was recorded or changed${bgit.MEND}" } }
-    }
-}
-
-priv fn lay_down(
-    p: Place, held: std.os.Fd, lock: str, mut store: git.object.Store, plan: bgit.lay.Plan, new: Vec<bgit.folder.File>, x: bgit.index.Index, to: git.Oid,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let index = fill(p, held, lock, mut store, plan, new, x)?
-    bgit.refs.seal(lock, p.repo.index_path(), index)?
-    let _ = bgit.refs.change(p.repo, mut store, held, p.ref_name(), p.head, .Some(to))?
-    bgit.refs.finish(held)?
-}
-
-priv fn blocked_text(names: Vec<str>) -> str {
-    let some = names[0].clone()
-    if names.len() > 1 { some = "$some and ${names.len() - 1} more" }
-    "$some has changes that are not saved; run bgit save first"
-}
-
-pub fn preview(p: Place, from: git.Repo, to: git.Oid) -> Vec<bgit.folder.Change> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+pub fn preview(p: Place, from: git.Repo, to: git.Oid) -> Vec<bgit.folder.Change> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     quiet(p.repo)?
     let store = git.object.Store.open(from)?
-    planned(p.repo, bgit.index.read(p.repo.git_dir)?, bgit.folder.flatten(mut store, p.head)?, bgit.folder.flatten(mut store, .Some(to))?)?.changes.clone()
-}
-
-pub fn switch_to(p: Place, held: std.os.Fd, to: git.Oid) -> Vec<bgit.folder.Change> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    quiet(p.repo)?
-    let store = git.object.Store.open(p.repo)?
-    let lock = ""
-    defer if !lock.is_empty() { bgit.refs.unlock(held, lock) }
-    bgit.refs.begin(held)?
-    lock = claim(p.repo, held)?
-    let x = bgit.index.read(p.repo.git_dir)?
     let old = bgit.folder.flatten(mut store, p.head)?
     let new = bgit.folder.flatten(mut store, .Some(to))?
-    let plan = planned(p.repo, x, old, new)?
-    let mine = lock.clone()
-    lock = ""
-    lay_down(p, held, mine, mut store, plan, new, x, to)?
-    plan.changes.clone()
+    let v = bgit.vault.open(from.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let _ = planned(p, v, mut r, bgit.index.read(p.repo.git_dir)?, to, old, new)?
+    bgit.folder.compare(old, new)
+}
+
+priv fn carried(p: Place, mut store: git.object.Store, to: git.Oid, old: Vec<bgit.folder.File>, new: Vec<bgit.folder.File>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let lock = bgit.lock.take(p.repo.index_path())?
+    errdefer lock.drop()
+    let x = bgit.index.read(p.repo.git_dir)?
+    let v = bgit.vault.open(p.repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let plan = planned(p, v, mut r, x, to, old, new)?
+    for w in plan.writes { if w.mode != bgit.index.LINK { let _ = r.proven(v, w.id)? } }
+    plan.ready(p.repo, v)?
+    let changes: Vec<bgit.refs.Change> = [bgit.refs.Change { name: p.ref_name(), old: .Some(if p.head is .Some(h) { .Some(bgit.Id.of(h)) } else { .None }), new: .Some(bgit.Id.of(to)) }]
+    if p.head is .Some(was) { if !bgit.graph.reaches(mut store, to, was)? { changes.push(bgit.refs.Change { name: bgit.refs.kept_as(p.ref_name(), was), new: .Some(bgit.Id.of(was)) }) } }
+    let reserved = bgit.refs.reserve(p.repo, "", changes)?
+    errdefer reserved.drop()
+    let cache = bgit.tree.Cache.read(x.cache)
+    let fresh = plan.carry(p.repo, v, x)?
+    let next = plan.entered(p.repo.root, x, move fresh, mut cache)
+    bgit.stage.fill(p.repo, lock, mut next, cache)?
+    lock.land()?
+    reserved.land()?
+}
+
+pub fn switch_to(p: Place, held: std.os.Fd, to: git.Oid) -> Vec<bgit.folder.Change> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    quiet(p.repo)?
+    let _ = std.sys.Fs.size(held)?
+    let store = git.object.Store.open(p.repo)?
+    let old = bgit.folder.flatten(mut store, p.head)?
+    let new = bgit.folder.flatten(mut store, .Some(to))?
+    carried(p, mut store, to, old, new)?
+    bgit.folder.compare(old, new)
 }
 
 pub fn find(repo: git.Repo, mut store: git.object.Store, name: str) -> Option<git.Oid> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -256,22 +181,10 @@ priv fn placed(base: str, word: str) -> str fails { bgit.Refusal } {
     if whole == "." { "" } else if whole.ends_with("/") { whole[0..whole.len() - 1].clone() } else { whole }
 }
 
-pub fn restore(dir: str, from: git.Oid, paths: Vec<str>, dry: bool, people: str) -> Saved needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let first = open(dir)?
-    let held = if dry { std.sys.Fs.open(first.repo.common_dir, .Read)? } else { bgit.refs.hold(first.repo)? }
-    defer std.sys.Fs.close_quiet(move held)
-    let had = bgit.guard.holding(first.repo.packs_dir())
-    defer bgit.guard.release(first.repo.packs_dir(), had)
+pub fn restore(dir: str, from: git.Oid, paths: Vec<str>, dry: bool, people: str) -> Saved needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let p = open(dir)?
     quiet(p.repo)?
     let store = git.object.Store.open(p.repo)?
-    let lock = ""
-    defer if !lock.is_empty() { bgit.refs.unlock(held, lock) }
-    if !dry {
-        bgit.refs.begin(held)?
-        lock = claim(p.repo, held)?
-    }
-    let x = bgit.index.read(p.repo.git_dir)?
     let old = bgit.folder.flatten(mut store, p.head)?
     let then = bgit.folder.flatten(mut store, .Some(from))?
     let new: Vec<bgit.folder.File> = []
@@ -282,11 +195,8 @@ pub fn restore(dir: str, from: git.Oid, paths: Vec<str>, dry: bool, people: str)
     for f in then { if every || asked.any({ a => under(f.path, a) }) { new.push(f.clone()) } }
     for f in old { if !every && !asked.any({ a => under(f.path, a) }) { new.push(f.clone()) } }
     new.sort_by { a, b => a.path.cmp(b.path) }
-    let plan = planned(p.repo, x, old, new)?
-    if plan.changes.len() == 0 || dry {
-        if !dry { bgit.refs.finish(held)? }
-        return Saved { version: p.head, changed: plan.changes.len() > 0, changes: plan.changes.clone(), skipped: [] }
-    }
+    let changes = bgit.folder.compare(old, new)
+    if changes.len() == 0 || dry { return Saved { version: p.head, changed: changes.len() > 0, changes, skipped: [] } }
     let sink = bgit.sink.Sink.new(true)
     let tree = bgit.folder.trees(p.repo, store, mut sink, new)?
     let up = if p.head is .Some(h) { "parent ${h.to_hex()}\n" } else { "" }
@@ -294,17 +204,9 @@ pub fn restore(dir: str, from: git.Oid, paths: Vec<str>, dry: bool, people: str)
     let id = git.Oid.hash_object(.Sha1, .Commit, text)
     sink.put(p.repo, store, id, .Commit, move text)?
     sink.settle(p.repo, store)?
-    let before: Set<git.Oid> = Set.new()
-    for f in old { let _ = before.insert(f.oid) }
-    let v = bgit.vault.open(p.repo.objects_dir())?
-    defer bgit.vault.close(move v)
-    let r = bgit.vault.Reader.new()
-    for f in new { if f.mode != bgit.folder.NESTED && !before.contains(f.oid) { let _ = r.proven(v, bgit.Id.of(f.oid))? } }
     let ready = git.object.Store.open(p.repo)?
-    let mine = lock.clone()
-    lock = ""
-    lay_down(p, held, mine, mut ready, plan, new, x, id)?
-    Saved { version: .Some(id), changed: true, changes: plan.changes.clone(), skipped: [] }
+    carried(p, mut ready, id, old, new)?
+    Saved { version: .Some(id), changed: true, changes, skipped: [] }
 }
 
 pub fn describe(mut store: git.object.Store, id: git.Oid) -> Version needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {

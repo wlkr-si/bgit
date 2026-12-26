@@ -40,3 +40,9 @@ $G push -q origin main t9; $G push -q -d origin t9
 
 === step push-no-verify
 echo three >> a; git commit -qam three; NO=1 $G push -q --no-verify origin main; echo "rc $?"; git -C ../far log --oneline | wc -l
+
+=== check hooks-that-cannot-run state
+git init -q -b main; echo base > f; git add f; git commit -qm base; mkdir -p .git/hooks; for h in pre-commit commit-msg prepare-commit-msg post-commit post-checkout post-rewrite; do echo exit 0 > .git/hooks/$h; chmod -x .git/hooks/$h; done; echo x >> f; "$G" add f 2>&1; "$G" commit -m x 2>&1; "$G" commit --amend -m y 2>&1; "$G" switch -c n 2>&1; "$G" checkout main 2>&1; echo q > f; "$G" restore f 2>&1; "$G" -c advice.ignoredHook=false commit --allow-empty -m z 2>&1; "$G" commit --allow-empty -n -m z 2>&1
+
+=== check index-hook-that-cannot-run state
+git init -q -b main; echo base > f; git add f; git commit -qm base; mkdir -p .git/hooks; echo exit 0 > .git/hooks/post-index-change; chmod -x .git/hooks/post-index-change; echo x >> f; "$G" add f 2>&1; echo n > n; "$G" add -A 2>&1; "$G" restore --staged n 2>&1
