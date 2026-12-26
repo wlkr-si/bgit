@@ -938,6 +938,8 @@ pub struct Claimed {
     priv real: str
     priv lock: str
     priv inside: bool
+    priv own: Option<bgit.ledger.Mark>
+    priv desk: bgit.ledger.Desk
 }
 
 pub fn claim(repo: git.Repo, held: std.os.Fd, path: str) -> Claimed needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
@@ -947,6 +949,9 @@ pub fn claim(repo: git.Repo, held: std.os.Fd, path: str) -> Claimed needs { std.
     let home = if linked { std.path.resolve(repo.common_dir)? } else { repo.common_dir.clone() }
     let inside = real.starts_with("$home/")
     let lock = "$real.lock"
+    let own: Option<bgit.ledger.Mark> = .None
+    let desk = bgit.ledger.desk(repo, held)?
+    errdefer desk.close(false)
     if inside {
         lock = bgit.refs.lock_file(repo, held, bgit.join(repo.common_dir, real[home.len() + 1..real.len()]))?
     } else {
@@ -954,11 +959,15 @@ pub fn claim(repo: git.Repo, held: std.os.Fd, path: str) -> Claimed needs { std.
             std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => fail bgit.Refusal { code: "busy", message: "another program is writing the settings; if none is, remove $lock" },
             _ => ?,
         }
+        own = .Some(bgit.ledger.mark(lock, false)?)
     }
-    Claimed { real, lock, inside }
+    Claimed { real, lock, inside, own, desk }
 }
 
-pub fn free(held: std.os.Fd, c: Claimed) needs { std.sys.Fs, bgit.mark.Mark } { if c.inside { bgit.refs.unlock(held, c.lock) } else { std.sys.Fs.remove(c.lock) ?? () } }
+pub fn free(held: std.os.Fd, c: Claimed) needs { std.sys.Fs, bgit.mark.Mark } {
+    c.desk.close(false)
+    if c.own is .Some(m) { if bgit.ledger.same(m) { std.sys.Fs.remove(c.lock) ?? () } } else { bgit.refs.unlock(held, c.lock) }
+}
 
 pub fn drafted(c: Claimed, edits: Vec<Edit>) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } { redone(whole(c.real)?, edits)? }
 
@@ -975,25 +984,22 @@ priv fn redone(old: [u8], edits: Vec<Edit>) -> Vec<u8> fails { bgit.Refusal } {
 }
 
 pub fn land(c: Claimed, new: [u8]) -> bool needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
-    let real = c.real.clone()
-    let there = std.sys.Fs.exists(real)?
-    if whole(real)?.view_of().eq(new) { return false }
-    let draft = "$real.bgit-new"
-    std.sys.Fs.remove(draft) ?? ()
-    if there { let _ = std.sys.Fs.copy_file(real, draft)? }
-    let fd = std.sys.Fs.open(draft, if there { std.sys.OpenHow.Truncate } else { std.sys.OpenHow.CreateNew })?
+    let there = std.sys.Fs.exists(c.real)?
+    if whole(c.real)?.view_of().eq(new) { return false }
+    let name = c.desk.dir.split("/")
+    let draft = if c.inside { "${c.desk.dir}/config" } else { "${c.real}.${name[name.len() - 1]}" }
+    if there { let _ = std.sys.Fs.copy_file_with(c.real, draft, std.sys.CopyOptions { overwrite: .FailIfExists })? } else { std.sys.Fs.close(std.sys.Fs.open(draft, .CreateNew)?)? }
+    c.desk.list.note([bgit.ledger.mark(draft, false)?])?
+    let fd = std.sys.Fs.open(draft, .Truncate)?
     let wrote: Option<std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, new)?
         std.sys.Fs.sync(fd, .Stable)?
         .None
     } catch { e => .Some(e) }
     std.sys.Fs.close_quiet(move fd)
-    if wrote is .Some(e) {
-        std.sys.Fs.remove(draft) ?? ()
-        fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
-    }
-    std.sys.Fs.rename(draft, real)?
-    bgit.shelf.sync_dir(std.path.parent(real) ?? "/")?
+    if wrote is .Some(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+    std.sys.Fs.rename(draft, c.real)?
+    bgit.shelf.sync_dir(std.path.parent(c.real) ?? "/")?
     true
 }
 
