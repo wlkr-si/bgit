@@ -116,10 +116,9 @@ priv fn all_under(root: str, x: bgit.index.Index, path: str, mut out: Vec<Vec<u8
     for e in entries { if e.name != ".git" { all_under(root, x, if path.is_empty() { e.name.clone() } else { "$path/${e.name}" }, mut out, depth + 1)? } }
 }
 
-priv fn within(root: str, x: bgit.index.Index, words: Vec<str>) needs { std.sys.Fs } fails { bgit.Refusal } {
-    for w in words {
-        if w.starts_with("/") { fail bgit.Refusal { code: "refused", message: "bgit does not take a path from the root of the disk, as in $w; give it from this folder, or use git" } }
-        if w == ".." || w.starts_with("../") { fail bgit.Refusal { code: "refused", message: "$w is outside the repository" } }
+priv fn within(root: str, x: bgit.index.Index, specs: bgit.spec.Specs) needs { std.sys.Fs } fails { bgit.Refusal } {
+    for one in specs.items {
+        let w = one.text.clone()
         for i in 0..w.len() {
             if w.byte(i) != '/' { continue }
             let above: str = w[0..i].clone()
@@ -133,9 +132,9 @@ priv fn within(root: str, x: bgit.index.Index, words: Vec<str>) needs { std.sys.
 
 priv fn inode(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.inode } catch { std.sys.IoError { .. } => 0 } }
 
-priv fn forced(root: str, x: bgit.index.Index, specs: bgit.spec.Specs, words: Vec<str>) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn forced(root: str, x: bgit.index.Index, specs: bgit.spec.Specs) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { bgit.Refusal } {
     let found: Vec<Vec<u8>> = []
-    if specs.every || specs.globs.len() > 0 { all_under(root, x, "", mut found, 0)? } else { for w in specs.plain { all_under(root, x, w, mut found, 0)? } }
+    if specs.every || specs.globbed() { all_under(root, x, "", mut found, 0)? } else { for one in specs.items { all_under(root, x, one.text, mut found, 0)? } }
     let spelt: Map<str, str> = Map.new()
     let folders: Map<str, str> = Map.new()
     let subs: Map<str, str> = Map.new()
@@ -169,7 +168,7 @@ priv fn forced(root: str, x: bgit.index.Index, specs: bgit.spec.Specs, words: Ve
             }
         }
         if other is .Some(was) {
-            if words.any({ w => w == name }) { fail bgit.Refusal { code: "refused", message: "$name is one file with $was on this disk, and Git has it as $was; name it that way" } }
+            if specs.items.any({ asked => asked.text == name }) { fail bgit.Refusal { code: "refused", message: "$name is one file with $was on this disk, and Git has it as $was; name it that way" } }
             continue
         }
         out.push(one.clone())
@@ -177,11 +176,10 @@ priv fn forced(root: str, x: bgit.index.Index, specs: bgit.spec.Specs, words: Ve
     out
 }
 
-pub fn folder_only(root: str, x: bgit.index.Index, words: Vec<str>) needs { std.sys.Fs } fails { bgit.Refusal } {
-    for w in words {
-        if w.contains("*") || w.contains("?") || w.contains("[") || w.contains("\\") {
-            if !(std.sys.Fs.exists("$root/$w") ?? false) { fail bgit.Refusal { code: "unsupported", message: "bgit does not follow a pattern that ends in a slash, such as $w/; use git for this one" } }
-        }
+pub fn folder_only(root: str, x: bgit.index.Index, specs: bgit.spec.Specs) needs { std.sys.Fs } fails { bgit.Refusal } {
+    for one in specs.items {
+        if !one.slashed { continue }
+        let w = one.text.clone()
         let held = if x.find(w) is .Some(k) { x.entries[k].mode != bgit.index.LINK } else { false }
         let plain = try { !(std.sys.Fs.lstat("$root/$w")?.kind is .Dir) } catch { std.sys.IoError { .. } => false }
         if held || plain { fail bgit.Refusal { code: "not-found", message: "$w is a file, not a folder, so '$w/' matches nothing; nothing was touched" } }
@@ -313,15 +311,8 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
     let loud = asked.has("-v")
     let force = asked.has("-f")
     let specs = bgit.spec.Specs.new()
-    let words: Vec<str> = []
-    let slashed: Vec<str> = []
-    for w in asked.words {
-        let one = bgit.cli.look.clean(repo.prefix, w)
-        if w.ends_with("/") && !one.is_empty() { slashed.push(one.clone()) }
-        specs.add(one)
-        words.push(one)
-    }
-    if specs.none() {
+    for w in asked.words { specs.add(repo.prefix, w)? }
+    if specs.items.len() == 0 {
         if !everything && !only_known {
             std.sys.Stdio.eprintln("Nothing specified, nothing added.")
             if advised(repo, "addemptypathspec") { advise(bgit.config.all(repo), "hint: Maybe you wanted to say 'git add .'?\nhint: Disable this message with \"git config set advice.addEmptyPathspec false\"") }
@@ -340,27 +331,26 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
     defer bgit.vault.close(move v)
     let d = if dry { desk(repo)? } else { take(repo, held)? }
     defer leave(held, d)
-    folder_only(repo.root, d.index, slashed)?
-    within(repo.root, d.index, words)?
+    folder_only(repo.root, d.index, specs)?
+    within(repo.root, d.index, specs)?
     shared.habits.spare = bgit.plant.books(v, d.index, unruled(repo.root, d.index)?)?
-    if !specs.every && specs.globs.len() == 0 && words.all({ w => !w.is_empty() && std.bytes.of_str(w).view_of().all({ c => c < 128 }) }) {
-        for w in words { shared.reach.push(if shared.fold { std.text.ascii_lower_str(w) } else { w.clone() }) }
+    if !specs.every && !specs.globbed() && specs.items.all({ one => std.bytes.of_str(one.text).view_of().all({ c => c < 128 }) }) {
+        for one in specs.items { shared.reach.push(if shared.fold { std.text.ascii_lower_str(one.text) } else { one.text.clone() }) }
     }
     let Swept { paths, gone, had, inner, nested, odd } = sweep(repo, d.index, shared, only_known, specs)?
     if odd.len() > 0 { fail bgit.Refusal { code: "unsupported", message: bgit.state.unspeakable(odd[0]) } }
-    if force && !only_known { for one in forced(repo.root, d.index, specs, words)? { if had.insert(one.clone()) { paths.push(one.clone()) } } }
+    if force && !only_known { for one in forced(repo.root, d.index, specs)? { if had.insert(one.clone()) { paths.push(one.clone()) } } }
     if shared.compose && paths.any({ p => bgit.state.apart(p) && d.index.find(p).is_none() }) { fail bgit.Refusal { code: "unsupported", message: "a new file name is spelled with separate accent marks, which Git joins into one letter; nothing was staged, use git for this one" } }
     let ignored: Vec<str> = []
-    for w in words {
+    for one in specs.items {
+        let w = one.text.clone()
         if w.is_empty() { continue }
-        let one = bgit.spec.Specs.new()
-        one.add(w)
         if had.items_view().any({ p => one.has(p) }) { continue }
         let i = d.index.floor(w)
         if i < d.index.entries.len() && one.has(d.index.path(i)) { continue }
         let j = d.index.floor("$w/")
         if j < d.index.entries.len() && one.has(d.index.path(j)) { continue }
-        if one.globs.len() > 0 {
+        if one.glob {
             let known = false
             for k in 0..d.index.entries.len() { if one.has(d.index.path(k)) { known = true } }
             if known { continue }

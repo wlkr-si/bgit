@@ -1,30 +1,66 @@
 namespace bgit.spec
 
+pub struct Spec {
+    pub text: str
+    pub from: u64
+    pub slashed: bool
+    pub glob: bool
+}
+
 pub struct Specs {
     pub every: bool
-    pub plain: Vec<str>
-    pub globs: Vec<str>
+    pub items: Vec<Spec>
 }
 
-pub fn Specs.new() -> Specs { Specs { every: false, plain: [], globs: [] } }
+priv fn no(message: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: message.clone() } }
 
-pub fn Specs.add(mut s: Specs, path: str) {
-    if path.is_empty() {
-        s.every = true
-        return
+priv fn switched(name: str) -> bool needs { std.sys.Env } {
+    let word = std.text.lower(std.sys.Env.var(name) ?? "")
+    !(word.is_empty() || word == "0" || word == "false" || word == "no" || word == "off")
+}
+
+pub fn read(base: str, word: str) -> Spec needs { std.sys.Env } fails { bgit.Refusal } {
+    let given: u64 = 0
+    for name in ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS"] { if switched(name) { given += 1 } }
+    if switched("GIT_ICASE_PATHSPECS") || given > 1 || (given == 1 && (bgit.compare.patterned(word) || word.starts_with(":"))) { fail no("a GIT_*_PATHSPECS variable is set, which bgit does not follow; use git for this one") }
+    if word.starts_with(":") { fail no("bgit does not know path magic such as $word; use git for this one") }
+    if word.starts_with("/") { fail no("bgit does not take a path from the root of the disk, as in $word; give it from this folder, or use git") }
+    let ends: Vec<u64> = []
+    for i in 0..base.len() { if base.byte(i) == '/' { ends.push(i + 1) } }
+    let depth = ends.len()
+    let least = depth
+    for part in word.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if depth == 0 { fail no("$word is outside this repository") }
+            depth -= 1
+            least = std.num.min(least, depth)
+        } else {
+            depth += 1
+        }
     }
-    if path.contains("*") || path.contains("?") || path.contains("[") || path.contains("\\") { s.globs.push(path.clone()) }
-    s.plain.push(path.clone())
+    let whole = std.path.normalize("$base$word")
+    let text: str = if whole == "." { "" } else if whole.ends_with("/") { whole[0..whole.len() - 1].clone() } else { whole }
+    let from = std.num.min(if least == 0 { 0 } else { ends[least - 1] }, text.len())
+    Spec { from, slashed: !text.is_empty() && (word.ends_with("/") || word.ends_with("/.") || word.ends_with("/..")), glob: bgit.compare.patterned(text[from..text.len()]), text }
 }
 
-pub fn Specs.none(s: Specs) -> bool { !s.every && s.plain.len() == 0 && s.globs.len() == 0 }
-
-pub fn Specs.has(s: Specs, path: [u8]) -> bool {
-    if s.every { return true }
-    for p in s.plain {
-        let want: [u8] = p
-        if path.len() >= want.len() && path.starts_with(want) && (path.len() == want.len() || path[want.len()] == '/') { return true }
-    }
-    for g in s.globs { if bgit.wild.matches(g, path, false, false) { return true } }
-    false
+pub fn Spec.has(s: Spec, path: [u8]) -> bool {
+    let want: [u8] = s.text
+    if want.len() == 0 { return true }
+    if path.starts_with(want) && (path.len() == want.len() || path[want.len()] == '/') { return true }
+    s.glob && path.starts_with(want[0..s.from]) && bgit.wild.matches(want[s.from..want.len()], path[s.from..path.len()], false, false)
 }
+
+pub fn Specs.new() -> Specs { Specs { every: false, items: [] } }
+
+pub fn Specs.add(mut s: Specs, base: str, word: str) needs { std.sys.Env } fails { bgit.Refusal } {
+    let one = read(base, word)?
+    if one.slashed && one.glob { fail no("bgit does not follow a pattern that ends in a slash, such as $word; use git for this one") }
+    if one.text.is_empty() { s.every = true }
+    s.items.push(one)
+}
+
+pub fn Specs.globbed(s: Specs) -> bool { s.items.any({ one => one.glob }) }
+
+pub fn Specs.has(s: Specs, path: [u8]) -> bool { s.every || s.items.any({ one => one.has(path) }) }
