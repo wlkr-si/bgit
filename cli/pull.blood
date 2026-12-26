@@ -62,7 +62,9 @@ pub fn way(settings: str, branch: str, said: bgit.view.words.Read) -> Way fails 
         }
     }
     let open = false
+    let key = "pull.rebase"
     if rebase.is_empty() {
+        if bgit.config.get(settings, "branch.$branch", "rebase").is_some() { key = "branch.$branch.rebase" }
         let own = bgit.cli.pipe.either(bgit.config.get(settings, "branch.$branch", "rebase"), bgit.config.get(settings, "pull", "rebase"))
         if own is .Some(v) { rebase = std.text.lower(v) } else {
             rebase = "false"
@@ -72,7 +74,7 @@ pub fn way(settings: str, branch: str, said: bgit.view.words.Read) -> Way fails 
     match rebase {
         "merges" | "m" | "interactive" | "i" => {},
         other => {
-            let .Some(yes) = bgit.config.truth(other) else { fail fatal("invalid value for 'pull.rebase': '$other'") }
+            let .Some(yes) = bgit.config.truth(other) else { fail fatal("invalid value for '$key': '$other'") }
             rebase = if yes { "true" } else { "false" }
         },
     }
@@ -81,7 +83,7 @@ pub fn way(settings: str, branch: str, said: bgit.view.words.Read) -> Way fails 
 
 priv const CHOOSE: str = "You have divergent branches and need to specify how to reconcile them.\nYou can do so by running one of the following commands sometime before\nyour next pull:\n\n  git config pull.rebase false  # merge\n  git config pull.rebase true   # rebase\n  git config pull.ff only       # fast-forward only\n\nYou can replace \"git config\" with \"git config --global\" to set a default\npreference for all repositories. You can also pass --rebase, --no-rebase,\nor --ff-only on the command line to override the configured default per\ninvocation."
 
-priv const APART: str = "Diverging branches can't be fast-forwarded, you need to either:\n\n\tgit merge --no-ff\n\nor:\n\n\tgit rebase\n\nDisable this message with \"git config set advice.diverging false\""
+priv const ASUNDER: str = "Diverging branches can't be fast-forwarded, you need to either:\n\n\tgit merge --no-ff\n\nor:\n\n\tgit rebase\n\nDisable this message with \"git config set advice.diverging false\""
 
 priv fn nothing(repo: git.Repo, settings: str, branch: str, name: str, words: Vec<str>, rebase: bool) needs { std.sys.Stdio } {
     let _ = repo
@@ -101,12 +103,19 @@ priv fn nothing(repo: git.Repo, settings: str, branch: str, name: str, words: Ve
     std.sys.Stdio.eprintln(text)
 }
 
+pub const FAILED: u8 = 0
+pub const DONE: u8 = 1
+pub const LEVEL: u8 = 2
+pub const AHEAD: u8 = 3
+pub const NOTHING: u8 = 4
+pub const APART: u8 = 5
+pub const WOULD: u8 = 6
+
 pub struct Moved {
     pub code: u8
+    pub ended: u8
     pub old: Option<bgit.Id>
     pub new: bgit.Id
-    pub changed: bool
-    pub ahead: bool
 }
 
 pub fn run(at: bgit.view.look.Where, args: [str], loud: bool) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -116,6 +125,38 @@ pub fn run(at: bgit.view.look.Where, args: [str], loud: bool) -> u8 needs { std.
     brought(at, said, q, "pull${if args.len() > 0 { " " } else { "" }}${std.text.join(args.to_vec(), " ")}", quiet)?.code
 }
 
+priv struct Merge {
+    forward: str
+    verify: bool
+    aside: bool
+    stat: str
+}
+
+priv fn asked_of_merge(settings: str, branch: str, said: bgit.view.words.Read, how: Way) -> Merge fails { bgit.Refusal } {
+    let set = std.text.lower(bgit.config.get(settings, "merge", "ff") ?? "true")
+    let m = Merge { forward: if set == "only" { "--ff-only" } else if bgit.config.truth(set) == .Some(false) { "--no-ff" } else { "" }, verify: bgit.config.yes(settings, "merge", "verifysignatures", false), aside: bgit.config.yes(settings, "merge", "autostash", false), stat: std.text.lower(bgit.config.get(settings, "merge", "stat") ?? "true") }
+    let own = if branch.is_empty() { "" } else { bgit.config.get(settings, "branch.$branch", "mergeoptions") ?? "" }
+    for word in own.split(" ") {
+        match word {
+            "" | "--commit" | "--no-squash" | "--no-edit" | "--no-log" | "--no-signoff" | "--verify" => {},
+            "--ff" | "--no-ff" | "--ff-only" => m.forward = if word == "--ff" { "" } else { word.clone() },
+            "--verify-signatures" => m.verify = true,
+            "--no-verify-signatures" => m.verify = false,
+            "--autostash" => m.aside = true,
+            "--no-autostash" => m.aside = false,
+            "--stat" | "--summary" => m.stat = "true",
+            "-n" | "--no-stat" | "--no-summary" => m.stat = "false",
+            _ => fail refused("branch.$branch.mergeOptions holds $word, which bgit pull does not follow; use git pull"),
+        }
+    }
+    if !how.forward.is_empty() { m.forward = how.forward.clone() }
+    if m.forward == "--ff" { m.forward = "" }
+    m.verify = bgit.cli.fetch.switched(said, "--verify-signatures", "--no-verify-signatures") ?? m.verify
+    if bgit.cli.fetch.switched(said, "--stat", "--no-stat") is .Some(on) { m.stat = if on { "true" } else { "false" } }
+    if m.stat == "compact" { fail refused("merge.stat is compact, which bgit does not draw; use git pull, or add --no-stat") }
+    m
+}
+
 pub fn brought(at: bgit.view.look.Where, said: bgit.view.words.Read, move q: bgit.cli.fetch.Order, asked: str, quiet: bool) -> Moved needs { std.sys.FsSys, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
     if repo.root.is_empty() { fail fatal("this operation must be run in a work tree") }
@@ -123,7 +164,7 @@ pub fn brought(at: bgit.view.look.Where, said: bgit.view.words.Read, move q: bgi
     let branch = git.refs.head_branch(repo)? ?? ""
     let how = way(settings, branch, said)?
     let rebase = how.rebase != "false"
-    let none = Moved { code: 1, old: .None, new: bgit.NONE, changed: false, ahead: false }
+    let none = Moved { code: 1, ended: FAILED, old: .None, new: bgit.NONE }
     if bgit.index.read(repo.git_dir)?.entries.any({ e => e.stage() != 0 }) {
         std.sys.Stdio.eprintln("error: Pulling is not possible because you have unmerged files.")
         if bgit.config.yes(settings, "advice", "resolveconflict", true) { bgit.cli.deal.hint(settings, "Fix them up in the work tree, and then use 'git add/rm <file>'\nas appropriate to mark resolution and make a commit.") }
@@ -136,10 +177,11 @@ pub fn brought(at: bgit.view.look.Where, said: bgit.view.words.Read, move q: bgi
     }
     for name in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] { if std.sys.Fs.exists("${repo.git_dir}/$name")? { fail refused("a rebase, pick or revert is under way, so nothing was touched; finish it with git first") } }
     if bgit.config.get(settings, "diff", "algorithm") is .Some(w) && bgit.lines.way_of(w) is .None { fail bgit.Refusal { code: "unsupported", message: "diff.algorithm is set to something Git does not accept; use git for this one" } }
-    if said.has("--squash") || said.has("-X") || said.has("-s") || (bgit.cli.fetch.switched(said, "--verify-signatures", "--no-verify-signatures") ?? bgit.config.yes(settings, "merge", "verifysignatures", false)) { fail refused("bgit pull only brings a branch forward, so it takes no way of merging and checks no signatures; use git pull") }
+    let merge = asked_of_merge(settings, branch, said, how)?
+    if said.has("--squash") || said.has("-X") || said.has("-s") || merge.verify { fail refused("bgit pull only brings a branch forward, so it takes no way of merging and checks no signatures; use git pull") }
     if bgit.config.get(settings, "pull", "twohead") is .Some(w) && w != "ort" && w != "recursive" { fail refused("pull.twohead is '$w', and bgit pull only brings a branch forward; use git pull") }
     if bgit.config.every(settings, "branch.$branch", "merge").contains("") { fail refused("branch.$branch.merge is empty, which Git does not accept") }
-    let aside = bgit.cli.fetch.switched(said, "--autostash", "--no-autostash") ?? bgit.config.yes(settings, "pull", "autostash", bgit.config.yes(settings, if rebase { "rebase" } else { "merge" }, "autostash", false))
+    let aside = bgit.cli.fetch.switched(said, "--autostash", "--no-autostash") ?? bgit.config.yes(settings, "pull", "autostash", if rebase { bgit.config.yes(settings, "rebase", "autostash", false) } else { merge.aside })
     q.nested = bgit.cli.fetch.alone(repo, settings, said)?
     if rebase || aside { clean_enough(repo, aside || bgit.cli.fetch.has_modules(repo)?)? }
     let old = bgit.names.read(repo, "HEAD")?
@@ -155,12 +197,17 @@ pub fn brought(at: bgit.view.look.Where, said: bgit.view.words.Read, move q: bgi
     let name = words.get_cloned(0) ?? ""
     let m = bgit.cli.fetch.far(repo, settings, name)?
     q.specs = bgit.cli.fetch.specs(words, 1, true)?
+    if !q.same.is_empty() && words.len() == 0 && (bgit.config.every(settings, "branch.$branch", "merge").len() == 0 || bgit.config.get(settings, "branch.$branch", "remote").is_none()) { q.specs = bgit.cli.fetch.specs(["refs/heads/${q.same}"], 0, true)? }
     let forward_only = how.forward == "--ff-only"
-    if !how.open && !forward_only { q.keep_to = if how.forward == "--no-ff" { bgit.cli.fetch.NOTHING_NEW } else { bgit.cli.fetch.STRAIGHT } }
+    if !how.open && !forward_only { q.keep_to = if merge.forward == "--no-ff" { bgit.cli.fetch.NOTHING_NEW } else { bgit.cli.fetch.STRAIGHT } }
+    if words.len() == 0 && (bgit.cli.fetch.switched(said, "--all", "--no-all") ?? bgit.config.yes(settings, "fetch", "all", false)) {
+        let each = bgit.cli.fetch.everywhere(settings)
+        if each.len() != 1 || each[0] != m.name { fail refused("fetch.all is set, so git pull brings from every remote at once and bgit pull from one; use git pull, or add --no-all") }
+    }
     let done = bgit.cli.fetch.attempted(repo, m, q)?
     let d = match move done {
         .Ok(x) => x,
-        .Err(e) => fail bgit.Refusal { code: if e.code == "fatal" { "fatal1" } else { e.code.clone() }, message: e.message.clone() },
+        .Err(e) => fail bgit.Refusal { code: if e.code == "fatal" && !q.mute { "fatal1" } else { e.code.clone() }, message: e.message.clone() },
     }
     if d.code != 0 { return none }
     let heads: Vec<bgit.Id> = []
@@ -172,24 +219,26 @@ pub fn brought(at: bgit.view.look.Where, said: bgit.view.words.Read, move q: bgi
     let r = bgit.vault.Reader.new()
     let tips: Vec<bgit.Id> = []
     for id in heads { if bgit.names.tip(v, mut r, id, "")? is .Some(c) { if !tips.contains(c) { tips.push(c) } } }
-    if heads.len() == 0 {
-        nothing(repo, settings, branch, name, words, rebase)
-        return none
-    }
-    if q.dry { return Moved { code: 0, ..none } }
+    if q.dry && !q.mute { return Moved { code: 0, ..none } }
+    let now = old
     if d.later is .Some(moved) {
         if old is .Some(was) {
             std.sys.Stdio.eprintln("warning: fetch updated the current branch head.\nfast-forwarding your working tree from\ncommit ${was.hex()}.")
-            try { forward(at, v, mut r, old, moved, asked, true, said)? } catch {
+            try { bgit.cli.switch.followed(repo, v, was, moved, d.about)? } catch {
                 bgit.Refusal { code, message } => {
                     if code != "stopped" { fail bgit.Refusal { code, message } }
                     std.sys.Stdio.eprintln(message.trim())
-                    fail refused("git would move $branch all the same and leave your files behind; nothing here was moved, so commit or put aside your changes first")
+                    bgit.refs.move_all(repo, bgit.cli.commit.teller(repo)?, [bgit.refs.Change { name: "refs/heads/$branch", old: .Some(.Some(was)), new: .Some(moved), about: d.about.clone() }])?
+                    fail fatal("Cannot fast-forward your working tree.\nAfter making sure that you saved anything precious from\n$$ git diff ${was.hex()}\noutput, run\n$$ git reset --hard\nto recover.")
                 },
                 _ => ?,
             }
-            old = .Some(moved)
-        } else if tips[0] != moved { fail refused("the branch you are on would be moved to something else than what is pulled; use git pull") }
+            now = .Some(moved)
+        } else if heads.len() > 0 && tips[0] != moved { fail refused("the branch you are on would be moved to something else than what is pulled; use git pull") }
+    }
+    if heads.len() == 0 {
+        if !q.mute { nothing(repo, settings, branch, name, words, rebase) }
+        return Moved { ended: NOTHING, ..none }
     }
     if old.is_none() && heads.len() > 1 { fail fatal("Cannot merge multiple branches into empty head.") }
     if rebase && heads.len() > 1 { fail fatal("Cannot rebase onto multiple branches.") }
@@ -197,30 +246,14 @@ pub fn brought(at: bgit.view.look.Where, said: bgit.view.words.Read, move q: bgi
     let h = bgit.history.History.new()
     h.shallow(v, repo.common_dir)?
     let to = tips[0]
-    if heads[0] != to && how.forward.is_empty() && old.is_some() {
-        let natural = false
-        for t in d.takes { if t.how == bgit.cli.fetch.MERGE && t.from.starts_with("refs/tags/") && bgit.names.read(repo, t.from)? == .Some(t.id) { natural = true } }
-        if !natural { fail refused("git makes a merge for a tag like that one, which bgit does not; use git, or pull --ff-only") }
-    }
     if old is .Some(o) {
         let left: Vec<bgit.Id> = []
         for id in tips { if !bgit.choose.reaches(mut h, v, mut r, o, id)? { left.push(id) } }
-        if left.len() == 0 {
-            bgit.cli.switch.before_this(repo, o)?
-            let replaying = rebase && !forward_only && o != to
-            if replaying {
-                let held: Set<bgit.Id> = Set.new()
-                let copied: Option<str> = bgit.names.copy(settings, m.name, d.takes[0].from) catch { bgit.Refusal { .. } => .None }
-                if copied is .Some(copy) { bgit.names.recorded(repo, copy, mut held) }
-                if how.rebase != "true" || replays(mut h, v, mut r, o, to, held)? { fail refused("git would replay your own commits here, which bgit does not do; your files and branch are as they were, so use git pull") }
-            }
-            if !quiet { bgit.out.put(if replaying { "Current branch $branch is up to date.\n" } else { "Already up to date.\n" })? }
-            return Moved { code: 0, old, new: to, changed: false, ahead: o != to }
-        }
-        let straight = tips.len() == 1 && bgit.choose.reaches(mut h, v, mut r, to, o)?
+        let straight = left.len() == 0 || (tips.len() == 1 && bgit.choose.reaches(mut h, v, mut r, to, o)?)
         if !straight {
+            if q.mute { return Moved { ended: APART, old, new: to, ..none } }
             if forward_only {
-                if bgit.config.yes(settings, "advice", "diverging", true) { bgit.cli.deal.hint(settings, APART) }
+                if bgit.config.yes(settings, "advice", "diverging", true) { bgit.cli.deal.hint(settings, ASUNDER) }
                 fail fatal("Not possible to fast-forward, aborting.")
             }
             if how.open {
@@ -229,17 +262,37 @@ pub fn brought(at: bgit.view.look.Where, said: bgit.view.words.Read, move q: bgi
             }
             fail bgit.Refusal { code: "diverged", message: "this branch and what it follows both have new commits; bgit never merges, so use git pull" }
         }
-        if how.forward == "--no-ff" { fail refused("git would make a merge here, which bgit does not; use git, or pull --ff-only") }
+    }
+    if q.dry { return Moved { code: 0, ended: if old is .Some(o) && bgit.choose.reaches(mut h, v, mut r, o, to)? { if o == to { LEVEL } else { AHEAD } } else { WOULD }, old, new: to } }
+    if now is .Some(o) {
+        if bgit.choose.reaches(mut h, v, mut r, o, to)? {
+            let replaying = rebase && !forward_only && o != to
+            if !replaying { bgit.cli.switch.before_this(repo, o)? }
+            if replaying {
+                let held: Set<bgit.Id> = Set.new()
+                let copied: Option<str> = bgit.names.copy(settings, m.name, d.takes[0].from) catch { bgit.Refusal { .. } => .None }
+                if copied is .Some(copy) { bgit.names.recorded(repo, copy, mut held) }
+                if how.rebase != "true" || replays(mut h, v, mut r, o, to, held)? { fail refused("git would replay your own commits here, which bgit does not do; your files and branch are as they were, so use git pull") }
+            }
+            if !quiet { bgit.out.put(if replaying { "Current branch $branch is up to date.\n" } else { "Already up to date.\n" })? }
+            return Moved { code: 0, ended: if o == to { if old == now { LEVEL } else { DONE } } else { AHEAD }, old, new: to }
+        }
+        if heads[0] != to && merge.forward.is_empty() {
+            let natural = false
+            for t in d.takes { if t.how == bgit.cli.fetch.MERGE && t.from.starts_with("refs/tags/") && bgit.names.read(repo, t.from)? == .Some(t.id) { natural = true } }
+            if !natural { fail refused("git makes a merge for a tag like that one, which bgit does not; use git, or pull --ff-only") }
+        }
+        if merge.forward == "--no-ff" { fail refused("git would make a merge here, which bgit does not; use git, or pull --ff-only") }
     }
     for line in bgit.view.guard.grafted(repo)? {
-        let behind = if old is .Some(o) { if bgit.Id.from_hex(line) is .Some(g) { g == o || bgit.choose.reaches(mut h, v, mut r, o, g)? } else { false } } else { false }
+        let behind = if now is .Some(o) { if bgit.Id.from_hex(line) is .Some(g) { g == o || bgit.choose.reaches(mut h, v, mut r, o, g)? } else { false } } else { false }
         if !behind { fail refused("a graft changes history that this pull would move through, which bgit does not follow; use git pull") }
     }
-    forward(at, v, mut r, old, to, asked, quiet, said)?
-    Moved { code: 0, old, new: to, changed: true, ahead: false }
+    forward(at, v, mut r, now, to, asked, quiet, merge.stat)?
+    Moved { code: 0, ended: DONE, old, new: to }
 }
 
-pub fn forward(at: bgit.view.look.Where, v: bgit.vault.Vault, mut r: bgit.vault.Reader, old: Option<bgit.Id>, to: bgit.Id, asked: str, quiet: bool, said: bgit.view.words.Read) needs { std.sys.FsSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+pub fn forward(at: bgit.view.look.Where, v: bgit.vault.Vault, mut r: bgit.vault.Reader, old: Option<bgit.Id>, to: bgit.Id, asked: str, quiet: bool, stat: str) needs { std.sys.FsSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
     let settings = at.set.text.clone()
     let action = std.sys.Env.var("GIT_REFLOG_ACTION") ?? asked
@@ -254,9 +307,7 @@ pub fn forward(at: bgit.view.look.Where, v: bgit.vault.Vault, mut r: bgit.vault.
     if quiet { return }
     let .Some(o) = old else { return }
     bgit.out.put("Updating ${short(v, o)}..${short(v, to)}\nFast-forward\n")?
-    let asked_stat = bgit.cli.fetch.switched(said, "--stat", "--no-stat")
-    let stat = std.text.lower(bgit.config.get(settings, "merge", "stat") ?? "true")
-    if !(asked_stat ?? !(stat == "false" || stat == "no" || stat == "off" || stat == "0")) { return }
+    if ["false", "no", "off", "0"].any({ w => w == stat }) { return }
     let show = bgit.patch.Show.new()
     show.way = at.set.way
     show.stat = true
