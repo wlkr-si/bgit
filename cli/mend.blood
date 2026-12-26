@@ -1,0 +1,986 @@
+namespace bgit.cli.mend
+
+priv const TABLE: [str; 34] = [
+    "--exclude=", "--include=", "-p=", "--add", "--stat", "--numstat", "--summary", "--check", "--index", "-N --intent-to-add", "--cached", "--unsafe-paths", "--apply", "-3 --3way", "--ours", "--theirs", "--union",
+    "--build-fake-ancestor=", "-z", "-C=", "--whitespace=", "--ignore-space-change", "--ignore-whitespace", "-R --reverse", "--unidiff-zero", "--reject", "--allow-overlap", "-v --verbose", "-q --quiet", "--inaccurate-eof",
+    "--recount", "--directory=", "--allow-empty", "--binary --allow-binary-replacement",
+]
+
+priv fn die(text: str) -> bgit.Refusal { bgit.cli.stand.die(text) }
+
+priv fn halt(text: str) -> bgit.Refusal { bgit.cli.stand.stop(128, "error: $text") }
+
+priv fn no(text: str) -> bgit.Refusal { bgit.cli.stand.no(text) }
+
+pub struct Asked {
+    pub way: bgit.sheet.Way
+    pub depth: Option<u64> = .None
+    pub usual: u32 = bgit.attrs.USUAL
+    pub applies: bool = true
+    pub checks: bool = false
+    pub index: bool = false
+    pub cached: bool = false
+    pub hopes: bool = false
+    pub three: bool = false
+    pub favor: bgit.merge.text.Favor = .Neither
+    pub unsafe_ones: bool = false
+    pub rejects: bool = false
+    pub empty: bool = false
+    pub stat: bool = false
+    pub numbers: bool = false
+    pub summary: bool = false
+    pub nul: bool = false
+    pub quote: bool = true
+    pub base: str = "base"
+    pub near: str = "ours"
+    pub far: str = "theirs"
+}
+
+priv struct Work {
+    sheet: bgit.sheet.Sheet
+    text: Vec<u8> = []
+    clash: bool = false
+    stages: Vec<bgit.Id> = []
+    failed: bool = false
+    three: bool = false
+    idle: bool = false
+}
+
+priv struct Known {
+    gone: bool
+    text: Vec<u8>
+    mode: u32
+}
+
+pub struct Shop {
+    pub root: str
+    pub start: str = ""
+    pub repo: Option<git.Repo>
+    pub set: str
+    pub attrs: bgit.attrs.Attrs
+    pub links: bool
+    pub modes: bool
+    pub items: Vec<bgit.stow.Item>
+    pub said: Vec<u8>
+    priv known: Map<str, Known>
+    priv doomed: Set<str>
+    priv links_in: Set<str>
+    priv links_out: Set<str>
+    pub clashes: Vec<str>
+}
+
+pub fn Shop.new(root: str, repo: Option<git.Repo>, set: str, habits: bgit.attrs.Habits) -> Shop needs { std.sys.Fs } {
+    Shop {
+        root: root.clone(), repo: repo.clone(), set: set.clone(), links: habits.links, modes: bgit.config.yes(set, "core", "filemode", true), attrs: bgit.attrs.Attrs.under(root, habits), items: [], said: [], known: Map.new(), doomed: Set.new(), links_in: Set.new(),
+        links_out: Set.new(), clashes: [],
+    }
+}
+
+pub fn Shop.tell(mut s: Shop) needs { std.sys.Stdio } {
+    if s.said.len() > 0 { std.sys.Stdio.write_err_bytes(s.said) ?? () }
+    s.said.clear()
+}
+
+priv fn Shop.wrong(mut s: Shop, a: Asked, text: str) { if !a.way.quiet { s.said.push_str("error: $text\n") } }
+
+priv fn seen(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { try std.sys.Fs.lstat(path) }
+
+priv fn shown(s: bgit.sheet.Sheet, high: bool) -> str {
+    let out: Vec<u8> = []
+    if !s.old.is_empty() && !s.new.is_empty() && s.old != s.new {
+        bgit.patch.push_path(mut out, "", s.old, high)
+        out.push_str(" => ")
+        bgit.patch.push_path(mut out, "", s.new, high)
+    } else { bgit.patch.push_path(mut out, "", s.name(), high) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn Shop.moded(s: Shop, st: std.sys.Stat, was: u32) -> u32 {
+    if st.kind is .Dir { return bgit.index.LINK }
+    if !s.links && was == 0o120000 && st.kind is .File { return was }
+    if !s.modes && st.kind is .File && (was >> 12) == 8 { return was }
+    bgit.state.mode_of(st)
+}
+
+priv fn held(x: bgit.index.Index, path: str) -> Option<u64> { if x.find(path) is .Some(k) { if x.entries[k].stage() == 0 { .Some(k) } else { .None } } else { .None } }
+
+priv fn unseen(path: str) -> str needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; "" } catch { std.sys.IoError { kind, .. } => if kind is .NotFound { "" } else { kind.message() } }
+}
+
+priv fn behind(root: str, path: str) -> bool needs { std.sys.Fs } {
+    let seen_dirs: Map<Vec<u8>, bool> = Map.new()
+    bgit.plant.linked(root, path, mut seen_dirs)
+}
+
+priv fn Shop.beyond(s: Shop, a: Asked, x: bgit.index.Index, path: str) -> bool needs { std.sys.Fs } {
+    let at = path.len()
+    while true {
+        while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+        if at <= 1 { return false }
+        at -= 1
+        let up: str = path[0..at].clone()
+        if s.links_in.contains(up) { return true }
+        if s.links_out.contains(up) { continue }
+        if a.index { if x.find(up) is .Some(k) { if x.entries[k].mode == 0o120000 { return true } } } else if seen("${s.root}/$up") is .Some(st) { if st.kind is .Symlink { return true } }
+    }
+    false
+}
+
+priv fn Shop.clean(mut s: Shop, path: str, keeps: bool) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let kind = s.attrs.of(path)
+    if kind.odd { fail bgit.attrs.oddly(path) }
+    if kind.filter || kind.coded { fail no("$path goes through a Git filter or re-encoding, which bgit does not run") }
+    let data = try { bgit.disk.bytes("${s.root}/$path")? } catch { std.sys.IoError { kind, .. } => fail halt("failed to read $path: ${kind.message()}") }
+    if !keeps { bgit.dress.clean(mut data, kind) }
+    data
+}
+
+priv fn Shop.blob(mut s: Shop, v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    for one in s.items { if one.id == id { return .Some(one.data.clone()) } }
+    if id == bgit.Id.hash_of("blob", []) { return .Some([]) }
+    let got: Option<()> = try r.expect(v, id, bgit.vault.BLOB)
+    if got.is_some() { .Some(r.data.clone()) } else { .None }
+}
+
+priv fn Shop.stored(mut s: Shop, text: [u8]) -> bgit.Id {
+    let one = bgit.cli.stand.item(bgit.vault.BLOB, text)
+    let id = one.id
+    if !s.items.any({ had => had.id == id }) { s.items.push(one) }
+    id
+}
+
+priv fn steady(repo: git.Repo, x: bgit.index.Index, k: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let one = bgit.cli.nest.part(x, [k])
+    let seen_now = bgit.state.look(repo.root, one, .None, bgit.state.shared(repo))
+    seen_now.local.len() == 0 && bgit.state.stale(repo.root, one, seen_now).len() == 0
+}
+
+priv struct Source {
+    text: Vec<u8>
+    mode: u32
+    there: bool
+}
+
+priv fn Shop.source(mut s: Shop, a: Asked, x: bgit.index.Index, v: Option<view bgit.vault.Vault>, mut r: bgit.vault.Reader, mut w: Work) -> Option<Source> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let path = w.sheet.old.clone()
+    if path.is_empty() { return .Some(Source { text: [], mode: 0, there: false }) }
+    let out = Source { text: [], mode: 0, there: true }
+    let past: Option<Known> = .None
+    if !w.sheet.copies && !w.sheet.renames && s.known.get_view(path) is .Some(k) { past = .Some(Known { gone: k.gone, text: k.text.clone(), mode: k.mode }) }
+    if past is .Some(k) && k.gone && !s.doomed.contains(path) {
+        s.wrong(a, "path $path has been renamed/deleted")
+        return .None
+    }
+    let mode: u32 = 0
+    if past is .Some(k) && !k.gone {
+        mode = k.mode
+        out.text = k.text.clone()
+    } else {
+        let st: Option<std.sys.Stat> = if a.cached { .None } else { seen("${s.root}/$path") }
+        if !a.cached {
+            let odd = unseen("${s.root}/$path")
+            if !odd.is_empty() {
+                s.wrong(a, "$path: $odd")
+                return .None
+            }
+        }
+        if a.index {
+            let .Some(k) = held(x, path) else {
+                if w.sheet.fresh < 0 {
+                    w.sheet.fresh = 1
+                    w.sheet.gone = 0
+                    w.sheet.old = ""
+                    return .Some(Source { text: [], mode: 0, there: false })
+                }
+                s.wrong(a, "$path: does not exist in index")
+                return .None
+            }
+            let e = x.entries[k]
+            if !a.cached && st.is_some() {
+                let same = if e.mode == bgit.index.LINK { st is .Some(one) && one.kind is .Dir } else if s.repo is .Some(repo) { steady(repo, x, k) } else { true }
+                if !same {
+                    s.wrong(a, "$path: does not match index")
+                    return .None
+                }
+            }
+            mode = if st is .Some(one) && !a.cached { s.moded(one, e.mode) } else { e.mode }
+            if e.mode == bgit.index.LINK { out.text = std.bytes.of_str("Subproject commit ${e.id.hex()}\n") } else if v is .Some(vault) {
+                let .Some(text) = s.blob(vault, mut r, e.id) else {
+                    s.wrong(a, "failed to read $path")
+                    return .None
+                }
+                out.text = text
+                if !a.cached && st.is_none() { s.restored(path, out.text, e.mode)? }
+            }
+        } else {
+            let .Some(one) = st else {
+                if w.sheet.fresh < 0 {
+                    w.sheet.fresh = 1
+                    w.sheet.gone = 0
+                    w.sheet.old = ""
+                    return .Some(Source { text: [], mode: 0, there: false })
+                }
+                s.wrong(a, "$path: No such file or directory")
+                return .None
+            }
+            mode = s.moded(one, w.sheet.old_mode)
+            if w.sheet.old_mode == bgit.index.LINK || (one.kind is .Dir && w.sheet.old_mode == 0) { w.idle = true } else if one.kind is .Dir { mode = 0o040000 } else {
+                if behind(s.root, path) {
+                    s.wrong(a, "reading from '$path' beyond a symbolic link")
+                    s.wrong(a, "$path: patch does not apply")
+                    return .None
+                }
+                if one.kind is .Symlink {
+                    let text: Vec<u8> = []
+                    bgit.disk.read(mut text, "${s.root}/$path", true)?
+                    out.text = text
+                } else { out.text = s.clean(path, w.sheet.returns)? }
+            }
+        }
+    }
+    if w.sheet.fresh < 0 { w.sheet.fresh = 0 }
+    if w.sheet.old_mode == 0 { w.sheet.old_mode = mode }
+    if (mode >> 12) != (w.sheet.old_mode >> 12) {
+        s.wrong(a, "$path: wrong type")
+        return .None
+    }
+    if mode != w.sheet.old_mode && !a.way.quiet { s.said.push_str("warning: $path has type ${octal(mode)}, expected ${octal(w.sheet.old_mode)}\n") }
+    if w.sheet.new_mode == 0 && w.sheet.gone < 1 { w.sheet.new_mode = mode }
+    out.mode = mode
+    .Some(out)
+}
+
+priv fn octal(mode: u32) -> str {
+    let out: Vec<u8> = []
+    bgit.patch.octal_text(mut out, mode)
+    let text = std.text.from_utf8_lossy(out)
+    while text.len() > 1 && text.starts_with("0") { text = text[1..text.len()].clone() }
+    text
+}
+
+priv fn Shop.settles(mut s: Shop, a: Asked, mut c: bgit.sheet.Reading, mut w: Work, start: [u8], name: str, v: Option<view bgit.vault.Vault>, mut r: bgit.vault.Reader, mut halts: bool) -> Option<Vec<u8>> needs { std.sys.Fs } fails { bgit.Refusal } {
+    if w.sheet.binary { return s.binary(a, w, start, name, v, mut r)? }
+    let i = bgit.sheet.Image.new(start)
+    let n: u64 = 0
+    let good = true
+    let way = bgit.sheet.Way { verbose: a.way.verbose && !a.way.quiet, picks: [], root: "", prefix: "", ..a.way.clone() }
+    for k in 0..w.sheet.hunks.len() {
+        n += 1
+        if i.apply(mut c, w.sheet.hunks[k], n, way, w.sheet.space, mut halts) {
+            s.said.push_bytes(c.said)
+            c.said.clear()
+            continue
+        }
+        s.said.push_bytes(c.said)
+        c.said.clear()
+        s.wrong(a, "patch failed: $name:${w.sheet.hunks[k].old}")
+        if !a.rejects {
+            good = false
+            break
+        }
+        w.sheet.hunks[k].rejected = true
+    }
+    if good { .Some(i.bytes()) } else { .None }
+}
+
+priv fn Shop.binary(mut s: Shop, a: Asked, w: Work, start: [u8], name: str, v: Option<view bgit.vault.Vault>, mut r: bgit.vault.Reader) -> Option<Vec<u8>> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let p = w.sheet
+    if p.old_id.len() != 40 || p.new_id.len() != 40 {
+        s.wrong(a, "cannot apply binary patch to '$name' without full index line")
+        return .None
+    }
+    let was = bgit.Id.hash_of("blob", start)
+    if !p.old.is_empty() {
+        if was.hex() != p.old_id {
+            s.wrong(a, "the patch applies to '$name' (${was.hex()}), which does not match the current contents.")
+            return .None
+        }
+    } else if start.len() > 0 {
+        s.wrong(a, "the patch applies to an empty '$name' but it is not empty")
+        return .None
+    }
+    if p.new_id == bgit.NONE.hex() { return .Some([]) }
+    if v is .Some(vault) && bgit.Id.from_hex(p.new_id) is .Some(id) { if s.blob(vault, mut r, id) is .Some(text) { return .Some(text) } }
+    if p.hunks.len() == 0 {
+        s.wrong(a, "missing binary patch data for '$name'")
+        s.wrong(a, "binary patch does not apply to '$name'")
+        return .None
+    }
+    let k: u64 = if a.way.reverse { 1 } else { 0 }
+    if k >= p.hunks.len() {
+        s.wrong(a, "cannot reverse-apply a binary patch without the reverse hunk to '$name'")
+        s.wrong(a, "binary patch does not apply to '$name'")
+        return .None
+    }
+    let out: Vec<u8> = []
+    if p.hunks[k].kind == bgit.sheet.LITERAL { out = p.hunks[k].data.clone() } else {
+        let went: Option<()> = try bgit.vault.patch(start, p.hunks[k].data, mut out)
+        if went.is_none() {
+            s.wrong(a, "binary patch does not apply to '$name'")
+            return .None
+        }
+    }
+    let got = bgit.Id.hash_of("blob", out)
+    if got.hex() != p.new_id {
+        s.wrong(a, "binary patch to '$name' creates incorrect result (expecting ${p.new_id}, got ${got.hex()})")
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn Shop.woven(mut s: Shop, a: Asked, mut c: bgit.sheet.Reading, x: bgit.index.Index, mut w: Work, now: [u8], v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut halts: bool) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let fresh = w.sheet.fresh > 0
+    let old_id = w.sheet.old_id.clone()
+    if w.sheet.gone > 0 || w.sheet.old_mode == bgit.index.LINK || w.sheet.new_mode == bgit.index.LINK || (fresh && !w.three) || (w.sheet.renames && w.sheet.added + w.sheet.removed == 0) { return .None }
+    let base = bgit.Id.hash_of("blob", [])
+    let first: Vec<u8> = []
+    if !fresh {
+        let ids: Vec<bgit.Id> = []
+        if old_id.len() == 40 { if bgit.Id.from_hex(old_id) is .Some(id) { ids.push(id) } } else if old_id.len() >= 4 { ids = v.starting(old_id) }
+        let text: Option<Vec<u8>> = if ids.len() == 1 { s.blob(v, mut r, ids[0]) } else { .None }
+        let .Some(had) = text else {
+            s.wrong(a, "repository lacks the necessary blob to perform 3-way merge.")
+            return .None
+        }
+        first = had
+        base = ids[0]
+    }
+    if w.three && !a.way.quiet { s.said.push_str("Performing three-way merge...\n") }
+    let .Some(theirs) = s.settles(a, mut c, mut w, first, w.sheet.source(), .Some(v), mut r, mut halts)? else { return .None }
+    let their_id = s.stored(theirs)
+    let ours = now.to_vec()
+    if w.three { ours = s.current(a, x, v, mut r, w.sheet.new)? ?? { return .None } }
+    let our_id = s.stored(ours)
+    if fresh { let _ = s.stored([]) }
+    let out: Vec<u8> = []
+    let clash = false
+    if base == our_id { out = theirs } else if base == their_id || our_id == their_id { out = ours } else {
+        let name = w.sheet.new.clone()
+        let (blend, size) = s.attrs.blend(name)
+        if blend is .Named { name: driver } && driver != "union" && driver != "text" && driver != "binary" { fail no("$name asks for the merge driver '$driver', which bgit does not run") }
+        let odd = blend is .Binary || (blend is .Named { name: one } && one == "binary") || bgit.renames.binary(first) || bgit.renames.binary(ours) || bgit.renames.binary(theirs)
+        if odd {
+            if a.favor is .Ours { out = ours } else if a.favor is .Theirs { out = theirs } else {
+                s.said.push_str("warning: Cannot merge binary files: $name (ours vs. theirs)\n")
+                out = ours
+                clash = true
+            }
+        } else {
+            let style = bgit.config.get(s.set, "merge", "conflictstyle") ?? "merge"
+            let rules = bgit.merge.text.Rules { style: bgit.merge.text.style_of(style) ?? .Merge, favor: if blend is .Named { name: one } && one == "union" { .Union } else { a.favor }, marker: if size is .Some(n) { std.num.max(bgit.count(n, 7), 1) } else { 7 } }
+            let work = bgit.lines.Work.new()
+            clash = bgit.merge.text.merge(mut work, first, ours, theirs, rules, bgit.merge.text.Names { base: std.bytes.of_str(a.base), ours: std.bytes.of_str(a.near), theirs: std.bytes.of_str(a.far) }, mut out) > 0
+        }
+    }
+    let name = w.sheet.new.clone()
+    if clash {
+        w.clash = true
+        w.stages = [if fresh { bgit.NONE } else { base }, our_id, their_id]
+        if !a.way.quiet { s.said.push_str("Applied patch to '$name' with conflicts.\n") }
+    } else if !a.way.quiet { s.said.push_str("Applied patch to '$name' cleanly.\n") }
+    .Some(out)
+}
+
+priv fn Shop.checked(mut s: Shop, a: Asked, mut c: bgit.sheet.Reading, x: bgit.index.Index, v: Option<view bgit.vault.Vault>, mut r: bgit.vault.Reader, mut w: Work, mut halts: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let name = w.sheet.source()
+    let .Some(from) = s.source(a, x, v, mut r, mut w)? else { return false }
+    if !w.sheet.new.is_empty() && (w.sheet.fresh > 0 || w.sheet.renames || w.sheet.copies) {
+        let to = w.sheet.new.clone()
+        let fine = s.doomed.contains(to) || (if s.known.get_view(to) is .Some(k) { k.gone } else { false })
+        let why = ""
+        if a.index && (!fine || !a.cached) { if held(x, to) is .Some(k) {
+            if !fine && !x.entries[k].promised() { why = "already exists in index" } else if !a.cached && x.entries[k].promised() { why = "does not match index" }
+        } }
+        if why.is_empty() && !a.cached { if seen("${s.root}/$to") is .Some(st) { if !(st.kind is .Dir) && !fine && !behind(s.root, to) { why = "already exists in working directory" } } }
+        if !why.is_empty() {
+            if a.three { w.three = true } else {
+                s.wrong(a, "$to: $why")
+                return false
+            }
+        }
+        if w.sheet.new_mode == 0 { w.sheet.new_mode = if w.sheet.fresh > 0 { 0o100644 } else { w.sheet.old_mode } }
+    }
+    if !w.sheet.new.is_empty() && !w.sheet.old.is_empty() {
+        if w.sheet.new_mode == 0 { w.sheet.new_mode = w.sheet.old_mode }
+        if (w.sheet.old_mode >> 12) != (w.sheet.new_mode >> 12) {
+            s.wrong(a, "new mode (${octal(w.sheet.new_mode)}) of ${w.sheet.new} does not match old mode (${octal(w.sheet.old_mode)})${if w.sheet.new == w.sheet.old { "" } else { " of ${w.sheet.old}" }}")
+            return false
+        }
+    }
+    if !a.unsafe_ones { for one in [w.sheet.old.clone(), w.sheet.new.clone()] { if !one.is_empty() && !bgit.look.safe_path(one) { fail bgit.cli.stand.stop(128, "${std.text.from_utf8_lossy(s.said)}error: invalid path '$one'") } } }
+    if w.sheet.gone < 1 && !w.sheet.new.is_empty() && s.beyond(a, x, w.sheet.new) {
+        s.wrong(a, "affected file '${w.sheet.new}' is beyond a symbolic link")
+        return false
+    }
+    if w.sheet.new_mode == 0o120000 && !w.sheet.new.is_empty() { let _ = s.links_in.insert(w.sheet.new.clone()) }
+    if w.idle {
+        if !w.sheet.new.is_empty() { s.known.insert(w.sheet.new.clone(), Known { gone: false, text: [], mode: w.sheet.new_mode }) }
+        return true
+    }
+    let got: Option<Vec<u8>> = .None
+    if a.three {
+        if v is .Some(vault) { got = s.woven(a, mut c, x, mut w, from.text, vault, mut r, mut halts)? }
+        if got.is_none() {
+            if w.three {
+                s.wrong(a, "$name: patch does not apply")
+                return false
+            }
+            if !a.way.quiet { s.said.push_str("Falling back to direct application...\n") }
+        }
+    }
+    if got.is_none() { got = s.settles(a, mut c, mut w, from.text, name, v, mut r, mut halts)? }
+    let .Some(text) = got else {
+        s.wrong(a, "$name: patch does not apply")
+        return false
+    }
+    w.text = text
+    if !w.sheet.new.is_empty() { s.known.insert(w.sheet.new.clone(), Known { gone: false, text: w.text.clone(), mode: w.sheet.new_mode }) }
+    if w.sheet.new.is_empty() || w.sheet.renames {
+        s.known.insert(w.sheet.old.clone(), Known { gone: true, text: [], mode: 0 })
+        let _ = s.doomed.remove(w.sheet.old)
+    }
+    if w.sheet.gone > 0 && w.text.len() > 0 {
+        s.wrong(a, "removal patch leaves file contents")
+        s.wrong(a, "$name: patch does not apply")
+        return false
+    }
+    true
+}
+
+priv fn stat_of(list: Vec<Work>, a: Asked) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let longest: u64 = 0
+    let most: u64 = 0
+    let added: u64 = 0
+    let removed: u64 = 0
+    let names: Vec<Vec<u8>> = []
+    for w in list {
+        let one: Vec<u8> = []
+        bgit.patch.push_path(mut one, "", w.sheet.name(), a.quote)
+        longest = std.num.max(longest, one.len())
+        for other in [w.sheet.old.clone(), w.sheet.new.clone()] {
+            let two: Vec<u8> = []
+            bgit.patch.push_path(mut two, "", other, a.quote)
+            longest = std.num.max(longest, two.len())
+        }
+        most = std.num.max(most, w.sheet.added + w.sheet.removed)
+        added += w.sheet.added
+        removed += w.sheet.removed
+        names.push(move one)
+    }
+    let wide = std.num.min(longest, 50)
+    for k in 0..list.len() {
+        let name = names[k].clone()
+        if name.len() > wide {
+            let from = std.bytes.find_byte(name, name.len() + 3 - wide, name.len(), '/')
+            if from == name.len() { from = name.len() + 3 - wide }
+            let cut: Vec<u8> = std.bytes.of_str("...")
+            cut.push_bytes(name.view_range(from, name.len()))
+            name = cut
+        }
+        out.push(' ')
+        out.push_bytes(name)
+        for _ in name.len()..std.num.max(wide, name.len()) { out.push(' ') }
+        if list[k].sheet.binary {
+            out.push_str(" |  Bin\n")
+            continue
+        }
+        let room = if wide + most > 70 { 70 - wide } else { most }
+        let plus = list[k].sheet.added
+        let minus = list[k].sheet.removed
+        let total = plus + minus
+        if most > 0 {
+            let all = ((plus + minus) * room + most / 2) / most
+            plus = (plus * room + most / 2) / most
+            minus = if all > plus { all - plus } else { 0 }
+        }
+        let count = "$total"
+        out.push_str(" |")
+        for _ in count.len()..std.num.max(5, count.len()) { out.push(' ') }
+        out.push_str(count)
+        out.push(' ')
+        for _ in 0..plus { out.push('+') }
+        for _ in 0..minus { out.push('-') }
+        out.push('\n')
+    }
+    let n = list.len()
+    out.push_str(" $n file${if n == 1 { "" } else { "s" }} changed")
+    if n > 0 {
+        if added > 0 || removed == 0 { out.push_str(", $added insertion${if added == 1 { "" } else { "s" }}(+)") }
+        if removed > 0 || added == 0 { out.push_str(", $removed deletion${if removed == 1 { "" } else { "s" }}(-)") }
+    }
+    out.push('\n')
+    out
+}
+
+priv fn numbers_of(list: Vec<Work>, a: Asked) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for w in list {
+        out.push_str(if w.sheet.binary { "-\t-\t" } else { "${w.sheet.added}\t${w.sheet.removed}\t" })
+        if a.nul { out.push_str(w.sheet.name()) } else { bgit.patch.push_path(mut out, "", w.sheet.name(), a.quote) }
+        out.push(if a.nul { 0 } else { '\n' })
+    }
+    out
+}
+
+priv fn six(mode: u32) -> str {
+    let out: Vec<u8> = []
+    bgit.patch.octal_text(mut out, mode)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn summary_of(list: Vec<Work>) -> str {
+    let out = ""
+    for w in list {
+        let p = w.sheet
+        if p.fresh > 0 {
+            out.push(if p.new_mode == 0 { " create ${p.new}\n" } else { " create mode ${six(p.new_mode)} ${p.new}\n" })
+            continue
+        }
+        if p.gone > 0 {
+            out.push(if p.old_mode == 0 { " delete ${p.old}\n" } else { " delete mode ${six(p.old_mode)} ${p.old}\n" })
+            continue
+        }
+        let turned = p.old_mode != 0 && p.new_mode != 0 && p.old_mode != p.new_mode
+        if !p.renames && !p.copies {
+            if p.alike > 0 { out.push(" rewrite ${p.new} (${p.alike}%)\n") }
+            if turned { out.push(" mode change ${six(p.old_mode)} => ${six(p.new_mode)}${if p.alike > 0 { "" } else { " ${p.new}" }}\n") }
+            continue
+        }
+        let same: u64 = 0
+        for i in 0..std.num.min(p.old.len(), p.new.len()) {
+            if p.old.byte(i) != p.new.byte(i) { break }
+            if p.old.byte(i) == '/' { same = i + 1 }
+        }
+        let word = if p.renames { "rename" } else { "copy" }
+        out.push(if same > 0 { " $word ${p.old[0..same]}{${p.old[same..p.old.len()]} => ${p.new[same..p.new.len()]}} (${p.alike}%)\n" } else { " $word ${p.old} => ${p.new} (${p.alike}%)\n" })
+        if turned { out.push(" mode change ${six(p.old_mode)} => ${six(p.new_mode)}\n") }
+    }
+    out
+}
+
+priv fn Shop.restored(mut s: Shop, path: str, text: [u8], mode: u32) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    if behind(s.root, path) { return }
+    let one = s.drafted(path, text, mode)?
+    s.placed(one, text, mode)?
+}
+
+priv fn Shop.current(mut s: Shop, a: Asked, x: bgit.index.Index, v: bgit.vault.Vault, mut r: bgit.vault.Reader, to: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    if s.known.get_view(to) is .Some(k) && !k.gone { return .Some(k.text.clone()) }
+    let found = held(x, to)
+    if a.cached { return if found is .Some(k) { s.blob(v, mut r, x.entries[k].id) } else { .Some([]) } }
+    let why = ""
+    if found is .Some(k) {
+        let st = seen("${s.root}/$to")
+        if st.is_none() { s.restored(to, s.blob(v, mut r, x.entries[k].id) ?? [], x.entries[k].mode)? }
+        if st is .Some(one) && one.kind is .Dir { return .Some([]) }
+        let same = if s.repo is .Some(repo) { st.is_none() || steady(repo, x, k) } else { true }
+        if same { return .Some(s.clean(to, false)?) }
+        why = "does not match index"
+    } else { why = "does not exist in index" }
+    s.wrong(a, "$to: $why")
+    s.wrong(a, "cannot read the current contents of '$to'")
+    .None
+}
+
+priv struct Laid {
+    draft: str
+    path: str
+    link: bool
+}
+
+priv fn Shop.drafted(mut s: Shop, path: str, text: [u8], mode: u32) -> Laid needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let up = "${s.root}/$path"
+    while true {
+        up = std.path.parent(up) ?? "/"
+        if bgit.cli.grove.is_folder(up) || up == "/" { break }
+    }
+    let draft = bgit.mark.draft(up, ".tmp_apply_")
+    if mode == 0o120000 && s.links { return Laid { draft: "", path: path.clone(), link: true } }
+    let data = text.to_vec()
+    let kind = s.attrs.of(path)
+    if kind.filter || kind.coded { fail no("$path goes through a Git filter or re-encoding, which bgit does not run") }
+    if (mode >> 12) == 8 && (kind.ident || kind.returns) { bgit.dress.wear(mut data, kind, bgit.Id.hash_of("blob", text)) }
+    let fd = bgit.mark.Mark.make(draft, if mode == 0o100755 { 0o777 } else { 0o666 })?
+    let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close(move fd)?
+    wrote?
+    Laid { draft, path: path.clone(), link: false }
+}
+
+priv fn Shop.unplaced(s: Shop, path: str, climbs: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let full = "${s.root}/$path"
+    if behind(s.root, path) { return }
+    let went: Result<(), std.sys.IoError> = try std.sys.Fs.remove(full)
+    if went is .Err(e) {
+        if e.kind is .NotFound | .NotDir { return }
+        std.sys.Stdio.eprintln("warning: unable to unlink '$path': ${e.kind.message()}")
+        return
+    }
+    if !climbs { return }
+    let up = std.path.parent(path) ?? ""
+    while !up.is_empty() && up != "." && "${s.root}/$up" != s.start {
+        let gone: Option<()> = try std.sys.Fs.remove("${s.root}/$up")
+        if gone.is_none() { break }
+        up = std.path.parent(up) ?? ""
+    }
+}
+
+priv fn Shop.placed(mut s: Shop, one: Laid, text: [u8], mode: u32) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let full = "${s.root}/${one.path}"
+    let up = std.path.parent(full) ?? "/"
+    if !bgit.cli.grove.is_folder(up) { std.sys.Fs.make_dir_all(up)? }
+    if mode == bgit.index.LINK {
+        if seen(full).is_none() { std.sys.Fs.create_dir(full)? }
+        return
+    }
+    if seen(full) is .Some(st) && st.kind is .Dir { std.sys.Fs.remove(full)? }
+    if one.link {
+        if seen(full).is_some() { std.sys.Fs.remove(full)? }
+        std.sys.Fs.symlink(bgit.text_of(text) ?? { fail no("${one.path} is a link whose target is not UTF-8 text") }, full)?
+    } else { bgit.mark.Mark.settle(one.draft, full)? }
+}
+
+pub fn run_on(mut s: Shop, a: Asked, text: Vec<u8>, file: str, mut faults: (u64, u64), mut index: bgit.index.Index, mut cache: bgit.tree.Cache, v: Option<view bgit.vault.Vault>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.FsSys, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let c = bgit.sheet.Reading.new(text, file, a.depth)
+    c.faults = faults.0
+    c.mended = faults.1
+    s.known = Map.new()
+    s.doomed = Set.new()
+    s.links_in = Set.new()
+    s.links_out = Set.new()
+    s.clashes = []
+    let list: Vec<Work> = []
+    let skipped: u64 = 0
+    while true {
+        let got = c.next(a.way, mut s.attrs, a.usual) catch { bgit.Refusal { code, message } => {
+            if !a.way.quiet { s.said.push_bytes(c.said) }
+            s.tell()
+            fail if a.way.quiet && code == "git 128" { bgit.Refusal { code, message: "" } } else { bgit.Refusal { code, message } }
+        } }
+        if !c.broken.is_empty() {
+            if !a.way.quiet { s.said.push_bytes(c.said) }
+            s.wrong(a, c.broken)
+            s.tell()
+            fail bgit.Refusal { code: "git 128", message: "" }
+        }
+        let .Some(p) = got else { break }
+        if a.way.reverse { p.turn() }
+        if p.used { list.push(Work { sheet: p }) } else {
+            if a.way.verbose { c.said.push_str("Skipped patch '${shown(p, a.quote)}'.\n") }
+            skipped += 1
+        }
+    }
+    s.said.push_bytes(c.said)
+    c.said.clear()
+    if !c.flawed.is_empty() {
+        if list.len() + skipped > 0 { fail no("the binary part of $file is damaged (${c.flawed.replace("error: ", "").trim()}), and only the files before it could be patched") }
+        if !a.way.quiet { s.said.push_str(c.flawed) }
+    }
+    if a.way.reverse { list.reverse() }
+    if list.len() == 0 && skipped == 0 && !a.empty {
+        s.tell()
+        fail if a.way.quiet { bgit.Refusal { code: "git 128", message: "" } } else { halt("No valid patches in input (allow with \"--allow-empty\")") }
+    }
+    let applies = a.applies && !(c.faults > 0 && a.way.blanks is .Stop)
+    let x = index.clone()
+    let r = bgit.vault.Reader.new()
+    let wrong = false
+    let halts = false
+    if applies || a.checks {
+        for w in list {
+            if w.sheet.old_mode == 0o120000 && !w.sheet.old.is_empty() && (w.sheet.renames || w.sheet.gone > 0) { let _ = s.links_out.insert(w.sheet.old.clone()) }
+            if w.sheet.new_mode == 0o120000 && !w.sheet.new.is_empty() { let _ = s.links_in.insert(w.sheet.new.clone()) }
+            if w.sheet.new.is_empty() || w.sheet.renames { let _ = s.doomed.insert(w.sheet.old.clone()) }
+        }
+        for k in 0..list.len() {
+            if a.way.verbose { s.said.push_str("Checking patch ${shown(list[k].sheet, a.quote)}...\n") }
+            if !s.checked(a, mut c, x, v, mut r, mut list[k], mut halts)? {
+                wrong = true
+                list[k].failed = true
+            }
+        }
+    }
+    faults = (c.faults, c.mended)
+    if wrong && !a.rejects {
+        s.tell()
+        return 1
+    }
+    let partly = false
+    if applies && !halts {
+        partly = s.written(a, mut c, mut list, mut index, mut cache, v)?
+        if partly {
+            s.tell()
+            return 1
+        }
+    }
+    s.tell()
+    if a.way.quiet { return 0 }
+    if a.stat { bgit.out.put(stat_of(list, a))? }
+    if a.numbers { bgit.out.put(numbers_of(list, a))? }
+    if a.summary { bgit.out.put(summary_of(list))? }
+    0
+}
+
+priv fn Shop.written(mut s: Shop, a: Asked, mut c: bgit.sheet.Reading, mut list: Vec<Work>, mut index: bgit.index.Index, mut cache: bgit.tree.Cache, v: Option<view bgit.vault.Vault>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.FsSys, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let wrong = false
+    let laid: Vec<(Laid, u64)> = []
+    let last: Map<str, u64> = Map.new()
+    for k in 0..list.len() { if !list[k].failed && !list[k].sheet.new.is_empty() && !(list[k].idle && list[k].sheet.fresh < 1) { last.insert(list[k].sheet.new.clone(), k) } }
+    if !a.cached { for k in 0..list.len() {
+        let w = list[k]
+        if w.failed || w.sheet.new.is_empty() || w.sheet.gone > 0 || last.lookup(w.sheet.new) != .Some(k) { continue }
+        laid.push((if w.sheet.new_mode == bgit.index.LINK { Laid { draft: "", path: w.sheet.new.clone(), link: false } } else { s.drafted(w.sheet.new, w.text, w.sheet.new_mode)? }, k))
+    } }
+    let edits: Vec<bgit.stage.Edit> = []
+    let zero: Vec<str> = []
+    if !a.cached {
+        bgit.mark.Mark.deafen(true)
+        defer bgit.mark.Mark.deafen(false)
+        for w in list { if !w.failed && !w.sheet.old.is_empty() && !w.sheet.copies && (w.sheet.gone > 0 || w.sheet.renames) { s.unplaced(w.sheet.old, true) } }
+        for one in laid { s.placed(one.0, list[one.1].text, list[one.1].sheet.new_mode)? }
+    }
+    for k in 0..list.len() {
+        if list[k].failed {
+            wrong = true
+            continue
+        }
+        let bad: u64 = 0
+        for h in list[k].sheet.hunks { if h.rejected { bad += 1 } }
+        let name = shown(list[k].sheet, a.quote)
+        if bad == 0 {
+            if a.way.verbose { s.said.push_str("Applied patch $name cleanly.\n") }
+        } else {
+            wrong = true
+            if !a.way.quiet { s.said.push_str("Applying patch $name with $bad reject${if bad == 1 { "" } else { "s" }}...\n") }
+            let to = list[k].sheet.name()
+            let text: Vec<u8> = std.bytes.of_str("diff a/$to b/$to\t(rejected hunks)\n")
+            for n in 0..list[k].sheet.hunks.len() {
+                let h = list[k].sheet.hunks[n]
+                if !h.rejected {
+                    if !a.way.quiet { s.said.push_str("Hunk #${n + 1} applied cleanly.\n") }
+                    continue
+                }
+                if !a.way.quiet { s.said.push_str("Rejected hunk #${n + 1}.\n") }
+                text.push_bytes(c.data.view_range(h.from, h.to))
+                if h.to > h.from && c.data[h.to - 1] != '\n' { text.push('\n') }
+            }
+            if behind(s.root, to) { fail no("$to is behind a link, so its rejected hunks were not written") }
+            let draft = bgit.mark.draft(std.path.parent("${s.root}/$to") ?? s.root, ".tmp_apply_")
+            let fd = bgit.mark.Mark.make(draft, 0o666)?
+            let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, text)
+            std.sys.Fs.close(move fd)?
+            wrote?
+            bgit.mark.Mark.settle(draft, "${s.root}/$to.rej")?
+        }
+        if list[k].clash {
+            wrong = true
+            s.clashes.push(list[k].sheet.new.clone())
+        }
+    }
+    if a.index || a.hopes {
+        for k in 0..list.len() {
+            let w = list[k]
+            if w.failed { continue }
+            if a.hopes {
+                if w.sheet.fresh > 0 && !w.sheet.new.is_empty() { edits.push(.Put { fresh: bgit.stage.Fresh { path: std.bytes.of_str(w.sheet.new), id: bgit.Id.hash_of("blob", []), mode: w.sheet.new_mode, st: std.sys.Fs.lstat("${s.root}/${w.sheet.new}")?, extra: 0x2000 } }) }
+                continue
+            }
+            if w.sheet.old != w.sheet.new && !w.sheet.old.is_empty() && !w.sheet.copies && (w.sheet.gone > 0 || w.sheet.renames) && last.lookup(w.sheet.old).is_none() { edits.push(.Cut { path: std.bytes.of_str(w.sheet.old) }) }
+            if w.sheet.new.is_empty() || w.sheet.gone > 0 || last.lookup(w.sheet.new) != .Some(k) || w.clash { continue }
+            let id = if w.sheet.new_mode == bgit.index.LINK { bgit.Id.from_hex(std.text.from_utf8_lossy(w.text).replace("Subproject commit ", "").trim()) ?? { fail halt("corrupt patch for submodule ${w.sheet.new}") } } else { s.stored(w.text) }
+            edits.push(.Put { fresh: bgit.stage.Fresh { path: std.bytes.of_str(w.sheet.new), id, mode: if (w.sheet.new_mode >> 12) == 8 { if (w.sheet.new_mode & 0o100) != 0 { 0o100755 } else { 0o100644 } } else { w.sheet.new_mode }, st: if a.cached { std.sys.Fs.lstat(s.root)? } else { std.sys.Fs.lstat("${s.root}/${w.sheet.new}")? } } })
+            if a.cached { zero.push(w.sheet.new.clone()) }
+        }
+        index = bgit.stage.apply(index, move edits, mut cache)
+        for name in zero { if index.find(name) is .Some(k) {
+            let e = index.entries[k]
+            index.entries[k] = bgit.index.Entry { mtime: 0, ctime: 0, dev: 0, ino: 0, uid: 0, gid: 0, size: 0, ..e }
+        } }
+        for w in list { if w.clash && !w.failed { index = staged(index, w, mut cache) } }
+    }
+    let _ = v
+    s.clashes.sort()
+    if !a.way.quiet { for name in s.clashes { s.said.push_str("U $name\n") } }
+    wrong
+}
+
+priv fn staged(x: bgit.index.Index, w: Work, mut cache: bgit.tree.Cache) -> bgit.index.Index {
+    let path = std.bytes.of_str(w.sheet.new)
+    let cut: Vec<bgit.stage.Edit> = [.Cut { path: path.clone() }]
+    let out = bgit.stage.apply(x, move cut, mut cache)
+    let at = out.floor(path)
+    let from = out.paths.len()
+    out.paths.push_bytes(path)
+    let fresh: Vec<bgit.index.Entry> = []
+    for i in 0..at { fresh.push(out.entries[i]) }
+    for n in 0u64..3u64 {
+        if w.stages[n].is_none() { continue }
+        fresh.push(bgit.index.Entry { id: w.stages[n], mtime: 0, ctime: 0, dev: 0, ino: 0, mode: w.sheet.new_mode, uid: 0, gid: 0, size: 0, at: from.to_u32(), len: path.len().to_u32(), flags: ((n + 1) << 12).to_u16(), extra: 0 })
+    }
+    for i in at..out.entries.len() { fresh.push(out.entries[i]) }
+    out.entries = fresh
+    out
+}
+
+pub fn blanks_of(name: str) -> Option<(bgit.sheet.Blanks, u64)> {
+    match name {
+        "warn" => .Some((.Tell, 5)),
+        "nowarn" => .Some((.Silent, 5)),
+        "error" => .Some((.Stop, 5)),
+        "error-all" => .Some((.Stop, 0)),
+        "strip" | "fix" => .Some((.Mend, 5)),
+        _ => .None,
+    }
+}
+
+priv fn rooted(dir: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for one in dir.split("/") {
+        if one.is_empty() || one == "." { continue }
+        if one == ".." { if parts.try_pop().is_none() { return .None } } else { parts.push(one.clone()) }
+    }
+    let text = std.text.join(parts, "/")
+    let lead = if dir.starts_with("/") { "/" } else { "" }
+    .Some(if text.is_empty() { lead.clone() } else { "$lead$text/" })
+}
+
+pub fn asked(g: bgit.view.opts.Given, set: str, prefix: str, inside: bool) -> Asked fails { bgit.Refusal } {
+    let a = Asked { way: bgit.sheet.Way { prefix: prefix.clone() } }
+    for f in g.flags {
+        if f.name == "--exclude" { a.way.picks.push((f.value.clone(), false)) }
+        if f.name == "--include" { a.way.picks.push((f.value.clone(), true)) }
+        if f.name == "--add" { a.way.no_add = f.off }
+        if f.name == "-v" { a.way.verbose = !f.off }
+        if f.name == "-q" { a.way.quiet = !f.off }
+    }
+    if a.way.quiet { a.way.verbose = false }
+    for one in ["-p", "-C"] { if g.last(one) is .Some(n) { if n.is_empty() || std.bytes.of_str(n).view_of().any({ c => c < '0' || c > '9' }) { fail bgit.cli.stand.usage("bgit apply wants a number after $one, and '$n' is not one") } } }
+    if g.last("-p") is .Some(n) { a.depth = .Some(bgit.count(n, 1)) }
+    if g.last("-C") is .Some(n) { a.way.context = bgit.count(n, 0xFFFF_FFFF) }
+    if g.last("--directory") is .Some(dir) {
+        a.way.root = rooted(dir) ?? { fail bgit.cli.stand.stop(129, "error: unable to normalize directory: '$dir'") }
+    }
+    a.way.reverse = g.has("-R")
+    a.way.recount = g.has("--recount")
+    a.way.cut_end = g.has("--inaccurate-eof")
+    a.way.zero = g.has("--unidiff-zero")
+    a.way.overlap = g.has("--allow-overlap")
+    a.way.loose = (bgit.config.get(set, "apply", "ignorewhitespace") ?? "no") == "change"
+    for f in g.flags { if f.name == "--ignore-space-change" || f.name == "--ignore-whitespace" { a.way.loose = !f.off } }
+    if bgit.config.get(set, "core", "whitespace") is .Some(text) { a.usual = bgit.attrs.spacing(text) }
+    a.quote = bgit.config.yes(set, "core", "quotepath", true)
+    a.three = g.has("-3")
+    a.cached = g.has("--cached")
+    a.index = g.has("--index") || a.cached || a.three
+    a.unsafe_ones = g.has("--unsafe-paths") && !a.index
+    a.rejects = g.has("--reject")
+    a.empty = g.has("--allow-empty")
+    if a.three && bgit.config.yes(set, "rerere", "enabled", false) { fail no("rerere.enabled is set, and bgit apply --3way does not use what was resolved before") }
+    a.stat = g.has("--stat")
+    a.numbers = g.has("--numstat")
+    a.summary = g.has("--summary")
+    a.checks = g.has("--check")
+    a.nul = g.has("-z")
+    let favors = 0u64
+    for one in ["--ours", "--theirs", "--union"] { if g.has(one) { favors += 1 } }
+    if favors > 0 && !a.three { fail die("--ours, --theirs, and --union require --3way") }
+    if g.has("--ours") { a.favor = .Ours }
+    if g.has("--theirs") { a.favor = .Theirs }
+    if g.has("--union") { a.favor = .Union }
+    if a.rejects && a.three { fail halt("options '--reject' and '--3way' cannot be used together") }
+    if a.three && !inside { fail halt("'--3way' outside a repository") }
+    if g.last("--build-fake-ancestor").is_some() { fail bgit.cli.stand.usage("bgit apply does not know --build-fake-ancestor yet; use git for this one") }
+    if a.rejects && !a.way.quiet { a.way.verbose = true }
+    if !g.has("--apply") && (a.stat || a.numbers || a.summary || a.checks) { a.applies = false }
+    if a.index && !inside { fail halt(if a.cached { "'--cached' outside a repository" } else { "'--index' outside a repository" }) }
+    a.hopes = g.has("-N") && !a.index && inside && a.applies
+    a.way.fussy = a.applies || a.checks
+    let said = bgit.config.get(set, "apply", "whitespace")
+    if g.last("--whitespace") is .Some(name) { if blanks_of(name).is_none() { fail bgit.cli.stand.stop(129, "error: unrecognized whitespace option '$name'") } }
+    let how: Option<str> = if g.last("--whitespace") is .Some(name) { .Some(name) } else { said }
+    if how is .Some(name) {
+        let .Some((blanks, most)) = blanks_of(name) else { fail halt("unrecognized whitespace option '$name'") }
+        a.way.blanks = blanks
+        a.way.most = most
+    } else if !a.applies { a.way.blanks = .Silent }
+    a
+}
+
+pub fn closing(faults: (u64, u64), a: Asked, mut out: Vec<u8>) -> bool {
+    if faults.0 == 0 || a.way.quiet { return faults.0 > 0 && a.way.blanks is .Stop }
+    if a.way.most > 0 && faults.0 > a.way.most {
+        let n = faults.0 - a.way.most
+        out.push_str("warning: squelched $n whitespace error${if n == 1 { "" } else { "s" }}\n")
+    }
+    let n = faults.0
+    if a.way.blanks is .Stop {
+        out.push_str("error: $n line${if n == 1 { " adds" } else { "s add" }} whitespace errors.\n")
+        return true
+    }
+    if faults.1 > 0 && a.applies { out.push_str("warning: ${faults.1} line${if faults.1 == 1 { "" } else { "s" }} applied after fixing whitespace errors.\n") } else { out.push_str("warning: $n line${if n == 1 { " adds" } else { "s add" }} whitespace errors.\n") }
+    false
+}
+
+pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.FsSys, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = bgit.view.opts.read("apply", args, TABLE, false)?
+    let found = bgit.view.home.seek()?
+    let inside = found is .Ok(_)
+    let set = ""
+    let repo: Option<git.Repo> = .None
+    let prefix = ""
+    let root = bgit.place.here()?
+    let habits = bgit.attrs.Habits {}
+    if inside {
+        let d = bgit.cli.stand.opened("apply")?
+        set = d.home.text.clone()
+        prefix = d.home.repo.prefix.clone()
+        if !d.home.repo.root.is_empty() && !(d.home.within && !d.home.given) { root = d.home.repo.root.clone() }
+        repo = .Some(d.home.repo.clone())
+        habits = bgit.attrs.habits(d.home.repo)
+    } else { set = bgit.config.outside() }
+    let a = asked(g, set, prefix, inside)?
+    let s = Shop.new(root, repo, set, habits)
+    s.start = bgit.place.here()?
+    let names = g.words.clone()
+    if names.len() == 0 { names.push("-") }
+    let faults: (u64, u64) = (0, 0)
+    let .Some(one) = repo else {
+        let index = bgit.index.Index.new()
+        let cache = bgit.tree.Cache.new()
+        return each(mut s, a, names, mut faults, mut index, mut cache, .None)?.0
+    }
+    let v = bgit.vault.open(bgit.join(one.common_dir, "objects"))?
+    defer bgit.vault.close(move v)
+    if !a.index && !a.hopes {
+        let index = bgit.index.Index.new()
+        let cache = bgit.tree.Cache.new()
+        return each(mut s, a, names, mut faults, mut index, mut cache, .Some(v))?.0
+    }
+    if one.root.is_empty() && !a.cached { fail die("this operation must be run in a work tree") }
+    let d = bgit.cli.add.take(one)?
+    defer d.leave()
+    let index = d.index.clone()
+    let (code, keeps) = each(mut s, a, names, mut faults, mut index, mut d.cache, .Some(v))?
+    if keeps && a.applies {
+        d.index = move index
+        bgit.cli.stand.keep(one, v, s.items)?
+        bgit.cli.add.give(one, mut d, !a.cached)?
+    }
+    code
+}
+
+priv fn each(mut s: Shop, a: Asked, names: Vec<str>, mut faults: (u64, u64), mut index: bgit.index.Index, mut cache: bgit.tree.Cache, v: Option<view bgit.vault.Vault>) -> (u8, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.FsSys, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let code: u8 = 0
+    for name in names {
+        let text = try { if name == "-" { bgit.disk.input()? } else { std.sys.Fs.read(name)? } } catch { std.sys.IoError { kind, .. } => fail halt(if name == "-" { "unable to read input" } else { "can't open patch '$name': ${kind.message()}" }) }
+        code = run_on(mut s, a, text, if name == "-" { "<stdin>" } else if name.starts_with("/") { name.clone() } else { "${a.way.prefix}$name" }, mut faults, mut index, mut cache, v)?
+        if code != 0 && s.clashes.len() == 0 { return (code, false) }
+    }
+    let last: Vec<u8> = []
+    let stops = closing(faults, a, mut last)
+    std.sys.Stdio.write_err_bytes(last) ?? ()
+    if stops { return (128, false) }
+    (code, true)
+}
