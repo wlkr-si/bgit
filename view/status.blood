@@ -140,6 +140,11 @@ priv fn where_at(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, 
         return p
     }
     let .Some(far) = bgit.names.tracked(repo, branch)? else { return p }
+    beside(repo, v, mut r, p, far)?
+}
+
+priv fn beside(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, here: Place, far: str) -> Place needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env } fails { bgit.Refusal } {
+    let p = here.clone()
     p.upstream = .Some(far.clone())
     p.name = bgit.names.brief(repo, far, false)?
     let there: Option<bgit.Id> = if bgit.names.read(repo, far)? is .Some(id) { bgit.names.tip(v, mut r, id, far)? } else { .None }
@@ -588,7 +593,6 @@ priv fn commits(n: u64) -> str { if n == 1 { "$n commit" } else { "$n commits" }
 priv fn upstream(p: Place, hints: bool, quick: bool) -> str {
     if p.upstream.is_none() { return "" }
     let far = p.name.clone()
-    if p.head.is_none() { return "" }
     if p.gone {
         return "Your branch is based on '$far', but the upstream is gone.\n${if hints { "  (use \"git branch --unset-upstream\" to fixup)\n" } else { "" }}"
     }
@@ -606,8 +610,15 @@ priv fn leading(repo: git.Repo, p: Place, quick: bool) -> Place needs { std.sys.
 }
 
 pub fn follows(repo: git.Repo, v: bgit.vault.Vault) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal } {
+    let .Some(b) = bgit.names.branch(repo) else { return "" }
+    stands(repo, v, bgit.names.tracked(repo, b)?)?
+}
+
+pub fn stands(repo: git.Repo, v: bgit.vault.Vault, up: Option<str>) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal } {
+    let .Some(far) = up else { return "" }
     let r = bgit.vault.Reader.new()
-    upstream(leading(repo, where_at(repo, v, mut r, false)?, false)?, bgit.config.yes(bgit.config.all(repo), "advice", "statushints", true), false)
+    let here = Place { branch: bgit.names.branch(repo), head: bgit.names.read(repo, "HEAD")?, upstream: .None, name: "", pushes: true, gone: false, ahead: 0, behind: 0 }
+    upstream(leading(repo, beside(repo, v, mut r, here, far)?, false)?, bgit.config.yes(bgit.config.all(repo), "advice", "statushints", true), false)
 }
 
 priv fn unhinted(text: [u8]) -> Vec<u8> {
@@ -631,7 +642,7 @@ priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<
         named(mut out, a, b)
         out.push('\n')
         let stands = upstream(p, !a.committing, a.quick)
-        if !stands.is_empty() { out.push_str("$stands\n") }
+        if p.head.is_some() && !stands.is_empty() { out.push_str("$stands\n") }
     } else if replaying(repo) {
         open(mut out, a, a.tint.nobranch)
         out.push_str("interactive rebase in progress; onto ")
@@ -646,7 +657,6 @@ priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<
         if !from.is_empty() { named(mut out, a, from) }
         out.push('\n')
     }
-    if p.head.is_none() { out.push_str(if a.committing { "\nInitial commit\n\n" } else { "\nNo commits yet\n\n" }) }
     let merging = bgit.disk.there("${repo.git_dir}/MERGE_HEAD")?
     let clashes = list.any({ r => r.clash.len() > 0 })
     let picking = !merging && bgit.disk.there("${repo.git_dir}/CHERRY_PICK_HEAD")?
@@ -669,6 +679,7 @@ priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<
     if merging {
         out.push_str(if clashes { "You have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)\n\n" } else { "All conflicts fixed but you are still merging.\n  (use \"git commit\" to conclude merge)\n\n" })
     }
+    if p.head.is_none() { out.push_str(if a.committing { "\nInitial commit\n\n" } else { "\nNo commits yet\n\n" }) }
     let ready = list.any({ r => r.clash.len() == 0 && r.x != ' ' })
     if ready {
         out.push_str("Changes to be committed:\n")
@@ -757,8 +768,7 @@ pub fn text(at: bgit.view.look.Where, args: [str], tty: bool, how: Drawn) -> Vec
     if a.committing && !args.any({ one => one == "-s" || one == "--short" }) { a.short = false }
     a.amending = how.base.is_some()
     a.quick = !a.full && a.porcelain == 0 && !a.nul && !bgit.config.yes(at.set.text, "status", "aheadbehind", true)
-    let v_least = bgit.config.abbrev(bgit.config.all(repo))?
-    if !a.committing { bgit.shape.sound(repo.objects_dir(), at.set.text)? }
+    let v_least = bgit.config.abbrev(at.set.text)?
     let v = bgit.vault.open(repo.objects_dir())?
     v.asked = v_least
     defer bgit.vault.close(move v)
@@ -787,7 +797,10 @@ pub fn text(at: bgit.view.look.Where, args: [str], tty: bool, how: Drawn) -> Vec
     if !a.committing { bgit.attrs.checked(repo.root, x, shared.habits, false)? }
     let found = bgit.state.look(repo.root, x, a.loose, shared)
     if !(a.loose is .None) && !how.asking {
-        for one in shared.shut { bgit.tongue.warn("warning: unable to access '${one.0}': ${one.1}")? }
+        for one in shared.shut {
+            if one.1.starts_with("it is ") || one.1.starts_with("bgit ") { fail bgit.Refusal { code: "unsupported", message: "${one.0} says what to leave out, and ${one.1}, so bgit does not guess; use git status" } }
+            bgit.tongue.warn("warning: unable to access '${one.0}': ${one.1}")?
+        }
         for one in found.passed { bgit.tongue.warn(one)? }
     }
     let read: Vec<Vec<u8>> = found.loose.clone()
@@ -829,7 +842,7 @@ pub fn text(at: bgit.view.look.Where, args: [str], tty: bool, how: Drawn) -> Vec
     let relative = true
     let long_form = a.porcelain == 0 && !a.short
     if a.porcelain != 1 {
-        let set = bgit.config.all(repo)
+        let set = at.set.text.clone()
         relative = bgit.config.yes(set, "status", "relativepaths", true)
         hints = bgit.config.yes(set, "advice", "statushints", true)
         if long_form {

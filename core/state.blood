@@ -126,7 +126,13 @@ pub fn away(e: bgit.index.Entry, full: str, sparse: bool) -> bool needs { std.sy
     try { let _ = std.sys.Fs.lstat(full)?; false } catch { std.sys.IoError { .. } => true }
 }
 
+pub fn manners(repo: git.Repo) -> Shared needs { std.sys.Fs, std.sys.Env } {
+    let text = bgit.config.all(repo)
+    Shared { shut: [], sparse: returning(text), personal: [], exclude: [], modes: bgit.config.yes(text, "core", "filemode", true), habits: bgit.attrs.habits(repo), fold: bgit.config.yes(text, "core", "ignorecase", false), compose: std.os.target() is .MacOs && bgit.config.yes(text, "core", "precomposeunicode", false) }
+}
+
 pub fn shared(repo: git.Repo) -> Shared needs { std.sys.Fs, std.sys.Env } {
+    let out = manners(repo)
     let home = std.sys.home_dir() ?? ""
     let text = bgit.config.all(repo)
     let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
@@ -137,10 +143,11 @@ pub fn shared(repo: git.Repo) -> Shared needs { std.sys.Fs, std.sys.Env } {
     let local = bgit.join(repo.common_dir, "info/exclude")
     let (personal, first) = bgit.disk.listing(own)
     let (exclude, second) = bgit.disk.listing(local)
-    let shut: Vec<(str, str)> = []
-    if first is .Some(why) { shut.push((bgit.disk.named(repo.root, own), why.clone())) }
-    if second is .Some(why) { shut.push((bgit.disk.named(repo.root, local), why.clone())) }
-    Shared { shut, sparse: returning(text), personal: personal.into_vec(), exclude: exclude.into_vec(), modes: bgit.config.yes(text, "core", "filemode", true), habits: bgit.attrs.habits(repo), fold: bgit.config.yes(text, "core", "ignorecase", false), compose: std.os.target() is .MacOs && bgit.config.yes(text, "core", "precomposeunicode", false) }
+    if first is .Some(why) { out.shut.push((bgit.disk.named(repo.root, own), why.clone())) }
+    if second is .Some(why) { out.shut.push((bgit.disk.named(repo.root, local), why.clone())) }
+    out.personal = personal.into_vec()
+    out.exclude = exclude.into_vec()
+    out
 }
 
 pub fn guessing(s: Shared, so: str) fails { bgit.Refusal } {
@@ -660,13 +667,6 @@ pub fn look(root: str, x: bgit.index.Index, loose: Loose, s: Shared) -> Found ne
     all
 }
 
-@derive(Copy)
-priv struct Limb {
-    mode: u32
-    name: u64
-    end: u64
-}
-
 priv struct Staging {
     r: bgit.vault.Reader
     path: Vec<u8>
@@ -677,18 +677,6 @@ priv fn change(path: [u8], old_mode: u32, old: bgit.Id, new_mode: u32, new: bgit
     let own: Vec<u8> = []
     own.push_bytes(path)
     bgit.compare.Change { path: own, old_path: [], old_mode, new_mode, old, new, score: 0, renamed: false }
-}
-
-priv fn limb(d: [u8], mut at: u64) -> Limb {
-    let mode: u32 = 0
-    while at < d.len() && d[at] != ' ' {
-        mode = (mode << 3) | (d[at] & 7).to_u32()
-        at += 1
-    }
-    let name = std.num.min(at + 1, d.len())
-    let end = std.bytes.find_byte(d, name, d.len(), 0)
-    at = std.num.min(end + 21, d.len())
-    Limb { mode, name, end }
 }
 
 priv fn all_gone(v: bgit.vault.Vault, mut s: Staging, id: bgit.Id) needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -702,41 +690,50 @@ priv fn all_gone(v: bgit.vault.Vault, mut s: Staging, id: bgit.Id) needs { std.s
     }
 }
 
-priv fn skip_shape(cache: [u8], s: bgit.index.Shape) -> u64 {
+priv fn kin(cache: [u8], s: bgit.index.Shape) -> Vec<bgit.index.Shape> {
+    let out: Vec<bgit.index.Shape> = []
     let at = s.next
-    let left = s.kids
-    while left > 0 {
-        let .Some(k) = bgit.index.shape(cache, at) else { return cache.len() }
-        left = left - 1 + k.kids
-        at = k.next
+    for _ in 0..s.kids {
+        let .Some(kid) = bgit.index.shape(cache, at) else { return [] }
+        out.push(kid)
+        let left = kid.kids
+        at = kid.next
+        while left > 0 {
+            let .Some(k) = bgit.index.shape(cache, at) else { return [] }
+            left = left - 1 + k.kids
+            at = k.next
+        }
     }
-    at
+    out
 }
 
+priv fn miscounted() -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "what the index remembers of a folder does not match the files in it, which bgit does not follow; use git for this one" } }
+
 priv fn descend(
-    v: bgit.vault.Vault, x: bgit.index.Index, mut s: Staging, tree: bgit.Id, lo: u64, hi: u64, cut: u64, cache_at: Option<u64>,
+    v: bgit.vault.Vault, x: bgit.index.Index, mut s: Staging, tree: bgit.Id, lo: u64, hi: u64, cut: u64, known: Option<bgit.index.Shape>,
 ) needs { std.sys.Fs } fails { bgit.Refusal } {
-    let shape: Option<bgit.index.Shape> = match cache_at {
-        .Some(at) => bgit.index.shape(x.cache, at),
-        .None => .None,
+    if cut > 0 && known is .Some(sh) && sh.count >= 0 && sh.count.to_u64() == hi - lo && sh.id == tree {
+        if x.clashes { for i in lo..hi { if x.entries[i].stage() != 0 { fail miscounted() } } }
+        return
     }
-    if shape is .Some(sh) { if sh.count >= 0 && sh.count.to_u64() == hi - lo && sh.id == tree { return } }
+    let kids: Vec<bgit.index.Shape> = if known is .Some(sh) { kin(x.cache, sh) } else { [] }
     let data: Vec<u8> = []
     if !tree.is_none() {
         s.r.expect(v, tree, bgit.vault.TREE)?
         data.push_bytes(s.r.data)
-        let seen: u64 = 0
-        let (from, to): (u64, u64) = (0, 0)
-        while seen < data.len() {
-            let one = limb(data, mut seen)
-            if to > from && data.view_range(from, to).eq(data.view_range(one.name, one.end)) { fail bgit.Refusal { code: "unsupported", message: "the saved folder ${tree.hex()} holds one name twice, which bgit does not follow; use git for this one" } }
-            from = one.name
-            to = one.end
-        }
     }
     let i = lo
     let at: u64 = 0
+    let next: u64 = 0
+    let l = bgit.compare.Row { mode: 0, name: 0, end: 0 }
     while i < hi || at < data.len() {
+        if at == next && at < data.len() {
+            let one = bgit.compare.row(data, mut next)?
+            bgit.compare.follows(data, l, one)?
+            if bgit.Id.at(data, one.end + 1).is_none() { fail bgit.compare.odd("holds a file with no content behind it") }
+            if std.bytes.find_byte(data, one.name, one.end, '/') < one.end { fail bgit.compare.odd("holds a name with a slash in it") }
+            l = one
+        }
         let side: u64 = 0
         let group = hi
         let is_dir = false
@@ -746,8 +743,6 @@ priv fn descend(
             name_end = std.bytes.find_byte(path, cut, path.len(), '/')
             is_dir = name_end < path.len()
         }
-        let next = at
-        let l = if at < data.len() { limb(data, mut next) } else { Limb { mode: 0, name: 0, end: 0 } }
         if i >= hi {
             side = 1
         } else if at >= data.len() {
@@ -780,21 +775,13 @@ priv fn descend(
             continue
         }
         if is_dir {
-            group = i + 1
             let lead = x.path(i)[0..name_end + 1]
-            while group < hi && x.path(group).len() > name_end && x.path(group)[0..name_end + 1].eq(lead) { group += 1 }
-            let under: Option<u64> = .None
-            if shape is .Some(sh) {
-                let k = sh.next
-                for _ in 0..sh.kids {
-                    let .Some(kid) = bgit.index.shape(x.cache, k) else { break }
-                    if kid.name.view_of().eq(x.path(i)[cut..name_end]) {
-                        under = .Some(k)
-                        break
-                    }
-                    k = skip_shape(x.cache, kid)
-                }
-            }
+            let under: Option<bgit.index.Shape> = .None
+            for kid in kids { if x.cache.view_range(kid.from, kid.to).eq(lead[cut..name_end]) { under = .Some(kid) } }
+            let told: u64 = if under is .Some(kid) && kid.count > 0 { kid.count.to_u64() } else { 0 }
+            group = i + std.num.max(told, 1)
+            if told > 0 && (group > hi || !x.path(group - 1).starts_with(lead) || (group < hi && x.path(group).starts_with(lead))) { fail miscounted() }
+            while told == 0 && group < hi && x.path(group).starts_with(lead) { group += 1 }
             let own: Vec<u8> = []
             own.push_bytes(x.path(i)[0..name_end])
             s.path = move own
@@ -811,8 +798,7 @@ priv fn descend(
                     s.out.push(change(x.path(i), 0, bgit.NONE, e.mode, e.id))
                 } else {
                     let id = bgit.Id.at(data, l.end + 1)
-                    let mode = if l.mode == 0o100664 { 0o100644 } else { l.mode }
-                    if id != e.id || mode != e.mode { s.out.push(change(x.path(i), mode, id, e.mode, e.id)) }
+                    if id != e.id || l.mode != e.mode { s.out.push(change(x.path(i), l.mode, id, e.mode, e.id)) }
                 }
             }
             i = group
@@ -823,6 +809,6 @@ priv fn descend(
 
 pub fn staged(v: bgit.vault.Vault, x: bgit.index.Index, tree: bgit.Id) -> Vec<bgit.compare.Change> needs { std.sys.Fs } fails { bgit.Refusal } {
     let s = Staging { r: bgit.vault.Reader.new(), path: [], out: [] }
-    descend(v, x, mut s, tree, 0, x.entries.len(), 0, if x.cache.len() > 0 { .Some(0) } else { .None })?
+    descend(v, x, mut s, tree, 0, x.entries.len(), 0, bgit.index.shape(x.cache, 0))?
     s.out
 }

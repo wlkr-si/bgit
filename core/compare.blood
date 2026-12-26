@@ -32,25 +32,40 @@ pub struct Row {
     pub end: u64
 }
 
-pub fn row(d: [u8], mut at: u64) -> Row {
+pub fn torn() -> bgit.Refusal { bgit.Refusal { code: "damaged", message: "a saved folder is cut short or malformed; git fsck names it" } }
+
+@inline
+pub fn row(d: [u8], mut at: u64) -> Row fails { bgit.Refusal } {
+    if at + 24 > d.len() || d[d.len() - 21] != 0 { fail torn() }
+    let word = std.bytes.load_u64_be(d, at)
     let mode: u32 = 0
-    while at < d.len() && d[at] != ' ' {
-        mode = (mode << 3) | (d[at] & 7).to_u32()
-        at += 1
+    let name = at + 7
+    if word >> 8 == 0x31_3030_3634_3420 {
+        mode = 0o100644
+    } else if word >> 16 == 0x3430_3030_3020 {
+        mode = 0o040000
+        name = at + 6
+    } else if word >> 8 == 0x31_3030_3735_3520 {
+        mode = 0o100755
+    } else {
+        name = at
+        while d[name] >= '0' && d[name] <= '7' && name - at < 10 {
+            mode = (mode << 3) | (d[name] - '0').to_u32()
+            name += 1
+        }
+        if name == at || d[name] != ' ' { fail torn() }
+        mode = plain_mode(mode)
+        name += 1
     }
-    let name = std.num.min(at + 1, d.len())
     let end = std.bytes.find_byte(d, name, d.len(), 0)
     at = end + 21
-    if at > d.len() {
-        at = d.len()
-        return Row { mode: 0, name, end: name }
-    }
-    Row { mode: plain_mode(mode), name, end }
+    if end == name || at > d.len() { fail torn() }
+    Row { mode, name, end }
 }
 
 @inline
 priv fn plain_mode(mode: u32) -> u32 {
-    let kind = mode >> 12
+    let kind = (mode >> 12) & 15
     if kind == 8 { return if (mode & 0o100) != 0 { 0o100755 } else { 0o100644 } }
     if kind == 4 { return 0o040000 }
     if kind == 10 { return 0o120000 }
@@ -150,10 +165,16 @@ priv fn Walker.tree(mut w: Walker, v: bgit.vault.Vault, id: bgit.Id) -> Vec<u8> 
     out
 }
 
+priv fn Walker.down(mut w: Walker, name: [u8]) fails { bgit.Refusal } {
+    if std.bytes.find_byte(name, 0, name.len(), '/') < name.len() { fail odd("holds a name with a slash in it") }
+    w.path.push_bytes(name)
+}
+
 priv fn Walker.one(mut w: Walker, v: bgit.vault.Vault, old_mode: u32, old: bgit.Id, new_mode: u32, new: bgit.Id, mut out: Vec<Change>) needs { std.sys.Fs } fails { bgit.Refusal } {
     let a_tree = is_tree(old_mode)
     let b_tree = is_tree(new_mode)
     let link = (old_mode >> 12) == 14 || (new_mode >> 12) == 14
+    if (old_mode != 0 && old.is_none()) || (new_mode != 0 && new.is_none()) { fail odd("holds a file with no content behind it") }
     let f = fit(w.paths, w.path, a_tree || b_tree, link)
     if f is .No { return }
     if a_tree || b_tree {
@@ -170,6 +191,33 @@ priv fn Walker.one(mut w: Walker, v: bgit.vault.Vault, old_mode: u32, old: bgit.
 
 pub const DEEPEST: u64 = 4096
 
+pub fn odd(why: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "a saved folder $why, which git fsck names and bgit does not follow; use git for this one" } }
+
+@inline
+pub fn follows(d: [u8], before: Row, x: Row) fails { bgit.Refusal } {
+    if before.end == 0 { return }
+    let n = std.num.min(before.end - before.name, x.end - x.name)
+    match std.bytes.cmp(d[before.name..before.name + n], d[x.name..x.name + n]) {
+        .Less => return,
+        .Greater => fail jumbled(d, x),
+        .Equal => nested(d, before, x)?,
+    }
+}
+
+priv fn jumbled(d: [u8], x: Row) -> bgit.Refusal { odd("lists ${std.text.from_utf8_lossy(d[x.name..x.end])} twice or out of order") }
+
+priv fn nested(d: [u8], before: Row, x: Row) fails { bgit.Refusal } {
+    let long = before.end - before.name
+    let size = x.end - x.name
+    if long == size || !(order(d, before, d, x) is .Less) { fail jumbled(d, x) }
+    if long < size { return }
+    let at: u64 = 0
+    while at + 24 < before.name {
+        let r = row(d, mut at)?
+        if d[r.name..r.end].eq(d[x.name..x.end]) { fail jumbled(d, x) }
+    }
+}
+
 pub fn too_deep() -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "a file path is too long, or folders are nested too deeply" } }
 
 priv fn Walker.level(mut w: Walker, v: bgit.vault.Vault, old: bgit.Id, new: bgit.Id, mut out: Vec<Change>) needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -179,41 +227,53 @@ priv fn Walker.level(mut w: Walker, v: bgit.vault.Vault, old: bgit.Id, new: bgit
     let i: u64 = 0
     let j: u64 = 0
     let keep = w.path.len()
+    let above = Row { mode: 0, name: 0, end: 0 }
+    let beside = above
     while i < a.len() || j < b.len() {
         if i < a.len() && j < b.len() {
             let i2 = i
             let j2 = j
-            let x = row(a, mut i2)
-            let y = row(b, mut j2)
+            let x = row(a, mut i2)?
+            let y = row(b, mut j2)?
             match order(a, x, b, y) {
                 .Equal => {
                     i = i2
                     j = j2
+                    above = x
+                    beside = y
                     let p = bgit.Id.at(a, x.end + 1)
                     let q = bgit.Id.at(b, y.end + 1)
                     if p == q && x.mode == y.mode { continue }
-                    w.path.push_bytes(b[y.name..y.end])
+                    w.down(b[y.name..y.end])?
                     w.one(v, x.mode, p, y.mode, q, mut out)?
                 },
                 .Less => {
                     i = i2
-                    w.path.push_bytes(a[x.name..x.end])
+                    follows(a, above, x)?
+                    above = x
+                    w.down(a[x.name..x.end])?
                     w.one(v, x.mode, bgit.Id.at(a, x.end + 1), 0, bgit.NONE, mut out)?
                 },
                 .Greater => {
                     j = j2
-                    w.path.push_bytes(b[y.name..y.end])
+                    follows(b, beside, y)?
+                    beside = y
+                    w.down(b[y.name..y.end])?
                     w.one(v, 0, bgit.NONE, y.mode, bgit.Id.at(b, y.end + 1), mut out)?
                 },
             }
         } else if i < a.len() {
-            let x = row(a, mut i)
-            w.path.push_bytes(a[x.name..x.end])
-            w.one(v, x.mode, bgit.Id.at(a, std.num.min(x.end + 1, a.len() - 20)), 0, bgit.NONE, mut out)?
+            let x = row(a, mut i)?
+            follows(a, above, x)?
+            above = x
+            w.down(a[x.name..x.end])?
+            w.one(v, x.mode, bgit.Id.at(a, x.end + 1), 0, bgit.NONE, mut out)?
         } else {
-            let y = row(b, mut j)
-            w.path.push_bytes(b[y.name..y.end])
-            w.one(v, 0, bgit.NONE, y.mode, bgit.Id.at(b, std.num.min(y.end + 1, b.len() - 20)), mut out)?
+            let y = row(b, mut j)?
+            follows(b, beside, y)?
+            beside = y
+            w.down(b[y.name..y.end])?
+            w.one(v, 0, bgit.NONE, y.mode, bgit.Id.at(b, y.end + 1), mut out)?
         }
         w.path.truncate(keep)
     }

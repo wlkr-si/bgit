@@ -310,3 +310,12 @@ seed; ssh-keygen -q -t ed25519 -N '' -f ../key -C t; echo "t@example.invalid $(c
 seed; git config commit.gpgsign true; git config gpg.program /nowhere/gpg; echo n>f; git add f
 --- then
 $G commit -qm n
+
+=== check another-word-in-the-reflog state
+seed; export GIT_REFLOG_ACTION="why now"; "$G" commit -q --allow-empty -m "a b"; "$G" commit -q --amend --allow-empty -m c; "$G" switch -qc n; "$G" switch -q main; "$G" branch q; "$G" branch -m q r; "$G" checkout -q --orphan o; "$G" commit -qm initial; unset GIT_REFLOG_ACTION; git reflog --all --format='%gd %gs %H'
+
+=== check editors-that-do-not-start state
+seed; for e in nothere ./nothere false "sh -c 'exit 3'"; do GIT_EDITOR="$e" "$G" commit --allow-empty 2>&1; echo $?; done
+
+=== check line-ending-warnings state
+seed; for n in a b win; do printf '1\n2\n' > $n; done; printf 'x\r\n' > win; mkdir d; printf 'y\n' > d/y; git add -A; git commit -qm x; sleep 1.1; git status -s; printf '1\n2\n3\n' > a; printf 'n\n' > n; touch -t 202001010000 b win; sleep 1.1; git config core.autocrlf true; "$G" commit -m said a 2>&1; sleep 1.1; git status -s 2>/dev/null; touch -t 202001020000 b win; "$G" add -A 2>&1; sleep 1.1; git status -s 2>/dev/null; touch -t 202001030000 b win; "$G" checkout -f; git ls-files --eol
