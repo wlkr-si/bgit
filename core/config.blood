@@ -235,6 +235,16 @@ pub fn every(text: str, section: str, key: str) -> Vec<str> {
     out
 }
 
+pub struct Row {
+    pub section: str
+    pub key: str
+    pub value: Vec<u8>
+    pub bare: bool
+    pub from: str
+    pub scope: str
+    pub line: u64
+}
+
 priv const UNKNOWN: str = "?"
 
 priv struct Reading {
@@ -251,6 +261,11 @@ priv struct Reading {
     collecting: bool
     head: Vec<u8>
     forbidden: bool
+    rows: Vec<Row> = []
+    scope: str = ""
+    line: u64 = 0
+    alone: bool = false
+    shown: str = ""
 }
 
 priv fn Reading.new(git_dir: str, home: str, move urls: Vec<str>) -> Reading needs { std.sys.Fs } {
@@ -387,8 +402,9 @@ priv fn Reading.include(mut r: Reading, raw: [u8], bare: bool, from: str, depth:
 
 priv fn Reading.take(mut r: Reading, head: [u8], sub: [u8], named: bool, key: [u8], value: [u8], bare: bool, from: str, depth: u64, under: bool) needs { std.sys.Fs, std.sys.Env } {
     if under && named && head.eq("remote") && key.eq("url") { r.forbidden = true }
+    if !r.scope.is_empty() && !head.eq("bgit") { r.rows.push(Row { section: if named { "${lossy(head)}.${lossy(sub)}" } else { lossy(head) }, key: lossy(key), value: value.to_vec(), bare, from: if from == r.shown { "" } else { from.clone() }, scope: r.scope.clone(), line: r.line }) }
     r.put(head, sub, named, key, value, bare, if from.is_empty() { "the command line" } else { from })
-    if !key.eq("path") { return }
+    if !key.eq("path") || r.alone { return }
     if head.eq("include") && !named { r.include(value, bare, from, depth, under) }
     if head.eq("includeif") && named {
         let cond = lossy(sub)
@@ -425,6 +441,10 @@ priv fn Reading.file(mut r: Reading, path: str, own: bool, depth: u64, under: bo
             sub = item.sub.clone()
             named = item.named
             continue
+        }
+        if !r.scope.is_empty() {
+            r.line = 1
+            for i in 0..item.to { if raw.view_of()[i] == '\n' && i + 1 < item.to { r.line += 1 } }
         }
         r.take(head, sub, named, item.key, item.value, item.bare, path, depth, under)
     }
@@ -605,11 +625,13 @@ priv fn systems() -> (str, str) needs { std.sys.Fs, std.sys.Env } {
 priv fn Reading.everywhere(mut r: Reading, common: str) needs { std.sys.Fs, std.sys.Env } {
     let off = if r.env("GIT_CONFIG_NOSYSTEM") is .Some(v) { yes_word(v) } else { Option<bool>.Some(false) }
     if off is .None { r.stop("GIT_CONFIG_NOSYSTEM is neither true nor false") }
+    r.mark("system")
     if off == .Some(false) {
         let (extra, usual) = systems()
         if !extra.is_empty() { r.file(extra, true, 0, false) }
         r.file(r.env("GIT_CONFIG_SYSTEM") ?? usual, true, 0, false)
     }
+    r.mark("global")
     if r.env("GIT_CONFIG_GLOBAL") is .Some(only) {
         if !only.is_empty() { r.file(only, true, 0, false) }
     } else {
@@ -619,11 +641,43 @@ priv fn Reading.everywhere(mut r: Reading, common: str) needs { std.sys.Fs, std.
         if !r.home.is_empty() { r.file(bgit.join(r.home, ".gitconfig"), true, 0, false) }
     }
     if !common.is_empty() {
+        r.mark("local")
+        r.shown = bgit.join(common, "config")
         r.file(bgit.join(common, "config"), false, 0, false)
+        r.mark("worktree")
         if worktreed(common) { r.file("${r.git_dir}/config.worktree", false, 0, false) }
     }
+    r.mark("command")
+    r.line = 0
     r.told()
 }
+
+priv fn Reading.mark(mut r: Reading, scope: str) { if !r.scope.is_empty() { r.scope = scope.clone() } }
+
+pub fn rows(git_dir: str, common: str) -> (Vec<Row>, str) needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.home_dir() ?? ""
+    let first = Reading.new(git_dir, home, [])
+    first.collecting = true
+    first.scope = "system"
+    first.everywhere(common)
+    if !first.asked { return (std.mem.take(mut first.rows), if first.broken.is_empty() { first.unsure.clone() } else { first.broken.clone() }) }
+    let second = Reading.new(git_dir, home, first.found.clone())
+    second.scope = "system"
+    second.everywhere(common)
+    let why = if !first.broken.is_empty() { first.broken.clone() } else if !second.broken.is_empty() { second.broken.clone() } else if first.forbidden { "a remote address is in a file included by includeIf" } else { second.unsure.clone() }
+    (std.mem.take(mut second.rows), why)
+}
+
+pub fn rows_of(path: str, scope: str, deep: bool, git_dir: str) -> (Vec<Row>, str) needs { std.sys.Fs, std.sys.Env } {
+    let r = Reading.new(git_dir, std.sys.home_dir() ?? "", [])
+    r.scope = scope.clone()
+    r.alone = !deep
+    r.shown = path.clone()
+    r.file(path, false, 0, false)
+    (std.mem.take(mut r.rows), if r.broken.is_empty() { r.unsure.clone() } else { r.broken.clone() })
+}
+
+pub fn system_file() -> str needs { std.sys.Fs, std.sys.Env } { std.sys.Env.var_non_empty("GIT_CONFIG_SYSTEM") ?? systems().1 }
 
 priv fn worktreed(common: str) -> bool needs { std.sys.Fs } { yes(alone(bgit.join(common, "config")), "extensions", "worktreeconfig", false) }
 
