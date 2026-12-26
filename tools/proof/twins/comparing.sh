@@ -8,7 +8,7 @@ two() { seed; rows $1 > f; git add f; git commit -qm one; rows $2 > f; git commi
 hot() { seed; { echo u; for i in $(seq 1 70); do echo; done; } > f; git add f; git commit -qm one; { for i in $(seq 1 30); do echo; done; echo v; for i in $(seq 1 40); do echo; done; echo u; } > f; git commit -qam two; }
 moved() { seed; for i in $(seq 1 60); do echo "int f$i(void)"; echo "{"; echo "    return $i;"; echo "}"; echo; done > f; git add f; git commit -qm one; { sed -n '101,200p' f; sed -n '1,100p' f | sed 's/return 7;/return 77;/'; sed -n '201,300p' f; } > g; mv g f; printf 'tail' >> f; git commit -qam two; }
 every() { for a in myers minimal patience histogram default HISTOGRAM; do git config diff.algorithm $a; echo "== $a"; $G diff HEAD~1; $G diff --stat HEAD~1; $G diff --numstat HEAD~1; $G diff --shortstat HEAD~1; $G show HEAD; $G log -p; $G log --stat; $G blame -s f; done; git config --unset diff.algorithm; }
-flags() { for a in --minimal --patience --histogram --diff-algorithm=myers --diff-algorithm=histogram "--minimal --histogram" "--histogram --patience" "--patience --diff-algorithm=default"; do echo "== $a"; $G diff $a HEAD~1; $G log -p $a; done; $G diff --diff-algorithm patience HEAD~1; for a in minimal patience histogram; do $G blame -s --diff-algorithm=$a f; $G blame -s --diff-algorithm $a f; done; git config diff.algorithm histogram; $G diff --diff-algorithm=myers HEAD~1; git config --unset diff.algorithm; }
+flags() { for a in --minimal --patience --histogram --diff-algorithm=myers --diff-algorithm=histogram ; do echo "== $a"; $G diff $a HEAD~1; $G log -p $a; done; $G diff --diff-algorithm patience HEAD~1; for a in minimal patience histogram; do $G blame -s --diff-algorithm=$a f; $G blame -s --diff-algorithm $a f; done; git config diff.algorithm histogram; $G diff --diff-algorithm=myers HEAD~1; git config --unset diff.algorithm; }
 export -f seed rows two hot moved every flags
 
 === check unique-line-moved
@@ -51,7 +51,7 @@ two "x" "u p p p"; git config diff.algorithm histogram; rows p p p u > f; $G com
 two "u p p p" "p p p u"; git clone -q . ../near; git -C ../near config diff.algorithm histogram; git -C ../near reset -q --hard HEAD~1; cd ../near; $G pull 2>/dev/null
 
 === check blame-flags linux
-seed; printf 'a\na\na\na\na' > f; git add f; git commit -qm one; printf 'b\nb\nb\nb\nb\na\nb\nb\n' > f; git commit -qam two; for a in --minimal --patience --histogram "--minimal --diff-algorithm=myers" "--diff-algorithm=myers --minimal" "--minimal --patience"; do echo "== $a"; $G blame -s $a f; done; for c in minimal histogram; do git config diff.algorithm $c; echo "== $c"; $G blame -s f; $G blame -s --patience f; $G blame -s --diff-algorithm=myers f; done
+seed; printf 'a\na\na\na\na' > f; git add f; git commit -qm one; printf 'b\nb\nb\nb\nb\na\nb\nb\n' > f; git commit -qam two; for a in --minimal --diff-algorithm=patience --diff-algorithm=histogram; do echo "== $a"; $G blame -s $a f; done; for c in minimal histogram; do git config diff.algorithm $c; echo "== $c"; $G blame -s f; $G blame -s --diff-algorithm=myers f; done
 
 === refuse blame-minimal-with-histogram
 two "a" "b"

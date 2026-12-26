@@ -59,7 +59,7 @@ story; printf '#!/bin/sh\necho "[$GIT_CONFIG_PARAMETERS]" >&2\ngit config user.n
 
 === check format-empty
 story
-for f in --format= --pretty= --format=format: --format=tformat:; do
+for f in --format= --format=format: --format=tformat:; do
 all "log $f -3" "log $f -p -3" "log $f --stat" "log $f --name-only" "log $f --name-status" "log $f -p --stat -2" "log $f -z --name-only -3" "log $f --reverse --name-only" "log $f --cc -p" "log $f --name-only -- README" "show $f" "show $f --stat HEAD~1" "show $f v1" "rev-list $f -3 HEAD"
 done
 
@@ -102,6 +102,24 @@ done
 all "log --format='%h %ah %ch'" "-c log.date=local log -2" "-c 'log.date=format:%Y' log -2" "show --date=local t1"
 done
 
+=== refuse another-commands-options
+story; echo x >> README; git add README
+--- then
+$G log --cached && exit; $G show --staged && exit; $G diff --all && exit; $G diff -1 && exit; $G diff --no-decorate && exit; $G rev-list --quiet HEAD && exit; $G log --quiet --exit-code && exit; $G show --quiet && exit; $G diff --cc HEAD && exit; $G log --count && exit; $G log -m && exit; exit 2
+
+=== refuse empty-values
+story
+--- then
+$G status --porcelain= && exit; $G status --untracked-files= && exit; $G log --pretty= && exit; $G log --author= && exit; $G log -S '' && exit; $G diff --stat= && exit; $G blame -L '' README && exit; $G log -n -- README && exit; $G log --skip && exit; exit 2
+
+=== check blame-names
+story; git checkout -q main; echo 1 > main; echo 2 > other; echo 3 > ./-s; git add -A; git commit -qm names; git branch other
+all 'blame -- main other' 'blame -- other main' 'blame main other' 'blame HEAD -- -s' 'blame -s -- main' 'blame -- -s' 'blame main -- other' 'blame other --' 'blame -- a b c'
+
+=== check follows-with-an-exclusion
+story; git config remote.origin.url x; git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'; git config --add remote.origin.fetch '^refs/remotes/origin/*'; b=$(git branch --show-current); git update-ref refs/remotes/origin/$b HEAD~1; git config branch.$b.remote origin; git config branch.$b.merge refs/heads/$b
+all 'status -sb' status 'branch -vv' 'status --porcelain=v2 -b' 'rev-list --count @{u}..HEAD'; git config branch.$b.remote .; git config branch.$b.merge refs/remotes/origin/$b; all 'status -sb' 'branch -vv'
+
 === refuse date-unknown
 story
 --- then
@@ -123,7 +141,7 @@ $G log --color=always -p
 story
 P="-c 'pretty.lg=format:%h %s (%an)' -c pretty.a1=lg -c pretty.a2=a1 -c pretty.ref=reference -c pretty.short=%h -c 'pretty.on=oneline'"
 for f in lg a2 ref on short o one me fu ra ONELINE; do all "$P log -3 --pretty=$f" "$P -c format.pretty=$f show"; done
-git notes add -m noted HEAD; all 'log -2 --pretty' '-c format.pretty=oneline log -2 --pretty' 'show --pretty'
+git notes add -m noted HEAD; all 'log -2 --pretty' '-c format.pretty=oneline log -2 --pretty=medium' 'show --pretty'
 all "$P -c format.pretty=nosuch diff HEAD~2" "-c log.date=relative log -2 --pretty=reference" "-c log.date=local log -2 --pretty=reference" "-c log.date=iso show -s --pretty=ref"
 
 === check settings-that-do-not-matter
@@ -131,7 +149,7 @@ story
 for s in grep.patternType=perl diff.algorithm=histogram diff.wsErrorHighlight=all; do
 all "-c $s log -3" "-c $s log --oneline -3" "-c $s log --name-status -3" "-c $s show -s" "-c $s show --name-only" "-c $s diff --name-only HEAD~2" "-c $s rev-list -3 HEAD"
 done
-all '-c grep.patternType=perl diff HEAD~2' '-c grep.patternType=perl log -p -2' '-c grep.patternType=perl log --grep=first -E' '-c log.showSignature=false show' '-c log.showSignature=true log -2 --no-show-signature' '-c diff.algorithm=histogram log -S five --oneline'
+all '-c grep.patternType=perl diff HEAD~2' '-c grep.patternType=perl log -p -2' '-c grep.patternType=perl log --grep=first -E' '-c log.showSignature=false show' '-c diff.algorithm=histogram log -S five --oneline'
 
 === check algorithm-patch
 story

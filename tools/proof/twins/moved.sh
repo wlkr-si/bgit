@@ -28,18 +28,18 @@ export -f block ctx same story all
 
 === check moved-modes
 story
-for m in plain blocks zebra default dimmed-zebra dimmed_zebra no; do all "log -p --color=always --color-moved=$m" "diff --color=always --color-moved=$m HEAD~2 HEAD" "show --color=always --color-moved=$m HEAD~1" "diff --color=always --color-moved=$m"; done
+for m in plain blocks zebra default dimmed-zebra no; do all "log -p --color=always --color-moved=$m" "diff --color=always --color-moved=$m HEAD~2 HEAD" "show --color=always --color-moved=$m HEAD~1" "diff --color=always --color-moved=$m"; done
 
 === check moved-spaces
 story
-for w in no ignore-space-at-eol ignore-space-change ignore-all-space allow-indentation-change 'ignore-space-change,ignore-space-at-eol' 'ignore-all-space,no' 'allow-indentation-change,no'; do
+for w in no ignore-space-at-eol ignore-space-change ignore-all-space allow-indentation-change; do
 all "log -p --color=always --color-moved=zebra --color-moved-ws=$w" "diff --color=always --color-moved=dimmed-zebra --color-moved-ws=$w HEAD~3" "diff --color=always --color-moved=plain --color-moved-ws $w HEAD~2 HEAD~1"
 done
 
 === check moved-settings
 story
 for v in true yes 1 zebra plain blocks dimmed-zebra false no 0 '' ; do all "-c diff.colorMoved=$v diff --color=always HEAD~2 HEAD"; done
-all '-c diff.colorMoved diff --color=always HEAD~2' '-c diff.colorMoved=plain diff --color=always --color-moved HEAD~2' '-c diff.colorMoved=blocks diff --color=always --color-moved=plain --color-moved HEAD~2' '-c diff.colorMoved=no diff --color=always --color-moved HEAD~2' 'diff --color=always --color-moved=dimmed-zebra --color-moved HEAD~2' 'diff --color=always --color-moved=no --color-moved HEAD~2' '-c diff.colorMoved=zebra diff --color=always --no-color-moved HEAD~2' '-c diff.colorMoved=zebra -c diff.colorMovedWS=allow-indentation-change log -p --color=always' '-c diff.colorMovedWS=ignore-all-space diff --color=always --color-moved --no-color-moved-ws HEAD~2' '-c diff.colorMoved=zebra diff --color=never HEAD~2' '-c diff.colorMoved=zebra log -p --color=always --stat' '-c diff.colorMoved=zebra log --color=always --name-status' '-c diff.colorMoved=zebra status -s' '-c diff.colorMoved=zebra diff HEAD~2'
+all '-c diff.colorMoved diff --color=always HEAD~2' '-c diff.colorMoved=plain diff --color=always --color-moved HEAD~2' '-c diff.colorMoved=no diff --color=always --color-moved HEAD~2' '-c diff.colorMoved=zebra diff --color=always --no-color-moved HEAD~2' '-c diff.colorMoved=zebra -c diff.colorMovedWS=allow-indentation-change log -p --color=always' '-c diff.colorMoved=zebra diff --color=never HEAD~2' '-c diff.colorMoved=zebra log -p --color=always --stat' '-c diff.colorMoved=zebra log --color=always --name-status' '-c diff.colorMoved=zebra status -s' '-c diff.colorMoved=zebra diff HEAD~2'
 
 === check moved-colours
 story
@@ -55,7 +55,7 @@ all 'log -p -U0 --color=always --color-moved=zebra' 'log -p -U1 --color=always -
 === check moved-merge
 story
 git checkout -qf main; git switch -qc side HEAD~1; { block foxtrot; cat f; } > f.new; mv f.new f; git commit -qam side; git switch -q main; git merge -q --no-commit side >/dev/null 2>&1; { cat f | grep -v '^[<=>]'; block foxtrot; } > f.new; mv f.new f; git commit -qam merged
-all 'show --color=always --color-moved' 'show --color=always --color-moved --first-parent' 'log -p --cc --color=always --color-moved -3' 'log -p -m --first-parent --color=always --color-moved -3'
+all 'show --color=always --color-moved' 'show --color=always --color-moved --first-parent' 'log -p --cc --color=always --color-moved -3' 'log -p --first-parent --color=always --color-moved -3'
 
 === check blank-at-end-with-return
 git init -q -b main .; printf 'a\n' > f; git add f; git commit -qm a; printf 'a\n\r\n \r\n\r\r\n' > f

@@ -1,6 +1,6 @@
 # How bgit works
 
-bgit is a library in `core/` and a command in `cli/`. Everything is Blood. It never runs `git`. It starts other programs only where Git does too: `ssh`, `curl`, your editor, your pager and your hooks.
+bgit is a library in `core/` and a command in `cli/`. `reader/` is a second, smaller command. Everything is Blood. It never runs `git`. It starts other programs only where Git does too: `ssh`, `curl`, your editor, your pager and your hooks.
 
 ## Reading
 
@@ -15,6 +15,21 @@ bgit is a library in `core/` and a command in `cli/`. Everything is Blood. It ne
 **Blame compares ahead of time.** The versions of a file that differ from their parents are known once its path has been followed, so `blame` makes all of those comparisons in parallel and then hands lines back through history in one pass.
 
 **Status visits each folder once.** Folders are shared between workers. Each one lists the folder, checks the files Git tracks there and looks for new ones, and reads ignore files only when it meets a name Git does not know.
+
+**A reading command takes only what a table says.** `cli/words` lists every flag of `log`, `show`, `diff`, `blame`, `status` and `rev-list`: the values it takes, whether the value may be the next word, whether it may come twice, and which flags exclude each other. The rest is refused before a repository is opened, and so is an empty value. A flag or a pair goes into the table once it has been compared with Git. A name that is neither a version nor clearly a file is refused too, since it may be a way of naming a version that bgit does not know.
+
+**Settings are checked first.** Git stops at a setting it does not accept, such as `push.default=bad`. `settings` lists what each may hold, and these commands and `branch` refuse the same ones before they print anything.
+
+**What a branch follows has three answers.** `names.upstream` follows Git's rules for `branch.X.remote`, `branch.X.merge`, the fetch settings, their exclusions and a remote of `.`. It says that nothing is set, which name it is, or that it cannot be certain. In the last case `status` and `branch -v` stop, and `branch -d` keeps the branch.
+
+## A program that only reads
+
+`tools/check` also builds `build/bgit-read`: the six reading commands with help and version, from the same code, in its own package `reader/`.
+
+- Blood hands the file system to a program as a service. This one gets it through a layer in which every call that writes, makes, renames, links, locks, flushes, dates or removes fails, and a file can be opened only for reading.
+- Four calls go past that service, and each is declared by name: `lstat` for who owns a file, `ioctl` for how wide the terminal is, `chdir` for `-C`, and `execve`, with which it starts itself again for `-c`, `--git-dir` and `--work-tree`.
+- What it cannot reach is not in the file. `nm -D` on Linux lists what it was linked with: no rename, unlink, mkdir, link, fsync, chmod, lock or socket. `ftruncate` is there, brought in by the standard library, and no file is ever open for writing.
+- It starts one other program, the pager, on a terminal, as Git does. The pager is chosen by the person's own settings and can do anything. `--no-pager` leaves it out.
 
 ## Comparing text
 
@@ -59,3 +74,4 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `delta` `tidy` `chart` | Delta compression, `gc`, the commit-graph |
 | `upload` `receive` `refs` `shelf` `house` `snapshot` | The server, branches, the lock and its journal |
 | `folder` `lay` `work` `graph` `ask` | `save`, `send`, `receive` and `recover` |
+| `settings` `config` | What the settings say, and which values Git accepts |
