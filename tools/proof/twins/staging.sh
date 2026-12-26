@@ -392,7 +392,7 @@ seed; mkdir -p dé/ü; printf 'x\n' > dé/ü/ñ; printf 'y\n' > ä; printf 'z\n'
 seed; echo a > a; echo b > b; mkdir d; "$G" add -u a b 2>&1; echo $?; "$G" add -u a nope 2>&1; echo $?; "$G" add -u f a 2>&1; echo $?; "$G" add -u d 2>&1; echo $?
 
 === check touched state
-seed; echo one > one; git add one; git commit -qm one; touch -d 2020-01-01 one; "$G" checkout one 2>&1; rc; git diff-files; touch -d 2020-01-02 one; "$G" restore .; rc; git diff-files; touch -d 2020-01-03 one; echo x > f; "$G" commit -m two f; rc; git diff-files; touch -d 2020-01-04 one; "$G" checkout HEAD one 2>&1; rc; git diff-files; touch -d 2020-01-05 one; "$G" add one; rc; git diff-files; touch -d 2020-01-06 one; "$G" add -u; rc; git diff-files
+seed; echo one > one; git add one; git commit -qm one; touch -t 202001010000 one; "$G" checkout one 2>&1; rc; git diff-files; touch -t 202001020000 one; "$G" restore .; rc; git diff-files; touch -t 202001030000 one; echo x > f; "$G" commit -m two f; rc; git diff-files; touch -t 202001040000 one; "$G" checkout HEAD one 2>&1; rc; git diff-files; touch -t 202001050000 one; "$G" add one; rc; git diff-files; touch -t 202001060000 one; "$G" add -u; rc; git diff-files
 
 === check nothing-to-commit state
 seed; "$G" commit -m none 2>&1; rc; cat .git/COMMIT_EDITMSG; "$G" commit -m again f 2>&1; rc; cat .git/COMMIT_EDITMSG; echo n > n; "$G" commit -m third -- f 2>&1; rc; ls .git
