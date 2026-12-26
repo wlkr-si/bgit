@@ -70,7 +70,6 @@ priv struct Call {
     sunk: bool = false
     hand: u64 = NOBODY
     waits: bool = false
-    slot: bool = false
     heavy: Option<u64> = .None
     stock: u64 = 0
     lead: std.bytes.Bytes
@@ -304,10 +303,11 @@ priv fn Hall.routed(mut h: Hall, i: u64, head: http.RequestHead) needs { std.sys
     if head.expect_continue && body { h.calls[i].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
 }
 
+priv fn Call.stuffed(c: Call) -> bool { !c.sunk && c.feed.len() - c.fed > (if c.hand != NOBODY { HOLD } else if c.what == "push" { SMALL + SCOOP } else { ASKING + SCOOP }) }
+
 priv fn Hall.take_in(mut h: Hall, i: u64) needs { std.sys.Clock, std.sys.ProcSys, bgit.cli.kid.Ends } {
     while !h.calls[i].whole && h.calls[i].rx.len() > 0 {
-        let begun = h.calls[i].hand != NOBODY
-        if !h.calls[i].sunk && h.calls[i].feed.len() - h.calls[i].fed > (if begun { HOLD } else if h.calls[i].what == "push" { SMALL + SCOOP } else { ASKING + SCOOP }) { return }
+        if h.calls[i].stuffed() { return }
         if h.calls[i].chunks is .Some(was) {
             let d = was
             let some = std.bytes.Bytes.new()
@@ -347,8 +347,6 @@ priv fn Hall.let_go(mut h: Hall, i: u64) needs { std.sys.Clock, std.sys.ProcSys,
     h.calls[i].waits = false
     h.stock -= std.num.min(h.stock, h.calls[i].stock)
     h.calls[i].stock = 0
-    if h.calls[i].slot { h.left(h.calls[i].name.clone()) }
-    h.calls[i].slot = false
     if k == NOBODY || !h.hands[k].live { return }
     h.hands[k].owner = NOBODY
     if h.hands[k].what != "push" { return bgit.cli.kid.kill(h.hands[k].pid) }
@@ -389,7 +387,7 @@ priv fn Hall.enlist(mut h: Hall, i: u64) needs { std.sys.Clock } {
     if h.calls[i].waits || h.calls[i].told || h.calls[i].what.is_empty() { return }
     let push = h.calls[i].what == "push"
     let begun = h.calls[i].hand != NOBODY
-    if begun && (!push || h.calls[i].slot || !h.calls[i].whole || h.calls[i].sunk) { return }
+    if begun && (!push || h.hands[h.calls[i].hand].slot || !h.calls[i].whole || h.calls[i].sunk) { return }
     if !begun && !h.calls[i].whole && !(push && h.calls[i].taken > SMALL) { return }
     if !begun && h.calls[i].sunk { return }
     h.calls[i].waits = true
@@ -439,7 +437,7 @@ priv fn Hall.admitted(mut h: Hall, mut p: std.sys.Poller, i: u64) -> bool needs 
         need = h.calls[i].heavy ?? 0
         if need > 0 && h.weight > 0 && sum(h.weight, need) > BUILDING { return false }
     }
-    if push && h.calls[i].whole && !h.calls[i].slot {
+    if push && h.calls[i].whole {
         if !h.entered(bgit.house.stem(h.calls[i].name)) { return false }
         if !begun && h.spares.len() == 0 && std.sys.Clock.now() < h.tired {
             h.left(bgit.house.stem(h.calls[i].name))
@@ -463,7 +461,6 @@ priv fn Hall.admitted(mut h: Hall, mut p: std.sys.Poller, i: u64) -> bool needs 
         h.calls[i].hand = k
     }
     if push && h.calls[i].whole {
-        h.calls[i].slot = false
         h.hands[h.calls[i].hand].slot = true
         h.hands[h.calls[i].hand].till = after(std.sys.Clock.now(), WORKING)
         h.calls[i].till = NEVER
@@ -722,7 +719,8 @@ priv fn Hall.work(mut h: Hall, mut p: std.sys.Poller, i: u64) needs { std.sys.Ne
             }
         }
         h.take_in(i)
-        if h.calls[i].over && !h.calls[i].whole { return h.dropped(i) }
+        let stuffed = h.calls[i].stuffed()
+        if h.calls[i].over && !h.calls[i].whole && !stuffed { return h.dropped(i) }
         h.enlist(i)
         h.feeds(mut p, i)
         match h.flushed(i) {
@@ -735,6 +733,11 @@ priv fn Hall.work(mut h: Hall, mut p: std.sys.Poller, i: u64) needs { std.sys.Ne
         }
         if h.calls[i].last {
             h.turned(i)
+            if h.calls[i].phase is .Parting && h.calls[i].over { return h.dropped(i) }
+            continue
+        }
+        if stuffed && !h.calls[i].stuffed() {
+            if turn == 63 { blocked = true }
             continue
         }
         if h.calls[i].status == 0 && h.calls[i].told { return h.dropped(i) }
@@ -774,9 +777,10 @@ priv fn Hall.received(mut h: Hall, mut p: std.sys.Poller, i: u64) needs { std.sy
     h.work(mut p, i)
 }
 
-priv fn Hall.idlest(h: Hall) -> u64 {
+priv fn Hall.idlest(h: Hall) -> u64 needs { std.sys.Clock } {
     let best = NOBODY
-    for i in 0..h.calls.len() { if h.calls[i].live && h.calls[i].phase is .Head && h.calls[i].rx.len() == 0 { if best == NOBODY || h.calls[i].till < h.calls[best].till { best = i } } }
+    let old = after(std.sys.Clock.now(), QUIET - SECOND)
+    for i in 0..h.calls.len() { if h.calls[i].live && h.calls[i].phase is .Head && h.calls[i].rx.len() == 0 && h.calls[i].till <= old { if best == NOBODY || h.calls[i].till < h.calls[best].till { best = i } } }
     best
 }
 
@@ -1068,6 +1072,7 @@ pub fn serve(root: str, place: Place) needs { std.sys.Fs, std.sys.Env, std.sys.P
         if !h.ajar && h.closing.is_none() && (h.calls.any({ c => !c.live }) || h.idlest() != NOBODY) { h.ajar = eyed(mut p, h.door, 0, READ, token(0, 0, DOOR)) == READ }
         let lacks = h.closing.is_none() && h.spares.len() < SPARE && now >= h.tired
         let wait = if lacks { 0 } else if h.again { 1_000_000 } else if h.queue.len() > 0 { std.num.min(SECOND / 10, next - std.num.min(now, next)) } else { std.num.min(next - std.num.min(now, next), QUIET) }
+        if !h.ajar && h.closing.is_none() { wait = std.num.min(wait, SECOND / 10) }
         events.clear()
         let got = std.sys.Poll.wait(mut p, mut events, .Some(wait)) catch { std.sys.IoError { .. } => 0 }
         if got == 0 && lacks {
