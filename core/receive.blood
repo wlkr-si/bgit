@@ -441,12 +441,6 @@ priv fn elsewhere(repo: git.Repo) -> Set<str> needs { std.sys.Fs } fails { bgit.
     out
 }
 
-priv struct Scene {
-    v: bgit.vault.Vault
-    r: bgit.vault.Reader
-    h: bgit.history.History
-}
-
 priv fn judged(repo: git.Repo, rules: bgit.rules.Rules, v: bgit.vault.Vault, mut r: bgit.vault.Reader, row: Row, head: str, used: Set<str>, mut t: Talk) -> str needs { std.sys.Fs, std.tasks.Tasks, Hooks } fails { bgit.Refusal } {
     if bgit.refs.is_kept(row.name) && row.old != row.new { return "kept versions cannot be changed" }
     if !fit(row.name, row.new is .None) {
@@ -524,35 +518,35 @@ priv fn stale(repo: git.Repo, row: Row, mut t: Talk) -> str needs { std.sys.Fs }
     "reference does not exist"
 }
 
-priv fn noted(repo: git.Repo, rules: bgit.rules.Rules, row: Row, new: git.Oid, head: str) -> Option<bgit.refs.Entry> needs { std.sys.Fs, std.sys.Clock } {
-    let path = "${repo.common_dir}/logs/${row.to}"
-    let wanted = rules.logs == "always" || (rules.logs == "true" && ["refs/heads/", "refs/remotes/", "refs/notes/"].any({ lead => row.to.starts_with(lead) }))
-    let files: Vec<str> = []
-    if wanted || (std.sys.Fs.exists(path) ?? false) { files.push(path) }
-    let top = "${repo.common_dir}/logs/HEAD"
-    if row.to == head && (!rules.logs.is_empty() || (std.sys.Fs.exists(top) ?? false)) { files.push(top) }
-    if files.len() == 0 { return .None }
+priv fn signed(rules: bgit.rules.Rules) -> str needs { std.sys.Clock } {
     let name = bgit.config.get(rules.text, "user", "name") ?? "bgit"
     let mail = bgit.config.get(rules.text, "user", "email") ?? "bgit@localhost"
-    let line = std.bytes.of_str("${hex(row.old)} ${new.to_hex()} $name <$mail> ${std.sys.Clock.wall().ns / 1_000_000_000} +0000\tpush\n")
-    .Some(bgit.refs.Entry { line, files })
+    "$name <$mail> ${std.sys.Clock.wall().ns / 1_000_000_000} +0000"
 }
 
-priv fn moved(repo: git.Repo, rules: bgit.rules.Rules, mut store: git.object.Store, held: std.os.Fd, row: Row, head: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    if row.new is .Some(new) && row.old != row.new {
-        let entry = noted(repo, rules, row, new, head)
-        if entry.is_some() {
-            let kept: Option<str> = .None
-            if row.old is .Some(was) {
-                let follows = store.read_header(new)?.kind is .Commit && store.read_header(was)?.kind is .Commit && bgit.graph.reaches(mut store, new, was)?
-                if !follows { kept = .Some(bgit.refs.keep(repo, held, row.to, was)?) }
+priv fn id_of(oid: Option<git.Oid>) -> Option<bgit.Id> { if oid is .Some(o) { .Some(bgit.Id.of(o)) } else { .None } }
+
+priv fn wished(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut row: Row) -> Vec<bgit.refs.Change> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Refusal } {
+    let out: Vec<bgit.refs.Change> = []
+    if row.old == row.new { return out }
+    if id_of(row.old) is .Some(was) {
+        let follows = false
+        if id_of(row.new) is .Some(to) {
+            let kind: Option<u8> = try r.load(v, was)
+            if kind == .Some(bgit.vault.COMMIT) && r.load(v, to)? == bgit.vault.COMMIT {
+                let h = bgit.history.History.new()
+                h.shallow(v, repo.common_dir)?
+                follows = bgit.choose.reaches(mut h, v, mut r, to, was)?
             }
-            let .Some(e) = move entry else { return .None }
-            bgit.refs.put_logged(repo, held, row.to, row.old, new, move e)?
-            return kept
+        }
+        if !follows {
+            let kept = "${bgit.refs.KEPT}${row.to[5..row.to.len()]}/${bgit.refs.stamp(std.sys.Clock.wall())}-${was.hex()[0..12]}"
+            row.kept = .Some(kept.clone())
+            if bgit.names.read(repo, kept)? is .None { out.push(bgit.refs.Change { name: kept, new: .Some(was), quiet: true }) }
         }
     }
-    bgit.refs.change_roomed(repo, mut store, held, row.to, row.old, row.new)?.kept
+    out.push(bgit.refs.Change { name: row.to.clone(), old: .Some(id_of(row.old)), new: id_of(row.new), about: "push" })
+    out
 }
 
 priv fn clashing(mut rows: Vec<Row>, mut t: Talk) {
@@ -570,17 +564,14 @@ priv fn clashing(mut rows: Vec<Row>, mut t: Talk) {
     }
 }
 
-priv fn applied(repo: git.Repo, rules: bgit.rules.Rules, mut rows: Vec<Row>, atomic: bool, head: str, mut t: Talk) needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark, Hooks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn applied(repo: git.Repo, rules: bgit.rules.Rules, mut rows: Vec<Row>, atomic: bool, mut t: Talk) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark, Hooks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let held = bgit.refs.hold(repo)?
     defer std.sys.Fs.close_quiet(move held)
-    bgit.refs.begin(held)?
-    let n = std.sys.Fs.size(held)?
-    let store = git.object.Store.open(repo)?
     let taken = names_of(repo)?
     clashing(mut rows, mut t)
     let after = Taken { names: Set.new(), folders: Map.new() }
     let leaving: Set<str> = Set.new()
-    for row in rows { if row.problem.is_empty() && row.new is .None { let _ = leaving.insert(row.to.clone()) } }
+    if !atomic { for row in rows { if row.problem.is_empty() && row.new is .None { let _ = leaving.insert(row.to.clone()) } } }
     for name in taken.names.items_view() { if !leaving.contains(name) { learn(mut after, name) } }
     let births: u64 = 0
     for row in mut rows {
@@ -597,8 +588,7 @@ priv fn applied(repo: git.Repo, rules: bgit.rules.Rules, mut rows: Vec<Row>, ato
         }
     }
     if atomic && rows.any({ row => !row.problem.is_empty() }) {
-        for row in mut rows { if row.problem.is_empty() { row.problem = "atomic push failure" } }
-        bgit.refs.finish(held)?
+        for row in mut rows { row.problem = "atomic transaction failed" }
         return
     }
     let asked = ""
@@ -611,66 +601,60 @@ priv fn applied(repo: git.Repo, rules: bgit.rules.Rules, mut rows: Vec<Row>, ato
             t.say("fatal: in '$stage' phase, update aborted by the reference-transaction hook")
             for row in mut rows { if row.problem.is_empty() { row.problem = "reference-transaction hook declined" } }
             let _ = Hooks.run(repo, rules, "reference-transaction", ["aborted"], asked, [])
-            bgit.refs.finish(held)?
             return
         }
     }
-    let batch: Vec<(str, git.Oid)> = []
+    let who = signed(rules)
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let all: Vec<bgit.refs.Change> = []
+    let batch: Vec<(str, bgit.Id)> = []
+    let pack = births > MANY && rules.logs.is_empty()
     for turn in 0u8..2u8 {
         for row in mut rows {
             if !row.problem.is_empty() || row.twin || (row.new is .None) != (turn == 0) { continue }
-            if row.old is .None && births > MANY && rules.logs.is_empty() {
-                if row.new is .Some(to) { batch.push((row.to.clone(), to)) }
+            if pack && row.old is .None && id_of(row.new) is .Some(to) {
+                batch.push((row.to.clone(), to))
                 continue
             }
-            try { row.kept = moved(repo, rules, mut store, held, row, head)? } catch {
-                bgit.Refusal { code: _, message } => row.problem = failure(message, mut t),
-                std.sys.IoError { kind, .. } => row.problem = failure("the disk refused: ${kind.message()}", mut t),
-                e => row.problem = failure(bgit.wrong(e).message, mut t),
+            let why = try {
+                let some = wished(repo, v, mut r, mut row)?
+                if atomic { for c in move some { all.push(move c) } } else if some.len() > 0 { bgit.refs.reserve_with(repo, rules.text, who, some)?.land()? }
+                ""
+            } catch {
+                bgit.Refusal { code: _, message } => message,
+                std.sys.IoError { kind, .. } => "the disk refused: ${kind.message()}",
             }
-            if !row.problem.is_empty() && row.old != row.new && !atomic { if (bgit.refs.read(repo, row.to) ?? row.old) == row.new { row.problem = "" } }
-            if atomic && !row.problem.is_empty() { break }
+            if why.is_empty() { continue }
+            if !atomic && (bgit.refs.read(repo, row.to) ?? row.old) == row.new { continue }
+            row.problem = failure(why, mut t)
+            row.kept = .None
         }
     }
-    if batch.len() > 0 && !(atomic && rows.any({ row => !row.problem.is_empty() })) {
-        let why = try {
-            bgit.refs.add_packed(repo, held, batch.clone())?
-            ""
-        } catch {
-            bgit.Refusal { code: _, message } => message,
-            std.sys.IoError { kind, .. } => "the disk refused: ${kind.message()}",
-        }
-        if !why.is_empty() {
-            let problem = failure(why, mut t)
-            for row in mut rows { if row.problem.is_empty() && row.old is .None && row.new is .Some(_) { if (bgit.refs.read(repo, row.to) ?? .None) != row.new { row.problem = problem.clone() } } }
-        }
+    let why = try {
+        if atomic && !rows.any({ row => !row.problem.is_empty() }) && all.len() > 0 { bgit.refs.reserve_with(repo, rules.text, who, all)?.land()? }
+        if batch.len() > 0 && !(atomic && rows.any({ row => !row.problem.is_empty() })) { bgit.refs.pack_new(repo, batch)? }
+        ""
+    } catch {
+        bgit.Refusal { code: _, message } => message,
+        std.sys.IoError { kind, .. } => "the disk refused: ${kind.message()}",
     }
-    if atomic && rows.any({ row => !row.problem.is_empty() }) { undone(repo, held, mut rows, mut t) }
+    if !why.is_empty() {
+        let problem = failure(why, mut t)
+        if atomic { problem = "atomic transaction failed" }
+        for row in mut rows { if row.problem.is_empty() && !row.twin && (atomic || (pack && row.old is .None)) && row.old != row.new && (bgit.refs.read(repo, row.to) ?? row.old) != row.new { row.problem = problem.clone() } }
+    }
     if rows.any({ row => row.problem.is_empty() && !row.twin }) {
         let told = ""
         for row in rows { if row.problem.is_empty() && !row.twin { told.push("${hex(row.old)} ${hex(row.new)} ${row.to}\n") } }
         t.said.push_bytes(Hooks.run(repo, rules, "reference-transaction", ["committed"], told, []).said)
     }
-    if std.sys.Fs.size(held)? == n { bgit.refs.finish(held)? }
 }
 
 priv fn failure(why: str, mut t: Talk) -> str {
     t.say("error: $why")
     "failed to update ref"
-}
-
-priv fn undone(repo: git.Repo, held: std.os.Fd, mut rows: Vec<Row>, mut t: Talk) needs { std.sys.Fs, bgit.mark.Mark } {
-    let i = rows.len()
-    while i > 0 {
-        i -= 1
-        if !rows[i].problem.is_empty() || rows[i].twin || rows[i].new == rows[i].old { continue }
-        let back: Option<()> = try { if bgit.refs.read(repo, rows[i].to)? == rows[i].new { bgit.refs.put(repo, held, rows[i].to, rows[i].new, rows[i].old)? } }
-        if back is .None && (bgit.refs.read(repo, rows[i].to) ?? rows[i].old) == rows[i].new {
-            t.say("error: ${rows[i].name} was changed and could not be put back")
-            continue
-        }
-        rows[i].problem = "atomic push failure"
-    }
 }
 
 pub fn report(a: Ask, unpack: str, said: [u8], outcomes: Vec<Outcome>) -> Vec<u8> {
@@ -772,7 +756,7 @@ priv fn settled(repo: git.Repo, rules: bgit.rules.Rules, a: Ask, pack: [u8], bri
     let lines = ""
     let names: Vec<str> = []
     for row in rows {
-        outcomes.push(Outcome { name: row.name.clone(), kept: row.kept.clone(), problem: if row.problem.is_empty() { .None } else { .Some(row.problem.clone()) } })
+        outcomes.push(Outcome { name: row.name.clone(), kept: if row.problem.is_empty() { row.kept.clone() } else { .None }, problem: if row.problem.is_empty() { .None } else { .Some(row.problem.clone()) } })
         if row.problem.is_empty() && !(row.old is .None && row.new is .None) {
             lines.push("${hex(row.old)} ${hex(row.new)} ${row.name}\n")
             names.push(row.name.clone())
@@ -821,21 +805,17 @@ priv fn decided(repo: git.Repo, rules: bgit.rules.Rules, a: Ask, store: Option<S
         }
     }
     if cuts.len() > 0 { shallowed(repo, cuts)? }
-    applied(repo, rules, mut rows, a.atomic, head, mut t)?
+    applied(repo, rules, mut rows, a.atomic, mut t)?
 }
 
-priv fn shallowed(repo: git.Repo, cuts: Vec<bgit.Id>) needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    let held = bgit.refs.hold(repo)?
-    defer std.sys.Fs.close_quiet(move held)
-    bgit.refs.begin(held)?
-    let path = "${repo.common_dir}/shallow"
-    let lock = bgit.refs.lock_file(repo, held, path)?
-    errdefer bgit.refs.unlock(held, lock)
+priv fn shallowed(repo: git.Repo, cuts: Vec<bgit.Id>) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let l = bgit.lock.take("${repo.common_dir}/shallow")?
+    defer l.drop()
     let own = bgit.history.cuts(repo.common_dir)?
     let more: Vec<bgit.Id> = []
     for id in cuts { if !own.contains(id) { more.push(id) } }
-    bgit.refs.seal(lock, path, std.bytes.of_str(listed(own, more)))?
-    bgit.refs.finish(held)?
+    l.fill(std.bytes.of_str(listed(own, more)))?
+    l.land()?
 }
 
 priv fn catalogue(repo: git.Repo) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -851,6 +831,6 @@ priv fn catalogue(repo: git.Repo) needs { std.sys.Fs, bgit.mark.Mark } fails { b
     let packs = ""
     for e in std.sys.Fs.list(repo.packs_dir())? { if e.name.ends_with(".pack") { packs.push("P ${e.name}\n") } }
     std.sys.Fs.make_dir_all("${repo.common_dir}/info")?
-    std.sys.Fs.write_atomic("${repo.common_dir}/info/refs", std.bytes.of_str(refs))?
-    std.sys.Fs.write_atomic("${repo.objects_dir()}/info/packs", std.bytes.of_str("$packs\n"))?
+    bgit.lock.replace("${repo.common_dir}/info/refs", std.bytes.of_str(refs))?
+    bgit.lock.replace("${repo.objects_dir()}/info/packs", std.bytes.of_str("$packs\n"))?
 }

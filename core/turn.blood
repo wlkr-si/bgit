@@ -1,0 +1,347 @@
+namespace bgit.turn
+
+pub struct Blocked {
+    pub edited: Vec<str> = []
+    pub here: Vec<str> = []
+    pub folders: Vec<str> = []
+    pub loose: Vec<str> = []
+    pub doomed: Vec<str> = []
+}
+
+pub struct Plan {
+    pub blocked: Blocked = Blocked {}
+    pub left: Vec<str> = []
+    pub writes: Vec<bgit.plant.Leaf> = []
+    pub gone: Vec<Vec<u8>> = []
+    pub edits: Vec<bgit.stage.Edit> = []
+    pub whole: bool = false
+    pub dated: Vec<bgit.stage.Seen> = []
+    priv way: Vec<Vec<u8>> = []
+    priv habits: bgit.attrs.Habits = bgit.attrs.Habits {}
+    priv cache: Option<bgit.tree.Cache> = .None
+    priv list: Vec<bgit.plant.Leaf> = []
+}
+
+pub fn nothing() -> Plan { Plan {} }
+
+pub const SKIP: u16 = 0x4000
+
+pub fn Blocked.any(b: Blocked) -> bool { b.edited.len() + b.here.len() + b.folders.len() + b.loose.len() + b.doomed.len() > 0 }
+
+priv fn listed(mut out: str, head: str, names: Vec<str>, tail: str) {
+    if names.len() == 0 { return }
+    out.push("error: $head\n")
+    let last = ""
+    let sorted = names.clone()
+    sorted.sort()
+    for name in sorted {
+        if name != last { out.push("\t$name\n") }
+        last = name.clone()
+    }
+    out.push("$tail\n")
+}
+
+pub fn Blocked.told(b: Blocked, verb: str) -> str {
+    let before = if verb == "checkout" { "switch branches" } else { verb.clone() }
+    let out = ""
+    listed(mut out, "Your local changes to the following files would be overwritten by $verb:", b.edited, "Please commit your changes or stash them before you $before.")
+    listed(mut out, "Updating the following directories would lose untracked files in them:", b.folders, "")
+    listed(mut out, "Refusing to remove the current working directory:", b.here, "")
+    listed(mut out, "The following untracked working tree files would be overwritten by $verb:", b.loose, "Please move or remove them before you $before.")
+    listed(mut out, "The following untracked working tree files would be removed by $verb:", b.doomed, "Please move or remove them before you $before.")
+    "${out}Aborting\n"
+}
+
+pub fn Blocked.first(b: Blocked) -> str {
+    for list in [b.edited.clone(), b.loose.clone(), b.doomed.clone(), b.folders.clone(), b.here.clone()] { if list.len() > 0 { return list[0].clone() } }
+    ""
+}
+
+pub fn Blocked.count(b: Blocked) -> u64 { b.edited.len() + b.here.len() + b.folders.len() + b.loose.len() + b.doomed.len() }
+
+priv fn no(code: str, message: str) -> bgit.Refusal { bgit.Refusal { code: code.clone(), message: message.clone() } }
+
+priv fn text(path: [u8]) -> str { std.text.from_utf8_lossy(path) }
+
+priv enum Kind { Nothing, File, Folder }
+
+priv fn kind_of(path: str) -> Kind needs { std.sys.Fs } fails { bgit.Refusal } {
+    try { if std.sys.Fs.lstat(path)?.kind is .Dir { .Folder } else { .File } } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound | .NotDir { .Nothing } else { fail no("failed", "$path cannot be looked at (${kind.message()}), so nothing was touched") },
+    }
+}
+
+priv struct Eyes {
+    repo: git.Repo
+    x: bgit.index.Index
+    shared: bgit.state.Shared
+    going: Set<Vec<u8>>
+    force: bool
+}
+
+priv fn crossed(staged: [u8], incoming: [u8]) -> bgit.Refusal {
+    no("conflict", "${text(staged)} is staged, and that version puts something else where it sits (${text(incoming)}), so nothing was touched; commit or unstage it first")
+}
+
+priv fn Eyes.ours(e: Eyes, path: [u8]) -> bool { e.x.find(path).is_some() }
+
+priv fn Eyes.ignored(e: Eyes, path: str) -> bool needs { std.sys.Fs } { bgit.state.shut_out(e.repo.root, e.shared, path).is_some() }
+
+priv fn Eyes.lost(e: Eyes, dir: str, incoming: [u8], depth: u64) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    if depth > 200 { fail no("unsupported", "folders are nested too deeply at $dir") }
+    let full = "${e.repo.root}/$dir"
+    if bgit.state.nested(full) { return true }
+    let list = try { std.sys.Fs.list_lossless(full)? } catch { std.sys.IoError { kind, .. } => fail no("failed", "$full cannot be listed (${kind.message()}), so nothing was touched") }
+    if list.invalid.len() > 0 { return true }
+    let std.os.DirListing { entries, invalid: _ } = move list
+    for one in entries {
+        let name = "$dir/${one.name}"
+        if one.kind is .Dir {
+            if e.lost(name, incoming, depth + 1)? { return true }
+            continue
+        }
+        if e.ours(name) {
+            if !e.going.contains(std.bytes.of_str(name)) { fail crossed(name, incoming) }
+            continue
+        }
+        if !e.ignored(name) { return true }
+    }
+    false
+}
+
+priv fn Eyes.look(e: Eyes, path: [u8], link: bool, mut p: Plan) needs { std.sys.Fs } fails { bgit.Refusal } {
+    for i in 0..path.len() {
+        if path[i] != '/' { continue }
+        let above = path[0..i]
+        let name = text(above)
+        let there = kind_of("${e.repo.root}/$name")?
+        if there is .Nothing { return }
+        if there is .Folder { continue }
+        if e.ours(above) {
+            if !e.going.contains(above.to_vec()) { fail crossed(above, path) }
+            return
+        }
+        if !e.force && !e.ignored(name) { p.blocked.loose.push(name) } else { p.way.push(above.to_vec()) }
+        return
+    }
+    let name = text(path)
+    let there = kind_of("${e.repo.root}/$name")?
+    if there is .Nothing { return }
+    if there is .Folder && link { return }
+    if there is .Folder {
+        if e.repo.prefix.starts_with("$name/") { p.blocked.here.push(name.clone()) }
+        if !e.force && e.lost(name, path, 0)? { p.blocked.folders.push(name) } else { p.way.push(path.to_vec()) }
+        return
+    }
+    if e.ours(path) { return }
+    if !e.force && !e.ignored(name) { p.blocked.loose.push(name) }
+}
+
+priv fn standing(root: str, path: [u8], mut seen: Map<Vec<u8>, bool>) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    if bgit.plant.linked(root, path, mut seen) { return false }
+    kind_of("$root/${text(path)}")? is .File
+}
+
+pub fn calm(x: bgit.index.Index) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..x.entries.len() {
+        if x.entries[i].stage() == 0 { continue }
+        let name = text(x.path(i))
+        if out.len() == 0 || out[out.len() - 1] != name { out.push(name) }
+    }
+    out
+}
+
+priv fn seen_by(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, gone: Vec<Vec<u8>>) -> bgit.state.Shared needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let shared = bgit.state.shared(repo)
+    shared.habits.spare = bgit.plant.books(v, x, gone)?
+    shared
+}
+
+pub fn between(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: bgit.Id, to: bgit.Id, force: bool) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let shared = seen_by(repo, v, x, [])?
+    let sparse = bgit.sparse.read(repo)?
+    let unborn = x.entries.len() == 0 && !std.sys.Fs.exists(repo.index_path())?
+    let p = Plan { whole: true }
+    let changes = bgit.state.staged(v, x, to)?
+    let since: Map<Vec<u8>, (u32, bgit.Id)> = Map.new()
+    let removed: Vec<Vec<u8>> = []
+    if !force && !unborn {
+        for c in bgit.state.staged(v, x, from)? {
+            since.insert(c.path.clone(), (c.old_mode, c.old))
+            if c.old_mode != 0 && x.find(c.path).is_none() { removed.push(c.path.clone()) }
+        }
+    }
+    let found = bgit.state.look(repo.root, x, .None, shared)
+    found.sound()?
+    let blind: Set<Vec<u8>> = Set.new()
+    for one in found.blind { let _ = blind.insert(std.bytes.of_str(one)) }
+    let local: Map<Vec<u8>, u8> = Map.new()
+    for l in found.local { local.insert(x.path(l.entry.to_u64()).to_vec(), l.what) }
+    let seen: Map<Vec<u8>, bool> = Map.new()
+    let r = bgit.vault.Reader.new()
+    let differs: Set<Vec<u8>> = Set.new()
+    let coming: Vec<(bgit.plant.Leaf, bool)> = []
+    for c in changes {
+        let _ = differs.insert(c.path.clone())
+        let name = text(c.path)
+        let entry: Option<bgit.index.Entry> = if x.find(c.path) is .Some(k) { .Some(x.entries[k]) } else { .None }
+        if entry is .Some(e) {
+            if e.stage() != 0 && !force { fail no("conflict", "$name still has a conflict; settle it first") }
+            if e.promised() && force { fail no("unsupported", "$name is only marked to be added, and this would lose track of it; nothing was touched, add or unstage it first") }
+            let away = e.skipped() && !standing(repo.root, c.path, mut seen)?
+            if (e.skipped() && !away && !sparse.on) || (e.assumed() && !force) { fail no("unsupported", "$name is marked assume-unchanged or skip-worktree, so bgit cannot tell whether it holds your edits; nothing was touched, use git for this one") }
+        }
+        let had = entry.is_some()
+        if !force {
+            if since.lookup(c.path) is .Some(was) {
+                if was.0 == c.old_mode && (was.1 == c.old || was.0 == 0) { continue }
+                p.blocked.edited.push(name)
+                continue
+            }
+            if had && local.lookup(c.path) is .Some(what) {
+                let missing = what == 'D' && kind_of("${repo.root}/$name")? is .Nothing
+                let nest = c.new_mode == bgit.index.LINK && what == 'M'
+                if !missing && blind.contains(c.path) { fail no("unsupported", "$name goes through a Git filter or re-encoding, which bgit does not run, so it cannot tell whether it holds your edits; nothing was touched, use git for this one") }
+                if !missing && !nest {
+                    p.blocked.edited.push(name)
+                    continue
+                }
+            }
+        }
+        if c.old_mode == 0 { p.gone.push(c.path.clone()) } else { coming.push((bgit.plant.Leaf { path: c.path.clone(), mode: c.old_mode, id: c.old }, had)) }
+    }
+    let eyes = Eyes { repo: repo.clone(), x: x.clone(), shared, going: Set.new(), force }
+    for g in p.gone { let _ = eyes.going.insert(g.clone()) }
+    for path in removed {
+        if differs.contains(path) || !standing(repo.root, path, mut seen)? { continue }
+        if !eyes.ignored(text(path)) { p.blocked.doomed.push(text(path)) } else { p.gone.push(path.clone()) }
+    }
+    if force {
+        let last: Vec<u8> = []
+        for i in 0..x.entries.len() {
+            let path = x.path(i)
+            if x.entries[i].stage() == 0 || path.eq(last) { continue }
+            last = path.to_vec()
+            if bgit.names.inside(v, mut r, to, text(path))? is .Some(one) { coming.push((bgit.plant.Leaf { path: last.clone(), mode: one.0, id: one.1 }, true)) } else {
+                p.gone.push(last.clone())
+                let _ = eyes.going.insert(last.clone())
+            }
+            let _ = differs.insert(last.clone())
+        }
+        for l in found.local {
+            let k = l.entry.to_u64()
+            if differs.contains(x.path(k).to_vec()) { continue }
+            if x.entries[k].promised() { fail no("unsupported", "${text(x.path(k))} is only marked to be added, and this would lose track of it; nothing was touched, add or unstage it first") }
+            coming.push((bgit.plant.Leaf { path: x.path(k).to_vec(), mode: x.entries[k].mode, id: x.entries[k].id }, true))
+        }
+    }
+    for one in coming {
+        let (leaf, had) = one
+        let inside = leaf.mode == bgit.index.LINK || sparse.has(leaf.path)
+        if !inside {
+            if had && standing(repo.root, leaf.path, mut seen)? { p.gone.push(leaf.path.clone()) }
+            p.edits.push(.Put { fresh: away(leaf) })
+            continue
+        }
+        if leaf.mode != bgit.index.LINK || !had { eyes.look(leaf.path, leaf.mode == bgit.index.LINK, mut p)? }
+        crosses(x, leaf.path, eyes.going, force)?
+        p.writes.push(bgit.plant.Leaf { path: leaf.path.clone(), mode: leaf.mode, id: leaf.id })
+    }
+    if sparse.on {
+        for i in 0..x.entries.len() {
+            let e = x.entries[i]
+            let path = x.path(i)
+            if e.stage() != 0 || e.mode == bgit.index.LINK || e.promised() || differs.contains(path.to_vec()) { continue }
+            let inside = sparse.has(path)
+            if inside && e.skipped() {
+                let leaf = bgit.plant.Leaf { path: path.to_vec(), mode: e.mode, id: e.id }
+                if !standing(repo.root, path, mut seen)? { p.writes.push(leaf) }
+            } else if !inside && standing(repo.root, path, mut seen)? {
+                if local.contains(path.to_vec()) { p.left.push(text(path)) } else {
+                    p.gone.push(path.to_vec())
+                    p.edits.push(.Put { fresh: away(bgit.plant.Leaf { path: path.to_vec(), mode: e.mode, id: e.id }) })
+                }
+            }
+        }
+    }
+    p.dated = bgit.stage.seen(x, found)
+    let (list, cache) = bgit.plant.leaves(v, mut r, to)?
+    p.list = move list
+    p.cache = .Some(move cache)
+    p.habits = eyes.shared.habits.clone()
+    p.habits.books = bgit.plant.books(v, x, p.gone)?
+    p
+}
+
+priv fn away(leaf: bgit.plant.Leaf) -> bgit.stage.Fresh {
+    bgit.stage.Fresh { path: leaf.path.clone(), id: leaf.id, mode: leaf.mode, st: std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }, extra: SKIP }
+}
+
+pub fn crosses(x: bgit.index.Index, path: [u8], going: Set<Vec<u8>>, force: bool) fails { bgit.Refusal } {
+    if force { return }
+    let under = path.to_vec()
+    under.push('/')
+    let j = x.floor(under)
+    while j < x.entries.len() && x.path(j).starts_with(under.view_of()) {
+        if !going.contains(x.path(j).to_vec()) { fail crossed(x.path(j), path) }
+        j += 1
+    }
+    for i in 0..path.len() { if path[i] == '/' && x.find(path[0..i]).is_some() && !going.contains(path[0..i].to_vec()) { fail crossed(path[0..i], path) } }
+}
+
+pub fn chosen(repo: git.Repo, x: bgit.index.Index, writes: Vec<bgit.plant.Leaf>, gone: Vec<Vec<u8>>, habits: bgit.attrs.Habits) -> Plan needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let p = Plan { writes: writes.clone(), gone: gone.clone(), habits: habits.clone() }
+    let eyes = Eyes { repo: repo.clone(), x: x.clone(), shared: bgit.state.shared(repo), going: Set.new(), force: false }
+    for g in gone { let _ = eyes.going.insert(g.clone()) }
+    for w in writes { eyes.over(w.path, mut p)? }
+    p
+}
+
+priv fn Eyes.over(e: Eyes, path: [u8], mut p: Plan) needs { std.sys.Fs } fails { bgit.Refusal } {
+    for i in 0..path.len() {
+        if path[i] != '/' { continue }
+        let name = text(path[0..i])
+        let there = kind_of("${e.repo.root}/$name")?
+        if there is .Nothing || e.going.contains(path[0..i].to_vec()) { return }
+        if there is .File {
+            fail no("conflict", "$name is a link or a file where a folder has to go, so nothing was touched; move it first")
+        }
+    }
+    let name = text(path)
+    if !(kind_of("${e.repo.root}/$name")? is .Folder) { return }
+    if e.repo.prefix.starts_with("$name/") { p.blocked.here.push(name.clone()) }
+    if e.lost(name, path, 0)? { fail no("conflict", "the folder $name holds files that are not saved in Git, and a file has to go there, so nothing was touched; move it first") }
+    p.way.push(path.to_vec())
+}
+
+pub fn Plan.ready(p: Plan, repo: git.Repo, v: bgit.vault.Vault) needs { std.sys.Fs, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal } {
+    bgit.plant.fit(repo, p.writes, p.gone)?
+    bgit.plant.plain(repo.root, v, p.writes, p.habits)?
+}
+
+pub fn Plan.carry(p: Plan, repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index) -> Vec<bgit.stage.Fresh> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+    for name in bgit.plant.clear(repo.root, p.gone, repo.prefix, x)? { std.sys.Stdio.eprintln("warning: unable to rmdir '$name': Directory not empty") }
+    for path in p.way {
+        if !bgit.look.safe_path(path) { fail no("bad-object", "that version holds a file name that would land outside its folder") }
+        std.sys.Fs.remove_tree("${repo.root}/${text(path)}")?
+    }
+    bgit.plant.grow(repo.root, v, p.writes, p.habits)?.fresh
+}
+
+pub fn Plan.entered(p: Plan, root: str, x: bgit.index.Index, move fresh: Vec<bgit.stage.Fresh>, mut cache: bgit.tree.Cache) -> bgit.index.Index needs { std.sys.Fs } {
+    let edits: Vec<bgit.stage.Edit> = []
+    let kept: Set<Vec<u8>> = Set.new()
+    for e in p.edits {
+        let _ = kept.insert(bgit.stage.path_of(e))
+        edits.push(e.clone())
+    }
+    for path in p.gone { if !kept.contains(path) { edits.push(.Cut { path: path.clone() }) } }
+    for f in move fresh { edits.push(.Put { fresh: f }) }
+    let out = bgit.stage.apply(x, move edits, mut cache)
+    let _ = bgit.stage.redate(root, mut out, p.dated)
+    if !p.whole { return out }
+    out.undo = []
+    if p.cache is .Some(all) { cache = bgit.plant.believed(out, p.list, all.clone()) }
+    out
+}

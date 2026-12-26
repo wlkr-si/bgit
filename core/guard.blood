@@ -1,171 +1,36 @@
 namespace bgit.guard
 
-priv const STILL: str = " is still writing this pack\n"
-priv const ROSTER: str = "bgit-scratch"
-pub const PAUSED: str = "bgit-paused-"
-
-pub fn roster(objects: str) -> str { "$objects/$ROSTER" }
-
-pub fn jot(objects: str, m: bgit.ledger.Mark) needs { std.sys.Fs } {
-    let path = "$objects/$ROSTER"
-    if !bgit.ledger.there(path) {
-        let (pid, nonce) = std.sys.Fs.temp_seed(objects)
-        let begun: Option<bgit.ledger.Ledger> = try bgit.ledger.start("$path.$pid-$nonce")
-        if begun is .Some(first) {
-            let _ = try std.sys.Fs.link_os(std.path.OsPath.from_str(first.path), std.path.OsPath.from_str(path))
-            if !bgit.ledger.there(path) { let _ = try bgit.ledger.start(path) }
-            first.drop()
-        }
-    }
-    let found: Option<bgit.ledger.Ledger> = try bgit.ledger.at(path)
-    if found is .Some(l) { if l.ours() { l.note([bgit.ledger.kept(m)]) ?? () } }
-}
-
-pub fn jotted(objects: str) -> Vec<bgit.ledger.Mark> needs { std.sys.Fs } {
-    let found: Option<bgit.ledger.Ledger> = try bgit.ledger.at("$objects/$ROSTER")
-    if found is .Some(l) { l.read() } else { [] }
-}
-
-priv fn home_of(path: str) -> str {
-    let parts = path.split("/")
-    let name = parts[parts.len() - 1]
-    if parts.len() < 4 || !name.starts_with("tmp_") || !name.contains("_bgit_") { return "" }
-    std.text.join(parts.slice(0, parts.len() - 2), "/")
-}
-
-pub fn sweep(objects: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for e in std.sys.Fs.list(objects) ?? [] {
-        if !e.name.starts_with("$ROSTER.") { continue }
-        let begun: Option<bgit.ledger.Ledger> = try bgit.ledger.at("$objects/${e.name}")
-        if begun is .Some(first) { if first.ours() && first.read().len() == 0 { first.drop() } }
-    }
-    let found: Option<bgit.ledger.Ledger> = try bgit.ledger.at("$objects/$ROSTER")
-    let .Some(l) = found else { return }
-    if !l.ours() { return }
-    let busy = false
-    for m in l.read() {
-        if !bgit.ledger.same(m) || (!m.path.starts_with("$objects/") && !m.path.contains("/$PAUSED")) { continue }
-        if m.path.contains("/$PAUSED") { busy = true } else if dead(m.path) { gone(m.path)? } else { busy = true }
-    }
-    if !busy { l.drop() }
-}
-
-priv fn mine() -> str needs { bgit.mark.Mark } { "bgit ${bgit.mark.run()} " }
-
-priv fn draft(dir: str, start: str) -> str needs { std.sys.Fs, bgit.mark.Mark } { "$dir/$start${bgit.mark.leaf(dir)}" }
-
-pub fn own(path: str) -> (str, std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn own(path: str) -> (str, std.os.Fd) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
     let at = path.clone()
-    let turn: u32 = 0
-    let made = false
-    loop {
-        if turn > 200 { fail std.sys.IoError { kind: .Other { code: 5 }, path: at.clone() } }
-        let home = home_of(at)
-        if !home.is_empty() { jot(home, bgit.ledger.intent(at)) }
-        let fd = std.sys.Fs.open(at, .ReadWriteCreateNew) catch { e => {
-            if !(e.kind is .NotFound || e.kind is .Invalid) {
-                if !home.is_empty() { sweep(home) ?? () }
-                fail std.sys.IoError { kind: e.kind, path: at.clone() }
-            }
-            let dir = std.path.parent(at) ?? "."
-            std.sys.Fs.make_dir_all(dir)?
-            if !made { bgit.shelf.sync_dir(std.path.parent(dir) ?? ".")? }
-            made = true
-            turn += 1
-            continue
+    for turn in 0..200 {
+        try { return (at, bgit.mark.Mark.make(at, 0o444)?) } catch { std.sys.IoError { kind, path: where } => {
+            if kind is .NotFound { bgit.shelf.raise(std.path.parent(at) ?? ".")? } else if kind is .Exists { at = "${path}_$turn" } else { fail std.sys.IoError { kind, path: where.clone() } }
         } }
-        let locked: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
-        match locked {
-            .Ok(_) => if std.sys.Fs.exists(at) ?? false {
-                let mine: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
-                if mine is .Some(st) { if !home.is_empty() { jot(home, bgit.ledger.of(at, st, false)) } }
-                return (at, fd)
-            },
-            .Err(e) => if !(e.kind is .WouldBlock) {
-                std.sys.Fs.close_quiet(move fd)
-                std.sys.Fs.remove(at) ?? ()
-                fail std.sys.IoError { kind: e.kind, path: at.clone() }
-            },
-        }
-        std.sys.Fs.close_quiet(move fd)
-        turn += 1
-        at = "${path}_$turn"
     }
+    fail std.sys.IoError { kind: .Exists, path: at }
 }
 
-pub fn claim(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn claim(path: str) -> str needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
     let (at, fd) = own(path)?
-    let _ = std.os.into_raw(move fd)
+    std.sys.Fs.close(move fd)?
     at
 }
 
-pub fn clear(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return }
-    defer std.sys.Fs.close_quiet(move fd)
-    let locked: Option<()> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
-    if locked is .None { return }
-    gone(path)?
-}
-
-pub fn dead(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        let fd = std.sys.Fs.open(path, .Read)?
-        let locked: Option<()> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
-        std.sys.Fs.close_quiet(move fd)
-        locked is .Some(_)
-    } catch { std.sys.IoError { .. } => false }
-}
-
-priv fn hold(dir: str, stem: str) -> bool needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
-    let path = "$stem.keep"
-    let (made, open) = own(draft(dir, "tmp_keep_bgit_"))?
-    let raw = std.os.into_raw(move open)
-    let fd = std.os.from_raw(raw)
-    let held: Result<bool, std.sys.IoError> = try {
-        std.sys.Fs.write_all(fd, "${mine()}$raw$STILL")?
-        std.sys.Fs.sync(fd, .Ordered)?
-        let linked: Result<(), std.sys.IoError> = try std.sys.Fs.link_os(std.path.OsPath.from_str(made), std.path.OsPath.from_str(path))
-        match linked {
-            .Ok(_) => .Ok(true),
-            .Err(e) => if e.kind is .Exists || std.sys.Fs.exists(path)? {
-                .Ok(false)
-            } else {
-                std.sys.Fs.rename(made, path)?
-                .Ok(true)
-            },
-        }
-    } catch { e => .Err(e) }
-    std.sys.Fs.remove(made) ?? ()
-    match held {
-        .Ok(got) => {
-            if got { let _ = std.os.into_raw(move fd) } else { std.sys.Fs.close_quiet(move fd) }
-            got
-        },
-        .Err(e) => {
-            std.sys.Fs.close_quiet(move fd)
-            fail std.sys.IoError { kind: e.kind, path: if e.path.is_empty() { path.clone() } else { e.path.clone() } }
-        },
-    }
-}
-
 pub fn keep(dir: str, sum: str) -> str needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
-    bgit.shelf.sync_dir(std.path.parent(dir) ?? dir)?
     let stem = "$dir/pack-$sum"
-    while true {
-        if !std.sys.Fs.exists("$stem.pack")? && !std.sys.Fs.exists("$stem.idx")? && hold(dir, stem)? { break }
-        let (pid, nonce) = std.sys.Fs.temp_seed(dir)
-        stem = "$dir/pack-${bgit.Id.at(std.crypto.sha1("$stem $pid $nonce"), 0).hex()}"
-    }
+    try {
+        let fd = bgit.mark.Mark.make("$stem.keep", 0o600)?
+        let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, "bgit ${std.os.current_pid()} is still writing this pack\n")
+        std.sys.Fs.close(move fd)?
+        wrote?
+    } catch { std.sys.IoError { kind, path } => if !(kind is .Exists) { fail std.sys.IoError { kind, path: path.clone() } } }
     stem
 }
 
 pub fn holding(packs: str) -> Set<str> needs { std.sys.Fs, bgit.mark.Mark } {
-    let own = mine()
+    let _ = bgit.mark.run()
     let out: Set<str> = Set.new()
-    for e in std.sys.Fs.list(packs) ?? [] {
-        if !e.name.ends_with(".keep") { continue }
-        if bgit.disk.maybe(bgit.join(packs, e.name)) is .Some(text) && text.starts_with(own) { let _ = out.insert(e.name.clone()) }
-    }
+    for e in std.sys.Fs.list(packs) ?? [] { if e.name.ends_with(".keep") { let _ = out.insert(e.name.clone()) } }
     out
 }
 
@@ -175,28 +40,7 @@ pub fn unfinished(stem: str) needs { std.sys.Fs } {
 }
 
 pub fn release(packs: str, had: Set<str>) needs { std.sys.Fs, bgit.mark.Mark } {
-    let own = mine()
-    for e in std.sys.Fs.list(packs) ?? [] {
-        if !e.name.ends_with(".keep") || had.contains(e.name) { continue }
-        let path = bgit.join(packs, e.name)
-        let .Some(text) = bgit.disk.maybe(path) else { continue }
-        if !text.starts_with(own) || !text.ends_with(STILL) { continue }
-        let raw = std.num.parse_u64(text[own.len()..text.len() - STILL.len()]) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
-        let gone: Option<()> = try std.sys.Fs.remove(path)
-        if gone is .Some(_) { std.sys.Fs.close_quiet(std.os.from_raw(raw.to_i64().to_i32())) }
-    }
-    sweep(std.path.parent(packs) ?? packs) ?? ()
-}
-
-pub fn left_behind(packs: str) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
-    let here = bgit.mark.host()
-    for e in std.sys.Fs.list(packs) ?? [] {
-        let path = bgit.join(packs, e.name)
-        if e.name.ends_with(".keep") {
-            if here != "unknown" && bgit.disk.maybe(path) is .Some(text) && text.starts_with("bgit $here+") && text.ends_with(STILL) { clear(path)? }
-        }
-    }
-    sweep(std.path.parent(packs) ?? packs)?
+    for e in std.sys.Fs.list(packs) ?? [] { if e.name.ends_with(".keep") && !had.contains(e.name) { bgit.mark.Mark.drop(bgit.join(packs, e.name)) } }
 }
 
 pub fn gone(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {

@@ -108,6 +108,7 @@ pub struct Shared {
     pub compose: bool = false
     pub reach: Vec<str> = []
     pub shut: Vec<(str, str)> = []
+    pub sparse: bool = false
 }
 
 priv fn reached(s: Shared, dir: str) -> bool {
@@ -115,6 +116,14 @@ priv fn reached(s: Shared, dir: str) -> bool {
     let d = if s.fold { std.text.ascii_lower_str(dir) } else { dir.clone() }
     for w in s.reach { if w == d || w.starts_with("$d/") || d.starts_with("$w/") { return true } }
     false
+}
+
+pub fn returning(text: str) -> bool { bgit.config.yes(text, "core", "sparsecheckout", false) && !bgit.config.yes(text, "sparse", "expectfilesoutsideofpatterns", false) }
+
+pub fn away(e: bgit.index.Entry, full: str, sparse: bool) -> bool needs { std.sys.Fs } {
+    if !e.skipped() { return false }
+    if !sparse { return true }
+    try { let _ = std.sys.Fs.lstat(full)?; false } catch { std.sys.IoError { .. } => true }
 }
 
 pub fn shared(repo: git.Repo) -> Shared needs { std.sys.Fs, std.sys.Env } {
@@ -131,7 +140,7 @@ pub fn shared(repo: git.Repo) -> Shared needs { std.sys.Fs, std.sys.Env } {
     let shut: Vec<(str, str)> = []
     if first is .Some(why) { shut.push((bgit.disk.named(repo.root, own), why.clone())) }
     if second is .Some(why) { shut.push((bgit.disk.named(repo.root, local), why.clone())) }
-    Shared { shut, personal: personal.into_vec(), exclude: exclude.into_vec(), modes: bgit.config.yes(text, "core", "filemode", true), habits: bgit.attrs.habits(repo), fold: bgit.config.yes(text, "core", "ignorecase", false), compose: std.os.target() is .MacOs && bgit.config.yes(text, "core", "precomposeunicode", false) }
+    Shared { shut, sparse: returning(text), personal: personal.into_vec(), exclude: exclude.into_vec(), modes: bgit.config.yes(text, "core", "filemode", true), habits: bgit.attrs.habits(repo), fold: bgit.config.yes(text, "core", "ignorecase", false), compose: std.os.target() is .MacOs && bgit.config.yes(text, "core", "precomposeunicode", false) }
 }
 
 pub fn guessing(s: Shared, so: str) fails { bgit.Refusal } {
@@ -280,9 +289,9 @@ pub fn head_of(path: str) -> Option<bgit.Id> needs { std.sys.Fs } {
     found ?? .Some(bgit.NONE)
 }
 
-priv fn check(root: str, x: bgit.index.Index, i: u32, full: str, modes: bool, links: bool, real: bool, gate: std.sync.Semaphore, mut attrs: bgit.attrs.Attrs, mut out: Found) needs { std.sys.Fs } {
+priv fn check(root: str, x: bgit.index.Index, i: u32, full: str, modes: bool, links: bool, sparse: bool, real: bool, gate: std.sync.Semaphore, mut attrs: bgit.attrs.Attrs, mut out: Found) needs { std.sys.Fs } {
     let e = x.entries[i.to_u64()]
-    if e.stage() != 0 || e.assumed() || e.skipped() { return }
+    if e.stage() != 0 || e.assumed() || away(e, full, sparse) { return }
     if bgit.text_of(x.path(i.to_u64())).is_none() {
         out.unknown = unspeakable(x.path(i.to_u64()))
         return
@@ -453,7 +462,7 @@ priv fn one_dir(
         let i = p.files[k.to_u64()]
         let whole = x.path(i.to_u64())
         let leaf = if dir.len == 0 { whole } else { whole[dir.len.to_u64() + 1..whole.len()] }
-        check(root, x, i, "$full/${std.text.from_utf8_lossy(leaf)}", modes, symlinks, real, gate, mut attrs, mut out)
+        check(root, x, i, "$full/${std.text.from_utf8_lossy(leaf)}", modes, symlinks, s.sparse, real, gate, mut attrs, mut out)
     }
     if loose is .None || !real { return }
     let std.os.DirListing { entries: list, invalid } = listed(full, mut out.unknown)
@@ -505,7 +514,36 @@ priv fn one_dir(
     }
 }
 
-priv fn muddy(full: str, depth: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn unruly(repo: git.Repo, set: str, path: str) -> str needs { std.sys.Fs } {
+    let told = bgit.disk.maybe("${repo.root}/.gitmodules") ?? ""
+    let from = if told.is_empty() { "" } else { told }
+    let name = path.clone()
+    for l in bgit.config.entries(from) { if l.section.starts_with("submodule.") && l.key == "path" && l.value == path { name = l.section[10..l.section.len()].clone() } }
+    bgit.config.get(set, "submodule.$name", "ignore") ?? (bgit.config.get(from, "submodule.$name", "ignore") ?? (bgit.config.get(set, "diff", "ignoresubmodules") ?? "none"))
+}
+
+pub struct Stirred {
+    pub dirty: Vec<str>
+    pub hidden: Set<str>
+}
+
+pub fn stirred(repo: git.Repo, x: bgit.index.Index) -> Stirred needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let out = Stirred { dirty: [], hidden: Set.new() }
+    let set = bgit.config.all(repo)
+    for i in 0..x.entries.len() {
+        let e = x.entries[i]
+        if e.mode != bgit.index.LINK || e.stage() != 0 || e.assumed() || e.skipped() { continue }
+        let name = std.text.from_utf8_lossy(x.path(i))
+        let how = unruly(repo, set, name)
+        if how == "all" { let _ = out.hidden.insert(name.clone()) }
+        if how == "all" || how == "dirty" || !(std.sys.Fs.exists("${repo.root}/$name/.git") ?? true) { continue }
+        let got: Option<bool> = try muddy("${repo.root}/$name", if how == "untracked" { .None } else { .Normal }, 0)
+        if got ?? true { out.dirty.push(name) }
+    }
+    out
+}
+
+priv fn muddy(full: str, loose: Loose, depth: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = git.open(full)?
     let v = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move v)
@@ -517,7 +555,7 @@ priv fn muddy(full: str, depth: u64) -> bool needs { std.sys.Fs, std.sys.Env, st
     let .Some(at) = top else { return true }
     if at is .Some(id) { tree = bgit.names.peel(v, mut r, id, bgit.vault.TREE)? }
     if staged(v, x, tree)?.len() > 0 { return true }
-    let found = look(repo.root, x, .Normal, shared(repo))
+    let found = look(repo.root, x, loose, shared(repo))
     if found.local.len() > 0 || found.loose.len() > 0 || found.clash.len() > 0 || !found.trouble.is_empty() || !found.unknown.is_empty() || found.odd.len() > 0 { return true }
     muddied(repo, x, depth + 1).len() > 0
 }
@@ -545,7 +583,7 @@ pub fn muddied(repo: git.Repo, x: bgit.index.Index, depth: u64) -> Vec<str> need
             out.push(name)
             continue
         }
-        let got: Option<bool> = try muddy(full, depth)
+        let got: Option<bool> = try muddy(full, .Normal, depth)
         if got ?? true { out.push(name) }
     }
     out

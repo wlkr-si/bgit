@@ -76,223 +76,315 @@ priv fn standing(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, 
     if how.is_empty() { "[$shown] " } else { "[$shown: $how] " }
 }
 
+priv fn named(repo: git.Repo, name: str) fails { bgit.Refusal } {
+    let _ = repo
+    if name.starts_with("-") || name == "HEAD" || !bgit.refs.sound("refs/heads/$name") { fail bad("'$name' is not a name a branch can have") }
+}
+
+priv struct Sift {
+    merged: Vec<bgit.Id> = []
+    unmerged: Vec<bgit.Id> = []
+    with: Vec<bgit.Id> = []
+    without: Vec<bgit.Id> = []
+    at: Vec<bgit.Id> = []
+    globs: Vec<str> = []
+}
+
+priv fn commits(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, said: bgit.cli.words.Read, flag: str) -> Vec<bgit.Id> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let out: Vec<bgit.Id> = []
+    for one in said.flags { if one.0 == flag {
+        let id = bgit.names.parse(repo, v, mut r, if one.1.is_empty() { "HEAD" } else { one.1.clone() })?
+        out.push(bgit.names.peel(v, mut r, id, bgit.vault.COMMIT) catch { bgit.Refusal { .. } => fail bad("$flag needs a commit, and ${one.1} is not one") })
+    } }
+    out
+}
+
+priv fn Sift.keeps(s: Sift, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, name: str, id: bgit.Id) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if s.globs.len() > 0 && !s.globs.any({ g => bgit.wild.matches(g, name, false, true) }) { return false }
+    if s.at.len() > 0 && !s.at.any({ one => one == id }) { return false }
+    if s.merged.len() + s.unmerged.len() + s.with.len() + s.without.len() == 0 { return true }
+    let tip = bgit.names.peel(v, mut r, id, bgit.vault.COMMIT) catch { bgit.Refusal { .. } => return false }
+    let fine = s.merged.len() == 0
+    for one in s.merged { if bgit.choose.reaches(mut h, v, mut r, one, tip)? { fine = true } }
+    if !fine { return false }
+    for one in s.unmerged { if bgit.choose.reaches(mut h, v, mut r, one, tip)? { return false } }
+    let found = s.with.len() == 0
+    for one in s.with { if bgit.choose.reaches(mut h, v, mut r, tip, one)? { found = true } }
+    if !found { return false }
+    for one in s.without { if bgit.choose.reaches(mut h, v, mut r, tip, one)? { return false } }
+    true
+}
+
+priv fn in_columns(set: str, tty: bool) -> bool {
+    let when = ""
+    let shaped = false
+    for text in [bgit.config.get(set, "column", "ui") ?? "", bgit.config.get(set, "column", "branch") ?? ""] {
+        for word in std.text.lower(text).replace(",", " ").split(" ") {
+            if word == "always" || word == "never" || word == "auto" { when = word.clone() } else if bgit.config.truth(word) is .Some(on) && !word.is_empty() { when = if on { "auto" } else { "never" } } else if !word.is_empty() { shaped = true }
+        }
+    }
+    when == "always" || (when == "auto" && tty) || (when.is_empty() && shaped)
+}
+
+priv fn unspoiled(repo: git.Repo) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let left: Vec<str> = ["refs/heads", "refs/remotes"]
+    while left.try_pop() is .Some(dir) {
+        for e in bgit.disk.list("${repo.common_dir}/$dir")? {
+            let name = "$dir/${e.name}"
+            if e.kind is .Dir { left.push(name) } else if !e.name.ends_with(".lock") && !git.refs.is_safe_ref_name(name) { fail bgit.Refusal { code: "unsupported", message: "$name is a file with a name no branch can have; use git for this one" } }
+        }
+    }
+}
+
+priv fn list_all(at: bgit.cli.look.Where, v: bgit.vault.Vault, said: bgit.cli.words.Read, tty: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    let r = bgit.vault.Reader.new()
+    let far = said.has("-r")
+    let every = said.has("-a")
+    let loud = said.flags.filter { one => one.0 == "-v" }.len()
+    let tint = bgit.tint.branches(if tty { at.set.text.clone() } else { "" })?
+    let current = git.refs.head_branch(repo)?
+    let sift = Sift {
+        merged: commits(repo, v, mut r, said, "--merged")?, unmerged: commits(repo, v, mut r, said, "--no-merged")?, with: commits(repo, v, mut r, said, "--contains")?,
+        without: commits(repo, v, mut r, said, "--no-contains")?, globs: said.words.clone(),
+    }
+    for one in said.flags { if one.0 == "--points-at" { sift.at.push(bgit.names.parse(repo, v, mut r, one.1)?) } }
+    unspoiled(repo)?
+    if loud == 0 && !said.has("--no-column") && in_columns(at.set.text, tty) { fail bgit.Refusal { code: "unsupported", message: "column.branch or column.ui asks for columns, which bgit does not draw; use git for this one" } }
+    let sort = said.value("--sort") ?? "refname"
+    if !said.has("--sort") && bgit.config.get(at.set.text, "branch", "sort").is_some() { fail bgit.Refusal { code: "unsupported", message: "branch.sort is set, which bgit does not follow; use git for this one" } }
+    let list: Vec<(str, bgit.Id, u8)> = []
+    if current.is_none() && !far && bgit.names.read(repo, "HEAD")? is .Some(id) { list.push((headless(repo, v, id)?, id, 2)) }
+    if !far { for f in bgit.names.all(repo, "refs/heads/")? { list.push((f.name[11..f.name.len()].clone(), f.id, 0)) } }
+    if far || every { for f in bgit.names.all(repo, "refs/remotes/")? { list.push((if every && !far { f.name[5..f.name.len()].clone() } else { f.name[13..f.name.len()].clone() }, f.id, 1)) } }
+    let h = bgit.history.History.new()
+    h.shallow(v, repo.common_dir)?
+    let kept: Vec<(str, bgit.Id, u8)> = []
+    for one in list {
+        let plain: str = if one.2 == 1 && every && !far { one.0[8..one.0.len()].clone() } else { one.0.clone() }
+        if one.2 == 2 && sift.globs.len() > 0 { continue }
+        if sift.keeps(mut h, v, mut r, plain, one.1)? { kept.push(one.clone()) }
+    }
+    list = move kept
+    if sort == "-refname" { list.reverse() }
+    let digits: u64 = if said.has("--no-abbrev") { 40 } else { bgit.count(said.value("--abbrev") ?? "", 0) }
+    let wide: u64 = 0
+    for one in list { wide = std.num.max(wide, one.0.len()) }
+    let out_there = heads_elsewhere(repo)?
+    let out: Vec<u8> = []
+    for one in list {
+        let remote = one.2 == 1
+        let here = one.2 == 2 || one.2 == 0 && current == .Some(one.0.clone())
+        let held = one.2 == 0 && !here && out_there.any({ name => name == one.0 })
+        out.push_str(if here { "* " } else if held { "+ " } else { "  " })
+        if tty { out.push_str(if here { tint.current.clone() } else if held { tint.worktree.clone() } else if remote { tint.remote.clone() } else { tint.local.clone() }) }
+        out.push_str(one.0)
+        if loud > 0 { for _ in one.0.len()..wide { out.push(' ') } }
+        if tty { out.push_str("\x1b[m") }
+        if one.2 != 2 && (loud == 0 || one.0.ends_with("/HEAD")) {
+            let to = (bgit.disk.maybe("${repo.common_dir}/refs/${if !remote { "heads/" } else if every && !far { "" } else { "remotes/" }}${one.0}") ?? "").trim().clone()
+            if to.starts_with("ref: refs/heads/") || to.starts_with("ref: refs/remotes/") {
+                out.push_str(" -> ${to[(if to.starts_with("ref: refs/heads/") { 16u64 } else { 18 })..to.len()]}\n")
+                continue
+            }
+        }
+        if loud > 0 {
+            out.push(' ')
+            if digits > 0 { one.1.push_hex(mut out, v.digits(one.1, digits)) } else { out.push_str(short(v, one.1)) }
+            out.push(' ')
+            if loud > 1 && held { if worktree_of(repo, one.0)? is .Some(path) {
+                out.push_str(if tty { "(${tint.worktree}$path\x1b[m) " } else { "($path) " })
+            } }
+            if one.2 == 0 { out.push_str(standing(repo, v, mut r, one.0, one.1, loud > 1, tty, tint)?) }
+            let c = bgit.names.peel(v, mut r, one.1, bgit.vault.COMMIT)?
+            r.expect(v, c, bgit.vault.COMMIT)?
+            let p = bgit.pretty.parts(r.data)?
+            bgit.pretty.title(mut out, r.data, p.message)
+        }
+        out.push('\n')
+    }
+    bgit.out.put(out)?
+}
+
+priv fn delete(repo: git.Repo, v: bgit.vault.Vault, names: Vec<str>, far: bool, force: bool, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let r = bgit.vault.Reader.new()
+    let busy = bgit.names.in_use(repo)?
+    let head = bgit.names.read(repo, "HEAD")?
+    let said = ""
+    let gone: Vec<bgit.refs.Change> = []
+    let leaving: Vec<(str, str)> = []
+    let lead = if far { "refs/remotes/" } else { "refs/heads/" }
+    for word in names {
+        if far && word.starts_with("@{-") { fail bad("$word names a branch of your own, so nothing was deleted") }
+        let name = if word == "@" { word.clone() } else { bgit.cli.switch.spoken(repo, word)? }
+        if name != word && name.starts_with("refs/") {
+            if !name.starts_with(lead) { fail bad("$word is $name, which is not a ${if far { "remote-tracking " } else { "" }}branch here, so nothing was deleted") }
+            name = name[lead.len()..name.len()].clone()
+        }
+        let whole = "$lead$name"
+        if !bgit.refs.sound(whole) { fail bad("'$name' is not a name Git allows, so it was left alone; use git for this one") }
+        if gone.any({ one => one.name == whole }) {
+            fail bad("$name is named twice, so nothing was deleted")
+        }
+        let aim = (bgit.disk.text("${bgit.refs.home(repo, whole)}/$whole")? ?? "").trim().clone()
+        let linked = aim.starts_with("ref:")
+        if (bgit.names.read(repo, whole)?.is_none() && !linked) || !bgit.refs.spelled(repo, whole)? {
+            said.push("error: ${if far { "remote-tracking " } else { "" }}branch '$name' not found\n")
+            continue
+        }
+        let id = bgit.names.read(repo, whole)? ?? bgit.NONE
+        if !far && busy.any({ one => one.name == name }) {
+            let place = worktree_of(repo, name)? ?? ""
+            if place.is_empty() { fail refused("$name is in use in the middle of a rebase or bisect, so nothing was deleted") }
+            said.push("error: cannot delete branch '$name' used by worktree at '$place'\n")
+            continue
+        }
+        if !far && !force && !linked {
+            let up_name = match bgit.names.upstream(repo, name)? {
+                .Unset => "",
+                .Known { name: one } => one.clone(),
+                .Unsure { why } => fail refused("what $name follows is not certain ($why), so nothing was deleted; use -D to delete it anyway"),
+            }
+            let up: Option<bgit.Id> = if up_name.is_empty() { .None } else if bgit.names.read(repo, up_name)? is .Some(there) { bgit.names.tip(v, mut r, there, up_name)? } else { .None }
+            let base = up ?? (head ?? bgit.NONE)
+            if base.is_none() { fail refused("there is no commit here to compare $name with, so its commits may be nowhere else and nothing was deleted; use -D to delete it anyway") }
+            let h = bgit.history.History.new()
+            h.shallow(v, repo.common_dir)?
+            if !bgit.choose.reaches(mut h, v, mut r, base, id)? {
+                said.push("error: the branch '$name' is not fully merged\n")
+                if bgit.config.yes(bgit.config.all(repo), "advice", "forcedeletebranch", true) { said.push("hint: If you are sure you want to delete it, run 'git branch -D $name'\nhint: Disable this message with \"git config set advice.forceDeleteBranch false\"\n") }
+                continue
+            }
+            if up.is_some() && head is .Some(top) { if !bgit.choose.reaches(mut h, v, mut r, top, id)? { said.push("warning: deleting branch '$name' that has been merged to\n         '$up_name', but not yet merged to HEAD\n") } }
+        }
+        gone.push(bgit.refs.Change { name: whole, old: if linked { .None } else { .Some(.Some(id)) }, itself: true })
+        leaving.push((name.clone(), if linked { aim[4..aim.len()].trim().clone() } else { short(v, id) }))
+    }
+    let config: Option<bgit.lock.Lock> = if far || gone.len() == 0 { .None } else { .Some(bgit.config.claim(repo)?) }
+    defer if config is .Some(l) { l.drop() }
+    let fewer: Vec<u8> = []
+    if config is .Some(l) {
+        let cuts: Vec<bgit.config.Edit> = []
+        for one in leaving { cuts.push(.Drop { head: "branch", sub: one.0.clone() }) }
+        fewer = bgit.config.drafted(l, cuts)?
+    }
+    if gone.len() > 0 { bgit.refs.move_all(repo, bgit.cli.commit.teller(repo)?, gone)? }
+    if config is .Some(l) { let _ = bgit.config.land(l, fewer)? }
+    bgit.cli.add.hinted(repo, said)
+    if !quiet {
+        let out = ""
+        for one in leaving { out.push("Deleted ${if far { "remote-tracking " } else { "" }}branch ${one.0} (was ${one.1}).\n") }
+        bgit.out.put(out)?
+    }
+    if leaving.len() == names.len() { 0 } else { 1 }
+}
+
+priv fn relabel(repo: git.Repo, from: str, to: str, force: bool, copy: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let current = git.refs.head_branch(repo)?
+    let onto = current == .Some(from.clone())
+    let busy = bgit.names.in_use(repo)?
+    named(repo, to)?
+    if !copy && busy.any({ one => one.name == from && !(one.head && one.dir == repo.git_dir) }) { fail refused("$from is in use in another worktree or in the middle of a rebase or bisect, so nothing was renamed") }
+    if from != to && busy.any({ one => one.name == to }) { fail refused("$to is in use, so nothing was changed") }
+    let old = "refs/heads/$from"
+    let new = "refs/heads/$to"
+    let who = bgit.cli.commit.teller(repo)?
+    let taken = bgit.names.read(repo, new)?
+    if from != to && bgit.config.yes(bgit.config.all(repo), "core", "ignorecase", false) && lower(from) == lower(to) { fail refused("$from and $to differ only by capitals, and this disk cannot tell them apart; use git for this one") }
+    if from != to && taken.is_some() && !force { fail refused("there is already a branch called $to") }
+    let config = bgit.config.claim(repo)?
+    defer config.drop()
+    let text = bgit.config.drafted(config, if from == to { [] } else if copy { [.Copy { head: "branch", sub: from.clone(), to: to.clone() }] } else { [.Move { head: "branch", sub: from.clone(), to: to.clone() }] })?
+    let found = bgit.names.read(repo, old)?
+    if found.is_none() && onto && !copy && bgit.names.read(repo, "HEAD")?.is_none() {
+        if from != to { bgit.refs.move_all(repo, "", [bgit.refs.Change { name: "HEAD", itself: true, aim: new }])? }
+        let _ = bgit.config.land(config, text)?
+        return
+    }
+    let .Some(id) = found else { fail bgit.Refusal { code: "not-found", message: "there is no branch called $from" } }
+    if (bgit.disk.text("${repo.common_dir}/$old")? ?? "").starts_with("ref:") { fail refused("$from is a symbolic ref, and renaming it is not supported") }
+    bgit.refs.relabel(repo, who, bgit.refs.Relabel { from: old, to: new, id, taken, onto, copy })?
+    let _ = bgit.config.land(config, text)?
+}
+
+priv fn follow(repo: git.Repo, v: bgit.vault.Vault, name: str, to: str, quiet: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if bgit.names.read(repo, "refs/heads/$name")?.is_none() && git.refs.head_branch(repo)? != .Some(name.clone()) { fail bgit.Refusal { code: "not-found", message: "there is no branch called $name" } }
+    bgit.cli.switch.one_meaning(repo, to)?
+    let r = bgit.vault.Reader.new()
+    let _ = bgit.names.parse(repo, v, mut r, to)?
+    let .Some(start) = bgit.names.full(repo, to)? else { fail bgit.Refusal { code: "refused", message: "$to is not a branch, so $name cannot follow it" } }
+    let route = bgit.cli.switch.routed(repo, name, bgit.cli.switch.real_name(repo, start)?, "direct")?
+    defer route.drop()
+    if !route.warning().is_empty() { std.sys.Stdio.eprintln(route.warning()) }
+    route.land()?
+    if !quiet { bgit.out.put(route.words(name))? }
+}
+
 pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
     let asked = bgit.cli.words.read("branch", args)?
     let words = asked.words.clone()
-    let far = asked.has("-r")
-    let every = asked.has("-a")
-    let loud = asked.flags.filter { one => one.0 == "-v" }.len()
-    let now = asked.has("--show-current")
-    let drop = asked.has("-d") || asked.has("-D")
-    let rename = asked.has("-m") || asked.has("-M")
-    let force = asked.has("-f") || asked.has("-D") || asked.has("-M")
-    let tint = bgit.tint.branches(if tty { at.set.text.clone() } else { "" })?
+    let quiet = asked.has("-q")
+    let force = asked.has("-f") || asked.has("-D") || asked.has("-M") || asked.has("-C")
     bgit.settings.sound(at.set.text)?
     let current = git.refs.head_branch(repo)?
-    if now {
-        if current is .Some(b) { std.sys.Stdio.write_out("$b\n")? }
+    if asked.has("--show-current") {
+        if current is .Some(b) { bgit.out.put("$b\n")? }
         return 0
     }
     let v_least = bgit.config.abbrev(bgit.config.all(repo))?
     let v = bgit.vault.open(repo.objects_dir())?
     v.asked = v_least
     defer bgit.vault.close(move v)
-    let r = bgit.vault.Reader.new()
-    if words.len() == 0 && !drop && !rename {
-        let out: Vec<u8> = []
-        let list: Vec<(str, bgit.Id, u8)> = []
-        if current.is_none() && !far && bgit.names.read(repo, "HEAD")? is .Some(id) { list.push((headless(repo, v, id)?, id, 2)) }
-        if !far { for f in bgit.names.all(repo, "refs/heads/")? { list.push((f.name[11..f.name.len()].clone(), f.id, 0)) } }
-        if far || every { for f in bgit.names.all(repo, "refs/remotes/")? { list.push((if every && !far { f.name[5..f.name.len()].clone() } else { f.name[13..f.name.len()].clone() }, f.id, 1)) } }
-        let wide: u64 = 0
-        for one in list { wide = std.num.max(wide, one.0.len()) }
-        let out_there = heads_elsewhere(repo)?
-        for one in list {
-            let remote = one.2 == 1
-            let here = one.2 == 2 || one.2 == 0 && current == .Some(one.0.clone())
-            let held = one.2 == 0 && !here && out_there.any({ name => name == one.0 })
-            out.push_str(if here { "* " } else if held { "+ " } else { "  " })
-            if tty { out.push_str(if here { tint.current.clone() } else if held { tint.worktree.clone() } else if remote { tint.remote.clone() } else { tint.local.clone() }) }
-            out.push_str(one.0)
-            if loud > 0 { for _ in one.0.len()..wide { out.push(' ') } }
-            if tty { out.push_str("\x1b[m") }
-            if one.0.ends_with("/HEAD") && remote {
-                let to = bgit.disk.text("${repo.common_dir}/refs/${if every && !far { "" } else { "remotes/" }}${one.0}")? ?? ""
-                if to.starts_with("ref: refs/remotes/") {
-                    out.push_str(" -> ${to[18..to.len()].trim()}\n")
-                    continue
-                }
-            }
-            if loud > 0 {
-                out.push(' ')
-                out.push_str(short(v, one.1))
-                out.push(' ')
-                if loud > 1 && held { if worktree_of(repo, one.0)? is .Some(path) {
-                    out.push_str(if tty { "(${tint.worktree}$path\x1b[m) " } else { "($path) " })
-                } }
-                if one.2 == 0 { out.push_str(standing(repo, v, mut r, one.0, one.1, loud > 1, tty, tint)?) }
-                let c = bgit.names.peel(v, mut r, one.1, bgit.vault.COMMIT)?
-                r.expect(v, c, bgit.vault.COMMIT)?
-                let p = bgit.pretty.parts(r.data)?
-                bgit.pretty.title(mut out, r.data, p.message)
-            }
-            out.push('\n')
-        }
-        std.sys.Stdio.write_out(out)?
-        return 0
-    }
-    let held = bgit.refs.hold(repo)?
-    defer std.sys.Fs.close_quiet(move held)
-    bgit.refs.begin(held)?
-    let who = bgit.cli.commit.person(repo, "COMMITTER") catch { bgit.Refusal { .. } => "bgit <bgit>" }
-    let when = bgit.cli.commit.moment(repo, "COMMITTER")?
-    let busy = bgit.names.in_use(repo)?
-    if drop {
-        for i in 0..words.len() { for j in 0..i { if words[i] == words[j] { fail bad("${words[i]} is named twice, so nothing was deleted") } } }
-        let problem: Option<bgit.Refusal> = .None
-        let gone: Vec<(str, git.Oid)> = []
-        let leaving: Vec<(str, str)> = []
-        let settings: Option<bgit.config.Claimed> = if far { .None } else { .Some(bgit.config.claim(repo, held, "${repo.common_dir}/config")?) }
-        defer if settings is .Some(c) { bgit.config.free(held, c) }
-        for name in words {
-            let whole = if far { "refs/remotes/$name" } else { "refs/heads/$name" }
-            let found = bgit.names.read(repo, whole)?
-            let why: Option<bgit.Refusal> = if found.is_none() { .Some(bgit.Refusal { code: "not-found", message: "there is no branch called $name" }) }
-                else if !far && current == .Some(name.clone()) { .Some(refused("you are on $name; switch to another branch before deleting it")) }
-                else if !far && busy.any({ one => one.name == name }) { .Some(refused("$name is in use in another worktree or in the middle of a rebase or bisect, so it was left alone")) }
-                else if !bgit.refs.spelled(repo, whole)? { .Some(refused("$name differs only in spelling from a name that is already here, and this disk cannot tell them apart; use git for this one")) }
-                else { .None }
-            let .Some(id) = found else {
-                if problem.is_none() { problem = why }
-                continue
-            }
-            if why.is_some() {
-                if problem.is_none() { problem = why }
-                continue
-            }
-            if !far && !force {
-                let up: Option<bgit.Id> = match bgit.names.upstream(repo, name)? {
-                    .Unset => .None,
-                    .Known { name: far_name } => if bgit.names.read(repo, far_name)? is .Some(there) { bgit.names.tip(v, mut r, there, far_name)? } else { .None },
-                    .Unsure { why } => {
-                        if problem.is_none() { problem = .Some(refused("what $name follows is not certain ($why), so it counts as not merged and was kept; use -D to delete it anyway")) }
-                        continue
-                    },
-                }
-                if up.is_none() { up = bgit.names.read(repo, "HEAD")? }
-                let h = bgit.history.History.new()
-                let merged = if up is .Some(base) { bgit.choose.reaches(mut h, v, mut r, base, id)? } else { false }
-                if !merged {
-                    if problem.is_none() { problem = .Some(refused(if up.is_none() { "there is no commit here to compare $name with, so its commits may be nowhere else; use -D to delete it anyway" } else { "$name has commits that are nowhere else; use -D to delete it anyway" })) }
-                    continue
-                }
-            }
-            let text = bgit.disk.text("${repo.common_dir}/$whole")? ?? ""
-            let was = if text.starts_with("ref: ") { text[5..text.len()].trim().clone() } else { short(v, id) }
-            gone.push((whole, id.oid()))
-            leaving.push((name.clone(), was))
-        }
-        let fewer: Vec<u8> = []
-        if settings is .Some(c) {
-            let cuts: Vec<bgit.config.Edit> = []
-            for one in leaving { cuts.push(.Drop { head: "branch", sub: one.0.clone() }) }
-            fewer = bgit.config.drafted(c, cuts)?
-        }
-        bgit.refs.drop_many(repo, held, gone)?
-        if settings is .Some(c) { let _ = bgit.config.land(c, fewer)? }
-        for one in leaving {
-            std.sys.Stdio.write_out("Deleted ${if far { "remote-tracking " } else { "" }}branch ${one.0} (was ${one.1}).\n")?
-        }
-        bgit.refs.finish(held)?
-        if problem is .Some(p) { fail bgit.Refusal { code: p.code.clone(), message: p.message.clone() } }
-        return 0
-    }
-    if rename {
+    if asked.has("-d") || asked.has("-D") { return delete(repo, v, words, asked.has("-r"), force, quiet)? }
+    let copying = asked.has("-c") || asked.has("-C")
+    if asked.has("-m") || asked.has("-M") || copying {
         let from = if words.len() == 2 { words[0].clone() } else { current.clone() ?? "" }
-        let to = if words.len() > 0 { words[words.len() - 1].clone() } else { "" }
-        if from.is_empty() || to.is_empty() { fail bad("say the new name: bgit branch -m [OLD] NEW") }
-        if busy.any({ one => (one.name == from && !(one.head && one.dir == repo.git_dir)) || (one.name == to && from != to) }) { fail refused("$from or $to is in use in another worktree or in the middle of a rebase or bisect, so nothing was renamed") }
-        if current == .Some(from.clone()) && bgit.names.read(repo, "HEAD")?.is_none() && from != to && bgit.names.read(repo, "refs/heads/$from")?.is_none() {
-            if !bgit.refs.sound("refs/heads/$to") || to.starts_with("-") || to == "HEAD" { fail bad("'$to' is not a name a branch can have") }
-            if bgit.names.read(repo, "refs/heads/$to")?.is_some() { fail refused("there is already a branch called $to, and no commit here to put on it") }
-            bgit.cli.switch.settings_free(repo)?
-            if bgit.config.entries(bgit.config.all(repo)).any({ l => l.section == "branch.$from" }) { fail refused("$from has settings of its own and no commit yet, and bgit does not move them; use git for this one") }
-            let head = "${repo.git_dir}/HEAD"
-            bgit.refs.seal(bgit.refs.lock_file(repo, held, head)?, head, "ref: refs/heads/$to\n")?
-            bgit.refs.finish(held)?
-            return 0
-        }
-        let .Some(id) = bgit.names.read(repo, "refs/heads/$from")? else { fail bgit.Refusal { code: "not-found", message: "there is no branch called $from" } }
-        if !bgit.refs.sound("refs/heads/$to") || to.starts_with("-") || to == "HEAD" { fail bad("'$to' is not a name a branch can have") }
-        if (bgit.disk.text("${repo.common_dir}/refs/heads/$from")? ?? "").starts_with("ref:") { fail refused("$from is a symbolic ref, and renaming it is not supported") }
-        let about = "Branch: renamed refs/heads/$from to refs/heads/$to"
-        let settings: Option<bgit.config.Claimed> = .None
-        let moved: Vec<u8> = []
-        defer if settings is .Some(c) { bgit.config.free(held, c) }
-        if current == .Some(from.clone()) { bgit.cli.commit.log_ready(repo, "HEAD")? }
-        if from != to {
-            if bgit.config.yes(bgit.config.all(repo), "core", "ignorecase", false) && lower(from) == lower(to) { fail refused("$from and $to differ only by capitals, and this disk cannot tell them apart; use git for this one") }
-            if bgit.names.read(repo, "refs/heads/$to")?.is_some() && !force { fail refused("there is already a branch called $to") }
-            let logs = "${repo.common_dir}/logs/refs/heads"
-            if std.sys.Fs.exists("$logs/$from")? {
-                bgit.cli.commit.log_ready(repo, "refs/heads/$from")?
-                let _ = std.sys.Fs.read("$logs/$from") catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "the history of $from cannot be read (${kind.message()}), so nothing was renamed" } }
-            }
-            let taken = bgit.names.read(repo, "refs/heads/$to")?
-            settings = .Some(bgit.config.claim(repo, held, "${repo.common_dir}/config")?)
-            if settings is .Some(c) { moved = bgit.config.drafted(c, [.Move { head: "branch", sub: from.clone(), to: to.clone() }])? }
-            bgit.refs.rename(repo, held, bgit.refs.Rename {
-                from: "refs/heads/$from", to: "refs/heads/$to", id: id.oid(), taken: if taken is .Some(o) { .Some(o.oid()) } else { .None }, head: if current == .Some(from.clone()) { "${repo.git_dir}/HEAD" } else { "" },
-            })?
-        }
-        if from == to { bgit.cli.switch.settings_free(repo)? }
-        let same = if from == to { bgit.refs.lock_file(repo, held, "${repo.common_dir}/refs/heads/$to")? } else { "" }
-        defer if !same.is_empty() { bgit.refs.unlock(held, same) }
-        let top = if from == to && current == .Some(from.clone()) { bgit.refs.lock_file(repo, held, "${repo.git_dir}/HEAD")? } else { "" }
-        defer if !top.is_empty() { bgit.refs.unlock(held, top) }
-        let short_of: Option<str> = try {
-            bgit.cli.commit.log_move(repo, "refs/heads/$to", .Some(id), id, who, when, about)?
-            if current == .Some(from.clone()) {
-                bgit.cli.commit.log_move(repo, "HEAD", .Some(id), bgit.NONE, who, when, about)?
-                bgit.cli.commit.log_move(repo, "HEAD", if from == to { .Some(id) } else { .None }, id, who, when, about)?
-            }
-            if settings is .Some(c) { let _ = bgit.config.land(c, moved)? }
-            bgit.refs.finish(held)?
-            .None
-        } catch {
-            bgit.Refusal { message, .. } => .Some(message),
-            std.sys.IoError { kind, path } => .Some("$path: ${kind.message()}"),
-        }
-        if short_of is .Some(why) { fail bgit.Refusal { code: "failed", message: "$from is called $to now, but its history or its settings could not be written in full ($why)" } }
+        if from.is_empty() { fail bad("you are not on a branch, so say which one: bgit branch ${if copying { "-c" } else { "-m" }} OLD NEW") }
+        relabel(repo, from, words[words.len() - 1], force, copying)?
         return 0
     }
+    if asked.value("-u") is .Some(to) {
+        let name = words.get_cloned(0) ?? (current.clone() ?? "")
+        if name.is_empty() { fail bad("you are not on a branch, so say which one should follow $to") }
+        follow(repo, v, name, to, quiet)?
+        return 0
+    }
+    if asked.has("--unset-upstream") {
+        let name = words.get_cloned(0) ?? (current.clone() ?? "")
+        let set = bgit.config.local(repo)
+        if name.is_empty() || (bgit.config.get(set, "branch.$name", "remote").is_none() && bgit.config.get(set, "branch.$name", "merge").is_none()) { fail bad("${if name.is_empty() { "this" } else { name }} follows no other branch") }
+        let l = bgit.config.claim(repo)?
+        defer l.drop()
+        let _ = bgit.config.land(l, bgit.config.drafted(l, [.Unset { head: "branch", sub: name.clone(), key: "remote" }, .Unset { head: "branch", sub: name, key: "merge" }])?)?
+        return 0
+    }
+    let listing = ["-r", "-a", "-v", "--list", "--merged", "--no-merged", "--contains", "--no-contains", "--points-at", "--sort"].any({ one => asked.has(one) })
+    if words.len() == 0 || listing {
+        list_all(at, v, asked, tty)?
+        return 0
+    }
+    bgit.cli.switch.unnested(repo)?
     let name = words[0].clone()
     let from = if words.len() == 2 { words[1].clone() } else { "HEAD" }
+    let r = bgit.vault.Reader.new()
     bgit.cli.switch.one_meaning(repo, from)?
     let which = bgit.names.parse(repo, v, mut r, from)?
     let id = bgit.names.peel(v, mut r, which, bgit.vault.COMMIT)?
     let start = bgit.names.full(repo, from)?
     let shown = if words.len() == 1 { current.clone() ?? from.clone() } else { from.clone() }
     let had = bgit.names.read(repo, "refs/heads/$name")?
+    named(repo, name)?
     if had.is_some() && !force { fail bgit.Refusal { code: "refused", message: "there is already a branch called $name" } }
-    if had.is_some() && current == .Some(name.clone()) { fail bgit.Refusal { code: "refused", message: "you are on $name, so it cannot be moved from under you" } }
-    if name.starts_with("-") || name == "HEAD" || !git.refs.is_safe_ref_name("refs/heads/$name") { fail bad("'$name' is not a name a branch can have") }
-    if busy.any({ one => one.name == name }) { fail bgit.Refusal { code: "refused", message: "$name is in use in another worktree or in the middle of a rebase or bisect, so it was left alone" } }
-    let route = bgit.cli.switch.routed(repo, held, name, bgit.cli.switch.real_name(repo, start ?? "")?)?
-    defer route.done(held)
-    bgit.cli.commit.log_ready(repo, "refs/heads/$name")?
-    let was: Option<git.Oid> = if had is .Some(o) { .Some(o.oid()) } else { .None }
-    if had != .Some(id) {
-        bgit.refs.put_logged(repo, held, "refs/heads/$name", was, id.oid(), bgit.cli.commit.entry(repo, ["refs/heads/$name"], had, id, who, when, "branch: ${if had.is_some() { "Reset to" } else { "Created from" }} $shown"))?
-    } else {
-        bgit.refs.put(repo, held, "refs/heads/$name", was, .Some(id.oid()))?
-    }
-    try { let _ = bgit.cli.switch.track(route, name, false)? } catch {
-        bgit.Refusal { code, message } => fail bgit.Refusal { code, message: "$name was made, but what it follows was not written: $message" },
-        std.sys.IoError { kind, path } => fail bgit.Refusal { code: "failed", message: "$name was made, but what it follows was not written: $path: ${kind.message()}" },
-    }
-    bgit.refs.finish(held)?
+    if had.is_some() && bgit.names.in_use(repo)?.any({ one => one.name == name }) { fail refused("$name is in use, so it cannot be moved from under a folder") }
+    let track = if asked.has("--no-track") { "no" } else if asked.has("-t") { if asked.value("-t") == .Some("inherit") { "inherit" } else { "direct" } } else { "" }
+    let route = bgit.cli.switch.routed(repo, name, bgit.cli.switch.real_name(repo, start ?? "")?, track)?
+    defer route.drop()
+    let about = "branch: ${if had.is_some() { "Reset to" } else { "Created from" }} $shown"
+    bgit.refs.move_all(repo, bgit.cli.commit.teller(repo)?, [bgit.refs.Change { name: "refs/heads/$name", old: .Some(had), new: .Some(id), about, logged: asked.has("--create-reflog") }])?
+    route.land()?
+    if !route.warning().is_empty() { std.sys.Stdio.eprintln(route.warning()) }
+    if !quiet { bgit.out.put(route.words(name))? }
     0
 }
 
@@ -373,8 +465,6 @@ pub fn pull(at: bgit.cli.look.Where, args: [str], loud: bool) -> u8 needs { std.
         for one in offer.refs { if one.0 == merge { found = .Some(one.1) } }
     }
     let .Some(to) = found else { fail bgit.Refusal { code: "not-found", message: "the branch that $branch follows is gone" } }
-    let held = bgit.refs.hold(repo)?
-    defer std.sys.Fs.close_quiet(move held)
     let v_least = bgit.config.abbrev(bgit.config.all(repo))?
     let v = bgit.vault.open(repo.objects_dir())?
     v.asked = v_least
@@ -382,8 +472,8 @@ pub fn pull(at: bgit.cli.look.Where, args: [str], loud: bool) -> u8 needs { std.
     let r = bgit.vault.Reader.new()
     let old = bgit.names.read(repo, "HEAD")?
     if old == .Some(to) {
-        std.sys.Fs.write("${repo.git_dir}/ORIG_HEAD", std.bytes.of_str("${to.hex()}\n"))?
-        if !quiet { std.sys.Stdio.write_out("Already up to date.\n")? }
+        bgit.cli.switch.before_this(repo, to)?
+        if !quiet { bgit.out.put("Already up to date.\n")? }
         return 0
     }
     let h = bgit.history.History.new()
@@ -393,7 +483,7 @@ pub fn pull(at: bgit.cli.look.Where, args: [str], loud: bool) -> u8 needs { std.
             let ahead = bgit.config.get(settings, "pull", "ff") ?? ""
             let forward = args.any({ a => a == "--ff-only" }) || (!args.any({ a => a == "--ff" }) && std.text.lower(ahead) == "only")
             let replaying = rebasing(settings, branch) && !forward
-            if !replaying { std.sys.Fs.write("${repo.git_dir}/ORIG_HEAD", std.bytes.of_str("${o.hex()}\n"))? }
+            if !replaying { bgit.cli.switch.before_this(repo, o)? }
             if replaying {
                 let how = std.text.lower(bgit.config.get(settings, "branch.$branch", "rebase") ?? (bgit.config.get(settings, "pull", "rebase") ?? ""))
                 let held: Set<bgit.Id> = Set.new()
@@ -403,7 +493,7 @@ pub fn pull(at: bgit.cli.look.Where, args: [str], loud: bool) -> u8 needs { std.
                     fail refused("git would replay your own commits here, which bgit does not do; your files and branch are as they were, so use git pull")
                 }
             }
-            if !quiet { std.sys.Stdio.write_out(if replaying { "Current branch $branch is up to date.\n" } else { "Already up to date.\n" })? }
+            if !quiet { bgit.out.put(if replaying { "Current branch $branch is up to date.\n" } else { "Already up to date.\n" })? }
             return 0
         }
         if !bgit.choose.reaches(mut h, v, mut r, to, o)? { fail bgit.Refusal { code: "diverged", message: "$branch and the branch it follows both have new commits; bgit never merges, so use git merge or git rebase" } }
@@ -415,29 +505,18 @@ pub fn pull(at: bgit.cli.look.Where, args: [str], loud: bool) -> u8 needs { std.
     let have: Vec<bgit.Id> = []
     if old is .Some(o) { have.push(o) }
     let _ = bgit.fetch.whole(v, repo.common_dir, [to], have)?
-    bgit.refs.begin(held)?
     let tree = bgit.names.peel(v, mut r, to, bgit.vault.TREE)?
-    let top = bgit.cli.commit.hold_head(repo, held, .Some(branch.clone()), old)?
-    errdefer bgit.refs.unlock(held, top)
-    if std.sys.Fs.exists("${repo.common_dir}/refs/heads/$branch.lock")? { fail bgit.Refusal { code: "busy", message: "another program is moving $branch; if none is, remove ${repo.common_dir}/refs/heads/$branch.lock" } }
-    bgit.cli.commit.log_ready(repo, "refs/heads/$branch")?
-    try { let _ = bgit.cli.switch.lay(repo, held, v, tree, false)? } catch {
+    let head = if old is .Some(o) { "Updating ${short(v, o)}..${short(v, to)}\n" } else { "" }
+    try { bgit.cli.switch.forward(repo, v, old, to, if old is .None { "initial pull" } else { "$asked: Fast-forward" })? } catch {
         bgit.Refusal { code, message } => {
-            let gits = message.starts_with("your changes to these files") || message.starts_with("these files are not saved")
-            if old is .Some(o) && gits && !bgit.config.yes(settings, "merge", "autostash", false) { std.sys.Fs.write("${repo.git_dir}/ORIG_HEAD", std.bytes.of_str("${o.hex()}\n"))? }
+            if code == "stopped" && !quiet { bgit.out.put(head)? }
             fail bgit.Refusal { code, message }
         },
         _ => ?,
     }
-    if old is .Some(o) { std.sys.Fs.write("${repo.git_dir}/ORIG_HEAD", std.bytes.of_str("${o.hex()}\n"))? }
-    let who = bgit.cli.commit.person(repo, "COMMITTER") catch { bgit.Refusal { .. } => "bgit <bgit>" }
-    bgit.cli.commit.point(repo, held, top, .Some(branch.clone()), old, to, who, bgit.cli.commit.moment(repo, "COMMITTER")?, if old is .None { "initial pull" } else { "$asked: Fast-forward" })?
-    bgit.cli.switch.arrived(repo)
-    bgit.refs.pause(held)?
     if old is .Some(_) { let _ = bgit.cli.hook.run(repo, "post-merge", ["0"])? }
     if quiet { return 0 }
-    let head = if old is .Some(o) { "Updating ${short(v, o)}..${short(v, to)}\nFast-forward\n" } else { "" }
-    std.sys.Stdio.write_out(head)?
+    bgit.out.put(if head.is_empty() { "" } else { "${head}Fast-forward\n" })?
     let stat = std.text.lower(bgit.config.get(at.set.text, "merge", "stat") ?? "true")
     if old is .Some(o) && !(stat == "false" || stat == "no" || stat == "off" || stat == "0") {
         let show = bgit.patch.Show.new()

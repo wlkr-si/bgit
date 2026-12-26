@@ -51,6 +51,8 @@ priv fn harm(message: str) -> bgit.Refusal { bgit.Refusal { code: "damaged", mes
 
 priv fn unlike(why: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "$why, which a snapshot cannot copy" } }
 
+priv fn onward(stop: std.sync.Atomic<bool>) fails { bgit.Refusal } { if stop.load(std.sync.Ordering.Relaxed) { fail bgit.Refusal { code: "halted", message: "told to stop, so no new copy was made" } } }
+
 priv fn terse(message: str) -> str {
     let out = message.clone()
     for tail in [", so nothing was changed", "; nothing was changed", ", so nothing was moved or written", "; use git for this one", bgit.MEND] { out = out.replace(tail, "") }
@@ -137,9 +139,9 @@ priv struct Haul {
     trouble: Option<std.sys.IoError>
 }
 
-priv fn haul(home: str, dir: str, last: str, known: Map<str, str>, list: [str], next: std.sync.Atomic<u64>) -> Haul needs { std.sys.Fs } {
+priv fn haul(home: str, dir: str, last: str, known: Map<str, str>, list: [str], next: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) -> Haul needs { std.sys.Fs } {
     let h = Haul { made: [], sums: [], gone: false, trouble: .None }
-    while h.trouble.is_none() {
+    while h.trouble.is_none() && !stop.load(std.sync.Ordering.Relaxed) {
         let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
         if i >= list.len() { break }
         let from = bgit.join(home, list[i])
@@ -190,7 +192,7 @@ priv fn pieces(home: str, repo: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs 
     (dirs, files)
 }
 
-priv fn objects(home: str, repo: str, mut d: Draft) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+priv fn objects(home: str, repo: str, mut d: Draft, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
     for dir in ["objects", "objects/info", "objects/pack"] { folder(mut d, "$repo/$dir")? }
     let folders: Set<str> = Set.new()
     for _ in 0..TURNS {
@@ -200,7 +202,7 @@ priv fn objects(home: str, repo: str, mut d: Draft) needs { std.sys.Fs, std.task
         for f in files { if !d.sums.contains(f) { list.push(f.clone()) } }
         if list.len() == 0 { return }
         let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-        let hauls = std.tasks.run_workers(std.num.clamp(list.len() / 8 + 1, 1, std.tasks.Tasks.width())) { _w => haul(home, d.dir, d.last, d.known, list, next) }
+        let hauls = std.tasks.run_workers(std.num.clamp(list.len() / 8 + 1, 1, std.tasks.Tasks.width())) { _w => haul(home, d.dir, d.last, d.known, list, next, stop) }
         let trouble: Option<std.sys.IoError> = .None
         let gone = false
         for one in move hauls {
@@ -210,6 +212,7 @@ priv fn objects(home: str, repo: str, mut d: Draft) needs { std.sys.Fs, std.task
             if missed { gone = true }
             if wrong is .Some(e) { trouble = .Some(e) }
         }
+        onward(stop)?
         if trouble is .Some(e) { fail e }
         if !gone { return }
     }
@@ -298,7 +301,7 @@ priv fn small(home: str, rel: str, mut d: Draft) needs { std.sys.Fs } fails { bg
     text(mut d, rel, std.sys.Fs.read(from)?, mode | 0o600)?
 }
 
-priv fn one(home: str, name: str, mut d: Draft) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn one(home: str, name: str, mut d: Draft, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = git.open_bare(bgit.join(home, name))?
     let base = repo.common_dir.clone()
     ordinary(repo)?
@@ -327,7 +330,7 @@ priv fn one(home: str, name: str, mut d: Draft) needs { std.sys.Fs, std.sys.Cloc
     for dir in ["info", "hooks"] { extras(home, name, dir, mut d)? }
     if !there("${d.dir}/$name/info")? { folder(mut d, "$name/info")? }
     if bgit.disk.list("$base/worktrees")?.len() > 0 { d.passed.push("$name/worktrees") }
-    objects(home, name, mut d)?
+    objects(home, name, mut d, stop)?
 }
 
 priv fn ordinary(repo: git.Repo) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -679,11 +682,11 @@ priv fn sources(home: str, mut passed: Vec<str>) -> Vec<str> needs { std.sys.Fs 
     repos
 }
 
-priv fn draft(home: str, target: str, repos: Vec<str>, last: str, mut d: Draft) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+priv fn draft(home: str, target: str, repos: Vec<str>, mut d: Draft, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
     folder(mut d, "")?
     for name in repos {
-        try { one(home, name, mut d)? } catch {
-            bgit.Refusal { code, message } => fail bgit.Refusal { code, message: "$name was not copied (${terse(message)}), and the earlier copies were left as they are" },
+        try { one(home, name, mut d, stop)? } catch {
+            bgit.Refusal { code, message } => fail bgit.Refusal { code: code.clone(), message: if code == "halted" { message } else { "$name was not copied (${terse(message)}), and the earlier copies were left as they are" } },
             std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
             e => {
                 let r = bgit.wrong(e)
@@ -701,7 +704,7 @@ priv fn draft(home: str, target: str, repos: Vec<str>, last: str, mut d: Draft) 
     bgit.refs.sync_tree(d.dir)?
 }
 
-pub fn take(root: str, to: str, keep: u64) -> Taken needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+pub fn take(root: str, to: str, keep: u64, stop: std.sync.Atomic<bool>) -> Taken needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     if keep == 0 { fail bgit.Refusal { code: "usage", message: "--keep is how many copies stay, so it is 1 or more" } }
     let home = bgit.place.real(root, "--root")?
     let spot = bgit.place.folder(to)?
@@ -729,7 +732,7 @@ pub fn take(root: str, to: str, keep: u64) -> Taken needs { std.sys.Fs, std.sys.
     let d = Draft { dir: "$target/.new-$pid-$nonce", last: last.clone(), known: known ?? Map.new(), made: [], sums: Map.new(), passed: [] }
     let sure = Sure { sums: Map.new(), packs: Set.new(), sound: Set.new() }
     errdefer undo(d.made)
-    draft(home, target, repos, last, mut d)?
+    draft(home, target, repos, mut d, stop)?
     checked(d.dir, repos, mut sure) catch {
         bgit.Refusal { code, message } => fail bgit.Refusal { code, message: "${terse(message).replace("${d.dir}/", "")}, so no new copy was made, and the earlier copies were left as they are" },
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
@@ -738,6 +741,7 @@ pub fn take(root: str, to: str, keep: u64) -> Taken needs { std.sys.Fs, std.sys.
     for one in d.passed { t.passed.push(one.clone()) }
     let holders: Map<str, Vec<str>> = Map.new()
     for one in before {
+        onward(stop)?
         try {
             for name in held(one.path)? { for gone in missing(d.dir, one.path, name)? { holders.push_entry(gone.clone(), one.path.clone()) } }
         } catch {
@@ -748,6 +752,7 @@ pub fn take(root: str, to: str, keep: u64) -> Taken needs { std.sys.Fs, std.sys.
     }
     for gone in holders.keys_view() { t.lost.push("$gone is no longer whole in $home; still in ${std.text.join(holders.get_cloned(gone) ?? [], ", ")}") }
     t.lost.sort()
+    onward(stop)?
     let name = stamp(std.sys.Clock.wall())
     if !newest.is_empty() && name.cmp(newest) != .Greater { name = following(newest) }
     let final = bgit.join(target, name)
@@ -777,6 +782,7 @@ pub fn take(root: str, to: str, keep: u64) -> Taken needs { std.sys.Fs, std.sys.
     while i > 0 {
         i -= 1
         if !before[i].ours { continue }
+        onward(stop) catch { _ => break }
         t.copies += 1
         if before.len() < keep { continue }
         if good < keep {
