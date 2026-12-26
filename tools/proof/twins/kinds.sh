@@ -270,15 +270,13 @@ printf "[user]\n\tname = MyName\n" > config; echo notes > description
 --- then
 $G init --bare -q
 
-=== refuse template
-mkdir -p ../tpl/hooks; printf "#!/bin/sh\nexit 1\n" > ../tpl/hooks/pre-commit; chmod +x ../tpl/hooks/pre-commit
---- then
-GIT_TEMPLATE_DIR=$(dirname "$PWD")/tpl $G init -q
+=== check template state
+{ mkdir -p ../tpl/hooks; printf "#!/bin/sh\nexit 1\n" > ../tpl/hooks/pre-commit; chmod +x ../tpl/hooks/pre-commit; } >/dev/null 2>&1
+GIT_TEMPLATE_DIR=$(dirname "$PWD")/tpl $G init -q 2>&1; echo rc=$?
 
-=== refuse template-config
-printf "[init]\n\ttemplateDir = /nowhere\n" > ../cfg
---- then
-GIT_CONFIG_GLOBAL=$(dirname "$PWD")/cfg $G init -q
+=== check template-config state
+{ printf "[init]\n\ttemplateDir = /nowhere\n" > ../cfg; } >/dev/null 2>&1
+GIT_CONFIG_GLOBAL=$(dirname "$PWD")/cfg $G init -q 2>&1; echo rc=$?
 
 === refuse default-hash
 true

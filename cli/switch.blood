@@ -4,6 +4,8 @@ priv fn bad(message: str) -> bgit.Refusal { bgit.Refusal { code: "usage", messag
 
 pub fn stopped(message: str) -> bgit.Refusal { bgit.Refusal { code: "stopped", message: message.clone() } }
 
+pub fn fatal(message: str) -> bgit.Refusal { bgit.Refusal { code: "fatal", message: "fatal: $message" } }
+
 priv fn there(path: str) -> bool needs { std.sys.Fs } { try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { kind, .. } => !(kind is .NotFound) } }
 
 priv fn key(path: [u8]) -> Vec<u8> { path.to_vec() }
@@ -109,7 +111,6 @@ pub fn before_this(repo: git.Repo, id: bgit.Id) needs { std.sys.Fs, std.sys.Env,
 }
 
 pub fn forward(repo: git.Repo, v: bgit.vault.Vault, old: Option<bgit.Id>, to: bgit.Id, about: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    if old is .Some(o) { before_this(repo, o)? }
     let r = bgit.vault.Reader.new()
     let d = bgit.cli.add.take(repo)?
     defer d.leave()
@@ -117,8 +118,10 @@ pub fn forward(repo: git.Repo, v: bgit.vault.Vault, old: Option<bgit.Id>, to: bg
     if messy.len() > 0 { fail bgit.Refusal { code: "conflict", message: "${messy[0]} still has a conflict; settle it first" } }
     let from = if old is .Some(o) { bgit.names.peel(v, mut r, o, bgit.vault.TREE)? } else { bgit.NONE }
     let plan = bgit.turn.between(repo, v, d.index, from, bgit.names.peel(v, mut r, to, bgit.vault.TREE)?, false)?
+    if plan.busy && bgit.config.yes(bgit.config.all(repo), "merge", "autostash", false) { fail bgit.Refusal { code: "unsupported", message: "merge.autostash is set and there are changes here to put aside first, which bgit does not do; use git for this one" } }
+    if !plan.blocked.any() { plan.ready(repo, v)? }
+    if old is .Some(o) { before_this(repo, o)? }
     if plan.blocked.any() { fail stopped(plan.blocked.told("merge")) }
-    plan.ready(repo, v)?
     let reserved = bgit.refs.reserve(repo, bgit.cli.commit.teller(repo)?, [bgit.refs.Change { name: "HEAD", old: .Some(old), new: .Some(to), about: about.clone() }])?
     errdefer reserved.drop()
     let fresh = plan.carry(repo, v, d.index)?
@@ -715,7 +718,8 @@ priv fn restore_some(at: bgit.cli.look.Where, t: Taking, counting: bool, mut out
         let named = bgit.names.parse(repo, v, mut r, source)?
         from = .Some(bgit.names.peel(v, mut r, named, bgit.vault.TREE)?)
     } else if staged {
-        from = .Some(if bgit.names.read(repo, "HEAD")? is .Some(id) { bgit.names.peel(v, mut r, id, bgit.vault.TREE)? } else { bgit.NONE })
+        let .Some(id) = bgit.names.read(repo, "HEAD")? else { fail fatal("could not resolve 'HEAD'") }
+        from = .Some(bgit.names.peel(v, mut r, id, bgit.vault.TREE)?)
     }
     let each: view Vec<bgit.spec.Spec> = specs.items
     bgit.cli.add.folder_only(repo.root, d.index, specs)?
@@ -755,8 +759,9 @@ priv fn restore_some(at: bgit.cli.look.Where, t: Taking, counting: bool, mut out
             let path = key(d.index.path(k))
             if !specs.has(path) || path.view_of().eq(last) { continue }
             last = path.clone()
+            if !hidden && bgit.state.away(d.index.entries[k], "${repo.root}/${std.text.from_utf8_lossy(path)}", sparse) { continue }
             for w in 0..each.len() { if !met[w] && each[w].has(path) { met[w] = true } }
-            if overlay || there.contains(path) || (!hidden && bgit.state.away(d.index.entries[k], "${repo.root}/${std.text.from_utf8_lossy(path)}", sparse)) { continue }
+            if overlay || there.contains(path) { continue }
             if d.index.entries[k].stage() != 0 && !staged { fail bgit.Refusal { code: "conflict", message: "${std.text.from_utf8_lossy(path)} has a conflict that is not settled, and that version does not have it, so nothing was touched; settle it first" } }
             if files { gone.push(path.clone()) }
             if staged { edits.push(.Cut { path }) }

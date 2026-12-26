@@ -356,10 +356,6 @@ priv fn exported(author: str) -> Vec<str> {
     ["GIT_AUTHOR_NAME=${author[0..open]}", "GIT_AUTHOR_EMAIL=${author[open + 2..shut]}", "GIT_AUTHOR_DATE=@${author[shut + 2..author.len()]}"]
 }
 
-priv fn half(id: bgit.Id, why: str) -> bgit.Refusal {
-    bgit.Refusal { code: "failed", message: "the commit was made as ${id.hex()}, but the disk failed after it ($why), so it may not be safe against a power cut, and post-commit was not run; do not commit it again" }
-}
-
 priv struct Basis {
     file: str
     index: bgit.index.Index
@@ -623,6 +619,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     let ordinary = if repo.git_dir == "${repo.root}/.git" { ".git/index" } else { "${repo.git_dir}/index" }
     let head = bgit.names.read(repo, "HEAD")?
     if a.amend && head.is_none() { fail bad("there is nothing to amend yet") }
+    for name in ["MERGE_MSG", "SQUASH_MSG"] { let _ = bgit.disk.text("${repo.git_dir}/$name")? }
     let who = person_or(repo, "AUTHOR", easy)?
     let me = person_or(repo, "COMMITTER", easy)?
     let now_stamp = moment(repo, "COMMITTER")?
@@ -694,7 +691,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     let given = exported(author)
     if !editing { given.push("GIT_EDITOR=:") }
     if asks(repo, a, "pre-commit") {
-        if !bgit.cli.hook.run_on(repo, "pre-commit", [], b.file, given)? { return 1 }
+        if !let_through(repo, "pre-commit", [], b, given)? { return 1 }
         reread(repo, mut b)?
     }
     let v = bgit.vault.open(repo.objects_dir())?
@@ -754,13 +751,11 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
         let said: Vec<str> = [near.clone()]
         if !words.kind.is_empty() { said.push(words.kind.clone()) }
         if !words.from.is_empty() { said.push(words.from.clone()) }
-        if !bgit.cli.hook.run_on(repo, "prepare-commit-msg", said, b.file, given)? { return 1 }
-        renewed(repo, b)
+        if !let_through(repo, "prepare-commit-msg", said, b, given)? { return 1 }
     }
     if editing { edited(repo, path)? }
     if asks(repo, a, "commit-msg") {
-        if !bgit.cli.hook.run_on(repo, "commit-msg", [near.clone()], b.file, given)? { return 1 }
-        renewed(repo, b)
+        if !let_through(repo, "commit-msg", [near.clone()], b, given)? { return 1 }
     }
     let text = cleaned(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, mode, mark)
     if words.kind == "template" && !a.no_words && editing {
@@ -787,13 +782,13 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     let reserved = bgit.refs.reserve(repo, "$me $now_stamp", [bgit.refs.Change { name: "HEAD", old: .Some(head), new: .Some(id), about: "$kind: ${text[0..(text.find("\n") ?? text.len())]}" }])?
     reserved.land()?
     try { if b.held { bgit.cli.add.land(repo, mut d)? } } catch {
-        std.sys.IoError { kind: why, path: spot } => fail half(id, "$spot: ${why.message()}"),
+        std.sys.IoError { .. } => fail bgit.cli.switch.fatal("repository has been updated, but unable to write\nnew index file. Check that disk is not full and quota is\nnot exceeded, and then \"git restore --staged :/\" to recover."),
         _ => ?,
     }
     bgit.cli.switch.over_with(repo)
     errdefer std.sys.Stdio.eprintln("the commit was made as ${id.hex()}, so do not make it again; what follows went wrong after it")
     let _ = bgit.cli.hook.run_on(repo, "post-commit", [], ordinary, given)?
-    if a.amend && a.rewrites { if head is .Some(was) { let _ = bgit.cli.hook.told(repo, "post-rewrite", ["amend"], "${was.hex()} ${id.hex()}\n", given)? } }
+    if a.amend && a.rewrites { if head is .Some(was) { let _ = bgit.cli.hook.told(repo, "post-rewrite", ["amend"], "${was.hex()} ${id.hex()}\n", exported(author))? } }
     if a.quiet { return 0 }
     summary(at, set, Made { id, raw, text, author, me, base_tree, tree, root: head.is_none(), many: parents.len() > 1, dated: a.date != "" || !kept_author.is_empty() })?
     0
@@ -809,13 +804,14 @@ priv fn unhinted(text: str) -> str {
     out
 }
 
-priv fn renewed(repo: git.Repo, b: Basis) needs { std.sys.Fs, bgit.mark.Mark } {
+priv fn let_through(repo: git.Repo, name: str, said: [str], b: Basis, given: [str]) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let passed: Result<bool, bgit.Refusal> = try bgit.cli.hook.run_on(repo, name, said, b.file, given)
     if b.held { bgit.mark.Mark.adopt("${repo.git_dir}/index.lock") }
     if b.spare is .Some(l) { bgit.mark.Mark.adopt(l.at) }
+    passed?
 }
 
-priv fn reread(repo: git.Repo, mut b: Basis) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal } {
-    renewed(repo, b)
+priv fn reread(repo: git.Repo, mut b: Basis) needs { std.sys.Fs } fails { bgit.Refusal } {
     b.index = bgit.index.read_at(if b.held { b.file.clone() } else { "${repo.git_dir}/index" })?
     b.cache = if b.index.entries.len() == 0 { bgit.tree.Cache.new() } else { bgit.tree.Cache.read(b.index.cache) }
 }
