@@ -45,19 +45,16 @@ seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirna
 === check pull-hooks state 
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git fetch -q; git clone -q "host:$(dirname "$PWD")/far.git" ../other; O="git -C ../other"; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main); hook post-merge "echo merged \$1"; hook reference-transaction "cat >/dev/null"; rm .git/hooks/reference-transaction; $G pull -q; [ $? = 0 ] && echo rc=0 || echo rc=bad
 
-=== refuse fetch-to-heads
+=== check fetch-to-heads state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git fetch -q; git branch saved; git config remote.origin.fetch refs/heads/main:refs/heads/saved
---- then
 $G fetch -q origin
 
-=== refuse fetch-two-refspecs
+=== check fetch-two-refspecs state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git fetch -q; git config --add remote.origin.fetch "+refs/heads/pr/*:refs/remotes/origin/pr/*"
---- then
 $G fetch -q
 
-=== refuse fetch-negative
+=== check fetch-negative state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git fetch -q; git config --add remote.origin.fetch "^refs/heads/secret"
---- then
 $G fetch -q
 
 === refuse pull-noff

@@ -406,7 +406,7 @@ priv fn limit(settings: str) -> u64 fails { bgit.Refusal } {
     let digits: [u8] = text
     if text == "-1" { return 100 }
     if text.is_empty() || !digits.all({ c => c >= '0' && c <= '9' }) { fail no("fetch.unpackLimit is $text, which bgit does not read; use git for this one") }
-    std.num.parse_u64(text) catch { _ => 100 }
+    std.num.parse_u64(text) catch { std.Malformed { .. } => 100, std.Overflow { .. } => 100 }
 }
 
 pub fn lent(repo: git.Repo) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -511,7 +511,7 @@ pub fn run_one(repo: git.Repo, given: bgit.remote.Remote, asked: Order) -> Done 
         gone = stale(repo, rules, takes, had)
         for name in gone { steps.push(bgit.cli.settle.Step { name: name.clone(), old: had.lookup(name), new: .None, about: "" }) }
     }
-    let wants = needed(q, takes, had, v, repo, mine)?
+    let wants = needed(q, takes, had, v, repo, mine)
     let cuts = bgit.history.cuts(repo.common_dir)?
     let limited = q.depth > 0 || !q.since.is_empty() || q.apart.len() > 0
     if o.cut.len() > 0 && o.cut.any({ id => !cuts.contains(id) }) && !q.open_up { fail no("that repository is only part of its history, which bgit does not fetch from; use git for this one") }
@@ -569,6 +569,17 @@ pub fn run_one(repo: git.Repo, given: bgit.remote.Remote, asked: Order) -> Done 
     if sure is .Err(e) {
         if e.code != "damaged" && e.code != "missing" { fail bgit.Refusal { code: e.code.clone(), message: e.message.clone() } }
         fail bgit.Refusal { code: "error", message: "${bgit.remote.plain_url(url)} did not send all necessary objects" }
+    }
+    if !limited {
+        let sick = bgit.names.broken(repo)?
+        let bad = ""
+        for one in had.keys_view() { if !gone.contains(one) && !fresh.has(had.lookup(one) ?? bgit.NONE) && (bad.is_empty() || one < bad) { bad = one.clone() } }
+        for one in sick { if bad.is_empty() || one < bad { bad = one.clone() } }
+        if !bad.is_empty() {
+            std.sys.Stdio.eprintln("fatal: bad object $bad\nerror: ${bgit.remote.plain_url(url)} did not send all necessary objects")
+            if !sick.contains(bad) { std.sys.Stdio.eprintln("error: $bad does not point to a valid object!") }
+            return Done { code: 1, takes, url: clean_url, later: .None }
+        }
     }
     if q.nested && sure is .Ok(all) { if all.links { fail no("what was fetched moves a submodule that is checked out here, and git would fetch into it too; add --no-recurse-submodules, or use git for this one") } }
     if limited { bgit.cli.settle.shallow(repo, cuts)? }
@@ -697,7 +708,7 @@ priv fn noted_down(path: str, text: str) needs { std.sys.Fs } fails { std.sys.Io
     wrote?
 }
 
-priv fn needed(q: Order, takes: Vec<Take>, had: Map<str, bgit.Id>, v: bgit.vault.Vault, repo: git.Repo, mine: Vec<bgit.Id>) -> Vec<bgit.Id> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+priv fn needed(q: Order, takes: Vec<Take>, had: Map<str, bgit.Id>, v: bgit.vault.Vault, repo: git.Repo, mine: Vec<bgit.Id>) -> Vec<bgit.Id> needs { std.sys.Fs, std.tasks.Tasks } {
     let ours: Set<bgit.Id> = Set.new()
     if !q.again { for id in mine { let _ = ours.insert(id) } }
     let out: Vec<bgit.Id> = []
@@ -776,7 +787,7 @@ priv fn tracked(repo: git.Repo, m: bgit.remote.Remote, q: Order, takes: Vec<Take
     if t.from == "HEAD" || t.from.starts_with("refs/heads/") { bgit.cli.push.follow(repo, m.name, [(branch.clone(), t.from.clone())], q.quiet, true)? } else if t.from.starts_with("refs/remotes/") { std.sys.Stdio.eprintln("warning: not setting upstream for a remote remote-tracking branch") } else if t.from.starts_with("refs/tags/") { std.sys.Stdio.eprintln("warning: not setting upstream for a remote tag") } else { std.sys.Stdio.eprintln("warning: unknown branch type") }
 }
 
-priv fn follow_head(repo: git.Repo, m: bgit.remote.Remote, o: bgit.fetch.Offer, how: str, who: str, quiet: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn follow_head(repo: git.Repo, m: bgit.remote.Remote, o: bgit.fetch.Offer, how: str, who: str, quiet: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     if !o.head.starts_with("refs/heads/") { return }
     if repo.root.is_empty() && m.mirror { return }
     let name = "refs/remotes/${m.name}/HEAD"
@@ -944,7 +955,7 @@ pub fn order(settings: str, said: bgit.cli.words.Read, about: str, wide: u64, lo
 }
 
 priv fn deep(text: str) -> u64 fails { bgit.Refusal } {
-    let n: u64 = std.num.parse_u64(text) catch { _ => 0 }
+    let n: u64 = std.num.parse_u64(text) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
     if n == 0 || n > 2_147_483_647 { fail fatal("depth $text is not a positive number") }
     n
 }
@@ -966,8 +977,32 @@ pub fn attempted(repo: git.Repo, m: bgit.remote.Remote, q: Order) -> Result<Done
     }
 }
 
-priv fn several(repo: git.Repo, settings: str, names: Vec<str>, q: Order) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn handed(said: bgit.cli.words.Read, q: Order) -> str {
+    let out = "fetch --append --no-auto-gc --no-write-commit-graph"
+    for one in q.options { out.push(" --server-option=$one") }
+    if q.prune is .Some(yes) { out.push(if yes { " --prune" } else { " --no-prune" }) }
+    if q.prune_tags is .Some(yes) { out.push(if yes { " --prune-tags" } else { " --no-prune-tags" }) }
+    if q.force { out.push(" --force") }
+    if q.pack { out.push(" --keep") }
+    let nested = ""
+    for one in said.flags {
+        if one.0 == "--no-recurse-submodules" { nested = " --no-recurse-submodules" }
+        if one.0 == "--recurse-submodules" { nested = if one.1.is_empty() || bgit.config.truth(one.1) == .Some(true) { " --recurse-submodules" } else if one.1 == "on-demand" { " --recurse-submodules=on-demand" } else { " --no-recurse-submodules" } }
+    }
+    out.push(if nested.is_empty() && q.porcelain { " --no-recurse-submodules" } else { nested })
+    if q.tagged { out.push(if q.tags == EVERY { " --tags" } else { " --no-tags" }) }
+    for _ in 0..level(said) { out.push(" -v") }
+    if level(said) < 0 { out.push(" -q") }
+    if !q.family.is_empty() { out.push(if q.family == "-4" { " --ipv4" } else { " --ipv6" }) }
+    if !q.note { out.push(" --no-write-fetch-head") }
+    if q.porcelain { out.push(" --porcelain") }
+    if bgit.count(latest(said, "-j", "") ?? "", 0) > 1 { out.push(" --end-of-options") }
+    out
+}
+
+priv fn several(repo: git.Repo, settings: str, names: Vec<str>, q: Order, about: str, loud: bool) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     if q.atomic { fail fatal("--atomic can only be used when fetching from one remote") }
+    if q.open_up && bgit.history.cuts(repo.common_dir)?.len() == 0 { fail fatal("--unshallow on a complete repository does not make sense") }
     if q.note && !q.append && !q.dry { std.sys.Fs.write("${repo.git_dir}/FETCH_HEAD", [])? }
     let all: Vec<bgit.remote.Remote> = []
     for name in names {
@@ -978,7 +1013,7 @@ priv fn several(repo: git.Repo, settings: str, names: Vec<str>, q: Order) -> u8 
     let code: u8 = 0
     for m in all {
         if !q.quiet && !q.porcelain { bgit.out.put("Fetching ${m.name}\n")? }
-        let each = Order { append: true, ..q.clone() }
+        let each = Order { about: "$about ${m.name}", append: true, loud, depth: 0, since: "", apart: [], further: false, open_up: false, unforced: .None, track: false, tips: [], sure: [], again: false, ..q.clone() }
         let went = attempted(repo, m, each)?
         let good = match went {
             .Ok(d) => d.code == 0,
@@ -1017,11 +1052,11 @@ pub fn run(at: bgit.cli.look.Where, args: [str], loud: bool) -> u8 needs { std.s
     } else if words.len() == 0 {
         return run_one(repo, far(repo, settings, "")?, q)?.code
     } else {
-        if bgit.remote.group(settings, words[0]) is .Some(some) { for name in some { names.push(name.clone()) } } else { names.push(words[0].clone()) }
+        if bgit.remote.group(settings, words[0]) is .Some(some) && some.len() != 1 { for name in some { names.push(name.clone()) } } else { names.push(words[0].clone()) }
         if names.len() > 1 && words.len() > 1 { fail fatal("fetching a group and specifying refspecs does not make sense") }
     }
     if names.len() == 0 { return 0 }
-    if names.len() > 1 { return several(repo, settings, names, q)? }
-    q.specs = specs(if said.has("--multiple") { [] } else { words }, 1, true)?
+    if names.len() > 1 || (!all && said.has("--multiple")) { return several(repo, settings, names, q, handed(said, q), loud && !q.quiet)? }
+    q.specs = specs(words, 1, true)?
     run_one(repo, far(repo, settings, names[0])?, q)?.code
 }

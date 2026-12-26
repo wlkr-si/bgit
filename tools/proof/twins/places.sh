@@ -116,7 +116,7 @@ stops $G snapshot --root srv --to typo/../work
 test "$(cat work/notes)" = day; test "$(ls work)" = notes; test ! -e typo; test ! -e work.new; test ! -e work.old
 
 === hold places-pull-with-no-folder-of-files
-says() { rc=0; "$@" >/dev/null 2>&1 || rc=$?; test $rc = 2; }
+says() { rc=0; "$@" >/dev/null 2>&1 || rc=$?; test $rc = 128; }
 git init -q -b main --bare far.git; git init -q -b main src; ( cd src; echo a > a; git add a; git commit -qm one; git push -q ../far.git main )
 git clone -q far.git here; git clone -q --bare far.git hollow.git; git -C hollow.git config branch.main.remote origin; git -C hollow.git config branch.main.merge refs/heads/main
 ( cd src; echo b > b; git add b; git commit -qm two; git push -q ../far.git main )
