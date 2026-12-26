@@ -1,0 +1,419 @@
+namespace bgit.cli.rerere
+
+priv struct Row {
+    id: str
+    variant: i64 = -1
+    path: Vec<u8>
+}
+
+priv struct Shape {
+    text: Vec<u8> = []
+    sum: std.crypto.Sha1
+    many: u64 = 0
+}
+
+priv fn marks(line: [u8], c: u8, size: u64) -> bool {
+    if line.len() <= size { return false }
+    for i in 0..size { if line[i] != c { return false } }
+    if (c == '<' || c == '>') && line[size] != ' ' { return false }
+    bgit.blank(line[size])
+}
+
+priv fn next(d: [u8], mut at: u64) -> [u8] from { d } {
+    let end = std.num.min(std.bytes.find_byte(d, at, d.len(), '\n') + 1, d.len())
+    let line = d[at..end]
+    at = end
+    line
+}
+
+priv fn fence(mut out: Vec<u8>, c: u8, size: u64) {
+    for _ in 0..size { out.push(c) }
+    out.push('\n')
+}
+
+priv fn side(d: [u8], mut at: u64, size: u64, depth: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+    if depth > 50 { return .None }
+    let one: Vec<u8> = []
+    let two: Vec<u8> = []
+    let where: u64 = 0
+    while at < d.len() {
+        let line = next(d, mut at)
+        if marks(line, '<', size) {
+            let .Some(inner) = side(d, mut at, size, depth + 1) else { return .None }
+            let whole: Vec<u8> = []
+            fence(mut whole, '<', size)
+            whole.push_bytes(inner.0)
+            fence(mut whole, '=', size)
+            whole.push_bytes(inner.1)
+            fence(mut whole, '>', size)
+            if where == 0 { one.push_bytes(whole) } else if where == 2 { two.push_bytes(whole) }
+        } else if marks(line, '|', size) {
+            if where != 0 { return .None }
+            where = 1
+        } else if marks(line, '=', size) {
+            if where == 2 { return .None }
+            where = 2
+        } else if marks(line, '>', size) {
+            if where != 2 { return .None }
+            return .Some(if std.bytes.cmp(one, two) is .Greater { (two, one) } else { (one, two) })
+        } else if where == 0 { one.push_bytes(line) } else if where == 2 { two.push_bytes(line) }
+    }
+    .None
+}
+
+priv fn shaped(d: [u8], size: u64) -> Option<Shape> {
+    let s = Shape { sum: std.crypto.Sha1.new() }
+    let at: u64 = 0
+    while at < d.len() {
+        let line = next(d, mut at)
+        if marks(line, '<', size) {
+            let .Some(got) = side(d, mut at, size, 0) else { return .None }
+            s.many += 1
+            fence(mut s.text, '<', size)
+            s.text.push_bytes(got.0)
+            fence(mut s.text, '=', size)
+            s.text.push_bytes(got.1)
+            fence(mut s.text, '>', size)
+            for one in [got.0, got.1] {
+                s.sum.update(one)
+                s.sum.update([0])
+            }
+            continue
+        }
+        if marks(line, '|', size) || marks(line, '=', size) || marks(line, '>', size) { return .None }
+        s.text.push_bytes(line)
+    }
+    .Some(s)
+}
+
+pub fn on(repo: git.Repo, set: str) -> bool needs { std.sys.Fs } {
+    if bgit.config.get(set, "rerere", "enabled").is_some() { return bgit.config.yes(set, "rerere", "enabled", false) }
+    try { std.sys.Fs.stat("${repo.common_dir}/rr-cache")?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rows(repo: git.Repo) -> Vec<Row> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let raw = try { bgit.disk.bytes("${repo.git_dir}/MERGE_RR")? } catch { std.sys.IoError { kind, .. } => if kind is .NotFound { return [] } else { fail bgit.Refusal { code: "failed", message: "MERGE_RR cannot be read (${kind.message()})" } } }
+    let out: Vec<Row> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let tab = std.bytes.find_byte(raw, at, raw.len(), '\t')
+        let end = std.bytes.find_byte(raw, std.num.min(tab, raw.len()), raw.len(), 0)
+        if tab - at < 40 || end == raw.len() { fail bgit.Refusal { code: "damaged", message: "MERGE_RR does not hold what git rerere writes there; git rerere clear takes it away" } }
+        let name = std.text.from_utf8_lossy(raw.view_range(at, tab))
+        let variant: i64 = if name.len() > 41 { bgit.count(name[41..name.len()], 0).to_i64() } else { 0 }
+        out.push(Row { id: name[0..40].clone(), variant, path: raw.view_range(tab + 1, end).to_vec() })
+        at = end + 1
+    }
+    out
+}
+
+priv fn book(repo: git.Repo, id: str) -> str { "${repo.common_dir}/rr-cache/$id" }
+
+priv fn leaf(what: str, n: i64) -> str { if n <= 0 { what.clone() } else { "$what.$n" } }
+
+priv fn slots(dir: str) -> Vec<(bool, bool)> needs { std.sys.Fs } {
+    let out: Vec<(bool, bool)> = []
+    for one in std.sys.Fs.list(dir) ?? [] {
+        let dot = one.name.find(".") ?? one.name.len()
+        let what: str = one.name[0..dot].clone()
+        if what != "preimage" && what != "postimage" { continue }
+        let n = if dot < one.name.len() { bgit.count(one.name[dot + 1..one.name.len()], 0) } else { 0 }
+        if n > 1000 { continue }
+        while out.len() <= n { out.push((false, false)) }
+        out[n] = if what == "preimage" { (true, out[n].1) } else { (out[n].0, true) }
+    }
+    out
+}
+
+priv fn forgotten(dir: str, n: i64) needs { std.sys.Fs } {
+    if n < 0 { return }
+    for what in ["postimage", "preimage", "thisimage"] { std.sys.Fs.remove("$dir/${leaf(what, n)}") ?? () }
+}
+
+priv fn file_of(repo: git.Repo, path: [u8]) -> str { "${repo.root}/${std.text.from_utf8_lossy(path)}" }
+
+priv fn ordinary(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.kind is .File } catch { std.sys.IoError { .. } => false } }
+
+priv fn clashing(x: bgit.index.Index) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let both: Vec<Vec<u8>> = []
+    let rest: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < x.entries.len() {
+        if x.entries[i].stage() == 0 {
+            i += 1
+            continue
+        }
+        let path = x.path(i).to_vec()
+        let two = false
+        let three = false
+        while i < x.entries.len() && x.path(i).eq(path) {
+            let plain = (x.entries[i].mode >> 12) == 8
+            if x.entries[i].stage() == 2 { two = plain }
+            if x.entries[i].stage() == 3 { three = plain }
+            i += 1
+        }
+        if two && three { both.push(path) } else { rest.push(path) }
+    }
+    (both, rest)
+}
+
+priv fn size_of(repo: git.Repo, path: [u8]) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let attrs = bgit.attrs.Attrs.under(repo.root, bgit.attrs.habits(repo))
+    let (_, size) = attrs.blend(path)
+    if size is .Some(text) {
+        let n = bgit.count(text, 0)
+        if n > 0 { return n }
+    }
+    7
+}
+
+pub fn ready(repo: git.Repo, set: str) needs { std.sys.Fs } fails { bgit.Refusal } { if on(repo, set) { let _ = rows(repo)? } }
+
+priv fn read_file(repo: git.Repo, path: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let full = file_of(repo, path)
+    if ordinary(full) { return .Some(bgit.disk.bytes(full)?) }
+    std.sys.Stdio.eprintln("error: could not open '${std.text.from_utf8_lossy(path)}': No such file or directory")
+    .None
+}
+
+priv fn answered(repo: git.Repo, dir: str, n: i64, text: [u8], size: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = repo.root.len()
+    bgit.disk.lay("$dir/${leaf("thisimage", n)}", text)?
+    let out: Vec<u8> = []
+    let w = bgit.lines.Work.new()
+    let clash = bgit.merge.text.merge(mut w, bgit.disk.bytes("$dir/${leaf("preimage", n)}")?, text, bgit.disk.bytes("$dir/${leaf("postimage", n)}")?, bgit.merge.text.Rules { marker: size }, bgit.merge.text.Names { base: [], ours: [], theirs: [] }, mut out)
+    if clash == 0 { .Some(out) } else { .None }
+}
+
+priv fn kept(lock: bgit.lock.Lock, list: Vec<Row>) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    for one in list {
+        out.push_str(one.id)
+        if one.variant > 0 { out.push_str(".${one.variant}") }
+        out.push('\t')
+        out.push_bytes(one.path)
+        out.push(0)
+    }
+    lock.fill(out)?
+    lock.land()?
+}
+
+priv fn tell(mute: bool, words: str) needs { std.sys.Stdio } { if !mute { std.sys.Stdio.eprintln(words) } }
+
+pub fn noticed(repo: git.Repo, set: str, auto: Option<bool>, before: Option<bgit.index.Index> = .None, mute: bool = false) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
+    if !on(repo, set) { return }
+    let list = rows(repo)?
+    let lock = bgit.lock.take("${repo.git_dir}/MERGE_RR")?
+    defer lock.drop()
+    std.sys.Fs.make_dir_all("${repo.common_dir}/rr-cache")?
+    let (both, _) = clashing(if before is .Some(x) { x.clone() } else { bgit.index.read(repo.git_dir)? })
+    for path in both {
+        let name = std.text.from_utf8_lossy(path)
+        let read = read_file(repo, path)?
+        let s: Option<Shape> = if read is .Some(data) { shaped(data, size_of(repo, path)) } else { .None }
+        if read.is_some() && s.is_none() { std.sys.Stdio.eprintln("error: could not parse conflict hunks in '$name'") }
+        let many: i64 = if s is .Some(got) { got.many.to_i64() } else { -1 }
+        if many != 0 {
+            for one in list { if one.path.view_of().eq(path) { forgotten(book(repo, one.id), one.variant) } }
+            list.retain { one => !one.path.view_of().eq(path) }
+        }
+        let .Some(got) = s else { continue }
+        if many < 1 { continue }
+        let id = std.enc.hex_str(got.sum.finish())
+        std.sys.Fs.make_dir_all(book(repo, id))?
+        list.push(Row { id, path: path.clone() })
+    }
+    list.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    let left: Vec<Row> = []
+    let staged: Vec<Vec<u8>> = []
+    for one in list {
+        let name = std.text.from_utf8_lossy(one.path)
+        let dir = book(repo, one.id)
+        let size = size_of(repo, one.path)
+        let read = read_file(repo, one.path)?
+        let s: Option<Shape> = if read is .Some(data) { shaped(data, size) } else { .None }
+        let n = one.variant
+        if n >= 0 && s is .Some(got) && read is .Some(data) {
+            if got.many == 0 {
+                bgit.lock.replace("$dir/${leaf("postimage", n)}", data)?
+                tell(mute, "Recorded resolution for '$name'.")
+                continue
+            }
+        }
+        let have = slots(dir)
+        let done = false
+        if s is .Some(got) {
+            for i in 0..have.len() {
+                if !have[i].0 || !have[i].1 { continue }
+                let .Some(out) = answered(repo, dir, i.to_i64(), got.text, size)? else { continue }
+                let post = "$dir/${leaf("postimage", i.to_i64())}"
+                bgit.lock.replace(post, bgit.disk.bytes(post)?)?
+                if n >= 0 && n != i.to_i64() { forgotten(dir, n) }
+                bgit.disk.lay(file_of(repo, one.path), out)?
+                if auto ?? bgit.config.yes(set, "rerere", "autoupdate", false) { staged.push(one.path.clone()) } else { tell(mute, "Resolved '$name' using previous resolution.") }
+                done = true
+                break
+            }
+        }
+        if done { continue }
+        if n < 0 {
+            n = have.len().to_i64()
+            for i in 0..have.len() { if !have[i].0 && !have[i].1 && i.to_i64() < n { n = i.to_i64() } }
+        }
+        if s is .Some(got) { bgit.disk.lay("$dir/${leaf("preimage", n)}", got.text)? } else if read.is_none() { std.sys.Stdio.eprintln("error: could not open '$name': No such file or directory") }
+        if n.to_u64() < have.len() && have[n.to_u64()].1 { std.sys.Fs.remove("$dir/${leaf("postimage", n)}") ?? () }
+        tell(mute, "Recorded preimage for '$name'")
+        left.push(Row { id: one.id.clone(), variant: n, path: one.path.clone() })
+    }
+    if staged.len() > 0 {
+        let v = bgit.cli.weave.opened(repo, set)?
+        defer bgit.vault.close(move v)
+        let d = bgit.cli.add.take(repo)?
+        defer d.leave()
+        bgit.cli.add.put(repo, v, mut d, staged, [], [])?
+        bgit.cli.add.give(repo, mut d, false)?
+        for path in staged { tell(mute, "Staged '${std.text.from_utf8_lossy(path)}' using previous resolution.") }
+    }
+    kept(lock, left)?
+}
+
+pub fn cleared(repo: git.Repo, set: str) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if !on(repo, set) { return }
+    for one in rows(repo)? {
+        let dir = book(repo, one.id)
+        let have = slots(dir)
+        let n = std.num.max(one.variant, 0).to_u64()
+        if n < have.len() && have[n].1 { continue }
+        forgotten(dir, one.variant)
+        std.sys.Fs.remove(dir) ?? ()
+    }
+    bgit.cli.made.gone(repo, "MERGE_RR")
+}
+
+priv fn staged_shape(v: bgit.vault.Vault, mut r: bgit.vault.Reader, x: bgit.index.Index, path: [u8], size: u64) -> Option<Shape> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let texts: [Vec<u8>; 3] = [[], [], []]
+    for i in x.floor(path)..x.entries.len() {
+        if !x.path(i).eq(path) { break }
+        let n = x.entries[i].stage().to_u64()
+        if n == 0 { return .None }
+        r.expect(v, x.entries[i].id, bgit.vault.BLOB)?
+        texts[n - 1] = r.data.clone()
+    }
+    let out: Vec<u8> = []
+    let w = bgit.lines.Work.new()
+    let _ = bgit.merge.text.merge(mut w, texts[0], texts[1], texts[2], bgit.merge.text.Rules { marker: size }, bgit.merge.text.Names { base: [], ours: std.bytes.of_str("ours"), theirs: std.bytes.of_str("theirs") }, mut out)
+    shaped(out, size)
+}
+
+priv fn unlearned(at: bgit.view.look.Where, set: str, words: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let repo = at.repo
+    if !on(repo, set) { return }
+    let specs = bgit.spec.Specs.new()
+    for one in words { specs.add(repo.prefix, one)? }
+    let lock = bgit.lock.take("${repo.git_dir}/MERGE_RR")?
+    defer lock.drop()
+    let list = rows(repo)?
+    let x = bgit.index.read(repo.git_dir)?
+    let v = bgit.cli.weave.opened(repo, set)?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let (both, _) = clashing(x)
+    for path in both {
+        if !specs.has(path) { continue }
+        let name = std.text.from_utf8_lossy(path)
+        let size = size_of(repo, path)
+        let .Some(s) = staged_shape(v, mut r, x, path, size)? else {
+            std.sys.Stdio.eprintln("error: could not parse conflict hunks in '$name'")
+            continue
+        }
+        if s.many == 0 { continue }
+        let id = std.enc.hex_str(s.sum.finish())
+        let dir = book(repo, id)
+        let have = slots(dir)
+        let n: i64 = -1
+        for i in 0..have.len() { if n < 0 && have[i].0 && have[i].1 && answered(repo, dir, i.to_i64(), s.text, size)?.is_some() { n = i.to_i64() } }
+        if n < 0 {
+            std.sys.Stdio.eprintln("error: no remembered resolution for '$name'")
+            continue
+        }
+        std.sys.Fs.remove("$dir/${leaf("postimage", n)}")?
+        bgit.disk.lay("$dir/${leaf("preimage", n)}", s.text)?
+        std.sys.Stdio.eprintln("Updated preimage for '$name'\nForgot resolution for '$name'")
+        list.retain { one => !one.path.view_of().eq(path) }
+        list.push(Row { id, variant: n, path: path.clone() })
+    }
+    list.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    kept(lock, list)?
+}
+
+priv fn days(set: str, key: str, usual: i64) -> i64 fails { bgit.Refusal } {
+    let .Some(text) = bgit.config.get(set, "gc", key) else { return usual }
+    let d: [u8] = text
+    if d.len() == 0 || d.len() > 8 || !d.all({ c => c >= '0' && c <= '9' }) { fail bgit.Refusal { code: "unsupported", message: "gc.$key is '$text', which bgit does not read; use git for this one" } }
+    bgit.count(text, 0).to_i64()
+}
+
+priv fn swept(repo: git.Repo, set: str) needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal, std.sys.IoError } {
+    let now = std.sys.Clock.wall().ns
+    let day: i64 = 86_400_000_000_000
+    let settled = now - days(set, "rerereresolved", 60)? * day
+    let open = now - days(set, "rerereunresolved", 15)? * day
+    let top = "${repo.common_dir}/rr-cache"
+    for one in std.sys.Fs.list(top) ?? [] {
+        if !(one.kind is .Dir) || one.name.len() != 40 { continue }
+        let dir = "$top/${one.name}"
+        let have = slots(dir)
+        for i in 0..have.len() {
+            let n = i.to_i64()
+            let (file, cut) = if have[i].1 { ("$dir/${leaf("postimage", n)}", settled) } else if have[i].0 { ("$dir/${leaf("preimage", n)}", open) } else { continue }
+            if std.sys.Fs.lstat(file)?.modified.ns < cut { forgotten(dir, n) }
+        }
+        std.sys.Fs.remove(dir) ?? ()
+    }
+}
+
+pub fn run(at: bgit.view.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    let set = bgit.config.all(repo)
+    let said = bgit.view.words.read("rerere", args)?
+    let verb = said.words.get_cloned(0) ?? ""
+    let auto: Option<bool> = if said.last(["--rerere-autoupdate", "--no-rerere-autoupdate"]) is .Some(one) { .Some(one.0 == "--rerere-autoupdate") } else { .None }
+    match verb {
+        "" => noticed(repo, set, auto)?,
+        "clear" => cleared(repo, set)?,
+        "status" | "remaining" => {
+            if !on(repo, set) { return 0 }
+            let names: Vec<Vec<u8>> = []
+            let list = rows(repo)?
+            for one in list { names.push(one.path.clone()) }
+            if verb == "remaining" {
+                let (both, rest) = clashing(bgit.index.read(repo.git_dir)?)
+                for path in rest { names.push(path.clone()) }
+                let _ = both.len()
+                names.sort_by { a, b => std.bytes.cmp(a, b) }
+            }
+            let out: Vec<u8> = []
+            for name in names {
+                out.push_bytes(name)
+                out.push('\n')
+            }
+            bgit.out.put(out)?
+        },
+        "forget" => {
+            if said.words.len() < 2 { std.sys.Stdio.eprintln("warning: 'git rerere forget' without paths is deprecated") }
+            unlearned(at, set, said.words.slice(1, said.words.len()))?
+        },
+        "gc" => { if on(repo, set) { swept(repo, set)? } },
+        "diff" => {
+            if !on(repo, set) { return 0 }
+            let out: Vec<u8> = []
+            for one in rows(repo)? {
+                let .Some(now) = read_file(repo, one.path)? else { continue }
+                out.push_bytes(bgit.cli.hunks.shown(one.path, bgit.disk.bytes("${book(repo, one.id)}/${leaf("preimage", one.variant)}")?, now))
+            }
+            bgit.out.put(out)?
+        },
+        _ => fail bgit.Refusal { code: "usage", message: "bgit rerere does not know $verb yet; use git for this one" },
+    }
+    0
+}

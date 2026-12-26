@@ -1,0 +1,215 @@
+namespace bgit.cli.steps
+
+@derive(Copy, Eq)
+pub enum Verb { Pick, Revert, Edit, Reword, Fixup, Squash, Exec, Break, Label, Reset, Merge, UpdateRef, Noop, Drop, Note }
+
+priv const ALL: [Verb; 14] = [.Pick, .Revert, .Edit, .Reword, .Fixup, .Squash, .Exec, .Break, .Label, .Reset, .Merge, .UpdateRef, .Noop, .Drop]
+
+pub fn Verb.name(v: Verb) -> str {
+    match v {
+        .Pick => "pick",
+        .Revert => "revert",
+        .Edit => "edit",
+        .Reword => "reword",
+        .Fixup => "fixup",
+        .Squash => "squash",
+        .Exec => "exec",
+        .Break => "break",
+        .Label => "label",
+        .Reset => "reset",
+        .Merge => "merge",
+        .UpdateRef => "update-ref",
+        .Noop => "noop",
+        .Drop => "drop",
+        .Note => "",
+    }
+}
+
+pub fn Verb.brief(v: Verb) -> str {
+    match v {
+        .Exec => "x",
+        .Reset => "t",
+        .Revert => "revert",
+        .Noop => "noop",
+        _ => v.name()[0..std.num.min(v.name().len(), 1)].clone(),
+    }
+}
+
+pub fn Verb.melds(v: Verb) -> bool { v == .Fixup || v == .Squash }
+
+pub fn Verb.idle(v: Verb) -> bool { v == .Noop || v == .Drop || v == .Note }
+
+pub fn Verb.takes_commit(v: Verb) -> bool { v == .Pick || v == .Revert || v == .Edit || v == .Reword || v.melds() || v == .Drop }
+
+pub struct Step {
+    pub verb: Verb
+    pub id: bgit.Id = bgit.NONE
+    pub mode: u8 = 0
+    pub rest: str = ""
+    pub line: str = ""
+}
+
+pub struct Read {
+    pub steps: Vec<Step> = []
+    pub wrong: Vec<str> = []
+}
+
+priv fn gap(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn past(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && gap(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn word_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && !bgit.blank(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn trimmed(text: str) -> str {
+    let end = text.len()
+    while end > 0 && bgit.blank(text.byte(end - 1)) { end -= 1 }
+    text[0..end].clone()
+}
+
+priv fn found(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, word: str, mut wrong: Vec<str>) -> bgit.Id needs { std.sys.Fs, std.sys.Env } {
+    let got: Option<bgit.Id> = if word.is_empty() { .None } else { try bgit.names.parse(repo, v, mut r, word) }
+    let .Some(id) = got else {
+        wrong.push("error: could not parse '$word'")
+        return bgit.NONE
+    }
+    let whole = bgit.names.peel(v, mut r, id, 0) ?? bgit.NONE
+    let kind = if whole.is_none() { 0u8 } else { r.load(v, whole) ?? 0u8 }
+    if kind == bgit.vault.COMMIT { return whole }
+    wrong.push(if kind == 0 { "error: could not parse '$word'" } else { "error: object ${whole.hex()} is a ${bgit.stow.name_of(kind)}, not a commit" })
+    bgit.NONE
+}
+
+priv fn one(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, line: str, more: str, mark: str, mut wrong: Vec<str>) -> Step needs { std.sys.Fs, std.sys.Env } {
+    let from = past(line, 0)
+    if from == line.len() || line[from..line.len()].starts_with(mark) { return Step { verb: .Note, line: line.clone() } }
+    let end = word_end(line, from)
+    let word: str = line[from..end].clone()
+    let got: Option<Verb> = .None
+    for each in ALL { if word == each.name() || (word == each.brief() && word.len() == 1) { got = .Some(each) } }
+    let .Some(verb) = got else {
+        wrong.push("error: invalid command '$word'")
+        return Step { verb: .Noop, line: line.clone() }
+    }
+    let at = past(line, end)
+    let s = Step { verb, line: line.clone() }
+    if verb == .Noop || verb == .Break {
+        if at < line.len() { wrong.push("error: ${verb.name()} does not accept arguments: '${more[at..more.len()]}'") }
+        return s
+    }
+    if at == line.len() {
+        wrong.push("error: missing arguments for ${verb.name()}")
+        return s
+    }
+    if verb == .Exec || verb == .Label || verb == .Reset || verb == .UpdateRef {
+        s.rest = trimmed(line[at..line.len()])
+        if verb == .Label && (s.rest == "#" || !bgit.refs.sound("refs/rewritten/${s.rest}")) { wrong.push("error: '${s.rest}' is not a valid label") }
+        if verb == .UpdateRef && !bgit.refs.sound(if s.rest.contains("/") { s.rest } else { "refs/${s.rest}" }) { wrong.push("error: '${s.rest}' is not a valid refname") } else if verb == .UpdateRef && !s.rest.starts_with("refs/") { wrong.push("error: update-ref requires a fully qualified refname e.g. refs/heads/${s.rest}") }
+        return s
+    }
+    if verb == .Fixup || verb == .Merge {
+        let flag: str = line[at..std.num.min(at + 2, line.len())].clone()
+        if (flag == "-C" || flag == "-c") && (at + 2 == line.len() || gap(line.byte(at + 2))) {
+            s.mode = flag.byte(1)
+            at = past(line, at + 2)
+        }
+    }
+    if verb == .Merge && s.mode == 0 {
+        s.rest = trimmed(line[at..line.len()])
+        return s
+    }
+    let stop = word_end(line, at)
+    s.id = found(repo, v, mut r, line[at..stop], mut wrong)
+    s.rest = trimmed(line[past(line, stop)..line.len()])
+    if s.id.is_none() || verb == .Merge || verb == .Drop { return s }
+    if (bgit.view.look.parents_of(v, mut r, s.id) ?? []).len() > 1 {
+        wrong.push("error: '${verb.name()}' does not accept merge commits${if verb == .Pick || verb == .Reword || verb == .Edit { "" } else { "" }}")
+    }
+    s
+}
+
+pub fn read(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, text: str, mark: str, fresh: bool) -> Read needs { std.sys.Fs, std.sys.Env } {
+    let out = Read {}
+    let at: u64 = 0
+    let n: u64 = 0
+    let begun = !fresh
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let line: str = text[at..end].clone()
+        if line.ends_with("\r") { line = line[0..line.len() - 1].clone() }
+        n += 1
+        let had = out.wrong.len()
+        let s = one(repo, v, mut r, line, text[at..text.len()], mark, mut out.wrong)
+        if out.wrong.len() > had { out.wrong.push("error: invalid line $n: $line") }
+        if !begun {
+            if s.verb.melds() { out.wrong.push("error: cannot '${s.verb.name()}' without a previous commit") } else if !s.verb.idle() { begun = true }
+        }
+        out.steps.push(s)
+        at = end + 1
+    }
+    out
+}
+
+pub fn count(steps: Vec<Step>) -> u64 {
+    let n: u64 = 0
+    for s in steps { if s.verb != .Note { n += 1 } }
+    n
+}
+
+pub fn Step.text(s: Step, v: bgit.vault.Vault, short: bool, brief: bool) -> str needs { std.sys.Fs } {
+    if s.verb == .Note { return s.line.clone() }
+    let out = if brief { s.verb.brief() } else { s.verb.name() }
+    if !s.id.is_none() {
+        if s.mode != 0 { out.push(if s.mode == 'C' { " -C" } else { " -c" }) }
+        out.push(" ${if short { bgit.cli.made.short(v, s.id) } else { s.id.hex() }}")
+    }
+    if !s.rest.is_empty() { out.push(" ${s.rest}") }
+    out
+}
+
+pub fn written(steps: Vec<Step>, v: bgit.vault.Vault, short: bool, brief: bool) -> str needs { std.sys.Fs } {
+    let out = ""
+    for s in steps { out.push("${s.text(v, short, brief)}\n") }
+    out
+}
+
+priv const HELP: str = """
+Commands:
+p, pick <commit> = use commit
+r, reword <commit> = use commit, but edit the commit message
+e, edit <commit> = use commit, but stop for amending
+s, squash <commit> = use commit, but meld into previous commit
+f, fixup [-C | -c] <commit> = like "squash" but keep only the previous
+                   commit's log message, unless -C is used, in which case
+                   keep only this commit's message; -c is same as -C but
+                   opens the editor
+x, exec <command> = run command (the rest of the line) using shell
+b, break = stop here (continue rebase later with 'git rebase --continue')
+d, drop <commit> = remove commit
+l, label <label> = label current HEAD with a name
+t, reset <label> = reset HEAD to a label
+m, merge [-C <commit> | -c <commit>] <label> [# <oneline>]
+        create a merge commit using the original merge commit's
+        message (or the oneline, if no original merge commit was
+        specified); use -c <commit> to reword the commit message
+u, update-ref <ref> = track a placeholder for the <ref> to be updated
+                      to this position in the new commits. The <ref> is
+                      updated at the end of the rebase
+
+These lines can be re-ordered; they are executed from top to bottom.
+"""
+
+pub fn help(mark: str, heading: str, strict: bool, again: bool) -> str {
+    let out = if heading.is_empty() { "" } else { "\n${bgit.cli.commit.commented(mark, "$heading\n")}" }
+    out.push(bgit.cli.commit.commented(mark, "\n$HELP\n\n"))
+    out.push(bgit.cli.commit.commented(mark, if strict { "Do not remove any line. Use 'drop' explicitly to remove a commit.\n" } else { "If you remove a line here THAT COMMIT WILL BE LOST.\n" }))
+    out.push(bgit.cli.commit.commented(mark, if again { "\nYou are editing the todo file of an ongoing interactive rebase.\nTo continue rebase after editing, run:\n    git rebase --continue\n\n" } else { "\nHowever, if you remove everything, the rebase will be aborted.\n\n" }))
+    out
+}

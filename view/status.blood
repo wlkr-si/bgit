@@ -132,6 +132,7 @@ priv struct Place {
 priv fn where_at(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, numbered: bool) -> Place needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env } fails { bgit.Refusal } {
     let p = Place { branch: bgit.names.branch(repo), head: bgit.names.read(repo, "HEAD")?, upstream: .None, name: "", pushes: true, gone: false, ahead: 0, behind: 0 }
     let .Some(branch) = p.branch else {
+        if replaying(repo) { return p }
         if p.head is .Some(id) && numbered {
             let from = parted(repo, v, id)?.0
             if ["rebase-merge", "rebase-apply"].any({ name => std.sys.Fs.exists("${repo.git_dir}/$name") ?? true }) || bgit.names.tracked(repo, from)?.is_some() { fail bgit.Refusal { code: "unsupported", message: "Git names the upstream of $from here although you are not on it, which bgit does not; use git status" } }
@@ -481,11 +482,71 @@ priv fn named(mut out: Vec<u8>, a: Ask, name: str) {
 
 priv fn unstage(p: Place) -> str { if p.head.is_none() { "  (use \"git rm --cached <file>...\" to unstage)\n" } else { "  (use \"git restore --staged <file>...\" to unstage)\n" } }
 
-priv fn under_way(mut out: Vec<u8>, repo: git.Repo, v: bgit.vault.Vault, verb: str, mark: str, clashes: bool) needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn replaying(repo: git.Repo) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${repo.git_dir}/rebase-merge/head-name") ?? false }
+
+priv fn cut_id(v: bgit.vault.Vault, text: str) -> str needs { std.sys.Fs } {
+    let .Some(id) = bgit.Id.from_hex(text) else { return text.clone() }
+    let out: Vec<u8> = []
+    id.push_hex(mut out, v.digits(id, v.short()))
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn commands(repo: git.Repo, v: bgit.vault.Vault, name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let mark = bgit.config.get(bgit.config.all(repo), "core", "commentchar") ?? "#"
+    let out: Vec<str> = []
+    for raw in (bgit.disk.text("${repo.git_dir}/rebase-merge/$name")? ?? "").lines() {
+        let line = raw.trim().clone()
+        if line.is_empty() || line.starts_with(mark) { continue }
+        let words = line.split(" ")
+        let at: u64 = if words.len() > 2 && (words[1] == "-C" || words[1] == "-c") { 2 } else { 1 }
+        if words[0] != "exec" && words[0] != "x" && words[0] != "label" && words[0] != "l" && words.len() > at { words[at] = cut_id(v, words[at]) }
+        out.push(std.text.join(words, " "))
+    }
+    out
+}
+
+priv fn id_in(repo: git.Repo, name: str) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } { bgit.Id.from_hex((bgit.disk.text("${repo.git_dir}/$name")? ?? "").trim()) }
+
+priv fn replay(mut out: Vec<u8>, a: Ask, repo: git.Repo, v: bgit.vault.Vault, p: Place, clashes: bool, dirty: bool, merging: bool) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let known = bgit.disk.there("${repo.git_dir}/rebase-merge/interactive")?
+    let done = commands(repo, v, "done")?
+    let left = commands(repo, v, "git-rebase-todo")?
+    if known && done.len() == 0 { out.push_str("No commands done.\n") } else if known {
+        out.push_str(if done.len() == 1 { "Last command done (1 command done):\n" } else { "Last commands done (${done.len()} commands done):\n" })
+        for i in (if done.len() > 2 { done.len() - 2 } else { 0 })..done.len() { out.push_str("   ${done[i]}\n") }
+        if done.len() > 2 { out.push_str("  (see more in file ${if repo.git_dir == "${repo.root}/.git" { ".git" } else { repo.git_dir }}/rebase-merge/done)\n") }
+    }
+    if known && left.len() == 0 { out.push_str("No commands remaining.\n") } else if known {
+        out.push_str(if left.len() == 1 { "Next command to do (1 remaining command):\n" } else { "Next commands to do (${left.len()} remaining commands):\n" })
+        for i in 0..std.num.min(left.len(), 2) { out.push_str("   ${left[i]}\n") }
+        out.push_str("  (use \"git rebase --edit-todo\" to view and edit)\n")
+    }
+    if merging { return }
+    let name = (bgit.disk.text("${repo.git_dir}/rebase-merge/head-name")? ?? "").trim().clone()
+    let onto = cut_id(v, (bgit.disk.text("${repo.git_dir}/rebase-merge/onto")? ?? "").trim())
+    let where = if name.starts_with("refs/heads/") { " branch '${name["refs/heads/".len()..name.len()]}' on '$onto'" } else if name.starts_with("refs/") { " branch '$name' on '$onto'" } else { "" }
+    if clashes || !known || bgit.disk.there("${repo.git_dir}/MERGE_MSG")? {
+        out.push_str("You are currently rebasing$where.\n")
+        out.push_str(if clashes { "  (fix conflicts and then run \"git rebase --continue\")\n  (use \"git rebase --skip\" to skip this patch)\n  (use \"git rebase --abort\" to check out the original branch)\n\n" } else { "  (all conflicts fixed: run \"git rebase --continue\")\n\n" })
+        return
+    }
+    let amend = id_in(repo, "rebase-merge/amend")?
+    let first = id_in(repo, "rebase-merge/orig-head")?
+    let split = dirty && !a.committing && amend.is_some() && (if amend == first { p.head != amend } else { id_in(repo, "ORIG_HEAD")? != first })
+    if split {
+        out.push_str(if where.is_empty() { "You are currently splitting a commit during a rebase.\n" } else { "You are currently splitting a commit while rebasing$where.\n" })
+        out.push_str("  (Once your working directory is clean, run \"git rebase --continue\")\n\n")
+        return
+    }
+    out.push_str(if where.is_empty() { "You are currently editing a commit during a rebase.\n" } else { "You are currently editing a commit while rebasing$where.\n" })
+    out.push_str("  (use \"git commit --amend\" to amend the current commit)\n  (use \"git rebase --continue\" once you are satisfied with your changes)\n\n")
+}
+
+priv fn under_way(mut out: Vec<u8>, repo: git.Repo, v: bgit.vault.Vault, verb: str, mark: str, clashes: bool) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     let head = bgit.Id.from_hex((bgit.disk.text("${repo.git_dir}/$mark")? ?? "").trim())
     if head is .None {
         let next = (bgit.disk.text("${repo.git_dir}/sequencer/todo")? ?? "").trim().split(" ")
-        if next.len() < 2 || next[0] != (if verb == "revert" { "revert" } else { "pick" }) { return }
+        if next.len() < 2 || next[0] != (if verb == "revert" { "revert" } else { "pick" }) { return false }
     }
     if head is .Some(id) {
         out.push_str(if verb == "revert" { "You are currently reverting commit " } else { "You are currently cherry-picking commit " })
@@ -496,6 +557,7 @@ priv fn under_way(mut out: Vec<u8>, repo: git.Repo, v: bgit.vault.Vault, verb: s
     }
     out.push_str(if clashes { "  (fix conflicts and run \"git $verb --continue\")\n" } else if head.is_none() { "  (run \"git $verb --continue\" to continue)\n" } else { "  (all conflicts fixed: run \"git $verb --continue\")\n" })
     out.push_str("  (use \"git $verb --skip\" to skip this patch)\n  (use \"git $verb --abort\" to cancel the ${verb} operation)\n\n")
+    true
 }
 
 fn parted(repo: git.Repo, v: bgit.vault.Vault, head: bgit.Id) -> (str, bool) needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -574,13 +636,19 @@ priv fn unhinted(text: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<u8>>, repo: git.Repo, prefix: str, v: bgit.vault.Vault) needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<u8>>, repo: git.Repo, prefix: str, v: bgit.vault.Vault) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
     if p.branch is .Some(b) {
         out.push_str("On branch ")
         named(mut out, a, b)
         out.push('\n')
         let stands = upstream(p, !a.committing, a.quick)
         if p.head.is_some() && !stands.is_empty() { out.push_str("$stands\n") }
+    } else if replaying(repo) {
+        open(mut out, a, a.tint.nobranch)
+        out.push_str("interactive rebase in progress; onto ")
+        shut(mut out, a, a.tint.nobranch)
+        named(mut out, a, cut_id(v, (bgit.disk.text("${repo.git_dir}/rebase-merge/onto")? ?? "").trim()))
+        out.push('\n')
     } else if p.head is .Some(id) {
         open(mut out, a, a.tint.nobranch)
         let (from, here) = parted(repo, v, id)?
@@ -593,10 +661,12 @@ priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<
     let merging = bgit.disk.there("${repo.git_dir}/MERGE_HEAD")?
     let clashes = list.any({ r => r.clash.len() > 0 })
     let picking = !merging && bgit.disk.there("${repo.git_dir}/CHERRY_PICK_HEAD")?
-    if !merging {
-        under_way(mut out, repo, v, "cherry-pick", "CHERRY_PICK_HEAD", clashes)?
-        if !picking { under_way(mut out, repo, v, "revert", "REVERT_HEAD", clashes)? }
+    let again = std.sys.Fs.exists("${repo.git_dir}/rebase-merge") ?? false
+    if again {
+        replay(mut out, a, repo, v, p, clashes, list.any({ r => r.clash.len() == 0 && r.y != ' ' }), merging)?
+        if merging { out.push('\n') }
     }
+    if !merging && !again && !under_way(mut out, repo, v, "cherry-pick", "CHERRY_PICK_HEAD", clashes)? { let _ = under_way(mut out, repo, v, "revert", "REVERT_HEAD", clashes)? }
     if bgit.disk.there("${repo.git_dir}/BISECT_LOG")? {
         let from: str = (bgit.disk.text("${repo.git_dir}/BISECT_START")? ?? "").trim().clone()
         if bgit.Id.from_hex(from) is .Some(id) {
@@ -709,7 +779,7 @@ pub fn text(at: bgit.view.look.Where, args: [str], tty: bool, how: Drawn) -> Vec
     let plain = a.porcelain == 0 && !a.short
     if (plain && !a.committing) || (a.branch && a.porcelain == 0) { bgit.tongue.plain("this status")? }
     if plain && bgit.view.guard.sparse(repo) { fail bgit.Refusal { code: "unsupported", message: "this is a sparse checkout, which bgit status does not describe; use git status, or bgit status --porcelain" } }
-    if plain && ["rebase-merge", "rebase-apply"].any({ name => std.sys.Fs.exists("${repo.git_dir}/$name") ?? true }) { fail bgit.Refusal { code: "unsupported", message: "a rebase or am is under way, which bgit status does not describe; use git status, or bgit status --porcelain" } }
+    if plain && (std.sys.Fs.exists("${repo.git_dir}/rebase-apply") ?? true) { fail bgit.Refusal { code: "unsupported", message: "a rebase by patches or git am is under way, which bgit status does not describe; use git status, or bgit status --porcelain" } }
     let p = if plain || a.branch { where_at(repo, v, mut r, a.porcelain == 2)? } else {
         Place { branch: .None, head: bgit.names.read(repo, "HEAD")?, upstream: .None, name: "", pushes: true, gone: false, ahead: 0, behind: 0 }
     }

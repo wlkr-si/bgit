@@ -74,3 +74,69 @@ pub fn sealed(repo: git.Repo, set: str, given: str, me: str, raw: [u8], end: str
     }
     text.replace("\r", "")
 }
+
+priv fn parted(raw: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let text: Vec<u8> = []
+    let seal: Vec<u8> = []
+    let at: u64 = 0
+    let inside = false
+    let head = true
+    while at < raw.len() {
+        let end = std.num.min(std.bytes.find_byte(raw, at, raw.len(), '\n') + 1, raw.len())
+        let line = raw[at..end]
+        at = end
+        if head && line.eq("\n") { head = false }
+        if head && (line.starts_with("gpgsig ") || line.starts_with("gpgsig-sha256 ")) {
+            inside = line.starts_with("gpgsig ")
+            if inside { seal.push_bytes(line[7..line.len()]) }
+            continue
+        }
+        if head && line.starts_with(" ") && seal.len() > 0 {
+            if inside { seal.push_bytes(line[1..line.len()]) }
+            continue
+        }
+        text.push_bytes(line)
+    }
+    (text, seal)
+}
+
+priv const TRUST: [str; 5] = ["undefined", "never", "marginal", "fully", "ultimate"]
+
+pub fn trusted(repo: git.Repo, set: str, v: bgit.vault.Vault, id: bgit.Id, loud: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let r = bgit.vault.Reader.new()
+    r.expect(v, id, bgit.vault.COMMIT)?
+    let (text, seal) = parted(r.data)
+    let name = bgit.cli.made.short(v, id)
+    if seal.len() == 0 { fail bgit.cli.switch.fatal("Commit $name does not have a GPG signature.") }
+    if !seal.view_of().starts_with("-----BEGIN PGP") { fail bgit.Refusal { code: "unsupported", message: "commit $name is not signed with GPG, and bgit checks no other signature; use git for this one" } }
+    let note = bgit.cli.hook.noted(repo, text)?
+    defer bgit.mark.Mark.drop(note)
+    let mark = bgit.cli.hook.noted(repo, seal)?
+    defer bgit.mark.Mark.drop(mark)
+    let program = bgit.config.get(set, "gpg.openpgp", "program") ?? bgit.config.get(set, "gpg", "program") ?? "gpg"
+    let done = ran(program, ["--keyid-format=long", "--status-fd=1", "--verify", mark.clone(), "-"], note)?
+    let good = false
+    let who = ""
+    let level = ""
+    for line in std.text.from_utf8_lossy(done.out).lines() {
+        if !line.starts_with("[GNUPG:] ") { continue }
+        let words = line.split(" ")
+        if ["GOODSIG", "BADSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG"].any({ one => one == words[1] }) {
+            good = words[1] == "GOODSIG"
+            who = std.text.join(words.slice(std.num.min(3, words.len()), words.len()), " ")
+        }
+        if words[1].starts_with("TRUST_") { level = std.text.ascii_lower_str(words[1][6..words[1].len()].clone()) }
+    }
+    if who.is_empty() { fail bgit.cli.switch.fatal("Commit $name does not have a GPG signature.") }
+    if !good { fail bgit.cli.switch.fatal("Commit $name has a bad GPG signature allegedly by $who.") }
+    let asked = std.text.ascii_lower_str(bgit.config.get(set, "gpg", "mintrustlevel") ?? "")
+    let least = if asked.is_empty() { 2u64 } else {
+        let found: Option<u64> = .None
+        for i in 0..TRUST.len() { if TRUST[i] == asked { found = .Some(i) } }
+        found ?? { fail bgit.Refusal { code: "unsupported", message: "gpg.minTrustLevel is '$asked', which Git does not accept" } }
+    }
+    let has: u64 = 0
+    for i in 0..TRUST.len() { if TRUST[i] == level { has = i } }
+    if has < least { fail bgit.cli.switch.fatal("Commit $name has an untrusted GPG signature, allegedly by $who.") }
+    if loud { "Commit $name has a good GPG signature by $who\n" } else { "" }
+}

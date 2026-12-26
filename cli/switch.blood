@@ -10,7 +10,7 @@ priv fn there(path: str) -> bool needs { std.sys.Fs } { try { let _ = std.sys.Fs
 
 priv fn key(path: [u8]) -> Vec<u8> { path.to_vec() }
 
-priv const PASSING: [str; 7] = ["AUTO_MERGE", "SQUASH_MSG", "MERGE_HEAD", "MERGE_RR", "MERGE_MSG", "MERGE_MODE", "CHERRY_PICK_HEAD"]
+priv const PASSING: [str; 6] = ["AUTO_MERGE", "SQUASH_MSG", "MERGE_HEAD", "MERGE_RR", "MERGE_MSG", "MERGE_MODE"]
 
 pub fn underway(repo: git.Repo) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
     if bgit.disk.there("${repo.git_dir}/MERGE_HEAD")? { return "a merge" }
@@ -23,9 +23,18 @@ pub fn underway(repo: git.Repo) -> str needs { std.sys.Fs } fails { bgit.Refusal
 
 pub fn over_with(repo: git.Repo) needs { std.sys.Fs } {
     for name in PASSING { std.sys.Fs.remove("${repo.git_dir}/$name") ?? () }
-    std.sys.Fs.remove("${repo.git_dir}/REVERT_HEAD") ?? ()
+    bgit.cli.pick.tidied(repo)
 }
 
+pub fn settled(repo: git.Repo) needs { std.sys.Fs } {
+    for name in PASSING { if name != "MERGE_RR" { std.sys.Fs.remove("${repo.git_dir}/$name") ?? () } }
+    bgit.cli.pick.tidied(repo)
+}
+
+pub fn let_go(repo: git.Repo) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    bgit.cli.merging.saved_auto(repo, "MERGE_AUTOSTASH")?
+    over_with(repo)
+}
 
 pub struct Birth {
     pub had: Option<bgit.Id>
@@ -70,13 +79,16 @@ pub fn go(repo: git.Repo, v: bgit.vault.Vault, t: Trip, route: Route) -> Set<Vec
     let d = bgit.cli.add.take(repo)?
     defer d.leave()
     let messy = bgit.turn.calm(d.index)
-    if messy.len() > 0 && !t.force && !t.keep { fail bgit.Refusal { code: "conflict", message: "${messy[0]} still has a conflict; settle it first" } }
+    if messy.len() > 0 && !t.force && !t.keep {
+        bgit.out.put("${std.text.join(messy.map { one => "$one: needs merge" }, "\n")}\n")?
+        fail stopped("error: you need to resolve your current index first")
+    }
     let plan = bgit.turn.nothing()
     if !t.keep {
         let from = if old is .Some(o) && !o.is_none() { bgit.names.peel(v, mut r, o, bgit.vault.TREE)? } else { bgit.NONE }
         let to = if t.orphan && t.bare { bgit.NONE } else { bgit.names.peel(v, mut r, t.commit, bgit.vault.TREE)? }
         plan = if t.guard { bgit.turn.discarding(repo, v, d.index, from, to)? } else { bgit.turn.between(repo, v, d.index, from, to, t.force)? }
-        if t.force && plan.blocked.any() { fail bgit.Refusal { code: "fatal", message: plan.blocked.once() } }
+        if t.force && plan.blocked.any() { fail bgit.Refusal { code: "fatal", message: plan.once() } }
         if plan.blocked.any() { fail stopped(plan.blocked.told(t.verb)) }
         plan.ready(repo, v)?
     }
@@ -174,7 +186,8 @@ priv fn carried(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id, wrote: Set<Vec
     }
     let listed: Vec<(Vec<u8>, u8)> = []
     let staged: Set<Vec<u8>> = Set.new()
-    if hidden.len() > 0 { for c in bgit.state.staged(v, x, tree)? { let _ = staged.insert(c.path.clone()) } }
+    let changed = bgit.state.staged(v, x, tree)?
+    for c in changed { let _ = staged.insert(c.path.clone()) }
     let stirred: Vec<u64> = []
     let now: Option<Vec<bgit.compare.Change>> = try bgit.view.diff.live(repo, v, x, .Some(tree), false, mut stirred)
     let .Some(differing) = now else {
@@ -182,8 +195,14 @@ priv fn carried(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id, wrote: Set<Vec
         return []
     }
     for c in differing {
-        if wrote.contains(c.path) || (hidden.contains(c.path) && !staged.contains(c.path)) || (c.status() == 'D' && marked.contains(c.path)) { continue }
-        listed.push((c.path.clone(), c.status()))
+        if wrote.contains(c.path) || (hidden.contains(c.path) && !staged.contains(c.path)) { continue }
+        let promised = c.status() == 'D' && marked.contains(c.path)
+        if promised && !there("${repo.root}/${std.text.from_utf8_lossy(c.path)}") { continue }
+        listed.push((c.path.clone(), if promised { 'M' } else { c.status() }))
+    }
+    for c in changed {
+        if c.old_mode == 0 || (c.new_mode == 0 && !marked.contains(c.path)) || wrote.contains(c.path) || hidden.contains(c.path) || listed.any({ one => one.0.view_of().eq(c.path) }) || !there("${repo.root}/${std.text.from_utf8_lossy(c.path)}") { continue }
+        listed.push((c.path.clone(), 'M'))
     }
     let nests = bgit.state.stirred(repo, x)
     listed.retain { one => !nests.hidden.contains(std.text.from_utf8_lossy(one.0)) }
@@ -211,7 +230,7 @@ pub fn subject(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> st
     line.push(' ')
     r.expect(v, id, bgit.vault.COMMIT)?
     let p = bgit.pretty.parts(r.data)?
-    bgit.pretty.title(mut line, r.data, p.message)
+    bgit.pretty.title(mut line, if p.latin > 0 { bgit.pretty.from_latin(r.data, p.latin) } else { r.data.clone() }, p.message)
     std.text.from_utf8_lossy(line)
 }
 
@@ -283,9 +302,13 @@ pub fn run(at: bgit.view.look.Where, args: [str], old_style: bool) -> u8 needs {
     unnested(repo)?
     let old = bgit.names.read(repo, "HEAD")? ?? bgit.NONE
     let words = Words {}
+    let amid: Vec<str> = []
+    if old_style && !args.any({ one => one == "-q" || one == "--quiet" }) { for one in ["CHERRY_PICK_HEAD", "REVERT_HEAD"] { if bgit.disk.there("${repo.git_dir}/$one")? { amid.push(one.clone()) } } }
     let files = move_to(at, args, old_style, mut words)?
     let new = bgit.names.read(repo, "HEAD")? ?? bgit.NONE
     let heard: Result<(), bgit.Refusal> = try words.say()
+    if !files { bgit.cli.merging.saved_auto(repo, "MERGE_AUTOSTASH")? }
+    for one in amid { if !bgit.disk.there("${repo.git_dir}/$one")? { std.sys.Stdio.eprintln("warning: cancelling a ${if one == "REVERT_HEAD" { "revert" } else { "cherry picking" }} in progress") } }
     let fine = bgit.cli.hook.run(repo, "post-checkout", [old.hex(), new.hex(), if files { "0" } else { "1" }])?
     heard?
     if fine { 0 } else { 1 }
@@ -512,7 +535,7 @@ priv fn stay(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id, a: Ask, mut out: 
     let messy = bgit.turn.calm(d.index)
     if messy.len() > 0 && !a.force { fail bgit.Refusal { code: "conflict", message: "${messy[0]} still has a conflict; settle it first" } }
     let plan = bgit.turn.between(repo, v, d.index, tree, tree, a.force)?
-    if a.force && plan.blocked.any() { fail bgit.Refusal { code: "fatal", message: plan.blocked.once() } }
+    if a.force && plan.blocked.any() { fail bgit.Refusal { code: "fatal", message: plan.once() } }
     if plan.blocked.any() { fail stopped(plan.blocked.told("checkout")) }
     plan.ready(repo, v)?
     let fresh = plan.carry(repo, v, d.index)?
@@ -521,7 +544,7 @@ priv fn stay(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id, a: Ask, mut out: 
         bgit.cli.add.give(repo, mut d, true)?
     } else { d.leave() }
     if !plan.unlike().is_empty() { std.sys.Stdio.eprintln(plan.unlike()) }
-    if a.force { over_with(repo) }
+    if a.force { let_go(repo)? }
     if a.quiet { return }
     if !a.force { out.before = carried(repo, v, id, Set.new())? }
     if current.is_some() { out.after = std.bytes.of_str(bgit.view.status.follows(repo, v)?) }
