@@ -11,9 +11,13 @@ pub struct Hail {
     pub family: str = ""
     pub version: u8 = 2
     pub url: str = ""
+    pub who: str = "fetch"
 }
 
 pub linear struct Road {
+    priv tale: bgit.cli.trace.Tale
+    priv side: bool
+    priv packed: bool
     priv kids: Vec<std.sys.IoChild>
     priv bodies: Vec<http.BodyHandle>
     priv waiting: Vec<u8>
@@ -232,9 +236,9 @@ priv fn by_ssh(h: Hail, host: str, port: str, what: str) -> std.sys.IoChild need
     started(calm, start, false)?
 }
 
-pub fn open(road: Way, h: Hail) -> Road needs { std.sys.Process, std.sys.Env, std.sys.Fs, http.Client } fails { bgit.Refusal } {
+pub fn open(road: Way, h: Hail) -> Road needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { bgit.Refusal } {
     let program = if h.program.is_empty() { h.service.clone() } else { h.program.clone() }
-    let r = Road { kids: [], bodies: Vec.new_linear(), waiting: [], ended: false, secure: false, base: "", hail: h.clone(), key: .None, user: "", pass: "", scratch: "", web: false, loud: false, buf: std.bytes.Bytes.new(), at: 0 }
+    let r = Road { tale: bgit.cli.trace.tale(h.who), side: false, packed: false, kids: [], bodies: Vec.new_linear(), waiting: [], ended: false, secure: false, base: "", hail: h.clone(), key: .None, user: "", pass: "", scratch: "", web: false, loud: false, buf: std.bytes.Bytes.new(), at: 0 }
     errdefer Road.shut_down(move r)
     match road {
         .Local { path } => {
@@ -490,12 +494,12 @@ priv fn Road.unlock(mut r: Road) -> bool needs { std.sys.Process, std.sys.Env } 
     true
 }
 
-priv fn Road.first(mut r: Road) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
+priv fn Road.first(mut r: Road) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { bgit.Refusal } {
     r.opened()?
     if r.key is .Some(k) { if k.found { bgit.cli.keys.settle(r.hail.settings, r.base, k, true) } }
 }
 
-priv fn Road.grumble(mut r: Road, kind: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } {
+priv fn Road.grumble(mut r: Road, kind: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
     if !kind.starts_with("text/plain") { return }
     while r.buf.len() < 65_536 {
         let more: Option<bool> = try r.more()
@@ -505,7 +509,7 @@ priv fn Road.grumble(mut r: Road, kind: str) needs { std.sys.Process, std.sys.En
     for line in text.trim().lines() { std.sys.Stdio.eprintln("remote: $line") }
 }
 
-priv fn Road.opened(mut r: Road) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
+priv fn Road.opened(mut r: Road) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { bgit.Refusal } {
     if bgit.config.truth(std.sys.Env.var("GIT_SMART_HTTP") ?? "1") == .Some(false) { fail no("GIT_SMART_HTTP is off, and bgit does not read a server's files the old way; use git for this one") }
     let tail = "/info/refs?service=${r.hail.service}"
     let shown = bgit.remote.plain_url(r.base)
@@ -578,7 +582,7 @@ priv fn Road.tidy(mut r: Road) needs { std.sys.Fs } {
     r.scratch = ""
 }
 
-priv fn Road.posted(mut r: Road) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
+priv fn Road.posted(mut r: Road) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { bgit.Refusal } {
     let url = "${r.base}/${r.hail.service}"
     let kind = "application/x-${r.hail.service}"
     let body: Vec<u8> = std.mem.take(mut r.waiting)
@@ -616,7 +620,33 @@ priv fn Road.posted(mut r: Road) needs { std.sys.Process, std.sys.Env, std.sys.F
     if got.status != 200 { fail bgit.Refusal { code: "failed", message: "the server answered ${got.status} to ${r.hail.service}" } }
 }
 
-pub fn Road.say(mut r: Road, bytes: [u8]) {
+pub fn Road.tell(r: Road, mark: str, data: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } { r.tale.tell(r.tale.who, mark, data) }
+
+pub fn Road.aside(mut r: Road) { r.side = true }
+
+priv fn Road.heard(mut r: Road, data: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if r.tale.to.is_empty() || (r.packed && data.starts_with([1])) { return }
+    if r.side && data.starts_with("\u{1}PACK") { r.packed = true }
+    r.tale.tell(if r.side { "sideband" } else { r.tale.who.clone() }, "<", data)
+}
+
+pub fn Road.say(mut r: Road, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if !r.tale.to.is_empty() {
+        let at: u64 = 0
+        while true {
+            let from = at
+            match try bgit.wire.next(bytes, mut at) {
+                .Ok(.Data { from: a, to }) => r.tell(">", bytes[a..to]),
+                .Ok(.End) => break,
+                .Ok(_) => r.tell(">", bytes[from..at]),
+                .Err(_) => break,
+            }
+        }
+    }
+    r.send(bytes)
+}
+
+pub fn Road.send(mut r: Road, bytes: [u8]) {
     if r.web {
         r.waiting.push_bytes(bytes)
         return
@@ -624,7 +654,7 @@ pub fn Road.say(mut r: Road, bytes: [u8]) {
     if r.kids.len() > 0 { let _ = try r.kids[0].write_all(bytes) }
 }
 
-pub fn Road.more(mut r: Road) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
+pub fn Road.more(mut r: Road) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { bgit.Refusal } {
     if r.web && r.waiting.len() > 0 {
         r.close_body()
         r.posted()?
@@ -659,7 +689,7 @@ pub fn Road.more(mut r: Road) -> bool needs { std.sys.Process, std.sys.Env, std.
     n > 0
 }
 
-pub fn Road.line(mut r: Road) -> Line needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
+pub fn Road.line(mut r: Road) -> Line needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { bgit.Refusal } {
     while r.buf.len() - r.at < 4 {
         if !r.more()? {
             if r.buf.len() == r.at { return .End }
@@ -672,16 +702,22 @@ pub fn Road.line(mut r: Road) -> Line needs { std.sys.Process, std.sys.Env, std.
         size = (size << 4) | d.to_u64()
     }
     if size < 4 {
+        if !r.tale.to.is_empty() { r.heard(["0000", "0001", "0002", "0003"][size]) }
         r.at += 4
         return if size == 0 { .Flush } else if size == 1 { .Delim } else { .Final }
     }
     while r.buf.len() - r.at < size { if !r.more()? { fail fatal("the remote end hung up unexpectedly") } }
     let from = r.at + 4
     r.at += size
+    if !r.tale.to.is_empty() {
+        let copy: Vec<u8> = []
+        copy.push_bytes(r.buf.view_range(from, r.at))
+        r.heard(copy)
+    }
     .Data { from, to: r.at }
 }
 
-pub fn Road.greet(mut r: Road) -> bgit.fetch.Offer needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
+pub fn Road.greet(mut r: Road) -> bgit.fetch.Offer needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { bgit.Refusal } {
     let o = bgit.fetch.Offer.new()
     if r.web { r.first()? }
     let begun = false
@@ -689,6 +725,7 @@ pub fn Road.greet(mut r: Road) -> bgit.fetch.Offer needs { std.sys.Process, std.
         match r.line()? {
             .Data { from, to } => {
                 let text = bgit.wire.chomp(r.buf.view_range(from, to))
+                if r.web { r.tale.tell("git", "<", text) }
                 if text.starts_with("ERR ") { fail fatal("remote error: ${std.text.from_utf8_lossy(bgit.wire.clean(text[4..text.len()]))}") }
                 if !begun && r.web && text.starts_with("# service=") {
                     let _ = r.line()?
