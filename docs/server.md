@@ -44,11 +44,22 @@ If a machine inside Tailscale should not reach bgit, such as one that faces the 
 `bgit gc` run inside a repository on the server packs it into less space. While it runs:
 
 - Pushes to that repository wait 30 seconds and are then refused. Other repositories take pushes.
-- `bgit snapshot` fails, since it cannot copy that repository.
+- `bgit snapshot` waits 30 seconds as well and then fails, since it cannot copy that repository.
 - Clone, fetch and receive go on working, and the server can be restarted.
+
+Before `gc` removes a pack it unpacks all of it and checks it against its list. If a pack, a list or a single file does not hold what it should, `gc` names it, stops and changes nothing.
 
 It can take minutes. 400 MB of files that do not compress took 2 minutes to tidy the first time and 2 seconds the next, on a busy machine with 16 threads. Run it by hand when nothing is syncing and no backup is due. Nothing runs it for you.
 
 ## Back it up
 
 `bgit snapshot --root FOLDER --to COPY` makes a copy that is safe to back up while people are sending. To bring everything back, stop the service, copy the `.git` folders into the root and start it again. Each one is an ordinary Git repository.
+
+- **The last copy is replaced only by one that was read through.** Every piece of the new copy is unpacked and compared with its name, and everything the branches and tags lead to has to be there. If one repository fails, nothing is replaced and the command fails and names it.
+- **It holds** every folder of the root whose name ends in `.git`: the branches, tags and kept versions, every piece, `HEAD`, the settings and the shallow list. Hooks, reflogs, the description and what is under `info` are left out.
+- **It refuses** repositories with SHA-256 names, reftable, borrowed or missing pieces, grafts, linked folders, or a branch that stands for another branch.
+- **The copy is for bgit to replace.** If anything in `COPY` is added, removed or changed, the next snapshot stops and leaves it alone. Move it away to go on. The same happens when `COPY` was made for another place and moved there.
+- **`COPY.new-NUMBER` and `COPY.old-NUMBER`** beside it are left by a snapshot that was killed. bgit names them each time and never removes them. A `COPY` made by 0.3.0 or before is kept as `COPY.old-NUMBER` the first time. Remove them once you have looked.
+- **It shares files with the server.** The copy is made of hard links, so it has to be on the same disk, and a disk that damages a file damages it in both. Only a backup somewhere else protects against that.
+
+A server that is killed while someone sends a first version can leave an empty repository called `.new-NUMBER-NUMBER` or an empty file called `.bgit-answer-NUMBER_NUMBER` in the root folder. Nothing removes them. They can go when the server is stopped.
