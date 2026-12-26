@@ -1,0 +1,535 @@
+namespace bgit.view.short
+
+priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
+
+priv fn no(text: str) -> bgit.Refusal { bgit.view.home.no(text) }
+
+priv fn usage(text: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: text.clone() } }
+
+priv enum Group { Author, Committer, Trailer { name: str }, Shape { look: bgit.pretty.Look } }
+
+priv struct Job {
+    ranked: bool
+    brief: bool
+    mail: bool
+    wrap: Option<(u64, u64, u64)>
+    groups: Vec<Group>
+    people: bgit.mailmap.Mailmap
+    look: Option<bgit.pretty.Look>
+}
+
+priv fn figure(text: str, usual: u64) -> u64 fails { bgit.Refusal } {
+    if text.is_empty() { return usual }
+    let digits: [u8] = text
+    if text.len() > 9 || !digits.all({ c => c >= '0' && c <= '9' }) { fail usage("bgit shortlog takes -w with up to three numbers, as in -w76,6,9") }
+    bgit.count(text, 0)
+}
+
+priv fn wrapping(text: str) -> (u64, u64, u64) fails { bgit.Refusal } {
+    if text.is_empty() { return (76, 6, 9) }
+    let parts = text.split(",")
+    if parts.len() > 3 { fail usage("bgit shortlog takes -w with up to three numbers, as in -w76,6,9") }
+    let width = figure(parts[0], 76)?
+    let first = figure(if parts.len() > 1 { parts[1].clone() } else { "" }, 6)?
+    let next = figure(if parts.len() > 2 { parts[2].clone() } else { "" }, 9)?
+    if width > 0 && (first >= width || next >= width) { fail usage("bgit shortlog takes no indent as wide as the line") }
+    (width, first, next)
+}
+
+pub fn wrapped(mut out: Vec<u8>, text: [u8], width: u64, first: u64, next: u64) {
+    if text.len() == 0 { return }
+    for _ in 0..first { out.push(' ') }
+    if width == 0 {
+        out.push_bytes(text)
+        return
+    }
+    let column = first
+    let held: Option<u64> = .None
+    let from: u64 = 0
+    let at: u64 = 0
+    while true {
+        let end = at
+        while end < text.len() && text[end] != ' ' && text[end] != '\t' { end += 1 }
+        let reach = column + bgit.view.format.wide(text[at..end])
+        if reach > width && held.is_some() {
+            out.push('\n')
+            for _ in 0..next { out.push(' ') }
+            column = next
+            at = (held ?? 0) + 1
+            from = at
+            held = .None
+            continue
+        }
+        out.push_bytes(text[from..end])
+        if end >= text.len() { return }
+        column = reach
+        if text[end] == '\t' { column = column | 7 }
+        column += 1
+        held = .Some(end)
+        from = end
+        at = end + 1
+    }
+}
+
+priv fn stripped(text: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    while at < text.len() && bgit.blank(text[at]) { at += 1 }
+    if text[at..text.len()].starts_with("[PATCH") {
+        let shut = std.bytes.find_byte(text, at, text.len(), ']')
+        if shut < text.len() { at = shut + 1 }
+    }
+    while at < text.len() && bgit.blank(text[at]) { at += 1 }
+    let end = text.len()
+    while end > at && bgit.blank(text[end - 1]) { end -= 1 }
+    text[at..end].to_vec()
+}
+
+priv fn known(m: bgit.mailmap.Mailmap, name: [u8], mail: [u8], full: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let to = m.find(name, mail)
+    if to is .Some(one) && !one.0.is_empty() { out.push_str(one.0) } else { out.push_bytes(name) }
+    if full {
+        out.push_str(" <")
+        if to is .Some(one) && !one.1.is_empty() { out.push_str(one.1) } else { out.push_bytes(mail) }
+        out.push('>')
+    }
+    out
+}
+
+priv fn token(line: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < line.len() && (std.text.is_ascii_alnum(line[at]) || line[at] == '-') { at += 1 }
+    let end = at
+    while at < line.len() && (line[at] == ' ' || line[at] == '\t') { at += 1 }
+    if end > 0 && at < line.len() && line[at] == ':' { at } else { 0 }
+}
+
+pub fn trailers(text: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> fails { bgit.Refusal } {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    let rows: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        rows.push((at, end))
+        at = end + 1
+    }
+    let last = rows.len()
+    while last > 0 && text[rows[last - 1].0..rows[last - 1].1].all({ c => bgit.blank(c) }) { last -= 1 }
+    let top = last
+    while top > 0 && !text[rows[top - 1].0..rows[top - 1].1].all({ c => bgit.blank(c) }) { top -= 1 }
+    let good: u64 = 0
+    let bad: u64 = 0
+    let made = false
+    let led = false
+    for k in top..last {
+        let line = text[rows[k].0..rows[k].1]
+        if line.starts_with("#") || line.starts_with("Conflicts:") { fail no("a message ends in lines that Git leaves out before it reads trailers") }
+        if line[0] == ' ' || line[0] == '\t' {
+            if !led { bad += 1 }
+            continue
+        }
+        led = false
+        if line.starts_with("Signed-off-by: ") || line.starts_with("(cherry picked from commit ") { made = true }
+        if token(line) > 0 {
+            good += 1
+            led = true
+        } else if line.starts_with("(cherry picked from commit ") { good += 1 } else { bad += 1 }
+    }
+    if good == 0 || (bad > 0 && !(made && good * 3 >= bad)) { return out }
+    let k = top
+    while k < last {
+        let line = text[rows[k].0..rows[k].1]
+        k += 1
+        let colon = token(line)
+        if colon == 0 { continue }
+        let end = colon
+        while line[end - 1] == ' ' || line[end - 1] == '\t' { end -= 1 }
+        let value = stripped_ends(line[colon + 1..line.len()])
+        while k < last && (text[rows[k].0] == ' ' || text[rows[k].0] == '\t') {
+            value.push(' ')
+            value.push_bytes(stripped_ends(text[rows[k].0..rows[k].1]))
+            k += 1
+        }
+        out.push((line[0..end].to_vec(), stripped_ends(value)))
+    }
+    out
+}
+
+priv fn stripped_ends(text: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    let end = text.len()
+    while at < end && bgit.blank(text[at]) { at += 1 }
+    while end > at && bgit.blank(text[end - 1]) { end -= 1 }
+    text[at..end].to_vec()
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) { return false } }
+    true
+}
+
+priv struct Entry {
+    keys: Vec<Vec<u8>>
+    text: Vec<u8>
+}
+
+priv fn Job.entry(j: Job, v: bgit.vault.Vault, id: bgit.Id, raw: [u8]) -> Entry needs { std.sys.Fs } fails { bgit.Refusal } {
+    let p = bgit.pretty.parts(raw)?
+    if bgit.pretty.unreadable(p, raw) { fail no("${id.hex()} is written in an encoding bgit does not read") }
+    let whole: Vec<u8> = []
+    if p.latin != 0 {
+        whole = bgit.pretty.from_latin(raw, p.latin)
+        p = bgit.pretty.parts(whole)?
+    }
+    let data = if whole.len() > 0 { whole.view_of() } else { raw }
+    let keys: Vec<Vec<u8>> = []
+    for g in j.groups {
+        match g {
+            .Author => keys.push(known(j.people, data[p.author.name.a..p.author.name.b], data[p.author.mail.a..p.author.mail.b], j.mail)),
+            .Committer => keys.push(known(j.people, data[p.committer.name.a..p.committer.name.b], data[p.committer.mail.a..p.committer.mail.b], j.mail)),
+            .Trailer { name } => for (key, value) in trailers(data[p.message..data.len()])? {
+                if !same(key, name) { continue }
+                let open = std.bytes.find_byte(value, 0, value.len(), '<')
+                let shut = std.bytes.find_byte(value, open, value.len(), '>')
+                if shut < value.len() {
+                    let who = bgit.pretty.person(value, 0, shut + 1)
+                    keys.push(known(j.people, value.view_range(who.name.a, who.name.b), value.view_range(who.mail.a, who.mail.b), j.mail))
+                } else { keys.push(value.clone()) }
+            },
+            .Shape { look } => {
+                let key: Vec<u8> = []
+                bgit.pretty.render(mut key, look, v, id, raw)?
+                keys.push(key)
+            },
+        }
+    }
+    let once: Vec<Vec<u8>> = []
+    for k in keys { if !once.any({ one => one.view_of().eq(k) }) { once.push(k.clone()) } }
+    let text: Vec<u8> = []
+    if !j.brief && once.len() > 0 {
+        if j.look is .Some(look) {
+            let full: Vec<u8> = []
+            bgit.pretty.render(mut full, look, v, id, raw)?
+            if full.all({ c => c == '\n' }) && full.len() > 0 { text = [] } else {
+                bgit.pretty.title(mut text, full, 0)
+                text = if full.len() == 0 { std.bytes.of_str("<none>") } else { stripped(text) }
+            }
+        } else {
+            bgit.pretty.title(mut text, data, p.message)
+            text = if text.len() == 0 { std.bytes.of_str("<none>") } else { stripped(text) }
+        }
+    }
+    Entry { keys: once, text }
+}
+
+priv struct Tale {
+    count: u64
+    lines: Vec<Vec<u8>>
+}
+
+priv struct Book { heads: Map<Vec<u8>, Tale> }
+
+priv fn Book.add(mut b: Book, key: Vec<u8>, text: Vec<u8>, brief: bool) {
+    let was = b.heads.remove(key) ?? Tale { count: 0, lines: [] }
+    was.count += 1
+    if !brief { was.lines.push(text.clone()) }
+    b.heads.insert(key.clone(), move was)
+}
+
+priv fn Job.write(j: Job, b: Book, mut out: Vec<u8>) needs { std.sys.Stdio } fails { bgit.Refusal } {
+    let order: Vec<(Vec<u8>, u64)> = []
+    for k in b.heads.keys_view() { if b.heads.get_view(k) is .Some(t) { order.push((k.clone(), t.count)) } }
+    let ranked = j.ranked
+    order.sort_by({ x, y =>
+        if ranked && x.1 != y.1 { y.1.cmp(x.1) } else { std.bytes.cmp(x.0, y.0) }
+    })
+    for (key, count) in order {
+        let .Some(t) = b.heads.get_view(key) else { continue }
+        if j.brief {
+            let digits = "$count"
+            for _ in digits.len()..6 { out.push(' ') }
+            out.push_str("$digits\t")
+            out.push_bytes(key)
+            out.push('\n')
+        } else {
+            out.push_bytes(key)
+            out.push_str(" ($count):\n")
+            let i = t.lines.len()
+            while i > 0 {
+                i -= 1
+                if j.wrap is .Some(w) { wrapped(mut out, t.lines[i], w.0, w.1, w.2) } else {
+                    out.push_str("      ")
+                    out.push_bytes(t.lines[i])
+                }
+                out.push('\n')
+            }
+            out.push('\n')
+        }
+        bgit.view.ask.brim(mut out)?
+    }
+}
+
+priv fn Job.fed(j: Job, mut out: Vec<u8>) needs { std.sys.Stdio } fails { bgit.Refusal } {
+    if j.groups.len() > 1 { fail die("using multiple --group options with stdin is not supported") }
+    let by = false
+    match j.groups[0] {
+        .Author => {},
+        .Committer => by = true,
+        .Trailer { .. } => fail die("using --group=trailer with stdin is not supported"),
+        .Shape { .. } => fail die("using --group=format with stdin is not supported"),
+    }
+    let b = Book { heads: Map.new() }
+    let lines = bgit.view.small.Lines.new('\n')
+    while lines.next(mut out)? is .Some(line) {
+        let skip: u64 = if by { if line.view_of().starts_with("Commit: ") { 8 } else if line.view_of().starts_with("committer ") { 10 } else { 0 } } else if line.view_of().starts_with("Author: ") { 8 } else if line.view_of().starts_with("author ") { 7 } else { 0 }
+        if skip == 0 { continue }
+        let open = std.bytes.find_byte(line, skip, line.len(), '<')
+        let shut = std.bytes.find_byte(line, open, line.len(), '>')
+        if shut >= line.len() { continue }
+        let who = bgit.pretty.person(line, skip, line.len())
+        let key = known(j.people, line.view_range(who.name.a, who.name.b), line.view_range(who.mail.a, who.mail.b), j.mail)
+        while lines.next(mut out)? is .Some(next) { if next.len() == 0 { break } }
+        let text: Vec<u8> = []
+        while lines.next(mut out)? is .Some(next) {
+            if next.len() == 0 { continue }
+            text = next
+            break
+        }
+        b.add(key, stripped(text), j.brief)
+    }
+    j.write(b, mut out)?
+}
+
+priv fn sides(text: str) -> Option<(str, str, u64)> {
+    if text == ".." || text.contains(":") { return .None }
+    let at = text.find("..") catch { NotFound { .. } => return .None }
+    let gap: u64 = if text.contains("...") { 3 } else { 2 }
+    .Some((text[0..at].clone(), text[at + gap..text.len()].clone(), gap))
+}
+
+priv fn tip(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, text: str) -> Option<bgit.Id> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let .Some(hit) = f.find(v, if text.is_empty() { "HEAD" } else { text }, .Any, false)? else { return .None }
+    let .Some((at, kind)) = f.deref(v, hit.id)? else { fail die("bad object $text") }
+    .Some(if kind == bgit.vault.COMMIT { at } else { bgit.NONE })
+}
+
+pub fn chosen(mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, mut q: bgit.view.look.Asked) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let words = q.revs.clone()
+    let k: u64 = 0
+    while k < words.len() {
+        let w = words[k].clone()
+        let done = false
+        if sides(w) is .Some(s) {
+            if tip(mut d.find, v, s.0)? is .Some(a) && tip(mut d.find, v, s.1)? is .Some(b) {
+                if a.is_none() || b.is_none() { fail no("'$w' does not name two commits") }
+                if s.2 == 3 { q.choice.sides.push((a, b)) } else {
+                    q.choice.hide.push(a)
+                    q.choice.tips.push(b)
+                }
+                done = true
+            }
+        } else if w.starts_with("^") {
+            if tip(mut d.find, v, w[1..w.len()].clone())? is .Some(a) {
+                if !a.is_none() { q.choice.hide.push(a) }
+                done = true
+            }
+        } else if w.ends_with("^!") || w.ends_with("^@") || w.contains("^-") { fail usage("bgit does not take '$w' here yet; use git for this one") } else if tip(mut d.find, v, w)? is .Some(a) {
+            if !a.is_none() { q.choice.tips.push(a) }
+            done = true
+        }
+        if !done {
+            if q.dashed { fail die("bad revision '$w'") }
+            break
+        }
+        if !q.dashed { bgit.view.parse.clear(d.home, w)? }
+        k += 1
+    }
+    for i in k..words.len() { bgit.view.parse.filed(mut d.find, v, words[i], i == k)? }
+    let paths: Vec<str> = []
+    for i in k..words.len() { paths.push(words[i].clone()) }
+    for p in q.paths { paths.push(p.clone()) }
+    q.paths = paths
+    q.revs.clear()
+    let _ = bgit.view.paths.make(d.home, q.paths, false)?
+    k > 0
+}
+
+pub fn picked(d: bgit.view.ask.Desk, v: bgit.vault.Vault, mut h: bgit.history.History, mut q: bgit.view.look.Asked) -> Vec<u32> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let r = bgit.vault.Reader.new()
+    h.shallow(v, d.home.repo.common_dir)?
+    let most = q.choice.most
+    let skip = q.choice.skip
+    let sifts = q.words.len() > 0
+    if sifts {
+        q.choice.modest = most.is_some()
+        q.choice.most = .None
+        q.choice.skip = 0
+    }
+    if !(most is .Some(m) && m < 20_000) { h.patience = 3000 }
+    h.keep = true
+    let s = bgit.choose.Stream.open(q.choice, mut h, v, mut r)?
+    let list: Vec<u32> = []
+    while s.next(q.choice, mut h, v, mut r)? is .Some(n) { list.push(n) }
+    if sifts {
+        list = bgit.view.look.sift(v, h, q, list, d.home.repo.root, false)?
+        list.drop_front(std.num.min(skip, list.len()))
+        if most is .Some(m) { list.truncate(std.num.min(m, list.len())) }
+    }
+    if q.choice.reverse { list.reverse() }
+    list
+}
+
+pub fn run(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let j = Job { ranked: false, brief: false, mail: false, wrap: .None, groups: [], people: bgit.mailmap.Mailmap.new(), look: .None }
+    let kinds: Vec<str> = []
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" {
+            for k in i - 1..args.len() { rest.push(args[k].clone()) }
+            break
+        }
+        if !a.starts_with("-") || a.len() < 2 {
+            rest.push(a)
+            continue
+        }
+        if a.starts_with("--") {
+            match a {
+                "--committer" => kinds.push("committer"),
+                "--numbered" => j.ranked = true,
+                "--no-numbered" => j.ranked = false,
+                "--summary" => j.brief = true,
+                "--no-summary" => j.brief = false,
+                "--email" => j.mail = true,
+                "--no-email" => j.mail = false,
+                "--no-group" => kinds.clear(),
+                "--no-committer" => fail usage("bgit shortlog does not know --no-committer yet; use git for this one"),
+                "--group" => {
+                    if i >= args.len() { fail usage("--group needs a value") }
+                    kinds.push(args[i].clone())
+                    i += 1
+                },
+                _ => if a.starts_with("--group=") { kinds.push(a[8..a.len()].clone()) } else { rest.push(a) },
+            }
+            continue
+        }
+        let own: [u8] = a
+        let at: u64 = 1
+        while at < own.len() {
+            let c = own[at]
+            if c == 'c' { kinds.push("committer") } else if c == 'n' { j.ranked = true } else if c == 's' { j.brief = true } else if c == 'e' { j.mail = true } else if c == 'w' {
+                j.wrap = .Some(wrapping(a[at + 1..a.len()].clone())?)
+                break
+            } else if c >= '0' && c <= '9' {
+                rest.push("-${a[at..a.len()]}")
+                break
+            } else if at == 1 {
+                rest.push(a.clone())
+                break
+            } else { fail usage("bgit shortlog does not know '$a'; use git for this one") }
+            at += 1
+        }
+    }
+    let said = bgit.view.words.read("log", rest) catch { bgit.Refusal { code, message } => fail bgit.Refusal { code, message: message.replace("bgit log ", "bgit shortlog ") } }
+    let found = bgit.view.home.seek()?
+    if found is .Err(_) {
+        if said.words.len() > 0 || said.files.len() > 0 { fail usage("there is no repository here, so bgit shortlog can only read a log on standard input") }
+        if kinds.any({ k => k != "author" && k != "committer" }) || kinds.len() > 1 { fail no("there is no repository here") }
+        j.groups.push(if kinds.len() > 0 && kinds[0] == "committer" { .Committer } else { .Author })
+        j.people.read(bgit.disk.own(".mailmap"))
+        j.fed(mut out)?
+        return 0
+    }
+    let scopes: Vec<str> = ["shortlog"]
+    if kinds.any({ k => k.starts_with("trailer:") }) { scopes.push("trailers") }
+    let d = bgit.view.ask.opened(scopes)?
+    let set = bgit.settings.read(d.home.repo)?
+    let q = bgit.view.look.read_args("log", said, false, bgit.settings.Settings { pretty: "", decorate: .Some(false), color: .None, patch_color: .None, ..set.clone() })?
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    if !q.counted { q.look.digits = v.short() }
+    let people = bgit.mailmap.load(d.home.repo, v, mut d.find.r)
+    j.people = people.clone()
+    q.look.people = people
+    for id in bgit.history.cuts(d.home.repo.common_dir)? { let _ = q.look.cut.insert(id) }
+    if said.has("--pretty") || said.has("--format") {
+        if q.look.kind is .Custom { format, ends: _ } {
+            if ["%d", "%D"].any({ w => format.contains(w) }) { fail usage("bgit shortlog does not write names of versions in a format yet; use git for this one") }
+            j.look = .Some(bgit.pretty.Look { kind: .Custom { format: format.clone(), ends: false }, ..q.look.clone() })
+        } else if !(q.look.kind is .Oneline | .Medium | .Short | .Full | .Fuller | .Raw) || !said.has("--pretty") { fail usage("bgit shortlog does not know that format; use git for this one") }
+    }
+    if kinds.len() == 0 { kinds.push("author") }
+    for k in kinds {
+        if k == "author" { j.groups.push(.Author) } else if k == "committer" { j.groups.push(.Committer) } else if k.starts_with("trailer:") { j.groups.push(.Trailer { name: k[8..k.len()].clone() }) } else if k.starts_with("format:") || k.contains("%") {
+            let format = if k.starts_with("format:") { k[7..k.len()].clone() } else { k.clone() }
+            let odd = bgit.pretty.beyond(format)
+            if !odd.is_empty() || ["%d", "%D"].any({ w => format.contains(w) }) { fail usage("bgit shortlog does not know '$odd' in a format yet; use git for this one") }
+            j.groups.push(.Shape { look: bgit.pretty.Look { kind: .Custom { format, ends: false }, ..q.look.clone() } })
+        } else { fail bgit.view.home.stop(129, "error: unknown group type: $k\n") }
+    }
+    let named = chosen(mut d, v, mut q)?
+    let asked = q.every || q.branches || q.tags || q.remotes
+    if asked {
+        let paths = q.paths.clone()
+        q.paths.clear()
+        bgit.view.look.gather(d.home.repo, v, mut d.find.r, mut q)?
+        q.paths = paths
+        if q.choice.tips.len() + q.choice.hide.len() + q.choice.sides.len() == 0 { return 0 }
+    } else if named {
+        if q.choice.tips.len() + q.choice.sides.len() == 0 { return 0 }
+    } else {
+        let head: Option<bgit.Id> = if std.sys.Stdio.is_tty(0) { tip(mut d.find, v, "HEAD")? } else { .None }
+        let .Some(id) = head else {
+            j.fed(mut out)?
+            return 0
+        }
+        q.choice.tips.push(id)
+    }
+    for p in q.paths { q.choice.paths.push(bgit.view.look.spec(d.home.repo.prefix, p)?) }
+    if q.choice.paths.len() > 0 { bgit.settings.heeded(d.home.text, ["paths"])? }
+    if q.words.any({ w => w.0 == 'm' }) { q.look.notes = bgit.pretty.notes(d.home.repo, v, mut d.find.r)? }
+    q.look.people = bgit.mailmap.Mailmap.new()
+    let h = bgit.history.History.new()
+    let list = picked(d, v, mut h, mut q)?
+    let size: u64 = 512
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let hauls = std.tasks.run_workers(std.num.clamp(list.len() / 256, 1, std.tasks.Tasks.width())) { _n =>
+        let r = bgit.vault.Reader.new()
+        let rows: Vec<(u64, Entry)> = []
+        let own = Book { heads: Map.new() }
+        let trouble: Option<bgit.Refusal> = .None
+        while trouble.is_none() {
+            let c = next.fetch_add(size, std.sync.Ordering.Relaxed)
+            if c >= list.len() { break }
+            for i in c..std.num.min(c + size, list.len()) {
+                try {
+                    h.read(v, mut r, list[i])?
+                    let one = j.entry(v, h.id(v, list[i]), r.data)?
+                    if j.brief { for k in one.keys { own.add(k, [], true) } } else { rows.push((i, move one)) }
+                } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
+            }
+        }
+        (rows, own, trouble)
+    }
+    let b = Book { heads: Map.new() }
+    let all: Vec<(u64, Entry)> = []
+    for haul in move hauls {
+        let (rows, own, trouble) = move haul
+        if trouble is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } }
+        for k in own.heads.keys_view() {
+            let more = own.heads.get_view(k)
+            let count = if more is .Some(t) { t.count } else { 0 }
+            let was = b.heads.remove(k) ?? Tale { count: 0, lines: [] }
+            was.count += count
+            b.heads.insert(k.clone(), move was)
+        }
+        for one in move rows { all.push(one) }
+    }
+    all.sort_by({ x, y => x.0.cmp(y.0) })
+    for one in all { for k in one.1.keys { b.add(k, one.1.text, false) } }
+    j.write(b, mut out)?
+    0
+}

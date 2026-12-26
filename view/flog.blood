@@ -1,0 +1,330 @@
+namespace bgit.view.flog
+
+priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
+
+priv fn no(text: str) -> bgit.Refusal { bgit.view.home.no(text) }
+
+priv fn usage(text: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: text.clone() } }
+
+priv const WRITES: [str; 4] = ["expire", "delete", "drop", "write"]
+
+pub fn reads(args: [str]) -> bool { args.len() == 0 || !WRITES.any({ w => w == args[0] }) }
+
+priv fn gather(base: str, name: str, mut into: Vec<str>) needs { std.sys.Fs } {
+    let full = "$base/logs/$name"
+    let list: Vec<std.sys.DirEntry> = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => return }
+    for one in list {
+        let path = "$name/${one.name}"
+        let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("$base/logs/$path")
+        if st is .Some(s) && s.kind is .Dir { gather(base, path, mut into) } else if bgit.view.tips.formed(path, false, false) && !path.ends_with(".lock") { into.push(path) }
+    }
+}
+
+priv fn listing(d: bgit.view.ask.Desk, mut out: Vec<u8>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let names: Vec<str> = []
+    let own = d.home.repo.git_dir.clone()
+    let common = d.home.repo.common_dir.clone()
+    gather(common, "refs", mut names)
+    if own != common {
+        names.retain { n => !n.starts_with("refs/bisect/") && !n.starts_with("refs/worktree/") && !n.starts_with("refs/rewritten/") }
+        for part in ["refs/bisect", "refs/worktree", "refs/rewritten"] { gather(own, part, mut names) }
+    }
+    if d.find.store.log("HEAD")?.is_some() { names.push("HEAD") }
+    names.sort_by({ a, b => std.bytes.cmp(std.bytes.of_str(a), std.bytes.of_str(b)) })
+    for n in names { out.push_str("$n\n") }
+}
+
+priv struct Trail {
+    shown: str
+    name: str
+    rows: Vec<bgit.view.revs.Row>
+    text: Vec<u8>
+    at: u64
+    dated: bool
+}
+
+priv fn trail(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, word: str) -> Option<Trail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    if f.find(v, word, .Any, false)?.is_none() { return .None }
+    let cut = word.find("@{") ?? word.len()
+    let base = word[0..cut].clone()
+    let nth: u64 = 0
+    let dated = false
+    let until: Option<i64> = .None
+    let none = Trail { shown: "", name: "", rows: [], text: [], at: 0, dated: false }
+    if cut < word.len() {
+        let shut = word.find_from("}", cut) ?? word.len()
+        let inner = word[cut + 2..shut].clone()
+        let digits: [u8] = inner
+        if inner.starts_with("-") {
+            if cut > 0 || shut + 1 < word.len() { return .Some(none) }
+            let .Some(full) = f.spell(word)? else { return .Some(none) }
+            let short = if full.starts_with("refs/heads/") { full[11..full.len()].clone() } else { full.clone() }
+            if f.store.id(if full.starts_with("refs/heads/") { full } else { "refs/heads/$full" })?.is_none() { return .Some(none) }
+            return trail(mut f, v, short)?
+        }
+        if std.text.ascii_lower_str(inner) == "u" || std.text.ascii_lower_str(inner) == "upstream" || std.text.ascii_lower_str(inner) == "push" { fail usage("bgit reflog does not take '$word' yet; use git for this one") }
+        if digits.all({ c => c >= '0' && c <= '9' }) && inner.len() < 9 {
+            nth = bgit.count(inner, 0)
+        } else {
+            dated = true
+            until = bgit.when.parse(inner, f.now)
+            if until.is_none() { fail no("'$inner' is not a date bgit reads in full") }
+        }
+        if word[cut + 2..word.len()].contains("@{") { fail usage("bgit reflog does not take '$word' yet; use git for this one") }
+    } else if word.contains("~") || word.contains("^") || word.contains(":") { return .Some(none) }
+    let name = ""
+    if base.is_empty() || base == "@" {
+        name = if base.is_empty() { "refs/heads/${f.branch()? ?? ""}" } else { "HEAD" }
+        base = name.clone()
+        if name == "refs/heads/" {
+            name = "HEAD"
+            base = "HEAD"
+        }
+    } else {
+        let hit = f.dwim(base)?
+        if hit.count == 0 { return .Some(none) }
+        name = if f.store.log(hit.name)?.is_some() { hit.name } else { hit.real }
+    }
+    let text = f.store.log(name)? ?? []
+    let rows = bgit.view.revs.rows(text)
+    if until is .Some(t) {
+        let k = rows.len()
+        while k > 0 && rows[k - 1].time > t { k -= 1 }
+        nth = rows.len() - k
+    }
+    .Some(Trail { shown: base, name, rows, text, at: nth, dated })
+}
+
+priv fn filled(format: str, long: str, short: str, row: bgit.view.revs.Row, text: [u8], people: bgit.mailmap.Mailmap) -> str {
+    let out: Vec<u8> = []
+    let f: [u8] = format
+    let who = bgit.pretty.person(text, row.from + 82, row.tab)
+    let name = text[who.name.a..who.name.b]
+    let mail = text[who.mail.a..who.mail.b]
+    let i: u64 = 0
+    while i < f.len() {
+        if f[i] != '%' || i + 1 >= f.len() {
+            out.push(f[i])
+            i += 1
+            continue
+        }
+        if f[i + 1] != 'g' || i + 2 >= f.len() {
+            out.push('%')
+            out.push(f[i + 1])
+            i += 2
+            continue
+        }
+        let c = f[i + 2]
+        i += 3
+        let one: Vec<u8> = []
+        match c {
+            'd' => one.push_str(short),
+            'D' => one.push_str(long),
+            's' => one.push_bytes(said(row, text)),
+            'n' => one.push_bytes(name),
+            'e' => one.push_bytes(mail),
+            'N' => if people.find(name, mail) is .Some(to) && !to.0.is_empty() { one.push_str(to.0) } else { one.push_bytes(name) },
+            'E' => if people.find(name, mail) is .Some(to) && !to.1.is_empty() { one.push_str(to.1) } else { one.push_bytes(mail) },
+            _ => {
+                one.push_str("%g")
+                one.push(c)
+            },
+        }
+        for b in one {
+            if b == '%' { out.push('%') }
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn said(row: bgit.view.revs.Row, text: [u8]) -> [u8] { if row.tab < row.to { text[row.tab + 1..row.to] } else { text[row.to..row.to] } }
+
+pub fn run(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, bgit.view.look.Screen, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    if !reads(args) { fail usage("bgit reflog ${args[0]} is not here yet; use git for this one") }
+    if args.len() > 0 && args[0] == "list" {
+        if args.len() > 1 { fail if args[1].starts_with("-") { usage("bgit reflog list takes no options") } else { bgit.view.home.stop(255, "error: list does not accept arguments: '${args[1]}'\n") } }
+        let d = bgit.view.ask.opened(["reflog"])?
+        listing(d, mut out)?
+        return 0
+    }
+    if args.len() > 0 && args[0] == "exists" {
+        let words = args[1..args.len()].to_vec()
+        if words.len() > 0 && words[0] == "--" { words.drop_front(1) }
+        if words.len() == 0 || words[0].starts_with("-") { fail usage("bgit reflog exists needs the name of a ref") }
+        let d = bgit.view.ask.opened(["reflog"])?
+        if !bgit.view.tips.formed(words[0], true, false) { fail die("invalid ref format: ${words[0]}") }
+        return if bgit.view.tips.safe(words[0]) && d.find.store.log(words[0])?.is_some() { 0 } else { 1 }
+    }
+    let given: Vec<str> = []
+    for k in 0..args.len() { if !(k == 0 && args[k] == "show") { given.push(args[k].clone()) } }
+    let full = false
+    let rest: Vec<str> = []
+    let dash = given.find_index { a => a == "--" } ?? given.len()
+    let short = true
+    for k in 0..given.len() {
+        let a = given[k]
+        if k < dash && (a == "--no-abbrev" || a == "--no-abbrev-commit" || a == "--abbrev-commit") {
+            if a == "--no-abbrev" { full = true } else { short = a == "--abbrev-commit" }
+            continue
+        }
+        if k < dash && (a == "-g" || a == "--walk-reflogs" || a == "-q") { continue }
+        rest.push(a.clone())
+    }
+    let all: Vec<str> = if short { ["--abbrev-commit", "--pretty=oneline"] } else { ["--pretty=oneline"] }
+    let forms: Vec<str> = []
+    let texts: Vec<str> = []
+    for a in rest {
+        if (a.starts_with("--format=") || a.starts_with("--pretty=")) && a.contains("%g") {
+            forms.push(a.clone())
+            all.push(plainly(a))
+        } else { all.push(a.clone()) }
+        if a.starts_with("--format") || a.starts_with("--pretty") || a == "--oneline" { texts.push(a.clone()) }
+    }
+    let said_ = bgit.view.words.read("log", all) catch { bgit.Refusal { code, message } => fail bgit.Refusal { code, message: message.replace("bgit log ", "bgit reflog ") } }
+    for (name, _) in said_.flags { if !["-n", "--skip", "--oneline", "--pretty", "--format", "--abbrev-commit", "--abbrev", "--date", "--decorate", "--no-decorate", "--color", "--no-color"].any({ one => one == name }) { fail usage("bgit reflog does not know $name yet; use git for this one") } }
+    if said_.files.len() > 0 { fail usage("bgit reflog does not pick entries by file yet; use git for this one") }
+    let d = bgit.view.ask.opened(["reflog", "history", "encoded"])?
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    let tty = false
+    let at = try { bgit.view.look.opened(d.home.repo, "log", [], said_, mut tty)? } catch {
+        bgit.Refusal { code, message } => fail bgit.Refusal { code, message },
+        _ => fail no("this repository cannot be read here"),
+    }
+    let q = bgit.view.look.read_args("log", said_, tty, bgit.settings.Settings { pretty: "", ..at.set.clone() })?
+    if !q.counted { q.look.digits = v.short() }
+    if full { q.look.digits = 40 }
+    if q.look.kind is .Raw { q.look.short_ids = given.any({ a => a == "--abbrev-commit" }) }
+    let r = bgit.vault.Reader.new()
+    q.look.people = if at.set.mailmap || forms.len() > 0 || bgit.view.look.mapped(q.look.kind, false) { bgit.mailmap.load(d.home.repo, v, mut r) } else { bgit.mailmap.Mailmap.new() }
+    for id in bgit.history.cuts(d.home.repo.common_dir)? { let _ = q.look.cut.insert(id) }
+    let marks = q.look.decorate || (match q.look.kind {
+        .Custom { format, ends: _ } => format.contains("%d") || format.contains("%D"),
+        _ => false,
+    })
+    if marks { q.look.marks = bgit.pretty.marks(d.home.repo, v, mut r, q.whole_names)? }
+    if texts.len() == 0 { q.unnoted = false }
+    if said_.words.len() > 1 { fail usage("bgit reflog shows one name at a time for now; use git for this one") }
+    let word: str = if said_.words.len() == 0 { "HEAD" } else { said_.words[0].clone() }
+    if word.starts_with("^") || (word.contains("..") && !word.contains("@{")) { fail usage("bgit reflog does not take '$word' yet; use git for this one") }
+    let found = trail(mut d.find, v, word)?
+    let .Some(t) = found else {
+        if said_.words.len() == 0 { fail die("your current branch '${d.find.branch()? ?? "HEAD"}' does not have any commits yet") }
+        if said_.dashed { fail die("bad revision '$word'") }
+        bgit.view.parse.filed(mut d.find, v, word, true)?
+        fail usage("bgit reflog does not pick entries by file yet; use git for this one")
+    }
+    if said_.words.len() > 0 && !said_.dashed { bgit.view.parse.clear(d.home, word)? }
+    if t.rows.len() == 0 { return 0 }
+    let brief = bgit.view.parse.short_name(mut d.find, t.name, true)?
+    let when = t.dated || (said_.has("--date") && !word.contains("@{"))
+    let left = q.choice.most ?? std.u64.MAX
+    let skip = q.choice.skip
+    let began = false
+    let stop: u8 = '\n'
+    let k = t.at
+    if !(q.look.kind is .Oneline | .Custom { .. }) && !q.unnoted && texts.len() == 0 { q.look.notes = bgit.pretty.notes(d.home.repo, v, mut r)? }
+    while k < t.rows.len() && left > 0 {
+        let row = t.rows[t.rows.len() - 1 - k]
+        let inner: Vec<u8> = []
+        if when { bgit.when.shown(mut inner, bgit.when.Moment { time: row.time, zone: row.zone }, q.look.date, q.look.here) } else { inner.push_u64(k) }
+        let selector = std.text.from_utf8_lossy(inner)
+        k += 1
+        if row.new.is_none() { continue }
+        if !v.has(row.new) { fail no("an entry names a version that is no longer here") }
+        if r.load(v, row.new)? != bgit.vault.COMMIT { fail no("an entry names something that is not a commit") }
+        if skip > 0 {
+            skip -= 1
+            continue
+        }
+        left -= 1
+        let long = "${t.shown}@{$selector}"
+        let text: Vec<u8> = []
+        if q.look.kind is .Oneline {
+            if q.look.color { text.push_str(q.look.tint.commit) }
+            bgit.pretty.push_id(mut text, v, row.new, q.look.short_ids, q.look.digits)
+            if q.look.color { text.push_str("\x1b[m") }
+            if q.look.decorate { bgit.pretty.push_marks(mut text, q.look, row.new, " (", ")", q.look.color) }
+            text.push_str(" $long: ")
+            text.push_bytes(said(row, t.text))
+            text.push('\n')
+        } else if q.look.kind is .Custom { format, ends } {
+            if format.is_empty() { continue }
+            if began && !ends { out.push(stop) }
+            let shape = if forms.len() > 0 { forms[forms.len() - 1].clone() } else { "" }
+            let whole = if shape.is_empty() { format.clone() } else { filled(bare(shape), long, "$brief@{$selector}", row, t.text, q.look.people) }
+            bgit.pretty.render(mut text, bgit.pretty.Look { kind: .Custom { format: whole, ends }, ..q.look.clone() }, v, row.new, r.data)?
+            if ends { text.push(stop) }
+        } else {
+            if began { out.push(stop) }
+            let page: Vec<u8> = []
+            bgit.pretty.render(mut page, q.look, v, row.new, r.data)?
+            let line = std.bytes.find_byte(page, 0, page.len(), '\n') + 1
+            text.push_bytes(page.view_range(0, line))
+            text.push_str("Reflog: $long (")
+            let who = bgit.pretty.person(t.text, row.from + 82, row.tab)
+            text.push_bytes(t.text.view_range(who.name.a, who.name.b))
+            text.push_str(" <")
+            text.push_bytes(t.text.view_range(who.mail.a, who.mail.b))
+            text.push_str(">)\nReflog message: ")
+            text.push_bytes(said(row, t.text))
+            text.push('\n')
+            text.push_bytes(page.view_range(line, page.len()))
+        }
+        began = true
+        out.push_bytes(text)
+        bgit.view.ask.brim(mut out)?
+    }
+    0
+}
+
+pub fn changed(args: [str]) -> u8 needs { bgit.view.Owners, bgit.view.look.Screen, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    if !args.any({ a => a == "--i-still-use-this" }) { fail usage("Git is taking whatchanged away and runs it only with --i-still-use-this; bgit log --raw --no-merges shows the same") }
+    let bare = !["-p", "-u", "--patch", "--stat", "--raw", "--name-only", "--name-status", "--numstat", "--shortstat", "--summary", "-s", "--no-patch", "--patch-with-stat"].any({ w => args.any({ a => a == w }) })
+    let all: Vec<str> = ["--no-merges"]
+    if bare { all.push("--raw") }
+    if !args.any({ a => a.starts_with("--diff-filter") }) { all.push("--diff-filter=ACDMRT") }
+    let dash = false
+    for a in args {
+        if a == "--" { dash = true }
+        if dash || a != "--i-still-use-this" { all.push(a.clone()) }
+    }
+    let said = bgit.view.words.read("log", all) catch { bgit.Refusal { code, message } => fail bgit.Refusal { code, message: message.replace("bgit log ", "bgit whatchanged ") } }
+    let d = bgit.view.ask.opened(["log", "history", "encoded", "changes", "rooted", "stat", "patch", "counted"])?
+    d.plain()?
+    try { bgit.view.look.read(d.home.repo, "log", all, said)? } catch {
+        bgit.Refusal { code, message } => fail bgit.Refusal { code, message },
+        _ => fail no("this repository cannot be read here"),
+    }
+}
+
+priv fn bare(shape: str) -> str {
+    let cut = (shape.find("=") ?? 0) + 1
+    let rest = shape[cut..shape.len()].clone()
+    if rest.starts_with("format:") { return rest[7..rest.len()].clone() }
+    if rest.starts_with("tformat:") { return rest[8..rest.len()].clone() }
+    rest
+}
+
+priv fn plainly(shape: str) -> str {
+    let out: Vec<u8> = []
+    let f: [u8] = shape
+    let i: u64 = 0
+    while i < f.len() {
+        if f[i] == '%' && i + 1 < f.len() && f[i + 1] != 'g' {
+            out.push(f[i])
+            out.push(f[i + 1])
+            i += 2
+            continue
+        }
+        if f[i] == '%' && i + 1 < f.len() {
+            out.push_str("%%")
+            i += 1
+            continue
+        }
+        out.push(f[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
