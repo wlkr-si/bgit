@@ -66,6 +66,9 @@ Git 2.56 on Linux and Apple's Git 2.54 on a Mac worked beside bgit, on made-up r
 | A power cut on Linux, by replaying only what each command had flushed, 48 commands | After the repairs, everything said to be done was there, except the last reflog line |
 | The server for an hour with mixed programs, 10 restarts and 6 kills | All 3,943 confirmed versions there |
 | Files, addresses and branches made to do harm | 221 checks safe, none unsafe |
+| 10,000 repositories with one file under `.git` damaged, 29 reading commands on each | 290,000 answers: 1 differed from Git's without a word, and nothing crashed. The version before that work gave 3,212 such answers, 274 of them crashes |
+| The same with one of 31 writing commands on each of 9,903 repositories | In 72 bgit went on where Git stops or warns, or stopped after it had begun; each kind is a file the command does not need, a commit that was made and said so, or an index that was only refreshed |
+| `gc` in 4,653 such repositories | It packed 2,947 and refused 1,706. Every piece that could be read before could be read after, with the same content |
 | 7,500 damaged or odd packs | What Git took, bgit took with the same content or refused. Two that Git refuses were taken, and are now refused |
 
 **Is the output the same?**
@@ -96,17 +99,15 @@ The 250,000 are three rounds of that review, on three earlier builds, of `log`, 
 
 ## What can still go wrong
 
-- **A power cut can take the last line of the reflog,** as with Git. After `commit --amend` that can leave the replaced version without a name, and Git's own tidying may later remove it. A commit made by Git just before one by bgit is only as safe as Git left it.
-- **USB sticks and other ExFAT or FAT disks.** They have no hard links, so after a `kill -9` bgit cannot prove that a lock is its own. It leaves it and names the file to delete. Of 120 commits killed at random, 54 on ExFAT and 64 on FAT32 left one, against 22 and 36 with Git. On other disks bgit clears its own locks.
+- **A commit made by Git just before one by bgit** is only as safe against a power cut as Git left it.
+- **A command killed outright leaves its lock,** on every kind of disk, as with Git. bgit names the file to delete. Ctrl-C and an ordinary `kill` leave none.
 - **Huge files need memory.** Git streams large files and bgit holds them. Adding five new files of 1.1 GB took 2.1 GB of memory against Git's 11 MB, and cloning five such files took 1.2 GB against 16 MB. Over plain `http` the whole answer is held as well. Files over 2 GiB are refused.
 - **Some things are slower than in Git.**
   - Asking for a few results, such as `log -5 -- PATH` or `blame -L`: up to 45 times in [the tables below](#where-bgit-is-slower).
   - Small commits, because bgit waits for the disk before it says "committed" and Git mostly does not. On a Mac, `commit` after `add` took 41 ms against 25, and `commit -a` of one file 50 ms against 26. On six Linux cores with the whole kernel source, `commit -a` of one file took 143 ms against 115.
-  - Changing branch on Linux with btrfs, about twice on a busy machine. Each file is written inside `.git` and moved into place, so a kill leaves no half-written file.
   - `gc` when the cores are busy. On git/git it took 3.9 s against 6.5 s, but 24 s of processor against 7 s.
 - **`gc` beside other tidying.** When several Git tidyings overlap, Git can lose history to itself. With `bgit gc` beside them that happened in 1 of 160 hard runs, with `git gc` in 18 of 90, and with neither in 0 of 160.
 - **An edit in the very instant `switch` replaces that file** is lost, as with Git.
-- **Two machines or containers with the same host name** sharing one folder on a disk without working file locks can stop each other's commands. With different names, bgit leaves the other's locks alone.
 - **A server that lists branches without end** fills the memory of the machine asking, as it does with Git.
 
 ## Never tried
@@ -121,38 +122,38 @@ The 250,000 are three rounds of that review, on three earlier builds, of `log`, 
 
 ## Known differences
 
-Refusals are bgit's own words and exit codes. A few have the wrong words: `restore` and `blame` say there is no such file when you give its full path, and `diff` with the id of Git's empty tree says that a saved piece is missing. What it refuses is in the [README](../README.md#what-it-leaves-out). Here is where it goes on and does something else than Git 2.56.
+Refusals are bgit's own words and exit codes. What it refuses is in the [README](../README.md#what-it-leaves-out). Here is where it goes on and does something else than Git 2.56.
 
 **What is printed**
 
 - Language: bgit speaks English, as Git does in the C locale. On Linux Git translates its words, relative dates and the names of months and days, and bgit does not, so `%a`, `%A`, `%b`, `%B`, `%h`, `%p` and `%r` in a date can differ too. Apple's Git is always English.
 - `show A...B`, for two versions with no history in common, prints every commit of both. Git prints only the two.
 - With a path, an excluded version and commit dates that run backwards, `log` and `rev-list` can list a commit more or fewer: 4 of 12,800 random ranges.
-- A damaged commit, with a date before 1970 or a broken author line, can be printed with other dates.
 - A file that `.gitattributes` marks `-diff` or `binary` can be shown as renamed where Git does not, when only its line ends changed from CRLF to LF.
 - C# hunk headings can differ on rare characters, such as superscript digits.
 - Color can differ in three rare places: a blank line added at the end of a file can be marked as a mistake, and a hunk heading that starts with a no-break space, or ends in a carriage return and a vertical tab, can be colored a little differently.
 - `gc` says what it packed. `clone` of a folder leaves out the last line, `done.`
-- `status -z --long` answers, where Git refuses the pair. Git also stops at a color it does not know in your settings, or at `-c .a=1`, where bgit goes on if the command does not need it.
 - On a terminal, the code that clears the line comes after a server's words, not before.
 - On a Mac, on a branch that holds two names the disk takes for one, `switch` can list the changed files differently.
-- `fetch.output=compact`, `merge.stat=compact`, `color.advice`, `branch.sort` and `column.ui` for `branch` are ignored. The commit editor opens without Git's list of what is staged.
+- `fetch.output=compact`, `merge.stat=compact` and `color.advice` are ignored.
 
 **What is done**
 
 - `init`, `clone`, `snapshot --to` and `serve --root` refuse a folder that is itself a link and say it is "not a folder". Git follows the link. The real path works, and so does `link/.` ([#13](https://github.com/wlkr-si/bgit/issues/13)).
 - When the other branch holds a file name too long for the disk, `switch -f` fails in both programs after some files are rewritten. Git ends on the other branch and bgit stays on yours.
 - A push in which one name is rejected sends nothing. Git sends the others.
-- An amend that changes nothing, within a second of the commit, writes a reflog line that Git leaves out.
 - `gc` never removes anything, and packs what nothing points to as well.
 - When an ignore or attributes list is there but cannot be read, commands that would store or write by it refuse. Git often warns and goes on. `log` and `show` go on and say nothing.
 - Where `/bin/sh` is dash, as on Debian and Ubuntu, Ctrl-C while an editor that ignores it is open makes `commit` stop and say that nothing was committed. Git goes on when the editor closes. In `vim` Ctrl-C works as it does with Git.
-- A hook that is not executable is skipped, as in Git, but without Git's hint.
+- The list of untracked files and the table of offsets that Git can keep in the index only save time. bgit leaves them out when it writes the index, and Git makes them again.
+- `core.compression` and `core.fsync` change nothing: bgit compresses in one way and always waits for the disk.
+- Git warns about line endings also for a file written in the same second as the index. bgit does so only when the file is newer.
 - On a Mac, `restore` keeps the folder's spelling of a name, `Foo` for a saved `foo`. Git also changes the spelling.
 - Where a link stands in a submodule's place, `status` answers and Git stops.
 - `fetch`, `pull` and a `file://` clone from another person's folder need `safe.directory`, and are refused when that folder holds a link among its pieces.
 - With a failing disk or an unreadable `HEAD`, a command can say that nothing was changed after its work was done. Nothing was broken in 7,056 such runs, and none said it had worked when it had not.
-- A `branch -m` killed at one step leaves the branch's reflog aside until the next bgit command puts it back.
+- `branch -m` keeps the branch at every step when it is killed. Git, killed at 7 to 10 of its 25 to 29 steps, leaves it without the branch under either name.
+- `commit` does not start `git maintenance` in the background.
 
 **Other versions of Git**
 

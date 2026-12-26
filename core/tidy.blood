@@ -64,14 +64,14 @@ priv fn note(v: bgit.vault.Vault, mut s: Seen, old: bgit.Id, new: bgit.Id, name:
     let at: u64 = 0
     let near: u64 = 0
     while at < mine.len() {
-        let e = bgit.compare.row(mine, mut at)
-        if e.mode == 0 || (e.mode >> 12) == 14 { continue }
+        let e = bgit.compare.row(mine, mut at)?
+        if (e.mode >> 12) == 14 { continue }
         let id = bgit.Id.at(mine, e.end + 1)
         let was = bgit.NONE
         let k = near
         let turns: u64 = 0
         while k < theirs.len() && turns < 6 {
-            let f = bgit.compare.row(theirs, mut k)
+            let f = bgit.compare.row(theirs, mut k)?
             turns += 1
             if theirs.view_range(f.name, f.end).eq(mine.view_range(e.name, e.end)) {
                 was = bgit.Id.at(theirs, f.end + 1)
@@ -269,10 +269,10 @@ priv struct Proved {
 }
 
 priv fn ordered(dir: str, orders: Vec<(str, Vec<u8>)>) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
-    for one in orders { bgit.shelf.place("$dir/${one.0}.rev", "$dir/tmp_rev_bgit_${bgit.mark.leaf(dir)}", one.1, .Ordered)? }
+    for one in orders { bgit.shelf.place("$dir/${one.0}.rev", bgit.mark.draft(dir, "tmp_rev_"), one.1, .Ordered)? }
 }
 
-priv fn prove(repo: git.Repo, all: bool) -> Proved needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+priv fn prove(repo: git.Repo, all: bool, few: bool) -> Proved needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
     let dir = repo.packs_dir()
     let v = bgit.vault.open_own(repo.objects_dir())?
     defer bgit.vault.close(move v)
@@ -282,7 +282,7 @@ priv fn prove(repo: git.Repo, all: bool) -> Proved needs { std.sys.Fs, std.tasks
     for k in 0..v.count() {
         let p = v.pack(k)
         let there = listed.remove(p.name)
-        let stays = p.name.starts_with(".") || (!all && p.bytes().len() > 1_073_741_824) || std.sys.Fs.exists("$dir/${p.name}.keep")?
+        let stays = few || p.name.starts_with(".") || (!all && p.bytes().len() > 1_073_741_824) || std.sys.Fs.exists("$dir/${p.name}.keep")?
         if stays && !there { continue }
         let order = p.proven()?
         if stays { continue }
@@ -324,37 +324,24 @@ priv fn forget_index(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     for e in std.sys.Fs.list(dir)? { if e.kind is .File && listing(dir, e.name)? { bgit.guard.gone("$dir/${e.name}")? } }
 }
 
-priv const FRESH: i64 = 600_000_000_000
-priv const AHEAD: i64 = 60_000_000_000
-
-priv fn standing(dir: str, ours: str) -> (Vec<str>, str) needs { std.sys.Fs, std.sys.Clock } fails { bgit.Refusal } {
+priv fn standing(dir: str, ours: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Refusal } {
     let packs: Vec<str> = []
-    let writing = ""
-    for e in bgit.disk.list(dir)? {
-        if e.name.starts_with("pack-") && e.name.ends_with(".pack") && e.name != "$ours.pack" { packs.push(e.name.clone()) }
-        if (e.name.starts_with(".tmp-") || e.name.starts_with("tmp_")) && !e.name.contains("_bgit_") {
-            let now = std.sys.Clock.wall().ns
-            let at = try { std.sys.Fs.stat("$dir/${e.name}")?.modified.ns } catch { std.sys.IoError { .. } => now }
-            let age = now - at
-            if age > 0 - AHEAD && age < FRESH { writing = "$dir/${e.name} was written ${std.num.max(age, 0) / 1_000_000_000} seconds ago" }
-        }
-    }
+    for e in bgit.disk.list(dir)? { if e.name.starts_with("pack-") && e.name.ends_with(".pack") && e.name != "$ours.pack" { packs.push(e.name.clone()) } }
     packs.sort()
-    (packs, writing)
+    packs
 }
 
-priv fn others(writing: str) -> bgit.Refusal {
-    let why = if writing.is_empty() { "another program is repacking here, so nothing was removed; try again when it has finished" } else { "$writing, so git may be repacking here and nothing was removed; if nothing is running, remove that file or try again ten minutes after it was written" }
-    bgit.Refusal { code: "busy", message: why }
-}
+priv fn others() -> bgit.Refusal { bgit.Refusal { code: "busy", message: "another program is repacking here, so nothing was removed; try again when it has finished" } }
 
-pub fn run(repo: git.Repo, held: std.os.Fd, all: bool) -> Report needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+pub fn run(repo: git.Repo, all: bool) -> Report needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } { gathered(repo, all, false)? }
+
+pub fn loose(repo: git.Repo) -> Report needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } { gathered(repo, false, true)? }
+
+priv fn gathered(repo: git.Repo, all: bool, few: bool) -> Report needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     for e in bgit.disk.list(repo.packs_dir())? { if e.name.ends_with(".promisor") { fail bgit.Refusal { code: "unsupported", message: "this repository is a partial copy, which bgit does not tidy" } } }
     if bgit.disk.list("${repo.packs_dir()}/multi-pack-index.d")?.len() > 0 { fail bgit.Refusal { code: "unsupported", message: "this repository keeps a list of its packs in several parts (multi-pack-index.d), which bgit does not tidy; use git for this one" } }
-    bgit.guard.left_behind(repo.packs_dir())?
-    let (stood, writing) = standing(repo.packs_dir(), "")?
-    if !writing.is_empty() { fail others(writing) }
-    let Proved { sure, orders } = prove(repo, all)?
+    let stood = standing(repo.packs_dir(), "")?
+    let Proved { sure, orders } = prove(repo, all, few)?
     let v = bgit.vault.open_own(repo.objects_dir())?
     defer bgit.vault.close(move v)
     for one in orders { for k in 0..v.count() { if v.pack(k).name == one.0 { v.reorder(k, one.1.clone()) } } }
@@ -528,7 +515,7 @@ pub fn run(repo: git.Repo, held: std.os.Fd, all: bool) -> Report needs { std.sys
     }
     let dir = repo.packs_dir()
     std.sys.Fs.make_dir_all(dir)?
-    let (path, fd) = bgit.guard.own("$dir/tmp_pack_bgit_${bgit.mark.leaf(dir)}")?
+    let (path, fd) = bgit.guard.own(bgit.mark.draft(dir, "tmp_pack_"))?
     let wrote = try lay(v, path, fd, rows, small, final)
     std.sys.Fs.close_quiet(move fd)
     match wrote {
@@ -568,20 +555,16 @@ pub fn run(repo: git.Repo, held: std.os.Fd, all: bool) -> Report needs { std.sys
         ordered(dir, orders)?
         return report
     }
-    let (now, busy) = standing(dir, "")?
-    if !busy.is_empty() || now != stood {
+    if standing(dir, "")? != stood {
         std.sys.Fs.remove(path) ?? ()
-        fail others(busy)
+        fail others()
     }
     let had = bgit.guard.holding(dir)
     defer bgit.guard.release(dir, had)
     let name = bgit.fetch.set_down(repo, path, sum.hex(), index.clone(), order)?
     report.after = size
     if !holds_all(dir, name, index)? { fail harm("the new pack could not be opened in its place, so the old ones were left alone") }
-    let quiet_git = bgit.refs.lock_file(repo, held, "${repo.objects_dir()}/maintenance")?
-    defer bgit.refs.unlock(held, quiet_git)
-    let (later, still_busy) = standing(dir, name)?
-    if !still_busy.is_empty() || later != stood.filter({ one => one != "$name.pack" }) { fail others(still_busy) }
+    if standing(dir, name)? != stood.filter({ one => one != "$name.pack" }) { fail others() }
     forget_index(dir)?
     for old in used {
         if old == name || std.sys.Fs.exists("$dir/$old.keep")? { continue }

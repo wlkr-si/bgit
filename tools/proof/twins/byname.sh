@@ -195,10 +195,9 @@ GIT_AUTHOR_NAME="$(printf "Jos\351")" $G commit -qm n
 === check amend-signed-shape state
 seed; echo n>f; git commit -qam n; echo o>f; git add f; $G commit -q --amend --no-edit; git cat-file commit HEAD
 
-=== refuse branch-list-name
-seed
---- then
-$G branch --list topic
+=== check branch-list-name state
+{ seed; } >/dev/null 2>&1
+$G branch --list topic 2>&1; echo rc=$?
 
 === refuse branch-remote-name
 seed

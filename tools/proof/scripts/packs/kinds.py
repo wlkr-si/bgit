@@ -26,7 +26,7 @@ def files(d):
     for r,ds,fs in os.walk(d):
         for f in fs:
             p=os.path.join(r,f)
-            if f!='bgit.lock' and not f.startswith('bgit-draft-') and not f.endswith('.rev'): out[os.path.relpath(p,d)]=open(p,'rb').read()
+            if not f.endswith('.rev'): out[os.path.relpath(p,d)]=open(p,'rb').read()
     return out
 def gitdir(d): return d+'/.git' if os.path.isdir(d+'/.git') else d
 def sound(d):

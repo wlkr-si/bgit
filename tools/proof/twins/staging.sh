@@ -159,10 +159,10 @@ seed; mkdir -p "app/[id]"; echo p > "app/[id]/page.tsx"; git add .; git commit -
 seed; echo x > d; git add d; git commit -qm d; git switch -qc o; git rm -q d; mkdir -p d/x; echo a > d/a; echo y > d/x/y; git add d; git commit -qm dir; git switch -q main; "$G" switch o; rc
 
 === check interrupted-commit state
-seed; echo e > f; printf "#!/bin/sh\nsleep 1\n" > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; if [ "$G" = git ]; then timeout -s INT 0.4 git commit -qam x; else timeout -s INT 0.4 "$G" commit -qam x; fi; sleep 1.2; ls .git | grep lock$ | grep -v bgit.lock; git add f; rc
+seed; echo e > f; printf "#!/bin/sh\nsleep 1\n" > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; if [ "$G" = git ]; then timeout -s INT 0.4 git commit -qam x; else timeout -s INT 0.4 "$G" commit -qam x; fi; sleep 1.2; ls .git | grep lock$; git add f; rc
 
 === check interrupted-term state
-seed; echo e > f; printf "#!/bin/sh\nsleep 1\n" > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; timeout -s TERM 0.4 "$G" commit -qam x; sleep 1.2; ls .git | grep lock$ | grep -v bgit.lock; git add f; rc
+seed; echo e > f; printf "#!/bin/sh\nsleep 1\n" > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; timeout -s TERM 0.4 "$G" commit -qam x; sleep 1.2; ls .git | grep lock$; git add f; rc
 
 === check config-one-line state
 seed; printf "[core] autocrlf = true\n" >> .git/config; printf "a\r\nb\r\n" > n; "$G" add n; rc; git show :n | od -c
@@ -191,10 +191,9 @@ seed; git switch -qc o; echo o > d; git add .; git commit -qm o; git switch -q m
 === check empty-dirs-inside state
 seed; mkdir d; echo 1 > d/a; git add .; git commit -qm d; git switch -qc o; git rm -rq d; echo file > d; git add d; git commit -qm f; git switch -q main; mkdir d/empty; "$G" switch o; rc
 
-=== refuse ignored-in-dir
-seed; echo "*.o" > .gitignore; mkdir d; echo 1 > d/a; git add .; git commit -qm d; git switch -qc o; git rm -rq d; echo file > d; git add d; git commit -qm f; git switch -q main; echo obj > d/a.o
---- then
-"$G" switch o
+=== check ignored-in-dir state
+{ seed; echo "*.o" > .gitignore; mkdir d; echo 1 > d/a; git add .; git commit -qm d; git switch -qc o; git rm -rq d; echo file > d; git add d; git commit -qm f; git switch -q main; echo obj > d/a.o; } >/dev/null 2>&1
+"$G" switch o 2>&1; echo rc=$?
 
 === check status-folder-over-file state
 seed; rm f; mkdir f; echo 1 > f/x; "$G" status --porcelain; rc
@@ -365,8 +364,8 @@ seed; mkdir d; echo n > n; cd d
 --- then
 "$G" add ":/"
 
-=== check parallel-add state
-seed; for i in $(seq 1 25); do echo $i > p$i; done; for i in $(seq 1 25); do if [ "$G" = git ]; then git add p$i; else "$G" add p$i & fi; done; wait; git ls-files | wc -l
+=== hold parallel-add
+seed; for i in $(seq 1 25); do echo $i > p$i; done; for i in $(seq 1 25); do { "$G" add p$i 2>../said$i && echo p$i >> ../done; } & done; wait; [ -s ../done ] && [ "$(sort ../done)" = "$(git ls-files | grep p | sort)" ] && [ "$(cat ../said* | grep -c 'index\.lock is there')" = $((25 - $(wc -l < ../done))) ] && [ ! -e .git/index.lock ]
 
 === refuse filter-global-required
 seed; git config filter.lfs.clean "tr a-z A-Z"; git config filter.lfs.smudge "tr A-Z a-z"; echo "*.psd filter=lfs diff=lfs merge=lfs -text" > .gitattributes; echo hello > a.psd
@@ -385,3 +384,24 @@ seed; git switch -qc o; mkdir d; echo theirs > d/a; git add d; git commit -qm d;
 seed; mkdir "sp ace"; echo 1 > "sp ace/a
 b"; echo 2 > "back\\slash"; echo 3 > "-dash"; echo 4 > "trail "; echo 5 > "ta	b"; echo 6 > "q\"q"; echo 7 > ":colon"; echo 8 > "é"; "$G" add -A; rc; git status --porcelain; git commit -qm n; echo z > "back\\slash"; echo z > "sp ace/a
 b"; "$G" status --porcelain; "$G" restore .; rc
+
+=== check other-letters state
+seed; mkdir -p dé/ü; printf 'x\n' > dé/ü/ñ; printf 'y\n' > ä; printf 'z\n' > 日本; "$G" add ä; rc; "$G" add dé/ü/ñ 日本; rc; "$G" commit -m 'Grüße aus 日本' -- ä; rc; "$G" switch -c zweï; rc; "$G" branch; "$G" restore --staged dé; rc; "$G" checkout HEAD -- ä; rc; "$G" add -u nö 2>&1; rc
+
+=== check known-to-git state
+seed; echo a > a; echo b > b; mkdir d; "$G" add -u a b 2>&1; echo $?; "$G" add -u a nope 2>&1; echo $?; "$G" add -u f a 2>&1; echo $?; "$G" add -u d 2>&1; echo $?
+
+=== check touched state
+seed; echo one > one; git add one; git commit -qm one; touch -t 202001010000 one; "$G" checkout one 2>&1; rc; git diff-files; touch -t 202001020000 one; "$G" restore .; rc; git diff-files; touch -t 202001030000 one; echo x > f; "$G" commit -m two f; rc; git diff-files; touch -t 202001040000 one; "$G" checkout HEAD one 2>&1; rc; git diff-files; touch -t 202001050000 one; "$G" add one; rc; git diff-files; touch -t 202001060000 one; "$G" add -u; rc; git diff-files
+
+=== check nothing-to-commit state
+seed; "$G" commit -m none 2>&1; rc; cat .git/COMMIT_EDITMSG; "$G" commit -m again f 2>&1; rc; cat .git/COMMIT_EDITMSG; echo n > n; "$G" commit -m third -- f 2>&1; rc; ls .git
+
+=== check form-of-index state
+seed; mkdir -p left/deep right; echo a > left/a; echo b > left/deep/b; echo c > right/c; rm .git/index; "$G" -c index.version=4 add -A; rc; head -c 8 .git/index | od -c; git fsck; git ls-files -s; echo d > left/deep/d; "$G" add left; head -c 8 .git/index | od -c; git ls-files -s; rm .git/index; "$G" -c feature.manyFiles=true add -A; head -c 8 .git/index | od -c; tail -c 20 .git/index | od -c; git ls-files -s; "$G" commit -qm x; git ls-files -s; git fsck
+
+=== check shut-objects state
+seed; echo new > new; chmod -R a-w .git/objects; "$G" add new 2>&1; echo $?; echo f >> f; "$G" add f 2>&1; echo $?; chmod -R u+w .git/objects; git add f; chmod -R a-w .git/objects; "$G" commit -m w 2>&1; echo $?; chmod -R u+w .git/objects
+
+=== check empty-submodule state
+seed; git init -q sub; (cd sub; echo z > z; git add z; git commit -qm z); git add sub 2>/dev/null; git commit -qm sub; rm -rf sub/.git sub/z; (cd sub; "$G" add . 2>&1; echo $?; "$G" add ../f 2>&1; echo $?)

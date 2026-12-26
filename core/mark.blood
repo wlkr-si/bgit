@@ -1,12 +1,103 @@
 namespace bgit.mark
 
-pub shareable service Mark {
-    fn run() -> str;
+pub struct Made {
+    path: str
+    dev: u64
+    inode: u64
 }
 
-pub layer Mark.At(word: str): Mark {
-    fn run() -> str { word.clone() }
+pub struct Kept {
+    list: Vec<Made>
+    over: bool
 }
+
+pub shareable service Mark {
+    fn run() -> str;
+    fn make(path: str, mode: u32) -> std.os.Fd fails { std.sys.IoError };
+    fn settle(from: str, to: str) fails { std.sys.IoError };
+    fn shift(from: str, to: str) fails { std.sys.IoError };
+    fn adopt(path: str);
+    fn mine(path: str) -> bool;
+    fn leave(path: str);
+    fn drop(path: str);
+    fn halt();
+    fn deafen(on: bool);
+    fn deaf() -> bool;
+}
+
+priv fn seen(path: str) -> Made needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        Made { path: path.clone(), dev: st.dev, inode: st.inode }
+    } catch { std.sys.IoError { .. } => Made { path: path.clone(), dev: 0, inode: 0 } }
+}
+
+priv fn undone(one: Made) -> bool needs { std.sys.Fs } {
+    let now = seen(one.path)
+    if now.inode == 0 || now.inode != one.inode || now.dev != one.dev { return true }
+    let gone: Option<()> = try std.sys.Fs.remove(one.path)
+    gone.is_some()
+}
+
+priv fn opened(mut k: Kept, path: str, mode: u32) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if k.over { return .None }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, mode)?
+    k.list.push(seen(path))
+    .Some(move fd)
+}
+
+priv fn moved(mut k: Kept, from: str, to: str, held: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if k.over { return false }
+    std.sys.Fs.rename(from, to)?
+    k.list.retain { one => one.path != from }
+    if held { k.list.push(seen(to)) }
+    true
+}
+
+priv fn never() needs { std.sys.Clock } { while true { std.sys.Clock.sleep(std.time.seconds(1)) } }
+
+pub layer Mark.At(word: str, move made: std.sync.Mutex<Kept>, move shut: std.sync.Atomic<bool>): Mark needs { std.sys.Fs, std.sys.Clock } {
+    fn run() -> str { word.clone() }
+    fn make(path: str, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        loop {
+            let got = made.with { mut k => opened(mut k, path, mode)? }
+            match move got {
+                .Some(fd) => return fd,
+                .None => never(),
+            }
+        }
+    }
+    fn settle(from: str, to: str) fails { std.sys.IoError } {
+        if !made.with({ mut k => moved(mut k, from, to, false)? }) { never() }
+    }
+    fn shift(from: str, to: str) fails { std.sys.IoError } {
+        if !made.with({ mut k => moved(mut k, from, to, true)? }) { never() }
+    }
+    fn adopt(path: str) {
+        made.with { mut k =>
+            k.list.retain { one => one.path != path }
+            k.list.push(seen(path))
+        }
+    }
+    fn mine(path: str) -> bool {
+        let now = seen(path)
+        made.with { mut k => now.inode != 0 && k.list.any({ one => one.inode == now.inode && one.dev == now.dev }) }
+    }
+    fn leave(path: str) { made.with { mut k => k.list.retain { one => one.path != path } } }
+    fn drop(path: str) {
+        made.with { mut k => k.list.retain { one => one.path != path || !undone(one) } }
+    }
+    fn halt() {
+        made.with { mut k =>
+            while k.list.try_pop() is .Some(one) { let _ = undone(one) }
+            k.over = true
+        }
+    }
+    fn deafen(on: bool) { shut.store(on, std.sync.Ordering.Release) }
+    fn deaf() -> bool { shut.load(std.sync.Ordering.Acquire) }
+}
+
+pub fn none() -> std.sync.Mutex<Kept> { std.sync.Mutex.new(Kept { list: [], over: false }) }
 
 pub fn told(name: str, nonce: str) -> str {
     let out: Vec<u8> = []
@@ -20,41 +111,16 @@ pub fn told(name: str, nonce: str) -> str {
 
 pub fn run() -> str needs { Mark } { Mark.run() }
 
-pub fn host() -> str needs { Mark } {
-    let all = Mark.run()
-    all[0..all.find("+") ?? all.len()].clone()
-}
-
 pub fn leaf(seed: str) -> str needs { std.sys.Fs, Mark } {
     let (_, nonce) = std.sys.Fs.temp_seed(seed)
     "${Mark.run()}+$nonce"
 }
 
-pub fn from_here(name: str, lead: str) -> bool needs { Mark } {
-    let here = host()
-    here != "unknown" && name.contains("$lead$here+")
-}
+priv const LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
-pub fn scratch(name: str) -> bool needs { Mark } {
-    let here = host()
-    if here == "unknown" { return false }
-    for kind in ["pack", "idx", "rev", "keep", "obj", "graph"] {
-        let lead = "tmp_${kind}_bgit_$here+"
-        if !name.starts_with(lead) { continue }
-        let rest = name[lead.len()..name.len()]
-        let cut = rest.find("+") ?? 0
-        if cut != 12 { return false }
-        for i in 0..rest.len() { if (rest.byte(i) < '0' || rest.byte(i) > '9') && i != cut && rest.byte(i) != '_' { return false } }
-        return true
-    }
-    false
-}
-
-pub fn maker(name: str, lead: str) -> Option<str> {
-    let at = name.find(lead) ?? name.len()
-    if at == name.len() { return .None }
-    let rest: str = name[at + lead.len()..name.len()].clone()
-    let end = rest.find("+") ?? rest.len()
-    if end == rest.len() { return .None }
-    .Some(rest[0..end].clone())
+pub fn draft(dir: str, start: str) -> str needs { std.sys.Fs, Mark } {
+    let sum = std.crypto.sha1(leaf(dir))
+    let word: Vec<u8> = []
+    for i in 0u64..6u64 { word.push(LETTERS.byte(sum[i].to_u64() % LETTERS.len())) }
+    "$dir/$start${std.text.from_utf8_lossy(word)}"
 }

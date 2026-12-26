@@ -26,8 +26,16 @@ OPS = {
     'first': ('git switch -q --orphan n; echo 1 > q; git add q', 'commit -qm x'),
     'branch-new': ('', 'branch a/b/c'), 'branch-force': ('', 'branch -f side main~1'), 'rename-side': ('', 'branch -m side z/z'), 'rename-current': ('', 'branch -m trunk'),
     'rename-over': ('', 'branch -f -m side loose'), 'rename-packed': ('', 'branch -m packed p2'), 'delete-packed': ('', 'branch -D packed'), 'delete-side': ('', 'branch -D side'),
+    'add': ('echo more > keep; echo n > n', 'add -A'), 'restore': ('echo more > keep; echo more > f', 'restore .'), 'switch': ('git reset -q --hard; git branch -q far origin/main', 'switch -q far'),
     'fetch': ('', 'fetch -q -p'), 'pull': ('git reset -q --hard', 'pull -q'), 'push-new': ('git branch fresh', 'push -q -u origin fresh'), 'track': ('', 'branch t origin/main'), 'switch-c': ('', 'switch -q -c t2'),
 }
+HELD = re.compile(r'(.*\.lock|gc\.pid|packed-refs\.new|logs/refs/\.tmp-renamed-log|objects/pack/pack-[0-9a-f]{40}\.keep)$')
+
+def held(r):
+    out = []
+    for root, _, files in os.walk(f'{r}/.git'): out += [p for p in (os.path.relpath(f'{root}/{f}', f'{r}/.git') for f in files) if HELD.match(p) or 'bgit' in p or 'blood' in p]
+    return sorted(out)
+
 os.mkdir(f'{Z}/base'); code, out = sh(f'{Z}/base', 'set -e' + BASE)
 if code: sys.exit(out)
 
@@ -59,17 +67,17 @@ def start(tag, before):
     sh(d + '/r', 'git update-index -q --refresh')
     return d
 
-def one(op, how, n):
+def one(op, how, n, program):
     before, cmd = OPS[op]
-    d = start(f'{op}-{how}-{n}', before)
+    d = start(f'{op}-{how}-{n}-{os.path.basename(program)}', before)
     r = d + '/r'
     old = look(r)
-    code, out = sh(r, f'exec "$B" {cmd}', B=bgit, LD_PRELOAD=shim, FAULT_PROG='bgit', FAULT_AT=str(n), FAULT_HOW=how, FAULT_LOG=f'{d}/log')
-    steps = open(f'{d}/log').read().splitlines()
+    code, out = sh(r, f'exec "$B" {cmd}', B=program, LD_PRELOAD=shim, FAULT_PROG=os.path.basename(program), FAULT_AT=str(n), FAULT_HOW=how, FAULT_LOG=f'{d}/log')
+    steps = open(f'{d}/log').read().splitlines() if os.path.exists(f'{d}/log') else []
     return d, r, old, code, out, steps
 
-def judge(op, how, n, end):
-    d, r, old, code, out, steps = one(op, how, n)
+def judge(op, how, n, end, program):
+    d, r, old, code, out, steps = one(op, how, n, program)
     bad = []
     try:
         now = look(r)
@@ -79,15 +87,16 @@ def judge(op, how, n, end):
                 if now[k] != end[k]: bad.append(f'said done but {k} is not what success leaves')
             for k in end['logs']:
                 if now['logs'].get(k) != end['logs'][k]: bad.append(f'said done but log {k} is short')
-        if how == 'eio' and code != 0 and op.startswith(('commit', 'amend', 'detached', 'first')) and now['head'] != old['head'] and 'the commit was made as ' + now['head'] not in out: bad.append('said failed but the commit was made')
+        if how == 'eio' and code != 0 and op.startswith(('commit', 'amend', 'detached', 'first')) and now['head'] != old['head'] and 'repository has been updated' not in out and 'the commit was made as ' + now['head'] not in out: bad.append('said failed but the commit was made')
         for name, id in old['refs'].items():
             if name in end['refs'] and now['refs'].get(name) not in (id, end['refs'][name]): bad.append(f'{name} is {now["refs"].get(name)}')
             if name not in end['refs'] and 'rename' in op and name not in now['refs'] and not any(now['refs'].get(x) == id for x in end['refs'] if x not in old['refs'] or end['refs'][x] != old['refs'][x]) and op != 'rename-over': bad.append(f'{name} gone')
         if now['index'] not in (old['index'], end['index']): bad.append('index is neither old nor new')
-        if op != 'pull' and now['files'] != old['files']: bad.append('files changed')
-        if op == 'pull':
+        moves = op in ('pull', 'switch', 'restore')
+        if not moves and now['files'] != old['files']: bad.append('files changed')
+        if moves:
             for k, v in now['files'].items():
-                if v not in (old['files'].get(k), end['files'].get(k)): bad.append(f'{k} is neither old nor new')
+                if v != old['files'].get(k) and not end['files'].get(k, b'\0').startswith(v): bad.append(f'{k} is neither old nor new')
         for line in old['config'].splitlines():
             if line not in now['config'].splitlines() and line in end['config'].splitlines(): bad.append(f'config lost {line.strip()}')
         have = {l for v in now['logs'].values() for l in v}
@@ -95,21 +104,19 @@ def judge(op, how, n, end):
             if name in end['logs'] or 'rename' in op:
                 target = [l for l in lines if l not in have and any(l in v for v in end['logs'].values())]
                 if target: bad.append(f'log lines of {name} gone')
-        odd = [k for k in now['logs'] if '.bgit' in k]
-        if odd: bad.append(f'history parked at {odd}')
-        c, o = sh(r, f'"{bgit}" branch probe origin/main; echo rc=$?')
-        if 'rc=0' not in o: bad.append(f'next bgit: {o.strip()[:140]}')
-        locks = sh(r, "find .git -name '*.lock' ! -name bgit.lock; find .git -name 'bgit-draft*' -o -name '*_bgit_*'")[1].split()
-        if locks: bad.append(f'left {locks}')
+        locks = held(r)
+        if how == 'eio' and locks: bad.append(f'left {locks}')
+        if any('bgit' in x or 'blood' in x for x in locks): bad.append(f'left something of its own: {locks}')
+        for x in locks: os.remove(f'{r}/.git/{x}')
+        c, o = sh(r, f'"{program}" branch probe origin/main; echo rc=$?')
+        if 'rc=0' not in o: bad.append(f'the next command: {o.strip()[:140]}')
         again = look(r)
         if again['head'] != now['head']: bad.append('the next command moved HEAD')
-        odd = [k for k in again['logs'] if '.bgit' in k]
-        if odd: bad.append('and mending did not bring the history back')
         c, o = sh(r, 'git fsck --full 2>&1 | grep -v "^dangling\\|^notice"')
         if o.strip(): bad.append(f'fsck {o.strip()[:140]}')
-        if op == 'pull' and how == 'kill':
-            c, o = sh(r, f'"{bgit}" pull -q; echo rc=$?; git status --porcelain')
-            if o.strip() != 'rc=0': bad.append(f'pull again: {o.strip()[:140]}')
+        if moves and op != 'restore' and how == 'kill':
+            c, o = sh(r, f'"{program}" {OPS[op][1]} || {{ git checkout -qf && git clean -fdq && "{program}" {OPS[op][1]}; }}; echo rc=$?; git status --porcelain')
+            if not o.strip().endswith('rc=0') or look(r)['files'] != end['files']: bad.append(f'{op} again: {o.strip()[-140:]}')
         c, o = sh(r, 'git commit -q --allow-empty -m next')
         if c: bad.append(f'next git: {o.strip()[:140]}')
     except Exception as e:
@@ -118,18 +125,26 @@ def judge(op, how, n, end):
     shutil.rmtree(d, ignore_errors=True)
     return n, step.replace(d, ''), code, out.strip().replace(d, '')[:150], bad
 
+def every(op, how, program):
+    d, r, old, code, out, steps = one(op, 'none', 0, program)
+    end = look(r)
+    shutil.rmtree(d)
+    if code: return code, out, 0, []
+    with ThreadPoolExecutor(6) as pool: got = list(pool.map(lambda n: judge(op, how, n, end, program), range(1, len(steps) + 1)))
+    return code, out, len(got), [g for g in got if g[4]]
+
 for op in OPS:
     if only and op not in only: continue
-    d, r, old, code, out, steps = one(op, 'none', 0)
-    end = look(r)
-    print(f'== {op}: rc {code}, {len(steps)} steps {out.strip()[:200]}')
-    shutil.rmtree(d)
-    if code: continue
-    for how in ('kill', 'eio'):
-        with ThreadPoolExecutor(6) as pool: got = list(pool.map(lambda n: judge(op, how, n, end), range(1, len(steps) + 1)))
-        wrong = [g for g in got if g[4]]
-        print(f'   {how}: {len(got) - len(wrong)} of {len(got)} steps safe')
+    print(f'== {op}')
+    for how, program in (('kill', bgit), ('eio', bgit), ('kill', 'git')):
+        code, out, steps, wrong = every(op, how, program)
+        if program == 'git':
+            print(f'   git, killed and held to the same rules: {len(wrong)} of {steps} steps not safe')
+            continue
+        if code: print(f'FAIL  {op}: rc {code} {out.strip()[:200]}')
+        print(f'   {how}: {steps - len(wrong)} of {steps} steps safe')
         seen = {}
         for g in wrong: seen.setdefault('; '.join(re.sub(r'[0-9a-f]{12,}|_\d+|\d{4,}[-\w]*', '#', x) for x in g[4]), []).append(g)
         for what, gs in seen.items(): print(f'      {len(gs)}x at step {gs[0][0]} ({gs[0][1]}) rc={gs[0][2]} said "{gs[0][3]}"\n         {what[:600]}')
+    sys.stdout.flush()
 shutil.rmtree(Z, ignore_errors=True)

@@ -6,7 +6,7 @@ c() { "$G" "$@"; echo "rc $?"; }
 after() {
   echo "== after"; git status --porcelain -uall --ignored; git ls-files -s; git symbolic-ref -q HEAD || git rev-parse HEAD
   find . -path ./.git -prune -o -print | sort | while read -r p; do if [ -L "$p" ]; then echo "$p -> $(readlink "$p")"; elif [ -f "$p" ]; then echo "$p: $(head -c 60 "$p" | od -An -c | tr -s ' ' | head -2 | tr -d '\n')"; else echo "$p/"; fi; done
-  ls .git | grep -E "lock$|bgit-(new|draft|switching|names)" | grep -v '^bgit.lock'
+  ls .git | grep -E "lock$|bgit"
 }
 export N="\\\\"
 
@@ -166,26 +166,23 @@ git init -q -b main .
 c status --porcelain; c add -A
 after
 
-=== refuse f-untracked-in-way
+=== check f-untracked-in-way state
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; git switch -qc o; echo n > n; mkdir e; echo e > e/e; git add .; git commit -qm o; git switch -q main; echo MINE > n; echo MINE > e
 } >/dev/null 2>&1
---- then
-"$G" checkout -f o
+"$G" checkout -f o 2>&1; echo rc=$?
 
-=== refuse f-untracked-dir-in-way
+=== check f-untracked-dir-in-way state
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; git switch -qc o; echo n > n; git add .; git commit -qm o; git switch -q main; mkdir n; echo MINE > n/mine
 } >/dev/null 2>&1
---- then
-"$G" checkout -f o
+"$G" checkout -f o 2>&1; echo rc=$?
 
-=== refuse f-parent-is-file
+=== check f-parent-is-file state
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; rm -r d; echo MINE > d
 } >/dev/null 2>&1
---- then
-"$G" checkout -f
+"$G" checkout -f 2>&1; echo rc=$?
 
 === refuse f-parent-is-file-restore
 git init -q -b main .
@@ -201,12 +198,11 @@ git init -q -b main .
 c checkout -f; git fsck --lost-found | wc -l
 after
 
-=== refuse f-conflict
+=== check f-conflict state
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; git switch -qc o; echo o > f; git commit -qam o; git switch -q main; echo b > f; git commit -qam m; git merge o
 } >/dev/null 2>&1
---- then
-"$G" checkout -f o
+"$G" checkout -f o 2>&1; echo rc=$?
 
 === refuse f-ita
 git init -q -b main .
@@ -222,19 +218,17 @@ git init -q -b main .
 c checkout -f; ls -l f | cut -c1-10
 after
 
-=== refuse f-folder-of-ignored
+=== check f-folder-of-ignored state
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; echo '*.o' > .gitignore; git add .; git commit -qm i; rm f; mkdir f; echo obj > f/a.o
 } >/dev/null 2>&1
---- then
-"$G" checkout -f
+"$G" checkout -f 2>&1; echo rc=$?
 
-=== refuse ignored-dir-in-way
+=== check ignored-dir-in-way state
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; git switch -qc o; echo n > build; git add .; git commit -qm o; git switch -q main; echo build > .gitignore; mkdir build; echo obj > build/x
 } >/dev/null 2>&1
---- then
-"$G" switch o
+"$G" switch o 2>&1; echo rc=$?
 
 === check ignored-dir-same
 git init -q -b main .

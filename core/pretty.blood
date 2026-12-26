@@ -17,6 +17,7 @@ pub struct Person {
     pub stamp: Span = Span { a: 0, b: 0 }
     pub late: bool = false
     pub far: Span = Span { a: 0, b: 0 }
+    pub known: bool = false
 }
 
 pub struct Parts {
@@ -25,6 +26,9 @@ pub struct Parts {
     pub author: Person
     pub committer: Person
     pub message: u64
+    pub end: u64
+    pub odd: bool
+    pub people: Vec<(bool, Person)>
     pub latin: u64
     pub foreign: bool
     pub listed: bool
@@ -82,7 +86,7 @@ pub fn person(data: [u8], from: u64, to: u64) -> Person {
     let last = to
     while last > shut && data[last - 1] != '>' { last -= 1 }
     let at = last
-    while at < to && data[at] == ' ' { at += 1 }
+    while at < to && bgit.blank(data[at]) { at += 1 }
     let digits = at
     let time: u64 = 0
     let late = false
@@ -91,7 +95,7 @@ pub fn person(data: [u8], from: u64, to: u64) -> Person {
         at += 1
     }
     let stamp = Span { a: digits, b: at }
-    while at < to && data[at] == ' ' { at += 1 }
+    while at < to && bgit.blank(data[at]) { at += 1 }
     let minus = at < to && data[at] == '-'
     let signed = at > stamp.b && at < to && (data[at] == '-' || data[at] == '+')
     let sign = at
@@ -99,13 +103,14 @@ pub fn person(data: [u8], from: u64, to: u64) -> Person {
     let first = at
     let zone: i64 = 0
     while at < to && data[at] >= '0' && data[at] <= '9' {
-        if zone < 100000 { zone = zone * 10 + (data[at] - '0').to_i64() }
+        if zone < 2_147_483_647 { zone = zone * 10 + (data[at] - '0').to_i64() }
         at += 1
     }
+    if zone >= 2_147_483_647 { zone = 0 }
     let dated = stamp.b > stamp.a && signed && at > first
     let plain = dated && !late
     Person {
-        name: Span { a: from, b: name_end }, mail: Span { a: std.num.min(open + 1, to), b: shut }, dated, stamp, late: dated && late, far: Span { a: sign, b: at },
+        name: Span { a: from, b: name_end }, mail: Span { a: std.num.min(open + 1, to), b: shut }, dated, stamp, late: dated && late, far: Span { a: sign, b: at }, known: shut < to,
         when: bgit.when.Moment { time: if plain { time.to_i64() } else { 0 }, zone: if !plain { 0 } else if minus { -zone } else { zone } },
     }
 }
@@ -120,13 +125,19 @@ pub fn parts(data: [u8]) -> Parts fails { bgit.Refusal } {
     let latin: u64 = 0
     let foreign = false
     let listed = false
+    let odd = false
+    let lines: u64 = 0
     while at < data.len() {
         let end = std.bytes.find_byte(data, at, data.len(), '\n')
         if end == at { break }
-        if data[at..end].starts_with("author ") {
-            author = person(data, at + 7, end)
-        } else if data[at..end].starts_with("committer ") {
-            committer = person(data, at + 10, end)
+        if end == data.len() { fail bgit.Refusal { code: "damaged", message: "a version is cut short; git fsck names it" } }
+        if data[at] == 'p' && data[at..end].starts_with("parent ") && end - at != 47 { fail bgit.Refusal { code: "damaged", message: "a version is malformed: it names no version before it; git fsck names it" } }
+        if data[at..end].starts_with("author ") || data[at..end].starts_with("committer ") {
+            let own = data[at] == 'a'
+            let one = person(data, at + (if own { 7u64 } else { 10 }), end)
+            if one.known { if own { author = one } else { committer = one } }
+            if own != (lines == 0) || !one.known || lines > 1 { odd = true }
+            lines += 1
         } else if data[at..end].starts_with("encoding ") {
             let what = data[at + 9..end]
             latin = charset(what)
@@ -135,7 +146,26 @@ pub fn parts(data: [u8]) -> Parts fails { bgit.Refusal } {
         }
         at = end + 1
     }
-    Parts { tree: f.tree, parents, author, committer, message: std.num.min(at + 1, data.len()), latin, foreign, listed }
+    let message = std.num.min(at + 1, data.len())
+    let stop = std.bytes.find_byte(data, 0, data.len(), 0)
+    if stop < message { fail bgit.Refusal { code: "unsupported", message: "a version has a zero byte above its message, which no Git writes and bgit does not read; use git for this one" } }
+    if lines != 2 { odd = true }
+    Parts { tree: f.tree, parents, author, committer, message, end: stop, odd, people: if odd { crowd(data, message) } else { [] }, latin, foreign, listed }
+}
+
+priv fn crowd(data: [u8], message: u64) -> Vec<(bool, Person)> {
+    let out: Vec<(bool, Person)> = []
+    let at: u64 = 0
+    while at + 1 < message {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        let own = data[at..end].starts_with("author ")
+        if own || data[at..end].starts_with("committer ") {
+            let one = person(data, at + (if own { 7u64 } else { 10 }), end)
+            if one.known { out.push((own, one)) }
+        }
+        at = end + 1
+    }
+    out
 }
 
 priv const LATIN_2: [u16; 96] = [
@@ -289,7 +319,8 @@ priv fn body(mut out: Vec<u8>, bright: [Bright], data: [u8], from: u64, short: b
     }
 }
 
-priv fn subject(mut out: Vec<u8>, data: [u8], from: u64, join: str) -> u64 {
+priv fn subject(mut out: Vec<u8>, whole: [u8], from: u64, join: str) -> u64 {
+    let data = whole[0..std.bytes.find_byte(whole, from, whole.len(), 0)]
     let at = from
     while at < data.len() {
         let end = std.bytes.find_byte(data, at, data.len(), '\n')
@@ -418,7 +449,7 @@ pub fn render_title_at(mut out: Vec<u8>, look: Look, v: bgit.vault.Vault, h: bgi
 }
 
 pub fn render_oneline_at(mut out: Vec<u8>, look: Look, v: bgit.vault.Vault, id: bgit.Id, raw: [u8], pack: u64, place: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
-    if look.show_parents || look.listed || raw.len() < 46 || !raw.starts_with("tree ") { return render(mut out, look, v, id, raw)? }
+    if look.show_parents || look.listed || raw.len() < 46 || !raw.starts_with("tree ") || std.bytes.find_byte(raw, 0, raw.len(), 0) < raw.len() { return render(mut out, look, v, id, raw)? }
     let at: u64 = 46
     let msg = raw.len()
     while at < raw.len() {
@@ -451,15 +482,16 @@ pub fn render_oneline_at(mut out: Vec<u8>, look: Look, v: bgit.vault.Vault, id: 
 pub fn render(mut out: Vec<u8>, look: Look, v: bgit.vault.Vault, id: bgit.Id, raw: [u8]) needs { std.sys.Fs } fails { bgit.Refusal } {
     let p = parts(raw)?
     if unreadable(p, raw) || (p.foreign && !p.listed && look.kind is .Raw) { fail bgit.Refusal { code: "unsupported", message: "${id.hex()} is written in an encoding bgit does not read; use git for this one" } }
-    if impossible(look, p) { fail bgit.Refusal { code: "unsupported", message: "${id.hex()} has a date from before 1970 in its own time zone, where git stops" } }
+    if impossible(look, p) { fail bgit.Refusal { code: "unsupported", message: "${id.hex()} has a date from before 1970 in its own time zone, where git stops, or a date or a time zone no clock has" } }
     if p.latin != 0 {
-        let whole = from_latin(raw, p.latin)
+        let whole = from_latin(raw[0..p.end], p.latin)
         return compose(mut out, look, v, id, whole, grafted(look, id, parts(whole)?))
     }
-    compose(mut out, look, v, id, raw, grafted(look, id, move p))
+    compose(mut out, look, v, id, raw[0..p.end], grafted(look, id, move p))
 }
 
 priv fn impossible(look: Look, p: Parts) -> bool {
+    if p.odd && !(look.kind is .Custom { .. }) && p.people.any({ one => bgit.when.impossible(one.1.when, look.date.style) }) { return true }
     let a = p.author.when
     let c = p.committer.when
     match look.kind {
@@ -584,33 +616,33 @@ priv fn compose(mut out: Vec<u8>, look: Look, v: bgit.vault.Vault, id: bgit.Id, 
         out.push('\n')
     }
     let wide = look.kind is .Fuller
-    out.push_str(if wide { "Author:     " } else { "Author: " })
-    highlighted(mut out, look, data, p.author, 'a')
-    out.push('\n')
-    if wide {
-        out.push_str("AuthorDate: ")
-        bgit.when.shown(mut out, p.author.when, look.date, look.here)
-        out.push('\n')
-    } else if !named && !short {
-        out.push_str("Date:   ")
-        bgit.when.shown(mut out, p.author.when, look.date, look.here)
-        out.push('\n')
+    let author = if wide { "Author:     " } else { "Author: " }
+    let written = if wide { "AuthorDate: " } else if named || short { "" } else { "Date:   " }
+    let committer = if wide { "Commit:     " } else { "Commit: " }
+    let committed = if wide { "CommitDate: " } else { "" }
+    if !p.odd {
+        signed(mut out, look, data, p.author, 'a', author, written)
+        if named { signed(mut out, look, data, p.committer, 'c', committer, committed) }
     }
-    if named {
-        out.push_str(if wide { "Commit:     " } else { "Commit: " })
-        highlighted(mut out, look, data, p.committer, 'c')
-        out.push('\n')
-        if wide {
-            out.push_str("CommitDate: ")
-            bgit.when.shown(mut out, p.committer.when, look.date, look.here)
-            out.push('\n')
-        }
+    for one in p.people {
+        let (own, who) = one
+        if own { signed(mut out, look, data, who, 'a', author, written) } else if named { signed(mut out, look, data, who, 'c', committer, committed) }
     }
     let start = out.len()
     out.push('\n')
     body(mut out, look.bright, data, p.message, short, !look.listed && !short)
     settle(mut out, start)
     noted(mut out, look, id)
+}
+
+priv fn signed(mut out: Vec<u8>, look: Look, data: [u8], who: Person, kind: u8, lead: str, day: str) {
+    out.push_str(lead)
+    highlighted(mut out, look, data, who, kind)
+    out.push('\n')
+    if day.is_empty() { return }
+    out.push_str(day)
+    bgit.when.shown(mut out, who.when, look.date, look.here)
+    out.push('\n')
 }
 
 priv fn noted(mut out: Vec<u8>, look: Look, id: bgit.Id) {
@@ -633,7 +665,7 @@ priv fn gather_notes(v: bgit.vault.Vault, tree: bgit.Id, under: str, mut out: Ma
     let data = r.data.clone()
     let at: u64 = 0
     while at < data.len() {
-        let e = bgit.compare.row(data, mut at)
+        let e = bgit.compare.row(data, mut at)?
         let name = "$under${std.text.from_utf8_lossy(data.view_range(e.name, e.end))}"
         let id = bgit.Id.at(data, e.end + 1)
         if bgit.compare.is_tree(e.mode) {
@@ -945,7 +977,7 @@ priv fn hex(c: u8) -> u8 {
 
 pub fn marks(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, whole: bool) -> Map<bgit.Id, Vec<Mark>> needs { std.sys.Fs } fails { bgit.Refusal } {
     let out: Map<bgit.Id, Vec<Mark>> = Map.new()
-    let refs = bgit.names.all(repo, "refs/")?
+    let refs = bgit.names.survey(repo, "refs/")?.refs
     let branch = bgit.names.branch(repo)
     let current = if branch is .Some(b) { "refs/heads/$b" } else { "" }
     if bgit.names.read(repo, "HEAD")? is .Some(id) {
@@ -963,7 +995,10 @@ pub fn marks(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, whol
         let far = name.starts_with("refs/remotes/")
         let near = name.starts_with("refs/heads/")
         if !tag && !far && !near && name != "refs/stash" { continue }
-        if tag { id = bgit.names.peel(v, mut r, id, 0) catch { bgit.Refusal { .. } => id } }
+        if tag { id = bgit.names.peel(v, mut r, id, 0) catch { bgit.Refusal { code, message } => {
+            if code == "damaged" { fail bgit.Refusal { code: code.clone(), message: message.clone() } }
+            id
+        } } }
         let shown: str = if whole { name } else if tag { name[10..name.len()].clone() } else if far { name[13..name.len()].clone() } else if near { name[11..name.len()].clone() } else { name }
         let color: u8 = if tag { 3 } else if far { 2 } else if near { 1 } else { 4 }
         let list = out.remove(id) ?? []
@@ -973,6 +1008,7 @@ pub fn marks(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, whol
     for id in bgit.history.cuts(repo.common_dir)? {
         let list: Vec<Mark> = [Mark { name: "grafted", color: 5, head: false, tag: false }]
         let old = out.remove(id) ?? []
+        if old.len() > 0 && old[0].color == 5 { list.clear() }
         for mark in move old { list.push(move mark) }
         out.insert(id, move list)
     }
