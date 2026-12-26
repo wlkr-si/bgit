@@ -51,7 +51,7 @@ The guess is then proved. The first section starts at a known place, so its chai
 - Every change happens under one lock with a journal, so a command that was killed is tidied up by the next one.
 - A lock bgit finds is removed only when it can be nothing but bgit's own: a hard link of a draft the journal names for this machine, or a file that still holds the mark bgit wrote into it, which no other program writes. The run that made a lock also knows it by the bytes it has itself put there, but no later run takes a number, a size or any bytes as proof, so on a disk without hard links, such as FAT32 or ExFAT, a lock killed after it was filled stays and bgit names the file to delete. Version 0.1.0 left only a number, so its locks are also cleared by number, in a bare repository on a disk with hard links.
 - bgit removes or replaces only what this run made, or what a list left by an earlier run shows that bgit made. A name proves nothing. A draft is created so that it must not exist yet, and `ledger` writes down its path and inode before anything goes in. The next run clears what is on such a list and still the same file, and leaves everything else. The lists are `made` in the run's own folder `.git/bgit-desk-*`, which the journal names, and `objects/bgit-scratch` for drafts among the pieces. A clone keeps its list in the folder for temporary files.
-- Of what is stored, bgit removes only what it has just read through in another place. `gc` unpacks every pack whole, checks it against its list and finds each of its pieces in the new pack before the old one goes. `snapshot` replaces its last copy only if a checksum over the contents of every file in it still agrees, and publishes a new one only if it holds exactly the files this run made.
+- Of what is stored, bgit removes only what it has just read through in another place. `gc` unpacks every pack whole, checks it against its list and finds each of its pieces in the new pack before the old one goes. `snapshot` removes its oldest copy only if that copy still holds exactly what its list says, the newest holds all its branches lead to, and enough newer ones have passed the whole check again in the same run.
 - Every setting a command needs is read, and what a new branch will follow is worked out, before the first change. "Nothing was changed" is said only when that is so.
 - A piece found on the disk counts as saved only once it has been unpacked and agrees with its name. That is checked before a branch moves to it.
 - More than 100 new files go into one pack instead of 100 small files.
@@ -64,6 +64,15 @@ The guess is then proved. The first section starts at a known place, so its chai
 - A clone that fails takes away only the files on its list, and stops at a file it needs that something else has put there.
 - A version that holds a file name such as `../x` or `.git/config`, or two names your disk cannot tell apart, is refused before anything is written.
 
+## The server and the backup
+
+- **A push waits outside.** What arrives is stored in `objects/tmp_objdir-incoming-…`, checked there and shown there to a `pre-receive` hook. It moves in only once it is wanted, so what is refused leaves nothing behind. All of this is Git's own way.
+- **The rules are read in one place.** `rules` holds every setting of `receive` and `transfer`, what it may be, and whether bgit follows it. A name that is not in the tables stops the repository from being served.
+- **`fsck` knows the faults Git knows,** by Git's names and with Git's words. A push and a backup ask it the same.
+- **A folder counts as sent only when all of it was.** A history in which a folder goes back to an earlier state can lead round in a circle: this version leaves a folder out because its parent has it, the parent because its own parent has it, and the first because the folder on top was seen before. So `bundle` and `fetch.whole` remember a folder only if nothing under it was left out.
+- **A backup is a new folder and one rename.** Nothing is swapped, so there is no moment without a good copy. The list in a copy is in the form `sha1sum -c` reads.
+- **`snapshot` takes no lock on the server.** It reads the branches until two readings agree and only then the pieces, since a push writes them the other way round. The check afterwards shows that nothing was missed.
+
 ## Files
 
 | | |
@@ -74,6 +83,7 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `stow` `stage` `tree` `plant` `ledger` | Writing pieces, staging, trees, checking files out, what a run made |
 | `fetch` `unpack` `bundle` | The wire, indexing what arrives, packing what leaves |
 | `delta` `tidy` `chart` | Delta compression, `gc`, the commit-graph |
-| `upload` `receive` `refs` `shelf` `house` `snapshot` | The server, branches, the lock and its journal |
+| `upload` `receive` `rules` `house` `snapshot` `fsck` | The server, what a repository allows, the backup, what is wrong with a piece |
+| `refs` `shelf` | Branches and what is flushed |
 | `folder` `lay` `work` `graph` `ask` | `save`, `send`, `receive` and `recover` |
 | `settings` `config` | What the settings say, and which values Git accepts |
