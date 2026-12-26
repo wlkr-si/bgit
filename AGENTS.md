@@ -2,7 +2,7 @@
 
 Git's everyday commands in Blood, on every core, with Git's own flags and output. Read [docs/design.md](docs/design.md) before changing how anything works and [docs/proof.md](docs/proof.md) before claiming anything.
 
-- **The same bytes as Git, or a clear refusal.** Output that is nearly right is a bug. A flag, command or kind of repository bgit does not know exits 2, says so and changes nothing.
+- **The same bytes as Git, or a clear refusal.** Output that is nearly right is a bug. A flag or command bgit does not know exits 2, and a kind of repository, setting or file it does not handle exits 3. Both say so and change nothing.
 - **Pure Blood.** Never run `git` from the program. Use it beside the program to check the work.
 - **Repositories stay ordinary Git,** on disk and on the wire, so anyone can go back to `git` at any moment.
 - **Never lose a version.** Say a commit is made only when it is safely on the disk. `gc` keeps everything it finds. On the server, a forced change or a deleted branch keeps what it replaced.
@@ -15,7 +15,7 @@ Git's everyday commands in Blood, on every core, with Git's own flags and output
 - Try anything that writes on a made-up repository first.
 - Never commit addresses, machine names or anyone's data.
 
-Blood is pinned to 0.0.21. `core/` is the library and `cli/` is the command and the server.
+Blood is pinned to 0.0.21. `core/` is the library, `view/` the six reading commands, `cli/` the full command and the server, and `reader/` the program that only reads.
 
 ```sh
 tools/check                  # check, lint and build into build/bgit; run before a commit
