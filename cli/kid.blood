@@ -1,0 +1,99 @@
+namespace bgit.cli.kid
+
+pub shareable extern service Ends {
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn fcntl(fd: i32, what: i32, ...value: i32) -> i32 fails { std.os.Errno } = "fcntl";
+}
+
+pub struct Kid {
+    pub pid: i32
+    pub into: i32
+    pub out: i32
+    pub err: i32
+}
+
+@derive(Copy)
+pub enum Sip {
+    Some { n: u64 }
+    Wait
+    Over
+}
+
+priv fn pair() -> std.sys.PipePair needs { Ends, std.sys.ProcSys } fails { std.os.Errno } {
+    let p = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut p)?
+    for raw in [p.read, p.write] { let _ = Ends.fcntl(raw, std.os.F_SETFD, std.os.FD_CLOEXEC)? }
+    p
+}
+
+priv fn ready(raw: i32) needs { Ends } fails { std.os.Errno } { let _ = Ends.fcntl(raw, std.os.F_SETFL, std.os.O_NONBLOCK)? }
+
+pub fn surroundings() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.sys.Env.snapshot().entries_bytes() { out.push("${std.text.from_utf8_lossy(e.key.view_of())}=${std.text.from_utf8_lossy(e.value.view_of())}") }
+    out
+}
+
+pub fn start(program: str, words: Vec<str>, env: Vec<str>) -> Option<Kid> needs { Ends, std.sys.ProcSys } {
+    let open: Vec<i32> = []
+    let made: Option<Kid> = try {
+        let a = pair()?
+        for raw in [a.read, a.write] { open.push(raw) }
+        let b = pair()?
+        for raw in [b.read, b.write] { open.push(raw) }
+        let c = pair()?
+        for raw in [c.read, c.write] { open.push(raw) }
+        for raw in [a.write, b.read, c.read] { ready(raw)? }
+        let actions = std.sys.SpawnActions { words: [0; 12] }
+        let _ = std.sys.ProcSys.actions_init(mut actions)
+        let _ = std.sys.ProcSys.actions_dup(mut actions, a.read, 0)
+        let _ = std.sys.ProcSys.actions_dup(mut actions, b.write, 1)
+        let _ = std.sys.ProcSys.actions_dup(mut actions, c.write, 2)
+        let pid = std.sys.SpawnPid { value: 0 }
+        let ran: Result<i32, std.os.Errno> = try std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .None, words, env)
+        let _ = std.sys.ProcSys.actions_destroy(mut actions)
+        if ran? != 0 || pid.value <= 0 { fail std.os.Errno { code: std.os.EAGAIN } }
+        for raw in [a.read, b.write, c.write] { close(raw) }
+        Kid { pid: pid.value, into: a.write, out: b.read, err: c.read }
+    }
+    if made is .None { for raw in open { close(raw) } }
+    made
+}
+
+pub fn read(raw: i32, mut into: std.bytes.Bytes) -> Sip needs { Ends } {
+    let room = into.len()
+    loop {
+        let n = Ends.read(raw, mut into.slice_mut(0, room)) catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            return if code == std.os.EAGAIN { .Wait } else { .Over }
+        } }
+        return if n <= 0 { .Over } else { .Some { n: std.num.min(n.to_u64(), room) } }
+    }
+}
+
+pub fn write(raw: i32, bytes: [u8]) -> Sip needs { Ends } {
+    if bytes.len() == 0 { return .Wait }
+    loop {
+        let n = Ends.write(raw, bytes) catch { std.os.Errno { code } => {
+            if code == std.os.EINTR { continue }
+            return if code == std.os.EAGAIN { .Wait } else { .Over }
+        } }
+        return if n > 0 { .Some { n: std.num.min(n.to_u64(), bytes.len()) } } else { .Wait }
+    }
+}
+
+pub fn close(raw: i32) needs { Ends } { if raw >= 0 { let _ = try Ends.close(raw) } }
+
+pub fn ended(pid: i32) -> Option<std.sys.Exit> needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let got: Option<i32> = try std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)
+    match got {
+        .Some(0) => .None,
+        .Some(_) => .Some(std.sys.wait_exit(status.value)),
+        .None => .Some(.Unknown),
+    }
+}
+
+pub fn kill(pid: i32) needs { std.sys.ProcSys } { if pid > 1 { let _ = std.sys.ProcSys.kill(pid, 9) } }

@@ -10,10 +10,9 @@ pub struct Shown {
     pub name: str
 }
 
-pub struct Reply {
+pub struct Ready {
     pub head: Vec<u8>
-    pub pack: Vec<u8>
-    pub side: bool
+    pub order: Option<Order>
 }
 
 pub struct Order {
@@ -42,19 +41,27 @@ priv struct Tip {
     target: str
 }
 
-pub fn refs_of(repo: git.Repo) -> Vec<Shown> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+pub fn refs_of(repo: git.Repo) -> Vec<Shown> needs { std.sys.Fs } fails { bgit.Refusal } {
     let out: Vec<Shown> = []
-    for r in git.refs.list_refs(repo, "")? {
-        if r.target is .Direct(oid) { out.push(Shown { oid, name: r.name.clone() }) }
-    }
+    let found = bgit.names.census(repo)?
+    for r in found.refs { if !found.links.contains(r.name) { out.push(Shown { oid: r.id.oid(), name: r.name.clone() }) } }
     out
 }
 
-pub fn head_name(repo: git.Repo) -> Option<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    match git.refs.read_head(repo)?.target {
-        .Symbolic(name) => .Some(name.clone()),
-        .Direct(_) => .None,
+pub fn head_name(repo: git.Repo) -> Option<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    match bgit.names.told(repo, "HEAD")? {
+        .Aim { name } => .Some(name.clone()),
+        .At { id: _ } => .None,
+        _ => fail bgit.names.broken("${repo.git_dir}/HEAD"),
     }
+}
+
+priv fn at_head(repo: git.Repo) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let _ = head_name(repo)?
+    try { bgit.names.read(repo, "HEAD")? } catch { bgit.Refusal { code, message } => {
+        if code != "damaged" { fail bgit.Refusal { code: code.clone(), message: message.clone() } }
+        .None
+    } }
 }
 
 priv fn shelf_print(repo: git.Repo) -> str needs { std.sys.Fs } {
@@ -65,18 +72,17 @@ priv fn shelf_print(repo: git.Repo) -> str needs { std.sys.Fs } {
 priv fn tips(repo: git.Repo) -> Vec<Tip> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let out: Vec<Tip> = []
     let was = shelf_print(repo)
-    let list = git.refs.list_refs(repo, "")?
+    let list = bgit.names.census(repo)?
     for _ in 0..5 {
         let now = shelf_print(repo)
         if now == was { break }
         was = now
-        list = git.refs.list_refs(repo, "")?
+        list = bgit.names.census(repo)?
     }
-    for r in list {
-        match r.target {
-            .Direct(oid) => out.push(Tip { id: bgit.Id.of(oid), name: r.name.clone(), target: "" }),
-            .Symbolic(to) => if bgit.names.read(repo, r.name)? is .Some(id) { out.push(Tip { id, name: r.name.clone(), target: to.clone() }) },
-        }
+    for r in list.refs { out.push(Tip { id: r.id, name: r.name.clone(), target: list.links.lookup(r.name) ?? "" }) }
+    if list.broken.len() > 0 {
+        for name in list.broken { out.push(Tip { id: bgit.NONE, name: name.clone(), target: "" }) }
+        out.sort_by { a, b => a.name.cmp(b.name) }
     }
     out
 }
@@ -112,7 +118,7 @@ pub fn advertise(repo: git.Repo, rules: bgit.rules.Rules, service: str, g: Greet
     let r = bgit.vault.Reader.new()
     let lines: Vec<str> = []
     let head = ""
-    if fetch && bgit.names.read(repo, "HEAD")? is .Some(id) {
+    if fetch && at_head(repo)? is .Some(id) {
         lines.push("${id.hex()} HEAD")
         head = head_name(repo)? ?? ""
     }
@@ -136,7 +142,7 @@ pub fn lent(repo: git.Repo) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Re
     for dir in bgit.vault.folders(own)? {
         if dir == own { continue }
         let found: Option<git.Repo> = try git.open_bare(std.path.parent(dir) ?? dir)
-        if found is .Some(other) { for one in bgit.names.all(other, "refs/")? { out.push(one.id) } }
+        if found is .Some(other) { for one in bgit.names.census(other)?.refs { out.push(one.id) } }
     }
     out
 }
@@ -227,7 +233,7 @@ priv fn Ask.limits(mut a: Ask, line: [u8]) -> bool fails { bgit.Refusal } {
     } else if line.starts_with("deepen ") {
         let n: Option<u64> = try std.num.parse_u64(bgit.text_of(line[7..line.len()]) ?? "")
         if n is .None || n == .Some(0) { fail bad("Invalid deepen: ${spelt(line)}") }
-        a.depth = n ?? 0
+        a.depth = std.num.min(n ?? 0, FOREVER)
     } else if line.starts_with("deepen-since ") {
         let n: Option<i64> = try std.num.parse_i64(bgit.text_of(line[13..line.len()]) ?? "")
         if (n ?? 0) <= 0 { fail bad("Invalid deepen-since: ${spelt(line)}") }
@@ -300,25 +306,20 @@ priv fn read_new(rules: bgit.rules.Rules, lines: Vec<Vec<u8>>) -> Ask fails { bg
     a
 }
 
-priv fn told(why: str) -> Reply {
-    let out: Vec<u8> = []
-    bgit.wire.push(mut out, "ERR $why")
-    Reply { head: out, pack: [], side: false }
-}
-
-pub fn answer(repo: git.Repo, rules: bgit.rules.Rules, version: u64, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let ear = bgit.wire.heard(body)
+pub fn ready(repo: git.Repo, rules: bgit.rules.Rules, version: u64, mut ear: bgit.wire.Ear) -> Ready needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let m = bgit.wire.Mouth { out: [], live: false }
     try {
-        let order: Option<Order> = if version == 2 { if new_way(repo, rules, mut ear, mut m)? is .Give { order: one } { .Some(one) } else { .None } } else { old_way(repo, rules, mut ear, mut m, true)? }
-        let .Some(o) = order else { return Reply { head: m.out, pack: [], side: false } }
-        let v = bgit.vault.open(repo.objects_dir())?
-        defer bgit.vault.close(move v)
-        Reply { head: m.out, side: o.band > 0, pack: bgit.bundle.pack(v, o.list, o.thin)? }
+        let order: Option<Order> = if version == 2 { match new_way(repo, rules, mut ear, mut m)? {
+            .Give { order: one } => .Some(move one),
+            _ => .None,
+        } } else { old_way(repo, rules, mut ear, mut m, true)? }
+        Ready { head: m.out, order: move order }
     } catch {
         bgit.Refusal { code, message } => {
             if code != "said" && code != "bad-request" { fail bgit.Refusal { code, message } }
-            told(message.replace("git upload-pack: ", "upload-pack: "))
+            let out: Vec<u8> = []
+            bgit.wire.push(mut out, "ERR ${message.replace("git upload-pack: ", "upload-pack: ")}")
+            Ready { head: out, order: .None }
         },
         _ => ?,
     }
@@ -349,7 +350,7 @@ priv fn listed(repo: git.Repo, rules: bgit.rules.Rules, asked: Vec<Vec<u8>>) -> 
     if leads.len() == 0 || leads.any({ lead => "HEAD".starts_with(lead) }) {
         let to = head_name(repo)?
         let tail = if links && to is .Some(name) { " symref-target:$name" } else { "" }
-        if bgit.names.read(repo, "HEAD")? is .Some(id) { bgit.wire.push(mut out, "${id.hex()} HEAD$tail\n") } else if unborn && to.is_some() { bgit.wire.push(mut out, "unborn HEAD$tail\n") }
+        if at_head(repo)? is .Some(id) { bgit.wire.push(mut out, "${id.hex()} HEAD$tail\n") } else if unborn && to.is_some() { bgit.wire.push(mut out, "unborn HEAD$tail\n") }
     }
     for t in tips(repo)? {
         if rules.hides(t.name, false) || !(leads.len() == 0 || leads.any({ lead => t.name.starts_with(lead) })) { continue }
@@ -510,7 +511,7 @@ priv fn grounded(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, 
 priv fn allowed(repo: git.Repo, rules: bgit.rules.Rules, v: bgit.vault.Vault, mut r: bgit.vault.Reader, wants: Vec<bgit.Id>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     if rules.any { return }
     let open: Set<bgit.Id> = Set.new()
-    if bgit.names.read(repo, "HEAD")? is .Some(id) { let _ = open.insert(id) }
+    if at_head(repo)? is .Some(id) { let _ = open.insert(id) }
     for t in tips(repo)? { if rules.tips || !rules.hides(t.name, false) { let _ = open.insert(t.id) } }
     let left: Vec<bgit.Id> = []
     for w in wants { if !open.contains(w) { left.push(w) } }
@@ -644,7 +645,6 @@ pub fn old_way(repo: git.Repo, rules: bgit.rules.Rules, mut ear: bgit.wire.Ear, 
                 } else {
                     other = true
                     if a.acks != NONE && sight.enough(repo, v, mut r, a.wants, common)? {
-                        last = id
                         if a.acks == DETAILED { told_ready = true }
                         bgit.wire.push(mut m.out, if a.acks == DETAILED { "ACK ${id.hex()} ready\n" } else { "ACK ${id.hex()} continue\n" })
                     }
@@ -721,14 +721,23 @@ priv fn needed(repo: git.Repo, rules: bgit.rules.Rules, v: bgit.vault.Vault, mut
     }
     let list = bgit.bundle.lacking(mut h, v, mut r, from, common)?
     let asked: Set<bgit.Id> = Set.new()
-    for w in a.wants { let _ = asked.insert(w) }
+    for w in a.wants {
+        let at = w
+        while asked.insert(at) {
+            if r.kind(v, at)? != bgit.vault.TAG { break }
+            r.expect(v, at, bgit.vault.TAG)?
+            let .Some(to) = bgit.names.target(r.data) else { break }
+            at = to.0
+        }
+    }
     if known.len() > 0 { list.retain { one => !known.contains(one.id) || asked.contains(one.id) } }
     if !a.filter.is_empty() {
         if a.filter == "blob:none" { list.retain { one => one.kind != bgit.vault.BLOB || asked.contains(one.id) } } else {
             let most: Option<i64> = if a.filter.starts_with("blob:limit=") { bgit.rules.number(a.filter[11..a.filter.len()].clone()) } else { .None }
             let .Some(limit) = most else { fail bad("git upload-pack: the filter '${a.filter}' is not supported") }
+            if limit < 0 { fail bad("git upload-pack: invalid filter-spec '${a.filter}'") }
             let small: Vec<bgit.bundle.Row> = []
-            for one in list { if one.kind != bgit.vault.BLOB || asked.contains(one.id) || r.size(v, one.id)? < std.num.max(limit, 0).to_u64() { small.push(one) } }
+            for one in list { if one.kind != bgit.vault.BLOB || asked.contains(one.id) || r.size(v, one.id)? < limit.to_u64() { small.push(one) } }
             list = small
         }
     }

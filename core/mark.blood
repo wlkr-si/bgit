@@ -15,9 +15,12 @@ pub enum Extent {
     Inside
 }
 
+priv fn Extent.word(e: Extent) -> str { match e { .Whole => "whole", .Inside => "inside", _ => "itself" } }
+
 pub struct Kept {
     list: Vec<Made>
     over: bool
+    aloud: bool
 }
 
 pub shareable service Mark {
@@ -36,6 +39,35 @@ pub shareable service Mark {
     fn deafen(on: bool);
     fn deaf() -> bool;
 }
+
+priv fn Kept.hold(mut k: Kept, move one: Made) needs { std.sys.Stdio } {
+    if k.aloud { std.sys.Stdio.write_err_bytes("${NOTED}+${one.dev} ${one.inode} ${one.extent.word()} ${one.path}\n") ?? () }
+    k.list.push(move one)
+}
+
+priv fn Kept.free(mut k: Kept, path: str) needs { std.sys.Stdio } {
+    if k.aloud { std.sys.Stdio.write_err_bytes("${NOTED}-$path\n") ?? () }
+    k.list.retain { one => one.path != path }
+}
+
+priv const NOTED: str = "\u{1}"
+
+pub fn heard(mut list: Map<str, Made>, line: str) {
+    if line.starts_with("-") {
+        let _ = list.remove(line[1..line.len()].clone())
+        return
+    }
+    let parts = line.split(" ")
+    if parts.len() < 4 || !line.starts_with("+") { return }
+    let dev: Option<u64> = try std.num.parse_u64(parts[0][1..parts[0].len()])
+    let inode: Option<u64> = try std.num.parse_u64(parts[1])
+    if dev is .Some(d) && inode is .Some(i) {
+        let path = std.text.join(parts.slice(3, parts.len()), " ")
+        list.insert(path.clone(), Made { path, dev: d, inode: i, extent: if parts[2] == "whole" { .Whole } else if parts[2] == "inside" { .Inside } else { .Itself } })
+    }
+}
+
+pub fn cleared(list: Map<str, Made>) needs { std.sys.Fs } { for path in list.keys_view() { if list.get_view(path) is .Some(one) { let _ = undone(one) } } }
 
 priv fn seen(path: str) -> Made needs { std.sys.Fs } {
     try {
@@ -63,34 +95,35 @@ priv fn emptied(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
-priv fn grown(mut k: Kept, path: str, mode: u32, extent: Extent) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn grown(mut k: Kept, path: str, mode: u32, extent: Extent) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if k.over { return false }
     if !(extent is .Inside) { std.sys.Fs.create_dir_mode(path, mode)? }
     if extent is .Nothing { return true }
     let one = seen(path)
     one.extent = extent
-    k.list.push(one)
+    k.hold(one)
     true
 }
 
-priv fn opened(mut k: Kept, path: str, mode: u32) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn opened(mut k: Kept, path: str, mode: u32) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if k.over { return .None }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, mode)?
-    k.list.push(seen(path))
+    k.hold(seen(path))
     .Some(move fd)
 }
 
-priv fn moved(mut k: Kept, from: str, to: str, held: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn moved(mut k: Kept, from: str, to: str, held: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if k.over { return false }
+    if k.aloud && !held { std.sys.Stdio.write_err_bytes("${NOTED}-$from\n") ?? () }
     std.sys.Fs.rename(from, to)?
     k.list.retain { one => one.path != from }
-    if held { k.list.push(seen(to)) }
+    if held { k.hold(seen(to)) }
     true
 }
 
 priv fn never() needs { std.sys.Clock } { while true { std.sys.Clock.sleep(std.time.seconds(1)) } }
 
-pub layer Mark.At(word: str, move made: std.sync.Mutex<Kept>, move shut: std.sync.Atomic<bool>): Mark needs { std.sys.Fs, std.sys.Clock } {
+pub layer Mark.At(word: str, move made: std.sync.Mutex<Kept>, move shut: std.sync.Atomic<bool>): Mark needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn run() -> str { word.clone() }
     fn make(path: str, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
         loop {
@@ -110,16 +143,20 @@ pub layer Mark.At(word: str, move made: std.sync.Mutex<Kept>, move shut: std.syn
     }
     fn adopt(path: str) {
         let one = seen(path)
-        made.with { mut k => k.list.push(one) }
+        made.with { mut k => k.hold(Made { path: one.path.clone(), dev: one.dev, inode: one.inode }) }
     }
     fn mine(path: str) -> bool {
         let now = seen(path)
         made.with { mut k => now.inode != 0 && k.list.any({ one => one.inode == now.inode && one.dev == now.dev }) }
     }
-    fn leave(path: str) { made.with { mut k => k.list.retain { one => one.path != path } } }
+    fn leave(path: str) { made.with { mut k => k.free(path) } }
     fn rest() { made.with { mut k => k.list.clear() } }
     fn drop(path: str) {
-        made.with { mut k => k.list.retain { one => one.path != path || !undone(one) } }
+        made.with { mut k =>
+            let mine = k.list.any({ one => one.path == path })
+            if k.aloud && mine { std.sys.Stdio.write_err_bytes("${NOTED}-$path\n") ?? () }
+            k.list.retain { one => one.path != path || !undone(one) }
+        }
     }
     fn halt() {
         made.with { mut k =>
@@ -146,7 +183,7 @@ pub fn raise(dir: str) needs { std.sys.Fs, Mark } fails { std.sys.IoError } {
     if bgit.shelf.flush_dir(above) is .Some(e) && !(e.kind is .Denied) { fail std.sys.IoError { kind: e.kind, path: above.clone() } }
 }
 
-pub fn none() -> std.sync.Mutex<Kept> { std.sync.Mutex.new(Kept { list: [], over: false }) }
+pub fn none(aloud: bool) -> std.sync.Mutex<Kept> { std.sync.Mutex.new(Kept { list: [], over: false, aloud }) }
 
 pub fn told(name: str, nonce: str) -> str {
     let out: Vec<u8> = []
