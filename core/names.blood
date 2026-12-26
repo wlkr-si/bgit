@@ -9,6 +9,7 @@ pub struct Ref {
 
 pub fn unknown(text: str) -> bgit.Refusal {
     if text.len() > 2 && (text.starts_with(":/") || text.starts_with("^:/")) { return bgit.Refusal { code: "unsupported", message: "bgit does not look a commit up by its message, as in $text; use git for this one" } }
+    if text.contains("^@") || text.contains("^-") || text.contains("^{/") || text.contains("@{-") || text.contains("@{push}") { return bgit.Refusal { code: "unsupported", message: "'$text' names a version in a way bgit does not know; use git for this one" } }
     bgit.Refusal { code: "not-found", message: "nothing here is called '$text'" }
 }
 
@@ -409,7 +410,7 @@ pub fn recorded(repo: git.Repo, name: str, mut out: Set<bgit.Id>) needs { std.sy
     }
 }
 
-priv fn logged(repo: git.Repo, name: str, back: u64) -> Option<bgit.Id> needs { std.sys.Fs } {
+priv fn logged(repo: git.Repo, name: str, back: u64) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
     let text = try { bgit.disk.bytes("${repo.git_dir}/logs/$name")? } catch {
         std.sys.IoError { .. } => try { bgit.disk.bytes("${repo.common_dir}/logs/$name")? } catch { std.sys.IoError { .. } => return .None }
     }
@@ -419,10 +420,16 @@ priv fn logged(repo: git.Repo, name: str, back: u64) -> Option<bgit.Id> needs { 
         starts.push(at)
         at = std.bytes.find_byte(text, at, text.len(), '\n') + 1
     }
-    if back >= starts.len() { return .None }
-    let s = starts[starts.len() - 1 - back]
+    if back > starts.len() || starts.len() == 0 { return .None }
+    let s = starts[starts.len() - std.num.max(back, 1)]
     if s + 81 > text.len() { return .None }
-    bgit.Id.from_hex(text.view_range(s + 41, s + 81))
+    if back == 0 { return bgit.Id.from_hex(text.view_range(s + 41, s + 81)) }
+    let .Some(old) = bgit.Id.from_hex(text.view_range(s, s + 40)) else { return .None }
+    if back > 1 {
+        let next = starts[starts.len() - back + 1]
+        if next + 40 > text.len() || bgit.Id.from_hex(text.view_range(next, next + 40)) != bgit.Id.from_hex(text.view_range(s + 41, s + 81)) { fail unread("the record of where $name has been has a gap, which Git warns about and bgit does not; use git for this one") }
+    }
+    if old.is_none() { .None } else { .Some(old) }
 }
 
 pub fn at_time(repo: git.Repo, short: str, at: i64) -> (bgit.Id, Option<bgit.when.Moment>) needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -480,7 +487,7 @@ priv fn base(repo: git.Repo, v: bgit.vault.Vault, text: str) -> bgit.Id needs { 
             return id
         }
         let back = std.num.parse_u64(inner) catch { _ => fail unknown(text) }
-        let .Some(id) = logged(repo, whole, back) else { fail unknown(text) }
+        let .Some(id) = logged(repo, whole, back)? else { fail unknown(text) }
         return id
     }
     if text.len() == 40 && bgit.refspec.all_hex(text) && bgit.Id.from_hex(text) is .Some(id) { return id }
@@ -524,7 +531,20 @@ pub fn loose(repo: git.Repo, v: bgit.vault.Vault, text: str) -> bool needs { std
     v.starting(name).len() > 1
 }
 
+pub fn indexed(text: str) -> bool { text.len() > 1 && text.byte(0) == ':' && text.byte(1) != '/' }
+
+pub fn staged(repo: git.Repo, text: str) -> bgit.Id needs { std.sys.Fs } fails { bgit.Refusal } {
+    let numbered = text.len() > 3 && text.byte(1) >= '0' && text.byte(1) <= '3' && text.byte(2) == ':'
+    let stage: u32 = if numbered { (text.byte(1) - '0').to_u32() } else { 0 }
+    let path: str = text[(if numbered { 3u64 } else { 1 })..text.len()].clone()
+    if path.starts_with("./") || path.starts_with("../") { path = std.path.normalize("${repo.prefix}$path") }
+    let x = bgit.index.read(repo.git_dir)?
+    for i in 0..x.entries.len() { if x.entries[i].stage() == stage && x.path(i).eq(path) { return x.entries[i].id } }
+    fail bgit.Refusal { code: "not-found", message: "'$path' is not ready to be committed${if stage > 0 { " as version $stage of a conflict" } else { "" }}; put -- before file names" }
+}
+
 pub fn parse(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, text: str) -> bgit.Id needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    if indexed(text) { fail unread("'$text' names what is ready to be committed, which bgit takes only in show; use git for this one") }
     let colon = text.find(":") ?? text.len()
     if colon < text.len() && colon > 0 {
         let whole = parse(repo, v, mut r, text[0..colon])?

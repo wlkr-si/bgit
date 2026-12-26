@@ -581,6 +581,14 @@ priv fn root_of(real: str) -> Option<str> {
     .None
 }
 
+pub fn installed() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        let real = std.path.resolve("${if dir.is_empty() { "." } else { dir }}/git") catch { std.sys.IoError { .. } => continue }
+        if root_of(real) is .Some(root) { return .Some(root) }
+    }
+    .None
+}
+
 priv fn systems() -> (str, str) needs { std.sys.Fs, std.sys.Env } {
     for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
         let real = std.path.resolve("${if dir.is_empty() { "." } else { dir }}/git") catch { std.sys.IoError { .. } => continue }
@@ -634,14 +642,16 @@ priv fn mark(mut r: Reading, key: str, why: str) {
     r.out.push_str("\"\n")
 }
 
-priv fn gather(git_dir: str, common: str) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn gather(git_dir: str, common: str, early: bool) -> str needs { std.sys.Fs, std.sys.Env } {
     let home = std.sys.home_dir() ?? ""
     let first = Reading.new(git_dir, home, [])
     first.collecting = true
+    if early { first.branch = "" }
     first.everywhere(common)
     if !first.asked { return first.done() }
     let urls = first.found.clone()
     let second = Reading.new(git_dir, home, move urls)
+    if early { second.branch = "" }
     second.everywhere(common)
     if !first.broken.is_empty() { second.stop(first.broken) }
     if first.forbidden { second.stop("a remote address is in a file included by includeIf, which Git refuses beside includeIf.hasconfig") }
@@ -678,11 +688,15 @@ priv fn alone(path: str) -> str needs { std.sys.Fs } {
     out
 }
 
-pub fn personal(git_dir: str) -> str needs { std.sys.Fs, std.sys.Env } { gather(git_dir, "") }
+pub fn personal(git_dir: str) -> str needs { std.sys.Fs, std.sys.Env } { gather(git_dir, "", false) }
 
-pub fn all(repo: git.Repo) -> str needs { std.sys.Fs, std.sys.Env } { gather(repo.git_dir, repo.common_dir) }
+pub fn all(repo: git.Repo) -> str needs { std.sys.Fs, std.sys.Env } { gather(repo.git_dir, repo.common_dir, false) }
 
-pub fn outside() -> str needs { std.sys.Fs, std.sys.Env } { gather("", "") }
+pub fn outside() -> str needs { std.sys.Fs, std.sys.Env } { gather("", "", false) }
+
+pub fn early(repo: git.Repo) -> str needs { std.sys.Fs, std.sys.Env } { gather(repo.git_dir, repo.common_dir, true) }
+
+pub fn early_own(git_dir: str) -> str needs { std.sys.Fs, std.sys.Env } { gather(git_dir, "", true) }
 
 pub fn local(repo: git.Repo) -> str needs { std.sys.Fs } {
     let text = alone(bgit.join(repo.common_dir, "config"))
@@ -707,27 +721,10 @@ pub fn abbrev(text: str) -> u64 fails { bgit.Refusal } {
     std.num.min(n, 40)
 }
 
-priv const SWITCHES: [str; 26] = ["checkout.guess", "core.warnambiguousrefs", "core.filemode", "core.quotepath", "core.ignorecase", "core.bare", "core.logallrefupdates", "core.symlinks", "core.precomposeunicode", "core.sparsecheckout", "push.followtags", "push.autosetupremote", "push.useforceifincludes", "fetch.all", "fetch.prune", "fetch.prunetags", "fetch.fsckobjects", "transfer.fsckobjects", "merge.verifysignatures", "merge.autostash", "commit.gpgsign", "user.useconfigonly", "remote.prune", "remote.prunetags", "remote.promisor", "remote.mirror"]
-priv const CHOICES: [str; 4] = ["pull.ff only", "merge.ff only", "branch.autosetupmerge always inherit simple", "branch.autosetuprebase never local remote always"]
-
 pub fn trouble(text: str, writing: bool) fails { bgit.Refusal } {
-    let _ = abbrev(text)?
-    for how in every(text, "push", "default") { if !["nothing", "matching", "simple", "upstream", "tracking", "current"].any({ w => w == how }) { fail bgit.Refusal { code: "unsupported", message: "push.default is set to something Git does not accept: $how" } } }
     let why = get(text, "bgit", "broken") ?? ""
     if why.is_empty() && writing { why = get(text, "bgit", "unsure") ?? "" }
     if !why.is_empty() { fail bgit.Refusal { code: "unsupported", message: "the settings cannot be read the way Git would read them, so nothing was done: $why" } }
-    if !writing { return }
-    let shared = low(std.bytes.of_str(get(text, "core", "sharedrepository") ?? "umask"))
-    if shared != "umask" && shared != "false" && shared != "0" && shared != "no" && shared != "off" && !shared.is_empty() {
-        fail bgit.Refusal { code: "unsupported", message: "core.sharedRepository is set, which bgit does not follow; use git for this one" }
-    }
-    for l in entries(text) {
-        let name = if l.section.starts_with("remote.") { "remote.${l.key}" } else { "${l.section}.${l.key}" }
-        if SWITCHES.any({ one => one == name }) && yes_word(l.value).is_none() && !(name == "core.logallrefupdates" && l.value == "always") { fail bgit.Refusal { code: "unsupported", message: "${l.section}.${l.key} is neither true nor false, which Git does not accept: ${l.value}" } }
-        if name == "remote.followremotehead" && !["create", "always", "never"].any({ w => w == l.value }) { fail bgit.Refusal { code: "unsupported", message: "${l.section}.followRemoteHEAD is ${l.value}, which bgit does not follow; use git for this one" } }
-        for one in CHOICES { if one.starts_with("$name ") && yes_word(l.value).is_none() && !one.split(" ").any({ w => w == l.value }) { fail bgit.Refusal { code: "unsupported", message: "${l.section}.${l.key} is set to something bgit does not follow: ${l.value}" } } }
-        if l.section.starts_with("hook.") && l.key == "event" { fail bgit.Refusal { code: "unsupported", message: "the settings name hooks (${l.section}.event), which bgit does not run; use git for this one" } }
-    }
 }
 
 pub enum Edit {

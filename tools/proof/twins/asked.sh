@@ -105,12 +105,17 @@ done
 === refuse another-commands-options
 story; echo x >> README; git add README
 --- then
-$G log --cached && exit; $G show --staged && exit; $G diff --all && exit; $G diff -1 && exit; $G diff --no-decorate && exit; $G rev-list --quiet HEAD && exit; $G log --quiet --exit-code && exit; $G show --quiet && exit; $G diff --cc HEAD && exit; $G log --count && exit; $G log -m && exit; exit 2
+$G log --cached && exit; $G show --staged && exit; $G diff --all && exit; $G diff -1 && exit; $G diff --no-decorate && exit; $G rev-list --quiet --count HEAD && exit; $G log --quiet --exit-code && exit; $G show --quiet --stat && exit; $G diff --cc HEAD && exit; $G log --count && exit; $G log -m && exit; exit 2
+
+=== check quiet-and-last-of-two
+story; echo x >> README; git add README
+--- then
+$G rev-list --quiet HEAD; echo $?; $G show -q; $G show --quiet; $G log -q -2; $G log --pretty= --name-only; $G show --pretty= --name-only; $G log --oneline --decorate --no-decorate -1; $G log --oneline --no-decorate --decorate=full -1; $G log --color=always --no-color -1; $G diff --cached --no-color --color; $G log --oneline --abbrev=10 --abbrev=12 -1; $G show :README; $G show :0:README
 
 === refuse empty-values
 story
 --- then
-$G status --porcelain= && exit; $G status --untracked-files= && exit; $G log --pretty= && exit; $G log --author= && exit; $G log -S '' && exit; $G diff --stat= && exit; $G blame -L '' README && exit; $G log -n -- README && exit; $G log --skip && exit; exit 2
+$G status --porcelain= && exit; $G status --untracked-files= && exit; $G log --author= && exit; $G log -S '' && exit; $G diff --stat= && exit; $G blame -L '' README && exit; $G log -n -- README && exit; $G log --skip && exit; exit 2
 
 === check blame-names
 story; git checkout -q main; echo 1 > main; echo 2 > other; echo 3 > ./-s; git add -A; git commit -qm names; git branch other

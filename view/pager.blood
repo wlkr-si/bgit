@@ -1,0 +1,218 @@
+namespace bgit.view.pager
+
+pub shareable extern service Wires {
+    fn pipe(mut ends: std.os.SockValue) -> i32 fails { std.os.Errno } = "pipe";
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn fcntl(fd: i32, what: i32, ...value: i32) -> i32 fails { std.os.Errno } = "fcntl";
+}
+
+priv const SHELLED: str = "|&;<>()$`\\\"' \t\n*?[#~=%"
+
+pub struct Desk {
+    priv asked: std.sync.Semaphore
+    priv ready: std.sync.Semaphore
+    priv begun: std.sync.Atomic<bool>
+    priv up: std.sync.Atomic<bool>
+    priv halted: std.sync.Atomic<bool>
+}
+
+priv fn Desk.new() -> Desk { Desk { asked: std.sync.Semaphore.new(0), ready: std.sync.Semaphore.new(0), begun: std.sync.Atomic.new(false), up: std.sync.Atomic.new(false), halted: std.sync.Atomic.new(false) } }
+
+priv fn begin(d: Desk) {
+    if !d.begun.swap(true, std.sync.Ordering.AcqRel) { std.sync.Semaphore.release(d.asked, 1) }
+    std.sync.Semaphore.acquire(d.ready, 1)
+    std.sync.Semaphore.release(d.ready, 1)
+}
+
+pub layer Paged(move held: std.sync.Shared<Desk>, loud: bool): std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in(mut into)? }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        held.with { d => begin(d) }
+        let over = held.with { d => d.halted.load(std.sync.Ordering.Acquire) }
+        if over { fail std.sys.io(.BrokenPipe, "<stdout>") }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        if loud { held.with { d => begin(d) } }
+        std.sys.Stdio.write_err_bytes(bytes)?
+    }
+    fn eprintln(s: str) {
+        if loud { held.with { d => begin(d) } }
+        std.sys.Stdio.eprintln(s)
+    }
+    fn is_tty(fd: i32) -> bool { fd != 1 && !(fd == 2 && loud) && std.sys.Stdio.is_tty(fd) }
+}
+
+priv fn last(text: str, section: str, key: str) -> (Option<bool>, Option<str>) {
+    let want: Option<bool> = .None
+    let program: Option<str> = .None
+    for l in bgit.config.entries(text) {
+        if l.section != section || l.key != key { continue }
+        let truth = if l.bare { Option<bool>.Some(true) } else { bgit.config.truth(l.value) }
+        want = .Some(truth ?? true)
+        if truth.is_none() { program = .Some(l.value.clone()) }
+    }
+    (want, program)
+}
+
+priv fn named(text: str, verb: str) -> str {
+    let program = last(text, "pager", verb).1 ?? bgit.config.get(text, "core", "pager") ?? ""
+    if program == "cat" { "" } else { program }
+}
+
+pub fn chosen(words: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    if !std.sys.Stdio.is_tty(1) { return .None }
+    let verb = words[0].clone()
+    let said = bgit.view.words.read(verb, words[1..words.len()]) catch { bgit.Refusal { .. } => return .None }
+    if verb == "diff" && (said.has("--quiet") || said.has("--exit-code")) { return .None }
+    let found: Option<git.Repo> = try bgit.house.find(".")
+    let .Some(repo) = found else { return .None }
+    let all = bgit.config.early(repo)
+    let (want, program) = last(all, "pager", verb)
+    if want == .Some(false) || (want.is_none() && (verb == "status" || verb == "rev-list")) { return .None }
+    let pager = std.sys.Env.var("GIT_PAGER") ?? {
+        let own = bgit.config.early_own(repo.git_dir)
+        let set = named(all, verb)
+        if set != named(own, verb) && !set.is_empty() { fail bgit.Refusal { code: "refused", message: "the pager '$set' is named by the settings of this repository and not by yours, so it was not started; add --no-pager, or name one yourself with GIT_PAGER" } }
+        program ?? bgit.config.get(all, "core", "pager") ?? std.sys.Env.var("PAGER") ?? "less"
+    }
+    if pager.is_empty() || pager == "cat" { .None } else { .Some(pager) }
+}
+
+priv fn surroundings(wide: u64) -> Vec<str> needs { std.sys.Env } fails { bgit.Refusal } {
+    let out: Vec<str> = []
+    for one in std.sys.Env.snapshot().entries_bytes() {
+        let line = "${bgit.text_of(one.key) ?? "\u{FFFD}"}=${bgit.text_of(one.value) ?? "\u{FFFD}"}"
+        if line.contains("\u{FFFD}") { fail bgit.Refusal { code: "unsupported", message: "a variable in the environment is not UTF-8 text, so it cannot be passed on to the pager; add --no-pager" } }
+        if !line.starts_with("GIT_PAGER_IN_USE=") { out.push(line) }
+    }
+    if wide > 0 && std.sys.Env.var("COLUMNS").is_none() { out.push("COLUMNS=$wide") }
+    for one in [("LESS", "FRX"), ("LV", "-c")] { if std.sys.Env.var(one.0).is_none() { out.push("${one.0}=${one.1}") } }
+    out
+}
+
+priv fn started(program: str, given: Vec<str>, loud: bool) -> std.sys.IoChild needs { Wires, std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+    let raw: [u8] = program
+    let shelled: [u8] = SHELLED
+    let shell = raw.any({ c => std.bytes.find_byte(shelled, 0, shelled.len(), c) < shelled.len() })
+    let cmd = std.sys.command(if shell { "/bin/sh" } else { program.clone() })
+    if shell {
+        cmd.args.push("-c")
+        cmd.args.push(program.clone())
+    }
+    cmd.env = .Some(given.clone())
+    let ends = std.os.SockValue { bytes: [0; 128] }
+    let _ = Wires.pipe(mut ends)?
+    let (out, into) = (ends.load_u32_le(0).to_i64().to_i32(), ends.load_u32_le(4).to_i64().to_i32())
+    for one in [out, into] { let _ = Wires.fcntl(one, 2, 1)? }
+    let _ = Wires.dup2(out, 0)?
+    let _ = Wires.close(out)?
+    let how = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let made = std.sys.spawn_io(cmd, how)?
+    let _ = try Wires.dup2(into, 1)
+    if loud { let _ = try Wires.dup2(into, 2) }
+    let _ = try Wires.close(into)
+    let _ = try Wires.close(0)
+    made
+}
+
+priv fn watched(program: str, given: Vec<str>, loud: bool, held: std.sync.Shared<Desk>) -> str needs { Wires, std.sys.Process } {
+    held.with { d => std.sync.Semaphore.acquire(d.asked, 1) }
+    if held.with({ d => d.halted.load(std.sync.Ordering.Acquire) }) { return "" }
+    let child = try { started(program, given, loud)? } catch {
+        std.sys.IoError { kind, .. } => {
+            halt(held)
+            return "the pager '$program' cannot be started: ${kind.message()}"
+        },
+        std.os.Errno { code } => {
+            halt(held)
+            return "the pager '$program' cannot be started: ${std.sys.io_of(code, "").kind.message()}"
+        },
+    }
+    held.with { d =>
+        d.up.store(true, std.sync.Ordering.Release)
+        std.sync.Semaphore.release(d.ready, 1)
+    }
+    let _ = try std.sys.IoChild.wait(move child)
+    ""
+}
+
+priv fn halt(held: std.sync.Shared<Desk>) {
+    held.with { d =>
+        d.halted.store(true, std.sync.Ordering.Release)
+        std.sync.Semaphore.release(d.ready, 1)
+    }
+}
+
+priv fn let_go(held: std.sync.Shared<Desk>, loud: bool) -> bool needs { Wires } {
+    let up = held.with { d => d.up.load(std.sync.Ordering.Acquire) }
+    if up {
+        let _ = try Wires.close(1)
+        if loud { let _ = try Wires.close(2) }
+    } else {
+        held.with { d =>
+            d.halted.store(true, std.sync.Ordering.Release)
+            if !d.begun.swap(true, std.sync.Ordering.AcqRel) { std.sync.Semaphore.release(d.asked, 1) }
+        }
+    }
+    up
+}
+
+priv fn waited(watch: std.sys.SignalWatcher, done: std.sync.Atomic<bool>) -> Option<std.sys.Signal> needs { std.sys.Signals, std.sys.Clock } {
+    while true {
+        let got: Option<std.sys.Signal> = std.sys.Signals.wait(watch, .None) catch { std.sys.IoError { .. } => {
+            std.sys.Clock.sleep(std.time.millis(10))
+            .None
+        } }
+        if got is .Some(sig) && !(sig is .Usr1) { return .Some(sig) }
+        if done.load(std.sync.Ordering.Acquire) { break }
+    }
+    .None
+}
+
+pub fn run(program: str, words: Vec<str>, json: bool, text: Option<Vec<u8>>) -> u8 needs { Wires, bgit.view.look.Screen, bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
+    let loud = std.sys.Stdio.is_tty(2)
+    let given = surroundings(bgit.view.look.measured()) catch { bgit.Refusal { code, message } => return bgit.view.sorry(code, message, json) }
+    let quiet = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => return bgit.view.sorry("unread", "the signals of this process cannot be set, so no pager was started; add --no-pager", json) }
+    let watch = std.sys.Signals.open([.Int, .Term, .Hup, .Quit, .Usr1]) catch { std.sys.IoError { .. } => {
+        quiet.restore()
+        return bgit.view.sorry("unread", "the signals of this process cannot be read, so no pager was started; add --no-pager", json)
+    } }
+    let desk = std.sync.Shared.new(Desk.new())
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let patch = std.sys.EnvPatch.new().set("GIT_PAGER_IN_USE", "true") catch { std.Malformed { .. } => std.sys.EnvPatch.new() }
+    let result: std.sync.Atomic<u8> = std.sync.Atomic.new(0)
+    let hit: Option<std.sys.Signal> = .None
+    let why = ""
+    scope {
+        let pager = fork { watched(program, given, loud, desk) }
+        let job = fork {
+            let c = provide { std.sys.Env.Overlay(patch.clone()), Paged(desk.share(), loud) } { if text is .Some(whole) { bgit.view.handed(whole, json) } else { bgit.view.told(words, json) } }
+            result.store(c, std.sync.Ordering.Release)
+            done.store(true, std.sync.Ordering.Release)
+            bgit.view.stop.wake()
+        }
+        hit = waited(watch, done)
+        if hit is .None && result.load(std.sync.Ordering.Acquire) == 0 { desk.with { d => begin(d) } }
+        let _ = let_go(desk, loud)
+        why = pager.join_ok()
+        if hit is .None { hit = std.sys.Signals.try_recv(watch) catch { std.sys.IoError { .. } => .None } }
+        if hit is .Some(sig) && !(sig is .Usr1) {
+            std.sys.SignalWatcher.close(move watch) ?? ()
+            if !(sig is .Quit) {
+                let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.Signal.number(sig))
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            std.sys.Process.exit((128 + std.sys.Signal.number(sig)).to_u8())
+        } else {
+            std.sys.SignalWatcher.close(move watch) ?? ()
+        }
+        job.join_ok()
+    }
+    let code = result.load(std.sync.Ordering.Acquire)
+    std.sync.Shared.release(move desk)
+    if code == bgit.view.exit_of("pipe") && why.is_empty() { quiet.reraise() } else { quiet.restore() }
+    if !why.is_empty() { return bgit.view.sorry("unread", why, json) }
+    code
+}
