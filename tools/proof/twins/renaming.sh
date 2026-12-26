@@ -259,3 +259,6 @@ seed; echo z > f; git add f; git commit -qm z; git update-ref refs/remotes/far/x
 
 === check flags-orphan-leaves state
 seed; git switch -q -d; $G switch --orphan n1 2>&1; git switch -q -d main; echo b > f; git commit -qam lost; $G switch --orphan n2 2>&1; git switch -q -d main; $G checkout -l --orphan n3 2>&1; git status -sb
+
+=== check flags-branch-odd state
+seed; git branch -q other; for c in '-c main' '-C main main' '-d main' '-D main' '--no-column --column' '--column --no-column'; do $G branch $c 2>&1; echo "$c rc=$?"; done; cut -f2 .git/logs/HEAD; git switch -q -d; $G branch --list HEAD; $G branch --list 'H*'; $G branch --list main; git switch -q --orphan un; $G branch -D un 2>&1; echo rc=$?
