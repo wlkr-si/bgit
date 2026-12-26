@@ -14,6 +14,56 @@ priv struct Look {
     digits: Option<u64>
     pieces: Option<Vec<bgit.view.format.Piece>>
     bad: Option<bgit.Refusal> = .None
+    eol: bool = false
+}
+
+priv struct Ends {
+    index: str = ""
+    tree: str = ""
+    attr: str = ""
+}
+
+priv fn ended(data: [u8]) -> str {
+    if data.len() == 0 { return "none" }
+    if bgit.dress.unreadable(data) { return "-text" }
+    let pairs = false
+    let bare = false
+    for i in 0..data.len() { if data[i] == '\n' { if i > 0 && data[i - 1] == '\r' { pairs = true } else { bare = true } } }
+    if pairs && bare { "mixed" } else if pairs { "crlf" } else if bare { "lf" } else { "none" }
+}
+
+priv fn Ends.of(root: str, mut t: bgit.view.traits.Traits, v: bgit.vault.Vault, mut r: bgit.vault.Reader, path: [u8], mode: u32, id: bgit.Id) -> Ends needs { std.sys.Fs } fails { bgit.Refusal } {
+    let e = Ends {}
+    if (mode >> 12) == 8 {
+        r.expect(v, id, bgit.vault.BLOB)?
+        e.index = ended(r.data)
+    }
+    let full = "$root/${std.text.from_utf8_lossy(path)}"
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
+    if st is .Some(one) && one.kind is .File {
+        let data: Vec<u8> = []
+        bgit.disk.read(mut data, full, false)?
+        e.tree = ended(data)
+    }
+    let got = t.of(path)?
+    let sets: Vec<(bgit.view.traits.Set, str)> = []
+    for k in 0u64..3u64 { if k < got.len() { sets.push((got[k].set, std.text.from_utf8_lossy(got[k].text))) } else { sets.push((.Unknown, "")) } }
+    let end: str = if sets[1].1 == "lf" || sets[1].1 == "crlf" { sets[1].1.clone() } else { "" }
+    let how: str = match sets[0].0 {
+        .On => "text",
+        .Off => "-text",
+        .Text => if sets[0].1 == "auto" { "text=auto" } else { "" },
+        _ => "",
+    }
+    if how.is_empty() {
+        if sets[2].0 is .On { how = "text" } else if sets[2].0 is .Off { how = "-text" } else if sets[2].1 == "input" {
+            how = "text"
+            end = "lf"
+        }
+    }
+    if how.is_empty() && !end.is_empty() { how = "text" }
+    e.attr = if how == "-text" || end.is_empty() { how } else { "$how eol=$end" }
+    e
 }
 
 priv struct Walk {
@@ -133,7 +183,7 @@ priv fn Look.name(l: Look, mut out: Vec<u8>, path: [u8]) {
     bgit.view.paths.named(mut out, l.prefix, path, l.quote, l.nul)
 }
 
-priv fn Look.put(l: Look, mut out: Vec<u8>, v: Option<view bgit.vault.Vault>, mut r: bgit.vault.Reader, x: bgit.index.Index, i: u64, tag: u8) needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn Look.put(l: Look, mut out: Vec<u8>, v: Option<view bgit.vault.Vault>, mut r: bgit.vault.Reader, x: bgit.index.Index, i: u64, tag: u8, ends: Ends) needs { std.sys.Fs } fails { bgit.Refusal } {
     let e = x.entries[i]
     let path = x.path(i)
     if l.bad is .Some(why) { fail bgit.Refusal { code: why.code.clone(), message: why.message.clone() } }
@@ -149,6 +199,9 @@ priv fn Look.put(l: Look, mut out: Vec<u8>, v: Option<view bgit.vault.Vault>, mu
                 "objecttype" => out.push_str(if e.mode == bgit.index.LINK { "commit" } else if e.mode == 0o040000 { "tree" } else { "blob" }),
                 "stage" => out.push_u64(e.stage().to_u64()),
                 "path" => l.name(mut out, path),
+                "eolinfo:index" => out.push_str(ends.index),
+                "eolinfo:worktree" => out.push_str(ends.tree),
+                "eolattr" => out.push_str(ends.attr),
                 _ => {
                     let size = if e.mode == bgit.index.LINK { "-" } else if v is .Some(vault) { "${r.size(vault, e.id)?}" } else { "-" }
                     padded(mut out, size, if a.text.ends_with(":padded") { 7 } else { 0 })
@@ -168,6 +221,15 @@ priv fn Look.put(l: Look, mut out: Vec<u8>, v: Option<view bgit.vault.Vault>, mu
         e.id.push_hex(mut out, if l.digits is .Some(n) && v is .Some(vault) { vault.digits(e.id, if n == 0 { vault.short() } else { n }) } else { 40 })
         out.push(' ')
         out.push_u64(e.stage().to_u64())
+        out.push('\t')
+    }
+    if l.eol {
+        out.push_str("i/${ends.index}")
+        for _ in ends.index.len()..5 { out.push(' ') }
+        out.push_str(" w/${ends.tree}")
+        for _ in ends.tree.len()..5 { out.push(' ') }
+        out.push_str(" attr/${ends.attr}")
+        for _ in ends.attr.len()..17 { out.push(' ') }
         out.push('\t')
     }
     l.name(mut out, path)
@@ -261,7 +323,7 @@ priv const TABLE: [str; 27] = [
 
 pub fn list(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let g = bgit.view.opts.read("ls-files", args, TABLE, false)?
-    for one in ["-k", "--eol", "--resolve-undo", "--recurse-submodules", "--debug"] { if g.has(one) { fail usage("bgit ls-files does not know $one yet; use git for this one") } }
+    for one in ["-k", "--resolve-undo", "--recurse-submodules", "--debug"] { if g.has(one) { fail usage("bgit ls-files does not know $one yet; use git for this one") } }
     let d = bgit.view.ask.opened(["ls-files"])?
     let h = d.home.clone()
     let cached = g.has("-c")
@@ -271,14 +333,15 @@ pub fn list(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.s
     let stage = g.has("-s") || g.has("-u")
     let only = g.has("-u")
     let ignored = g.has("-i")
-    let l = Look { prefix: if g.has("--full-name") { "" } else { h.repo.prefix.clone() }, quote: bgit.config.yes(h.text, "core", "quotepath", true), nul: g.has("-z"), stage, tags: g.has("-t") || g.has("-v") || g.has("-f"), low: g.has("-v"), digits: digits(g, h.text)?, pieces: .None }
+    let l = Look { prefix: if g.has("--full-name") { "" } else { h.repo.prefix.clone() }, quote: bgit.config.yes(h.text, "core", "quotepath", true), nul: g.has("-z"), stage, tags: g.has("-t") || g.has("-v") || g.has("-f"), low: g.has("-v"), digits: digits(g, h.text)?, pieces: .None, eol: g.has("--eol") }
     if g.last("--format") is .Some(f) {
-        try { l.pieces = .Some(compile(f, ["objectmode", "objectname", "objecttype", "objectsize", "objectsize:padded", "stage", "path"], "ls-files")?) } catch { bgit.Refusal { code, message } => {
+        try { l.pieces = .Some(compile(f, ["objectmode", "objectname", "objecttype", "objectsize", "objectsize:padded", "stage", "path", "eolinfo:index", "eolinfo:worktree", "eolattr"], "ls-files")?) } catch { bgit.Refusal { code, message } => {
             l.bad = .Some(bgit.Refusal { code, message })
         } }
-        for one in ["-s", "-o", "-t", "-v", "-f"] { if g.has(one) { fail usage("--format cannot be used with -s, -o, -k, -t, --resolve-undo, --deduplicate, --eol") } }
+        for one in ["-s", "-o", "-t", "-v", "-f", "--eol"] { if g.has(one) { fail usage("--format cannot be used with -s, -o, -k, -t, --resolve-undo, --deduplicate, --eol") } }
         if g.has("--deduplicate") { fail usage("--format cannot be used with -s, -o, -k, -t, --resolve-undo, --deduplicate, --eol") }
     }
+    if g.has("--eol") && others { fail usage("bgit ls-files does not take --eol with -o yet; use git for this one") }
     if g.has("-f") { fail usage("bgit ls-files does not know -f yet; use git for this one") }
     let book = bgit.view.shun.Book.new(h.repo.root, bgit.config.yes(h.text, "core", "ignorecase", false))
     let rules = false
@@ -335,15 +398,21 @@ pub fn list(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.s
         }
     }
     if known || stage || gone || changed {
-        let needs = l.digits.is_some() || (match l.pieces {
+        let marks = l.eol || (match l.pieces {
+            .Some(p) => p.any({ one => if one.atom is .Some(a) { a.name.starts_with("eol") } else { false } }),
+            .None => false,
+        })
+        let needs = marks || l.digits.is_some() || (match l.pieces {
             .Some(p) => p.any({ one => if one.atom is .Some(a) { a.name.starts_with("objectsize") } else { false } }),
             .None => false,
         })
         if needs {
             let v = d.vault()?
             defer bgit.vault.close(move v)
-            tracked(h, x, mut book, which, l, .Some(v), Asked { known, stage, only, gone, changed, ignored, once: g.has("--deduplicate") && !l.tags && !stage }, mut used, mut out)?
-        } else { tracked(h, x, mut book, which, l, .None, Asked { known, stage, only, gone, changed, ignored, once: g.has("--deduplicate") && !l.tags && !stage }, mut used, mut out)? }
+            let traits: Vec<bgit.view.traits.Traits> = []
+            if marks { traits.push(bgit.view.traits.open(h, ["text", "eol", "crlf"], false, d.spare(v, x)?)?) }
+            tracked(h, x, mut book, which, l, mut traits, .Some(v), Asked { known, stage, only, gone, changed, ignored, once: g.has("--deduplicate") && !l.tags && !stage }, mut used, mut out)?
+        } else { tracked(h, x, mut book, which, l, mut [], .None, Asked { known, stage, only, gone, changed, ignored, once: g.has("--deduplicate") && !l.tags && !stage }, mut used, mut out)? }
     }
     if g.has("--error-unmatch") {
         let bad = ""
@@ -374,7 +443,7 @@ priv fn found(h: bgit.view.home.Home, x: bgit.index.Index, book: bgit.view.shun.
     f.loose.clone()
 }
 
-priv fn tracked(h: bgit.view.home.Home, x: bgit.index.Index, mut book: bgit.view.shun.Book, which: bgit.view.paths.Paths, l: Look, v: Option<view bgit.vault.Vault>, q: Asked, mut used: Vec<bool>, mut out: Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+priv fn tracked(h: bgit.view.home.Home, x: bgit.index.Index, mut book: bgit.view.shun.Book, which: bgit.view.paths.Paths, l: Look, mut traits: Vec<bgit.view.traits.Traits>, v: Option<view bgit.vault.Vault>, q: Asked, mut used: Vec<bool>, mut out: Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let r = bgit.vault.Reader.new()
     let marks: Map<u32, u8> = Map.new()
     if q.gone || q.changed {
@@ -420,9 +489,10 @@ priv fn tracked(h: bgit.view.home.Home, x: bgit.index.Index, mut book: bgit.view
             let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${h.repo.root}/${std.text.from_utf8_lossy(path)}")
             away = st.is_none()
         }
+        let ends = if traits.len() > 0 && v is .Some(vault) { Ends.of(h.repo.root, mut traits[0], vault, mut r, path, e.mode, e.id)? } else { Ends {} }
         if q.known || q.stage {
             for n in 0..used.len() { if !used[n] && which.items[n].hits(path) > 0 { used[n] = true } }
-            l.put(mut out, v, mut r, x, k, if e.stage() > 0 { 'M' } else if away { 'S' } else { 'H' })?
+            l.put(mut out, v, mut r, x, k, if e.stage() > 0 { 'M' } else if away { 'S' } else { 'H' }, ends)?
             if q.once {
                 last.clear()
                 last.push_bytes(path)
@@ -442,7 +512,7 @@ priv fn tracked(h: bgit.view.home.Home, x: bgit.index.Index, mut book: bgit.view
         }
         if (q.gone && missing) || (q.changed && (missing || mark != 0)) { for n in 0..used.len() { if !used[n] && which.items[n].hits(path) > 0 { used[n] = true } } }
         if q.gone && missing {
-            l.put(mut out, v, mut r, x, k, 'R')?
+            l.put(mut out, v, mut r, x, k, 'R', ends)?
             if q.once {
                 last.clear()
                 last.push_bytes(path)
@@ -450,7 +520,7 @@ priv fn tracked(h: bgit.view.home.Home, x: bgit.index.Index, mut book: bgit.view
             }
         }
         if q.changed && (missing || mark != 0) {
-            l.put(mut out, v, mut r, x, k, 'C')?
+            l.put(mut out, v, mut r, x, k, 'C', ends)?
             if q.once {
                 last.clear()
                 last.push_bytes(path)

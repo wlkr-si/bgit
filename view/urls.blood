@@ -1,0 +1,124 @@
+namespace bgit.view.urls
+
+pub struct Address {
+    pub scheme: str
+    pub user: Option<str>
+    pub host: str
+    pub port: str
+    pub path: str
+}
+
+priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
+
+priv fn worded(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let low = std.text.ascii_lower(c)
+    if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
+}
+
+priv fn spelled(text: [u8], safe: [u8]) -> str fails { bgit.Refusal } {
+    let hex: [u8] = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        let coded = false
+        i += 1
+        if c == '%' {
+            if i + 2 > text.len() { fail die("invalid %XX escape sequence") }
+            let (.Some(a), .Some(b)) = (nibble(text[i]), nibble(text[i + 1])) else { fail die("invalid %XX escape sequence") }
+            c = (a << 4) | b
+            i += 2
+            coded = true
+        }
+        let plain = worded(c) || c == '-' || c == '.' || c == '_' || c == '~'
+        if plain || (!coded && c > 32 && c < 127 && std.bytes.find_byte(safe, 0, safe.len(), c) < safe.len()) {
+            out.push(c)
+        } else {
+            out.push('%')
+            out.push(hex[(c >> 4).to_u64()])
+            out.push(hex[(c & 15).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn read(text: str, starred: bool) -> Address fails { bgit.Refusal } {
+    let d: [u8] = text
+    let at: u64 = 0
+    while at < d.len() && (worded(d[at]) || d[at] == '+' || d[at] == '.' || d[at] == '-') { at += 1 }
+    if at == 0 || !((d[0] >= 'a' && d[0] <= 'z') || (d[0] >= 'A' && d[0] <= 'Z')) || !d[at..d.len()].starts_with("://") { fail die("invalid URL scheme name or missing '://' suffix") }
+    let scheme = std.text.ascii_lower_str(text[0..at].clone())
+    let from = at + 3
+    let slash = from
+    while slash < d.len() && d[slash] != '/' && d[slash] != '?' && d[slash] != '#' { slash += 1 }
+    let user: Option<str> = .None
+    for i in from..slash { if d[i] == '@' {
+        let end = std.bytes.find_byte(d, from, i, ':')
+        user = .Some(spelled(d[from..end], "!$&'()*+,;=")?)
+        from = i + 1
+        break
+    } }
+    let host = ""
+    let port = ""
+    if from == slash {
+        if scheme != "file" { fail die("missing host and scheme is not 'file:'") }
+    } else {
+        let colon = slash
+        for i in from..slash { if d[i] == ':' { colon = i } }
+        if d[from] == '[' && std.bytes.find_byte(d, from, slash, ']') > colon { colon = slash }
+        if colon < slash {
+            let n = colon + 1
+            while n < slash && d[n] == '0' { n += 1 }
+            let digits: str = text[n..slash].clone()
+            if colon + 1 < slash {
+                let value = bgit.count(digits, 65536)
+                if digits.is_empty() || digits.len() > 5 || value > 65535 || value == 0 { fail die("invalid port number") }
+                if !(scheme == "http" && value == 80) && !(scheme == "https" && value == 443) { port = "$value" }
+            }
+        }
+        for i in from..colon { if !(worded(d[i]) || std.bytes.find_byte(".-_:[]", 0, 6, d[i]) < 6 || (starred && d[i] == '*')) { fail die("invalid characters in host name") } }
+        host = std.text.ascii_lower_str(text[from..colon].clone())
+    }
+    let rest = d[slash..d.len()]
+    let end: u64 = 0
+    while end < rest.len() && rest[end] != '?' && rest[end] != '#' { end += 1 }
+    let parts: Vec<str> = []
+    let whole: str = std.text.from_utf8_lossy(rest[0..end])
+    let pieces = whole.split("/")
+    for i in 1..pieces.len() {
+        let one = spelled(pieces[i], "!$&'()*+,;=:@[]")?
+        let last = i + 1 == pieces.len()
+        if one == "." {
+            if last { parts.push("") }
+            continue
+        }
+        if one == ".." {
+            if parts.try_pop().is_none() { fail die("invalid '..' path segment") }
+            if last { parts.push("") }
+            continue
+        }
+        parts.push(one)
+    }
+    let path = "/${std.text.join(parts, "/")}"
+    if end < rest.len() { path = "$path${std.text.from_utf8_lossy(rest[end..rest.len()])}" }
+    Address { scheme, user, host, port, path }
+}
+
+priv fn hosted(want: str, host: str) -> bool {
+    let a = want.split(".")
+    let b = host.split(".")
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != "*" && a[i] != b[i] { return false } }
+    true
+}
+
+pub fn fits(key: Address, to: Address) -> Option<(u64, u64, bool)> {
+    if key.scheme != to.scheme || key.port != to.port || !hosted(key.host, to.host) { return .None }
+    if key.user is .Some(name) && !(to.user is .Some(own) && own == name) { return .None }
+    let want: str = if key.path.ends_with("/") { key.path[0..key.path.len() - 1].clone() } else { key.path.clone() }
+    if !want.is_empty() && !(to.path.starts_with(want) && (to.path.len() == want.len() || to.path.byte(want.len()) == '/')) { return .None }
+    .Some((key.host.len(), want.len(), key.user.is_some()))
+}

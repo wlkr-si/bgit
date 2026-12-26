@@ -16,6 +16,76 @@ priv struct Batch {
     stop: u8
     plain: bool
     people: Option<bgit.mailmap.Mailmap> = .None
+    links: bool = false
+    only: u8 = 0
+    limit: Option<u64> = .None
+}
+
+priv fn sieve(text: str) -> (u8, Option<u64>) fails { bgit.Refusal } {
+    if text == "blob:none" { return (0, .Some(0)) }
+    if text.starts_with("blob:limit=") {
+        let tail: str = text[11..text.len()].clone()
+        let said = std.text.ascii_lower_str(tail)
+        let times: u64 = if said.ends_with("k") { 1024 } else if said.ends_with("m") { 1_048_576 } else if said.ends_with("g") { 1_073_741_824 } else { 1 }
+        let plain: str = if times > 1 { said[0..said.len() - 1].clone() } else { said }
+        let d: [u8] = plain
+        if d.len() == 0 || d.len() > 9 || !d.all({ c => c >= '0' && c <= '9' }) { fail die("invalid filter-spec '$text'") }
+        return (0, .Some(bgit.count(plain, 0) * times))
+    }
+    for one in [("commit", bgit.vault.COMMIT), ("tree", bgit.vault.TREE), ("blob", bgit.vault.BLOB), ("tag", bgit.vault.TAG)] { if text == "object:type=${one.0}" { return (one.1, .None) } }
+    fail usage("bgit cat-file filters only by blob:none, blob:limit=N and object:type=KIND; use git for '$text'")
+}
+
+priv fn Batch.barred(b: Batch, v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    if b.only == 0 && b.limit.is_none() { return false }
+    let spot = v.find(id)
+    let kind: u8 = if spot is .Some(s) { bgit.vault.kind_at(v.pack(s.pack).bytes(), s.offset) } else { 0 }
+    if kind == 0 || kind > 4 { kind = r.load(v, id)? }
+    if b.only > 0 { return kind != b.only }
+    kind == bgit.vault.BLOB && r.size(v, id)? >= (b.limit ?? 0)
+}
+
+priv enum Found { Here { id: bgit.Id, mode: u32 }, Word { word: str, text: str }, None }
+
+priv fn traced(v: bgit.vault.Vault, mut r: bgit.vault.Reader, top: bgit.Id, path: str, whole: str) -> Found needs { std.sys.Fs } fails { bgit.Refusal } {
+    let stack: Vec<bgit.Id> = [top]
+    let rest = path.clone()
+    let jumps: u64 = 0
+    while true {
+        let from: u64 = 0
+        while from < rest.len() && rest.byte(from) == '/' { from += 1 }
+        rest = rest[from..rest.len()].clone()
+        let here = stack[stack.len() - 1]
+        if rest.is_empty() { return .Here { id: here, mode: 0o040000 } }
+        let cut = rest.find("/") ?? rest.len()
+        let part: str = rest[0..cut].clone()
+        let after: str = if cut < rest.len() { rest[cut + 1..rest.len()].clone() } else { "" }
+        if part == ".." {
+            if stack.len() == 1 { return .Word { word: "symlink", text: rest } }
+            let _ = stack.try_pop()
+            rest = after
+            continue
+        }
+        r.expect(v, here, bgit.vault.TREE)?
+        let .Some(e) = bgit.names.entry(r.data, part) else { return if jumps > 0 { .Word { word: "dangling", text: whole.clone() } } else { .None } }
+        if bgit.compare.is_tree(e.0) {
+            stack.push(e.1)
+            rest = after
+            continue
+        }
+        if e.0 != 0o120000 {
+            if cut < rest.len() { return .Word { word: "notdir", text: whole.clone() } }
+            return .Here { id: e.1, mode: e.0 }
+        }
+        jumps += 1
+        if jumps > 40 { return .Word { word: "loop", text: whole.clone() } }
+        r.expect(v, e.1, bgit.vault.BLOB)?
+        let .Some(to) = bgit.text_of(r.data) else { fail bgit.view.home.no("a link leads to a name that is not UTF-8 text") }
+        let next = if cut < rest.len() { "$to/$after" } else { to.clone() }
+        if to.starts_with("/") { return .Word { word: "symlink", text: to } }
+        rest = next
+    }
+    .None
 }
 
 priv fn mapped(m: bgit.mailmap.Mailmap, data: [u8]) -> Vec<u8> {
@@ -113,7 +183,27 @@ priv fn Batch.line(b: Batch, whole: bool, mut out: Vec<u8>, v: bgit.vault.Vault,
     if id is .None {
         let .Some(name) = bgit.text_of(line) else { fail bgit.view.home.no("a name on standard input is not UTF-8 text") }
         f.told = false
-        if f.find(v, name, .Any, false)? is .Some(hit) {
+        let cut = if b.links && !name.starts_with(":") { name.find(":") ?? name.len() } else { name.len() }
+        let traced_ = false
+        if cut < name.len() && !name[cut + 1..name.len()].starts_with("./") && !name[cut + 1..name.len()].starts_with("../") && f.one(v, name[0..cut].clone(), .Treeish)? is .Some(rev) {
+            traced_ = true
+            let top = bgit.names.peel(v, mut r, rev, bgit.vault.TREE)?
+            match traced(v, mut r, top, name[cut + 1..name.len()].clone(), name)? {
+                .Here { id: at, mode: bits } => {
+                    id = .Some(at)
+                    mode = bits
+                },
+                .Word { word, text } => {
+                    out.push_str("$word ${text.len()}")
+                    out.push(b.stop)
+                    out.push_str(text)
+                    out.push(b.stop)
+                    return
+                },
+                .None => {},
+            }
+        }
+        if traced_ {} else if f.find(v, name, .Any, false)? is .Some(hit) {
             id = .Some(hit.id)
             mode = hit.mode
         } else if f.told {
@@ -137,6 +227,12 @@ priv fn Batch.line(b: Batch, whole: bool, mut out: Vec<u8>, v: bgit.vault.Vault,
             out.push_bytes(line)
             out.push_str(" missing")
         }
+        out.push(b.stop)
+        return
+    }
+    if b.barred(v, mut r, one)? {
+        out.push_bytes(line)
+        out.push_str(" excluded")
         out.push(b.stop)
         return
     }
@@ -172,7 +268,7 @@ priv fn Batch.every(b: Batch, v: bgit.vault.Vault) needs { std.sys.Fs, std.sys.S
             let out = belt.sheet()
             for i in c * size..std.num.min(c * size + size, ids.len()) {
                 if trouble.is_some() { break }
-                try { b.put(b.whole, mut out, v, mut r, mut s, ids[i], 0, "")? } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
+                try { if !b.barred(v, mut r, ids[i])? { b.put(b.whole, mut out, v, mut r, mut s, ids[i], 0, "")? } } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
             }
             if trouble.is_some() { belt.stop() }
             belt.give(c, move out)
@@ -291,13 +387,14 @@ priv const TABLE: [str; 19] = [
 
 pub fn run(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let g = bgit.view.opts.read("cat-file", args, TABLE, false)?
-    for one in ["--unordered", "--follow-symlinks", "--filter", "--allow-unknown-type"] { if g.has(one) { fail usage("bgit cat-file does not know $one yet; use git for this one") } }
+    for one in ["--allow-unknown-type"] { if g.has(one) { fail usage("bgit cat-file does not know $one yet; use git for this one") } }
     let modes: Vec<str> = []
     for one in ["-e", "-p", "-t", "-s", "--batch", "--batch-check", "--batch-command", "--textconv", "--filters"] { if g.has(one) { modes.push(one.clone()) } }
     if modes.len() > 1 { fail usage("bgit cat-file does not take ${modes[0]} and ${modes[1]} together") }
     let mode = if modes.len() == 1 { modes[0].clone() } else { "" }
     let batch = mode.starts_with("--batch")
     let all = g.has("--batch-all-objects")
+    if !batch && (g.has("--follow-symlinks") || g.has("--filter") || g.has("--unordered")) { fail usage("those options need --batch, --batch-check or --batch-command") }
     if !batch && (all || g.has("-z") || g.has("-Z") || g.has("--buffer")) { fail usage("those options need --batch or --batch-check") }
     if batch && (g.words.len() > 0 || g.has("--path")) { fail usage("bgit cat-file $mode takes names from standard input, not from the command line") }
     if g.has("--path") && mode != "--textconv" && mode != "--filters" { fail usage("--path needs --textconv or --filters") }
@@ -312,7 +409,9 @@ pub fn run(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sy
         let pieces = bgit.view.files.compile(if given { format } else { USUAL.clone() }, FIELDS, "cat-file")?
         let level: u8 = 0
         for p in pieces { if p.atom is .Some(a) { level = std.num.max(level, if a.name == "objecttype" { 1 } else if a.name == "objectsize" { 2 } else { 0 }) } }
+        let (only, limit) = if g.last("--filter") is .Some(f) { sieve(f)? } else { (0u8, Option<u64>.None) }
         let b = Batch {
+            links: g.has("--follow-symlinks"), only, limit,
             people: if g.has("--use-mailmap") { .Some(bgit.mailmap.load(d.home.repo, v, mut d.find.r)) } else { .None }, split: pieces.any({ p => if p.atom is .Some(a) { a.name == "rest" } else { false } }), whole: mode == "--batch", level, cut: if g.has("-z") || g.has("-Z") { 0 } else { '\n' }, stop: if g.has("-Z") { 0 } else { '\n' }, plain: !given, pieces,
         }
         if all {
