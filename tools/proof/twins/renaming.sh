@@ -247,3 +247,15 @@ $G checkout 'topic@{yesterday}' f
 seed; git branch -q other; git switch -qc topic; echo t > g; git add g; git commit -qm t; git update-ref refs/remotes/far/x main; git config remote.far.url x; git config remote.far.fetch '+refs/heads/*:refs/remotes/far/*'; git switch -q other; git branch -q -u main; git switch -q main; 
 --- then
 $G switch -d main...topic
+
+=== check flags-force-keeps state
+seed; echo w >> f; echo n > n; git add n; for c in 'switch -f -c one' 'switch --discard-changes -C two' 'switch -f -d'; do $G $c 2>&1; echo "$c rc=$?"; git status -s; done; $G switch -f -C two HEAD 2>&1; echo rc=$?; git status -s
+
+=== check flags-apart state
+seed; echo z > f; git add f; git commit -qm z; git update-ref refs/remotes/far/x HEAD; git config remote.far.url x; git config remote.far.fetch '+refs/heads/*:refs/remotes/far/*'; git branch -q other; for c in '--overlay' '--overlay other' '--ours' '--ours other' '-l f' '--no-track' '--no-track other' '--no-track -- f' '--no-track far/x f' '-d --no-track far/x' '--no-overlay -b n' '-f --theirs f' '--orphan n --no-track' '--no-track far/x'; do $G checkout $c 2>&1; echo "$c rc=$?"; done; cat .git/config; $G switch --no-track other 2>&1; echo rc=$?
+
+=== check flags-orphan-leaves state
+seed; git switch -q -d; $G switch --orphan n1 2>&1; git switch -q -d main; echo b > f; git commit -qam lost; $G switch --orphan n2 2>&1; git switch -q -d main; $G checkout -l --orphan n3 2>&1; git status -sb
+
+=== check flags-branch-odd state
+seed; git branch -q other; for c in '-c main' '-C main main' '-d main' '-D main' '--no-column --column' '--column --no-column'; do $G branch $c 2>&1; echo "$c rc=$?"; done; cut -f2 .git/logs/HEAD; git switch -q -d; $G branch --list HEAD; $G branch --list 'H*'; $G branch --list main; git switch -q --orphan un; $G branch -D un 2>&1; echo rc=$?
