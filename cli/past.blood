@@ -1,0 +1,268 @@
+namespace bgit.cli.past
+
+priv fn die(text: str) -> bgit.Refusal { bgit.cli.stand.die(text) }
+
+priv fn when(text: str) -> i64 needs { std.sys.Clock } fails { bgit.Refusal } {
+    let low = std.text.ascii_lower_str(text)
+    if low == "never" || low == "false" { return 0 }
+    if low == "all" || low == "now" { return std.i64.MAX }
+    bgit.when.parse(text, bgit.view.look.now()) ?? { fail bgit.cli.stand.no("'$text' is not a date bgit reads in full") }
+}
+
+priv struct Terms {
+    old: i64
+    lost: i64
+    at: u64
+    redo: bool
+    dry: bool
+    loud: bool
+    plain: bool = false
+    now: i64
+}
+
+priv struct Tips {
+    ids: Vec<bgit.Id>
+    set: Option<Set<bgit.Id>>
+}
+
+priv fn reached(mut t: Tips, mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, id: bgit.Id) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if id.is_none() || t.ids.contains(id) { return true }
+    if !v.has(id) { return true }
+    let .Some((at, kind)) = f.deref(v, id)? else { return true }
+    if kind != bgit.vault.COMMIT { return true }
+    if t.set.is_none() { t.set = .Some(bgit.view.refs.under(mut f, v, t.ids)?) }
+    if t.set is .Some(all) { all.contains(at) } else { true }
+}
+
+priv fn pruned(text: [u8], how: Terms, always: bool, mut tips: Tips, mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, mut said: str) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let rows = bgit.view.revs.rows(text)
+    let out: Vec<u8> = []
+    let last = bgit.NONE
+    let n: u64 = 0
+    for row in rows {
+        n += 1
+        let gone = row.time < how.old
+        if !gone && row.time < how.lost { gone = always || !reached(mut tips, mut f, v, if how.redo { last } else { row.old })? || !reached(mut tips, mut f, v, row.new)? }
+        if n == how.at { gone = true }
+        if how.loud { said.push("${if !gone { "keep" } else if how.dry && !how.plain { "would prune" } else { "prune" }} ${std.text.from_utf8_lossy(if row.tab < row.to { text[row.tab + 1..row.to] } else { text[row.to..row.to] })}\n") }
+        if gone { continue }
+        if how.redo { last.push_hex(mut out, 40) } else { out.push_bytes(text[row.from..row.from + 40]) }
+        out.push_bytes(text[row.from + 40..row.to])
+        if row.tab >= row.to { out.push('\t') }
+        out.push('\n')
+        last = row.new
+    }
+    out
+}
+
+priv struct One {
+    repo: git.Repo
+    name: str
+    shown: str
+}
+
+priv fn everywhere(d: bgit.view.ask.Desk, alone: bool) -> Vec<One> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let repo = d.home.repo
+    let out: Vec<One> = []
+    let dirs: Vec<(str, str)> = [(repo.common_dir.clone(), "main-worktree")]
+    for e in bgit.disk.list("${repo.common_dir}/worktrees")? { dirs.push(("${repo.common_dir}/worktrees/${e.name}", "worktrees/${e.name}")) }
+    for one in dirs {
+        let here = one.0 == repo.git_dir
+        if alone && !here { continue }
+        let own = git.Repo { git_dir: one.0.clone(), ..repo.clone() }
+        let desk = bgit.view.ask.Desk { home: bgit.view.home.Home { repo: own.clone(), ..d.home.clone() }, find: bgit.view.revs.Finder.new(bgit.view.home.Home { repo: own.clone(), ..d.home.clone() }, d.find.now) }
+        let text: Vec<u8> = []
+        bgit.view.flog.listing(desk, mut text)?
+        for name in std.text.from_utf8_lossy(text).split("\n") {
+            if name.is_empty() { continue }
+            let mine = !name.starts_with("refs/") || ["refs/bisect/", "refs/worktree/", "refs/rewritten/"].any({ lead => name.starts_with(lead) })
+            if !here && !mine { continue }
+            out.push(One { repo: own.clone(), name: name.clone(), shown: if here { name.clone() } else { "${one.1}/$name" } })
+        }
+    }
+    out
+}
+
+priv fn heads(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Vec<bgit.Id> = []
+    let all: Vec<bgit.Id> = []
+    for t in f.store.list("refs/")? { if t.state is .Fine { all.push(t.id) } }
+    if f.store.id("HEAD")? is .Some(id) { all.push(id) }
+    for id in all { if v.has(id) && f.deref(v, id)? is .Some((at, kind)) && kind == bgit.vault.COMMIT && !out.contains(at) { out.push(at) } }
+    out
+}
+
+priv fn span(set: str, name: str, key: str, given: Option<str>, usual: i64, now: i64) -> i64 needs { std.sys.Clock } fails { bgit.Refusal } {
+    if given is .Some(text) { return when(text)? }
+    let found: Option<str> = .None
+    let seen: Set<str> = Set.new()
+    for l in bgit.config.entries(set) {
+        if !l.section.starts_with("gc.") || !(l.key == "reflogexpire" || l.key == "reflogexpireunreachable") { continue }
+        let glob: str = l.section[3..l.section.len()].clone()
+        if !seen.insert(glob.clone()) || !bgit.wild.matches(glob, name, true, false) { continue }
+        found = bgit.config.get(set, l.section, key)
+        return if found is .Some(text) { when(text)? } else { 0 }
+    }
+    if name == "refs/stash" { return 0 }
+    usual_for(set, key, usual, now)?
+}
+
+priv fn usual_for(set: str, key: str, usual: i64, now: i64) -> i64 needs { std.sys.Clock } fails { bgit.Refusal } { if bgit.config.get(set, "gc", key) is .Some(text) { when(text)? } else { now - usual * 86400 } }
+
+priv fn logged(mut f: bgit.view.revs.Finder, given: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    let word = if given.is_empty() { f.branch()? ?? "HEAD" } else if given == "@" { "HEAD" } else { given.clone() }
+    if !bgit.view.tips.formed(word, true, false) { return .None }
+    for lead in ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
+        let name = "$lead$word"
+        if (lead.is_empty() && !bgit.view.tips.safe(name)) || !(f.store.raw(name)? is .Id { .. } | .Link { .. }) { continue }
+        if f.store.log(name)?.is_some() { return .Some(name) }
+        let to = f.store.follow(name)?.name
+        if to != name && f.store.log(to)?.is_some() { return .Some(to) }
+    }
+    let head = "refs/remotes/$word/HEAD"
+    if f.store.log(head)?.is_some() { .Some(head) } else { .None }
+}
+
+priv fn cut(mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, one: One, how: Terms, tips: Option<Vec<bgit.Id>>, moves: bool, mut said: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let f = bgit.view.revs.Finder.new(bgit.view.home.Home { repo: one.repo.clone(), ..d.home.clone() }, how.now)
+    let ids: Vec<bgit.Id> = []
+    let always = how.lost <= how.old
+    if tips is .Some(all) { ids = all.clone() } else if f.store.id(one.name)? is .Some(id) && v.has(id) && f.deref(v, id)? is .Some((at, kind)) && kind == bgit.vault.COMMIT { ids = [at] } else { always = true }
+    let t = Tips { ids, set: .None }
+    if how.dry {
+        if f.store.log(one.name)? is .Some(text) { let _ = pruned(text, how, always, mut t, mut f, v, mut said)? }
+        return
+    }
+    let text = f.store.log(one.name)? ?? []
+    let trial = ""
+    let new = pruned(text, how, always, mut t, mut f, v, mut trial)?
+    let _ = bgit.refs.trimmed(one.repo, d.home.text, one.name, text, new)?
+    said.push(trial)
+    if !moves { return }
+    let rows = bgit.view.revs.rows(new)
+    if rows.len() == 0 { return }
+    let last = rows[rows.len() - 1].new
+    if f.store.raw(one.name)? is .Link { .. } || last.is_none() || f.store.id(one.name)? == .Some(last) { return }
+    bgit.refs.move_all(one.repo, "", [bgit.refs.Change { name: one.name.clone(), new: .Some(last), quiet: true, itself: true }])?
+}
+
+priv fn expire(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = bgit.view.opts.read("reflog expire", args, ["-n --dry-run", "--rewrite", "--updateref", "--verbose", "--expire=", "--expire-unreachable=", "--all", "--single-worktree"], false)?
+    let d = bgit.cli.stand.opened("reflog")?
+    if g.has("--updateref") { bgit.cli.stand.renames(d.home.repo)? }
+    let set = d.home.text.clone()
+    let now = bgit.view.look.now()
+    let list: Vec<One> = []
+    let wrong = false
+    if g.has("--all") { list = everywhere(d, g.has("--single-worktree"))? }
+    let whole = list.len()
+    for word in g.words {
+        if logged(mut d.find, word)? is .Some(name) { list.push(One { repo: d.home.repo.clone(), name: name.clone(), shown: name }) } else {
+            bgit.cli.stand.complain("reflog could not be found: '$word'")
+            wrong = true
+        }
+    }
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    let said = ""
+    let every: Option<Vec<bgit.Id>> = .None
+    for i in 0..list.len() {
+        let one = list[i].clone()
+        let how = Terms { plain: i >= whole, old: span(set, one.shown, "reflogexpire", g.last("--expire"), 90, now)?, lost: span(set, one.shown, "reflogexpireunreachable", g.last("--expire-unreachable"), 30, now)?, at: 0, redo: g.has("--rewrite"), dry: g.has("-n"), loud: g.has("--verbose"), now }
+        let head = how.lost == 0 || one.name == "HEAD"
+        if head && every.is_none() && how.lost > how.old { every = .Some(heads(mut d.find, v)?) }
+        cut(mut d, v, one, how, if head { .Some(every.clone() ?? []) } else { .None }, g.has("--updateref"), mut said)?
+    }
+    bgit.out.put(said)?
+    if wrong { 255 } else { 0 }
+}
+
+priv fn delete(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = bgit.view.opts.read("reflog delete", args, ["-n --dry-run", "--rewrite", "--updateref", "--verbose"], false)?
+    if g.words.len() == 0 { fail bgit.cli.stand.stop(255, "error: no reflog specified to delete") }
+    let d = bgit.cli.stand.opened("reflog")?
+    if g.has("--updateref") { bgit.cli.stand.renames(d.home.repo)? }
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    let said = ""
+    let wrong = false
+    for word in g.words {
+        let at = word.find("@{") ?? word.len()
+        if at == word.len() {
+            bgit.cli.stand.complain("not a reflog: $word")
+            wrong = true
+            continue
+        }
+        let .Some(name) = logged(mut d.find, word[0..at])? else {
+            bgit.cli.stand.complain("no reflog for '$word'")
+            wrong = true
+            continue
+        }
+        let end = word.find_from("}", at) ?? word.len()
+        let inner: str = word[at + 2..end].clone()
+        let digits: [u8] = inner
+        let rows = bgit.view.revs.rows(d.find.store.log(name)? ?? [])
+        let nth: u64 = 0
+        if digits.all({ c => c >= '0' && c <= '9' }) {
+            let back = bgit.count(inner, 0)
+            nth = if back < rows.len() { rows.len() - back } else { 0 }
+        } else {
+            let until = when(inner)?
+            for r in rows { if r.time < until { nth += 1 } }
+        }
+        if nth == 0 { nth = std.u64.MAX }
+        cut(mut d, v, One { repo: d.home.repo.clone(), name: name.clone(), shown: name }, Terms { old: 0, lost: 0, at: nth, redo: g.has("--rewrite"), dry: g.has("-n"), loud: g.has("--verbose"), now: d.find.now }, .Some([]), g.has("--updateref"), mut said)?
+        d.find = bgit.view.revs.Finder.new(d.home, d.find.now)
+    }
+    bgit.out.put(said)?
+    if wrong { 255 } else { 0 }
+}
+
+priv fn drop(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = bgit.view.opts.read("reflog drop", args, ["--all", "--single-worktree"], false)?
+    if g.has("--all") && g.words.len() > 0 { fail bgit.cli.stand.usage("references specified along with --all") }
+    let d = bgit.cli.stand.opened("reflog")?
+    let list: Vec<One> = if g.has("--all") { everywhere(d, g.has("--single-worktree"))? } else { [] }
+    let wrong = false
+    for word in g.words {
+        if logged(mut d.find, word)? is .Some(name) { list.push(One { repo: d.home.repo.clone(), name: name.clone(), shown: name }) } else {
+            bgit.cli.stand.complain("reflog could not be found: '$word'")
+            wrong = true
+        }
+    }
+    for one in list { bgit.refs.unlogged_now(one.repo, one.name)? }
+    if wrong { 255 } else { 0 }
+}
+
+pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let rest = args[1..args.len()]
+    match args[0] {
+        "expire" => expire(rest)?,
+        "delete" => delete(rest)?,
+        "drop" => drop(rest)?,
+        _ => write(rest)?,
+    }
+}
+
+priv fn write(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = bgit.view.opts.read("reflog write", args, [], false)?
+    if g.words.len() != 4 { fail bgit.cli.stand.usage("bgit reflog write takes a ref, the old id, the new id and a message") }
+    let d = bgit.cli.stand.opened("reflog")?
+    let name = g.words[0].clone()
+    if !bgit.view.tips.formed(name, true, false) || !bgit.view.tips.safe(name) { fail die("invalid reference name: $name") }
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    let ids: Vec<bgit.Id> = []
+    for i in 1u64..3u64 {
+        let which = if i == 1 { "old" } else { "new" }
+        let text = g.words[i].clone()
+        let id: Option<bgit.Id> = if text.len() == 40 { bgit.Id.from_hex(text) } else { .None }
+        let .Some(one) = id else { fail die("invalid $which object ID: '$text'") }
+        if !one.is_none() && !v.has(one) { fail die("$which object '$text' does not exist") }
+        ids.push(one)
+    }
+    let who = "${bgit.cli.commit.person(d.home.repo, "COMMITTER")?} ${bgit.cli.commit.moment_now("COMMITTER")?}"
+    let row = bgit.refs.line(if ids[0].is_none() { .None } else { .Some(ids[0]) }, if ids[1].is_none() { .None } else { .Some(ids[1]) }, who, g.words[3])
+    bgit.refs.append(bgit.refs.log_of(d.home.repo, name), row)?
+    0
+}

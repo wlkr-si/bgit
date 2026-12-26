@@ -164,7 +164,6 @@ priv fn rename(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.
     if !known(b.own, old) { fail missing(old) }
     if known(b.own, new) { fail bgit.cli.stand.stop(3, "error: remote $new already exists.") }
     if !valid(new) { fail die("'$new' is not a valid remote name") }
-    doubted(b.set)
     let own = bgit.config.local(repo)
     let (text, met) = bgit.config.moved(b.text, aimed("remote", old, ""), .Some(aimed("remote", new, "")), false)?
     if !met { fail bgit.cli.stand.stop(1, "error: Could not rename config section 'remote.$old' to 'remote.$new'") }
@@ -186,6 +185,8 @@ priv fn rename(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.
             }
         }
     }
+    std.sys.Stdio.write_err_bytes(told) ?? ()
+    doubted(b.set)
     let lines = bgit.config.entries(own)
     let seen: Set<str> = Set.new()
     for l in lines {
@@ -194,7 +195,7 @@ priv fn rename(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.
         if !seen.insert("${l.key} $branch") || bgit.config.get(b.set, l.section, l.key) != .Some(old.clone()) { continue }
         b.set("branch", branch, if l.key == "remote" { "remote" } else { "pushRemote" }, new)?
     }
-    let warned = default_push(mut b, d, old, .Some(new.clone()))?
+    let warned = if moves { default_push(mut b, d, old, .Some(new.clone()))? } else { "" }
     let shifts: Vec<bgit.refs.Shift> = []
     if moves { for t in under(mut d, "refs/remotes/$old/")? {
         let to = "refs/remotes/$new/${t.name[14 + old.len()..t.name.len()]}"
@@ -206,7 +207,7 @@ priv fn rename(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.
         bgit.refs.shift(repo, bgit.cli.stand.teller(d.home.text)?, "remote", shifts)?
     }
     let _ = bgit.config.land(l, b.text)?
-    std.sys.Stdio.write_err_bytes("$told$warned") ?? ()
+    std.sys.Stdio.write_err_bytes(warned) ?? ()
     0
 }
 
@@ -233,6 +234,7 @@ priv fn remove(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.
     let gone: Vec<bgit.refs.Change> = []
     let kept: Vec<str> = []
     if rules.len() > 0 { for t in under(mut d, "refs/")? {
+        if bgit.refspec.banned(rules, t.name) || (t.id.is_none() && !t.link.is_empty()) { continue }
         if !rules.any({ r => !r.barred && !r.to.is_empty() && bgit.refspec.swap(r.to, r.from, t.name).is_some() }) { continue }
         if others.any({ list => list.any({ r => !r.barred && !r.to.is_empty() && bgit.refspec.swap(r.to, r.from, t.name).is_some() }) }) { continue }
         if !t.name.starts_with("refs/remotes/") {
@@ -283,6 +285,7 @@ priv fn set_url(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys
     }
     let trial = bgit.view.pattern.Pattern.whole(like) catch { bgit.Refusal { code, message } => fail if code.starts_with("git ") { die("Invalid old URL pattern: $like") } else { bgit.Refusal { code, message } } }
     let all = bgit.config.every(b.set, "remote.$name", key)
+    if all.len() == 0 && key == "url" { all.push(name.clone()) }
     let hits = all.filter({ one => trial.hits(one) }).len()
     if !less && hits == 0 { fail die("No such URL found: $like") }
     if less && hits == all.len() && !g.has("--push") { fail die("Will not delete all non-push URLs") }
@@ -353,6 +356,7 @@ priv fn set_head(args: [str]) -> u8 needs { bgit.view.Owners, http.Client, std.s
         if !(d.find.store.raw(head)? is .None) { bgit.refs.move_all(repo, who, [bgit.refs.Change { name: head, itself: true }])? }
         return 0
     }
+    if auto { doubted(d.home.text) }
     let to = if auto {
         let found = heads_of(asked(repo, name)?.offer)
         if found.len() == 0 { fail bgit.cli.stand.stop(1, "error: Cannot determine remote HEAD") }
@@ -431,7 +435,7 @@ priv fn prune(args: [str]) -> u8 needs { bgit.view.Owners, http.Client, std.sys.
             bgit.refs.move_all(repo, bgit.cli.stand.teller(d.home.text)?, gone)?
         }
         for one in list { out.push(" * [${if dry { "would prune" } else { "pruned" }}] ${bgit.refspec.brief(one.0)}\n") }
-        for t in links { if list.any({ one => one.0 == t.link }) { out.push("   ${t.name} ${if dry { "will" } else { "has" }} become dangling${if dry { "!" } else { "!" }}\n") } }
+        for t in links { if list.any({ one => one.0 == t.link }) { out.push(" ${t.name} ${if dry { "will" } else { "has" }} become dangling after ${t.link} ${if dry { "is" } else { "was" }} deleted\n") } }
         bgit.out.put(out)?
         d.find = bgit.view.revs.Finder.new(d.home, d.find.now)
     }
@@ -551,16 +555,18 @@ priv fn show(args: [str]) -> u8 needs { bgit.view.Owners, http.Client, std.sys.F
             for t in under(mut d, "refs/")? {
                 if !t.link.is_empty() { continue }
                 for r in m.fetch { if !r.barred && !r.to.is_empty() && bgit.refspec.swap(r.to, r.from, t.name) is .Some(from) {
-                    rows.push(Row { name: brief(from), text: "" })
+                    if !bgit.refspec.barred(m.fetch, from) && !rows.any({ one => one.name == brief(from) }) { rows.push(Row { name: brief(from), text: "" }) }
                     break
                 } }
             }
         } else {
             for r in s.offer.refs {
-                let to: Option<str> = .None
-                for one in m.fetch { if to.is_none() && !one.barred && bgit.refspec.swap(one.from, one.to, r.0) is .Some(x) { to = .Some(x) } }
-                let .Some(at) = to else { continue }
-                let state = if bgit.refspec.barred(m.fetch, r.0) { "skipped" } else if at.is_empty() || d.find.store.id(at)?.is_none() { "new (next fetch will store in remotes/$name)" } else { "tracked" }
+                let to: Vec<str> = []
+                for one in m.fetch { if !one.barred && bgit.refspec.swap(one.from, one.to, r.0) is .Some(x) { to.push(x) } }
+                if to.len() == 0 { continue }
+                let fresh = false
+                for at in to { if at.is_empty() || d.find.store.id(at)?.is_none() { fresh = true } }
+                let state = if bgit.refspec.barred(m.fetch, r.0) { "skipped" } else if fresh { "new (next fetch will store in remotes/$name)" } else { "tracked" }
                 rows.push(Row { name: brief(r.0), text: " $state" })
             }
             for one in stale(mut d, s)? { rows.push(Row { name: one.0.clone(), text: " stale (use 'git remote prune' to remove)" }) }

@@ -97,6 +97,7 @@ priv struct Step {
 priv struct Rules {
     ig: bgit.ignore.Rules
     line: Vec<Step>
+    lent: Map<str, Vec<u8>>
 }
 
 pub struct Shared {
@@ -109,6 +110,7 @@ pub struct Shared {
     pub reach: Vec<str> = []
     pub shut: Vec<(str, str)> = []
     pub sparse: bool = false
+    pub objects: str = ""
 }
 
 priv fn reached(s: Shared, dir: str) -> bool {
@@ -140,23 +142,48 @@ pub fn shared(repo: git.Repo) -> Shared needs { std.sys.Fs, std.sys.Env } {
     let shut: Vec<(str, str)> = []
     if first is .Some(why) { shut.push((bgit.disk.named(repo.root, own), why.clone())) }
     if second is .Some(why) { shut.push((bgit.disk.named(repo.root, local), why.clone())) }
-    Shared { shut, sparse: returning(text), personal: personal.into_vec(), exclude: exclude.into_vec(), modes: bgit.config.yes(text, "core", "filemode", true), habits: bgit.attrs.habits(repo), fold: bgit.config.yes(text, "core", "ignorecase", false), compose: std.os.target() is .MacOs && bgit.config.yes(text, "core", "precomposeunicode", false) }
+    Shared { shut, objects: bgit.join(repo.common_dir, "objects"), sparse: returning(text), personal: personal.into_vec(), exclude: exclude.into_vec(), modes: bgit.config.yes(text, "core", "filemode", true), habits: bgit.attrs.habits(repo), fold: bgit.config.yes(text, "core", "ignorecase", false), compose: std.os.target() is .MacOs && bgit.config.yes(text, "core", "precomposeunicode", false) }
 }
 
 pub fn guessing(s: Shared, so: str) fails { bgit.Refusal } {
     if s.shut.len() > 0 { fail bgit.Refusal { code: "unsupported", message: "${s.shut[0].0} cannot be read, and it says what to leave out, so $so" } }
 }
 
-priv fn Rules.new(s: Shared) -> Rules {
+pub fn lent(root: str, objects: str, x: bgit.index.Index) -> Map<str, Vec<u8>> needs { std.sys.Fs } {
+    let out: Map<str, Vec<u8>> = Map.new()
+    let want: Vec<(str, bgit.Id)> = []
+    for i in 0..x.entries.len() {
+        if !x.entries[i].skipped() { continue }
+        let name = std.text.from_utf8_lossy(x.path(i))
+        if (name == ".gitignore" || name.ends_with("/.gitignore")) && away(x.entries[i], "$root/$name", true) { want.push((name, x.entries[i].id)) }
+    }
+    if want.len() == 0 { return out }
+    try {
+        let v = bgit.vault.open(objects)?
+        defer bgit.vault.close(move v)
+        let r = bgit.vault.Reader.new()
+        for one in want {
+            r.expect(v, one.1, bgit.vault.BLOB)?
+            let _ = out.insert(one.0.clone(), r.data.clone())
+        }
+    } catch { bgit.Refusal { .. } => () }
+    out
+}
+
+priv fn Rules.new(s: Shared, lent: Map<str, Vec<u8>>) -> Rules {
     let ig = bgit.ignore.Rules.new(s.fold)
     ig.everywhere(s.personal)
     ig.everywhere(s.exclude)
-    Rules { ig, line: [] }
+    Rules { ig, line: [], lent: lent.clone() }
 }
 
-priv fn add_file(mut ig: bgit.ignore.Rules, root: str, path: [u8], mut unknown: str) needs { std.sys.Fs } {
+priv fn add_file(mut ig: bgit.ignore.Rules, root: str, path: [u8], lent: Map<str, Vec<u8>>, mut unknown: str) needs { std.sys.Fs } {
     let name = bgit.text_of(path) ?? ""
     let file = if name.is_empty() { "$root/.gitignore" } else { "$root/$name/.gitignore" }
+    if lent.lookup(file[root.len() + 1..file.len()]) is .Some(text) {
+        ig.folder(name, text.clone())
+        return
+    }
     let (found, passed) = bgit.disk.rules(file)
     if !passed.is_empty() { ig.unread.push("warning: unable to access '${file[root.len() + 1..file.len()]}': $passed") }
     let text = found ?? {
@@ -186,7 +213,7 @@ priv fn Rules.enter(mut r: Rules, x: bgit.index.Index, p: Plan, root: str, d: u3
         let shut = i > 0 && (r.line[i - 1].shut || r.ig.ignored(path, true))
         let mark = r.ig.mark()
         r.line.push(Step { dir: chain[i], mark, shut })
-        if !shut { add_file(mut r.ig, root, path, mut unknown) }
+        if !shut { add_file(mut r.ig, root, path, r.lent, mut unknown) }
     }
     !r.line[r.line.len() - 1].shut
 }
@@ -206,7 +233,7 @@ priv fn explore(mut ig: bgit.ignore.Rules, root: str, path: str, every: bool, mu
         return true
     }
     let mark = ig.mark()
-    if list.any({ e => e.name == ".gitignore" }) { add_file(mut ig, root, path, mut unknown) }
+    if list.any({ e => e.name == ".gitignore" }) { add_file(mut ig, root, path, Map.new(), mut unknown) }
     unspelled(path, invalid.view_of(), ig, mut odd)
     let any = false
     for pass in 0u64..2u64 {
@@ -607,15 +634,15 @@ pub fn muddied(repo: git.Repo, x: bgit.index.Index, depth: u64) -> Vec<str> need
     out
 }
 
-pub fn shut_out(root: str, s: Shared, path: str) -> Option<str> needs { std.sys.Fs } {
-    let rules = Rules.new(s)
+pub fn shut_out(root: str, s: Shared, x: bgit.index.Index, path: str) -> Option<str> needs { std.sys.Fs } {
+    let rules = Rules.new(s, lent(root, s.objects, x))
     let unread = ""
-    add_file(mut rules.ig, root, "", mut unread)
+    add_file(mut rules.ig, root, "", rules.lent, mut unread)
     for i in 0..path.len() {
         if path.byte(i) != '/' { continue }
         let above: str = path[0..i].clone()
         if rules.ig.ignored(above, true) { return .Some(above) }
-        add_file(mut rules.ig, root, above, mut unread)
+        add_file(mut rules.ig, root, above, rules.lent, mut unread)
     }
     let folder = try { std.sys.Fs.lstat("$root/$path")?.kind is .Dir } catch { std.sys.IoError { .. } => false }
     if rules.ig.ignored(path, folder) { .Some(path.clone()) } else { .None }
@@ -628,10 +655,11 @@ pub fn look(root: str, x: bgit.index.Index, loose: Loose, s: Shared) -> Found ne
     let fold = !(loose is .None) && bgit.plant.folds(root)
     let workers = std.num.clamp((p.dirs.len() + x.entries.len() / 32) / 8, 1, std.tasks.Tasks.width())
     let gate = std.sync.Semaphore.new(bgit.ROOM)
+    let given = lent(root, s.objects, x)
     let parts = std.tasks.run_workers(workers) { _n =>
         let out = Found { local: [], loose: [], hidden: [], fresh: [], clash: [], trouble: "", unknown: "", blind: [], odd: [], passed: [] }
         let links: Map<Vec<u8>, bool> = Map.new()
-        let rules = Rules.new(s)
+        let rules = Rules.new(s, given)
         let attrs = bgit.attrs.Attrs.under(root, s.habits)
         while true {
             let c = next.fetch_add(size, std.sync.Ordering.Relaxed)

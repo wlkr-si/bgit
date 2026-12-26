@@ -1,0 +1,252 @@
+namespace bgit.cli.menu
+
+priv struct Shade {
+    prompt: str = ""
+    header: str = ""
+    help: str = ""
+    error: str = ""
+    plain: str = ""
+    end: str = ""
+}
+
+priv struct Desk {
+    held: Vec<u8>
+    over: bool
+    shade: Shade
+    way: bgit.view.columns.Way
+    room: u64
+}
+
+priv fn shades(set: str) -> Shade needs { std.sys.Env, std.sys.Stdio } {
+    let want = std.text.ascii_lower_str(bgit.config.get(set, "color", "interactive") ?? bgit.config.get(set, "color", "ui") ?? "auto")
+    let auto = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("TERM") ?? "dumb") != "dumb"
+    if want != "always" && (["never", "false", "no", "off", "0"].any({ one => one == want }) || !auto) { return Shade {} }
+    Shade { prompt: painted(set, "prompt", "\x1b[1;34m"), header: painted(set, "header", "\x1b[1m"), help: painted(set, "help", "\x1b[1;31m"), error: painted(set, "error", "\x1b[1;31m"), plain: painted(set, "plain", ""), end: "\x1b[m" }
+}
+
+priv fn painted(set: str, key: str, usual: str) -> str {
+    let .Some(said) = bgit.config.get(set, "color.interactive", key) else { return usual.clone() }
+    bgit.pretty.paint(said) ?? usual.clone()
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { bgit.Refusal } { bgit.out.put(text)? }
+
+priv fn Desk.line(mut d: Desk) -> Option<str> needs { std.sys.Stdio } {
+    while true {
+        let end = std.bytes.find_byte(d.held, 0, d.held.len(), '\n')
+        if end < d.held.len() {
+            let one = std.text.from_utf8_lossy(d.held.view_range(0, end))
+            d.held = d.held.view_range(end + 1, d.held.len()).to_vec()
+            return .Some(one)
+        }
+        if d.over {
+            if d.held.len() == 0 { return .None }
+            let last = std.text.from_utf8_lossy(d.held)
+            d.held.clear()
+            return .Some(last)
+        }
+        let more = std.bytes.Bytes.new()
+        let got = std.sys.Stdio.read_in(mut more) ?? 0
+        if got == 0 { d.over = true } else { d.held.push_bytes(more.view_of()) }
+    }
+    .None
+}
+
+priv const DEEDS: [str; 6] = ["clean", "filter by pattern", "select by numbers", "ask each", "quit", "help"]
+
+priv fn Desk.board(d: Desk, items: Vec<str>, picked: Vec<bool>, bright: bool) needs { std.sys.Stdio } fails { bgit.Refusal } {
+    let rows: Vec<Vec<u8>> = []
+    for i in 0..items.len() {
+        let shown = if bright && !d.shade.end.is_empty() { "${d.shade.prompt}${items[i][0..1]}${d.shade.end}${items[i][1..items[i].len()]}" } else { items[i].clone() }
+        rows.push(std.bytes.of_str("${if picked[i] { "*" } else { " " }}${if i < 9 { " " } else { "" }}${i + 1}: $shown"))
+    }
+    let out: Vec<u8> = []
+    bgit.view.columns.laid(mut out, rows, bgit.view.columns.Way { row: true }, d.room, 2, "  ")
+    bgit.out.put(out)?
+}
+
+priv fn Desk.list(d: Desk, names: Vec<str>) needs { std.sys.Stdio } fails { bgit.Refusal } {
+    let rows: Vec<Vec<u8>> = []
+    for one in names { rows.push(std.bytes.of_str(one)) }
+    let out: Vec<u8> = []
+    bgit.view.columns.laid(mut out, rows, d.way, d.room, 2, "  ")
+    bgit.out.put(out)?
+}
+
+priv fn single(items: Vec<str>, word: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let low = std.text.ascii_lower_str(word)
+    for i in 0..items.len() {
+        if !std.text.ascii_lower_str(items[i]).starts_with(low) { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn digits(text: str) -> bool {
+    let d: [u8] = text
+    d.len() > 0 && d.all({ c => c >= '0' && c <= '9' })
+}
+
+priv fn Desk.huh(d: Desk, word: str) needs { std.sys.Stdio } fails { bgit.Refusal } { say("${d.shade.error}Huh ($word)?\n${d.shade.end}")? }
+
+priv fn choice(items: Vec<str>, bare: str) -> Option<(u64, u64)> {
+    let from: u64 = 0
+    let to: u64 = 0
+    let cut = bare.find("-") ?? bare.len()
+    if digits(bare) {
+        from = bgit.count(bare, 0)
+        to = from
+    } else if cut < bare.len() && digits(bare[0..cut]) && (cut + 1 == bare.len() || digits(bare[cut + 1..bare.len()])) {
+        from = bgit.count(bare[0..cut], 0)
+        to = if cut + 1 == bare.len() { items.len() } else { bgit.count(bare[cut + 1..bare.len()], 0) }
+    } else if !bare.is_empty() && single(items, bare) is .Some(i) {
+        from = i + 1
+        to = i + 1
+    }
+    if from == 0 || from > to || to > items.len() { .None } else { .Some((from - 1, to)) }
+}
+
+priv fn halves(word: str) -> (bool, str) { if word.starts_with("-") { (false, word[1..word.len()].clone()) } else { (true, word.clone()) } }
+
+priv fn Desk.picks(d: Desk, items: Vec<str>, text: str, mut picked: Vec<bool>) needs { std.sys.Stdio } fails { bgit.Refusal } {
+    for given in text.replace(",", " ").split(" ") {
+        if given.is_empty() { continue }
+        let (on, bare) = halves(given)
+        let found = if bare == "*" { Option<(u64, u64)>.Some((0, items.len())) } else { choice(items, bare) }
+        let .Some((from, to)) = found else {
+            d.huh(bare)?
+            continue
+        }
+        for i in from..to { picked[i] = on }
+    }
+}
+
+priv fn blankly(n: u64) -> Vec<bool> { std.Vec.filled(n, false) }
+
+priv fn Desk.command(mut d: Desk) -> Option<u64> needs { std.sys.Stdio } fails { bgit.Refusal } {
+    let items: Vec<str> = []
+    for one in DEEDS { items.push(one.clone()) }
+    while true {
+        say("${d.shade.header}*** Commands ***${d.shade.end}\n")?
+        d.board(items, blankly(items.len()), true)?
+        say("${d.shade.prompt}What now> ${d.shade.end}")?
+        let .Some(line) = d.line() else { return .None }
+        let word = line.trim().clone()
+        if word == "?" {
+            say("${d.shade.help}Prompt help:\n1          - select a numbered item\nfoo        - select item based on unique prefix\n           - (empty) select nothing\n${d.shade.end}")?
+            continue
+        }
+        if word.is_empty() { continue }
+        let (on, bare) = halves(word)
+        let found = choice(items, bare)
+        if found is .Some(one) && one.1 == one.0 + 1 {
+            if on { return .Some(one.0) }
+            continue
+        }
+        d.huh(bare)?
+    }
+    .None
+}
+
+priv fn shunned(words: Vec<str>, path: str) -> bool {
+    let book = bgit.view.shun.Book.new("", false)
+    for one in words { book.first(one, "manual exclude", 0) }
+    let folder = path.ends_with("/")
+    let whole: str = if folder { path[0..path.len() - 1].clone() } else { path.clone() }
+    for i in 0..whole.len() { if whole.byte(i) == '/' && book.shuns(whole[0..i], true) { return true } }
+    book.shuns(whole, folder)
+}
+
+pub fn chosen(given: Vec<bgit.cli.sweep.Hit>, prefix: str, quote: bool, set: str) -> Vec<bgit.cli.sweep.Hit> needs { bgit.view.look.Screen, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    let list = given.clone()
+    let d = Desk { held: [], over: false, shade: shades(set), way: way_of(set)?, room: bgit.view.columns.room() }
+    while list.len() > 0 {
+        let names: Vec<str> = []
+        let bare: Vec<str> = []
+        for h in list {
+            let out: Vec<u8> = []
+            bgit.view.paths.named(mut out, prefix, if h.folder { "${h.path}/" } else { h.path.clone() }, quote, false)
+            names.push(std.text.from_utf8_lossy(out))
+            out.clear()
+            bgit.view.paths.named(mut out, prefix, if h.folder { "${h.path}/" } else { h.path.clone() }, quote, true)
+            bare.push(std.text.from_utf8_lossy(out))
+        }
+        say("${d.shade.header}Would remove the following ${if list.len() == 1 { "item" } else { "items" }}:\n${d.shade.end}")?
+        d.list(names)?
+        match d.command()? {
+            .None | .Some(4) => {
+                say("Bye.\n")?
+                return []
+            },
+            .Some(0) => return list,
+            .Some(1) => {
+                let show = true
+                while list.len() > 0 {
+                    if show { d.list(names)? }
+                    say("${d.shade.prompt}Input ignore patterns>> ${d.shade.end}")?
+                    let line = d.line() ?? {
+                        say("\n")?
+                        ""
+                    }
+                    let text = line.trim().clone()
+                    if text.is_empty() { break }
+                    let words = text.split(" ").filter({ w => !w.is_empty() })
+                    let some: Vec<bgit.cli.sweep.Hit> = []
+                    let left: Vec<str> = []
+                    let kept: Vec<str> = []
+                    for i in 0..list.len() { if !shunned(words, bare[i]) {
+                        some.push(bgit.cli.sweep.Hit { path: list[i].path.clone(), folder: list[i].folder })
+                        left.push(names[i].clone())
+                        kept.push(bare[i].clone())
+                    } }
+                    show = some.len() < list.len()
+                    if !show { say("${d.shade.error}WARNING: Cannot find items matched by: ${words[0]}\n${d.shade.end}")? }
+                    list = some
+                    names = left
+                    bare = kept
+                }
+            },
+            .Some(2) => {
+                let picked = blankly(list.len())
+                while true {
+                    d.board(bare, picked, false)?
+                    say("${d.shade.prompt}Select items to delete>> ${d.shade.end}")?
+                    let .Some(line) = d.line() else {
+                        picked = blankly(list.len())
+                        break
+                    }
+                    let text = line.trim().clone()
+                    if text.is_empty() { break }
+                    if text == "?" {
+                        say("${d.shade.help}Prompt help:\n1          - select a single item\n3-5        - select a range of items\n2-3,6-9    - select multiple ranges\nfoo        - select item based on unique prefix\n-...       - unselect specified items\n*          - choose all items\n           - (empty) finish selecting\n${d.shade.end}")?
+                        continue
+                    }
+                    d.picks(bare, text, mut picked)?
+                }
+                let some: Vec<bgit.cli.sweep.Hit> = []
+                for i in 0..list.len() { if picked[i] { some.push(bgit.cli.sweep.Hit { path: list[i].path.clone(), folder: list[i].folder }) } }
+                list = some
+            },
+            .Some(3) => {
+                let some: Vec<bgit.cli.sweep.Hit> = []
+                for i in 0..list.len() {
+                    say("Remove ${names[i]} [y/N]? ")?
+                    let .Some(line) = d.line() else {
+                        say("\n")?
+                        break
+                    }
+                    let word = std.text.ascii_lower_str(line.trim())
+                    if !word.is_empty() && "yes".starts_with(word) { some.push(bgit.cli.sweep.Hit { path: list[i].path.clone(), folder: list[i].folder }) }
+                }
+                return some
+            },
+            _ => say("${d.shade.help}clean               - start cleaning\nfilter by pattern   - exclude items from deletion\nselect by numbers   - select items to be deleted by numbers\nask each            - confirm each deletion (like \"rm -i\")\nquit                - stop cleaning\nhelp                - this screen\n?                   - help for prompt selection\n${d.shade.end}")?,
+        }
+    }
+    if given.len() > 0 { say("${d.shade.error}No more files to clean, exiting.\n${d.shade.end}")? }
+    []
+}
+
+priv fn way_of(set: str) -> bgit.view.columns.Way fails { bgit.Refusal } { bgit.view.columns.chosen(set, ["ui", "clean"], .Some("always"), true)? ?? bgit.view.columns.Way {} }

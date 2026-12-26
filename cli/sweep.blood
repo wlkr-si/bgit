@@ -1,0 +1,296 @@
+namespace bgit.cli.sweep
+
+priv const TABLE: [str; 8] = ["-q --quiet", "-n --dry-run", "-f --force", "-i --interactive", "-d", "-e --exclude=", "-x", "-X"]
+
+priv fn text(path: [u8]) -> str { std.text.from_utf8_lossy(path) }
+
+pub struct Hit {
+    pub path: str
+    pub folder: bool
+}
+
+priv struct Walk {
+    root: str
+    book: bgit.view.shun.Book
+    which: bgit.view.paths.Paths
+    deep: bool
+    nests: bool
+    only: bool
+    out: Vec<Hit>
+}
+
+@derive(Copy, Eq)
+priv enum Fate { Goes, Stays, Bare }
+
+@derive(Copy, Eq)
+priv enum Reach { Out, All, Within }
+
+priv fn Walk.listed(w: Walk, dir: str) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let found = std.sys.Fs.list_lossless(if dir.is_empty() { w.root.clone() } else { "${w.root}/$dir" }) catch { std.sys.IoError { .. } => return .None }
+    if found.invalid.len() > 0 { fail bgit.cli.stand.no("a name under '${if dir.is_empty() { "." } else { dir }}' is not UTF-8 text, so nothing was removed") }
+    let std.os.DirListing { entries, invalid: _ } = move found
+    entries.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+    .Some(entries)
+}
+
+priv fn tracked(x: bgit.index.Index, path: str) -> u8 {
+    let i = x.floor(path)
+    if i < x.entries.len() && x.path(i).eq(path) { return if x.entries[i].mode == bgit.index.LINK { 3 } else { 1 } }
+    let under = "$path/"
+    let j = x.floor(under)
+    if j < x.entries.len() && x.path(j).starts_with(under) { 2 } else { 0 }
+}
+
+priv fn Walk.reach(w: Walk, dir: str) -> Reach {
+    if w.which.items.len() == 0 { return .All }
+    let name: Vec<u8> = std.bytes.of_str("$dir/")
+    let got: Reach = .Out
+    let most: u8 = 0
+    for s in w.which.items {
+        let hit = s.hits(name)
+        if s.barred {
+            if hit > 0 { return .Out }
+            continue
+        }
+        let level: u8 = if hit > 1 { hit + 1 } else if hit == 1 { 1 } else if s.leads(name) { 2 } else { 0 }
+        if level > most { most = level }
+    }
+    if most == 2 { got = .Within } else if most > 0 { got = .All }
+    got
+}
+
+priv fn Walk.stray(w: Walk, dir: str, named: bool) -> Option<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let .Some(list) = w.listed(dir)? else { return .None }
+    for e in list {
+        let path = "$dir/${e.name}"
+        let folder = e.kind is .Dir
+        if folder && !w.nests && housed("${w.root}/$path") { continue }
+        if w.which.items.any({ s => s.barred && (s.hits(path) > 0 || (folder && s.hits("$path/") > 0)) }) { return .Some(path) }
+        if folder {
+            if w.stray(path, named)? is .Some(one) { return .Some(one) }
+        } else if !named && !w.which.has(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn Walk.take(mut w: Walk, dir: str, named: bool) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if !w.deep { return }
+    if (w.which.barred || !named) && w.stray(dir, named)? is .Some(one) { fail bgit.cli.stand.no("git would remove $dir/ whole, and with it $one, which the paths given leave out") }
+    w.out.push(Hit { path: dir.clone(), folder: true })
+}
+
+priv fn Walk.into(mut w: Walk, x: bgit.index.Index, dir: str, held: bool, shut: bool, depth: u64) -> Fate needs { std.sys.Fs } fails { bgit.Refusal } {
+    if depth > 200 { fail bgit.cli.stand.no("folders are nested too deeply at $dir") }
+    let .Some(list) = w.listed(dir)? else { return .Bare }
+    let mine = false
+    let other = false
+    for e in list {
+        if held && e.name == ".git" { continue }
+        let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+        let folder = e.kind is .Dir
+        let how = if held { tracked(x, path) } else { 0 }
+        if how == 3 || (how == 1 && !folder) { continue }
+        let reach = if !folder { Reach.All } else { w.reach(path) }
+        if folder && reach is .Out && !w.which.coarse(path) { continue }
+        if !shut { w.book.enter(dir)? }
+        let own = shut || w.book.shuns(path, folder)
+        if !folder {
+            if !w.which.has(path) { continue }
+            if own == w.only {
+                w.out.push(Hit { path, folder: false })
+                mine = true
+            } else { other = true }
+            continue
+        }
+        if how == 2 {
+            let _ = w.into(x, path, true, own, depth + 1)?
+            continue
+        }
+        if own && !w.only {
+            other = true
+            continue
+        }
+        let house = housed("${w.root}/$path")
+        if house && (!w.nests || reach is .Within) { continue }
+        if own {
+            w.take(path, reach is .All)?
+            mine = true
+            continue
+        }
+        if reach is .Out { continue }
+        if !w.deep && !w.only { continue }
+        if house {
+            if w.only { other = true } else {
+                w.take(path, true)?
+                mine = true
+            }
+            continue
+        }
+        let had = w.out.len()
+        let fate = w.into(x, path, false, false, depth + 1)?
+        if fate is .Stays || (fate is .Bare && w.only) {
+            other = true
+            continue
+        }
+        if reach is .Within {
+            if fate is .Goes { mine = true }
+            continue
+        }
+        w.out.truncate(had)
+        w.take(path, true)?
+        mine = true
+    }
+    if other { .Stays } else if mine { .Goes } else { .Bare }
+}
+
+pub fn housed(folder: str) -> bool needs { std.sys.Fs } {
+    let mark = "$folder/.git"
+    let st = try { std.sys.Fs.stat(mark)? } catch { std.sys.IoError { .. } => return false }
+    if st.kind is .File {
+        let .Some(text) = bgit.disk.maybe(mark) else { return true }
+        if !text.starts_with("gitdir: ") { return false }
+        let to = text[8..text.len()].trim_end().clone()
+        return whole(if to.starts_with("/") { to } else { "$folder/$to" })
+    }
+    whole(mark)
+}
+
+priv fn whole(dir: str) -> bool needs { std.sys.Fs } {
+    let head = "$dir/HEAD"
+    let st = try { std.sys.Fs.lstat(head)? } catch { std.sys.IoError { kind, .. } => return !(kind is .NotFound || kind is .NotDir) }
+    if !(st.kind is .Symlink) {
+        let .Some(text) = bgit.disk.maybe(head) else { return true }
+        let one = text.trim_end()
+        let bytes: [u8] = one
+        if !(one.starts_with("ref:") && one[4..one.len()].trim().starts_with("refs/")) && !(bytes.len() >= 40 && bgit.Id.from_hex(bytes[0..40]).is_some()) { return false }
+    }
+    let base = if bgit.disk.maybe("$dir/commondir") is .Some(to) { if to.starts_with("/") { to.trim_end().clone() } else { "$dir/${to.trim_end()}" } } else { dir.clone() }
+    (std.sys.Fs.exists("$base/objects") ?? true) && (std.sys.Fs.exists("$base/refs") ?? true)
+}
+
+priv struct Gone {
+    root: str
+    prefix: str
+    quote: bool
+    dry: bool
+    quiet: bool
+    nests: bool
+    said: Vec<u8>
+    wrong: bool
+    stand: str
+    top: str
+    lead: str
+}
+
+priv fn Gone.name(g: Gone, path: str) -> str {
+    let out: Vec<u8> = []
+    if g.lead.is_empty() { bgit.view.paths.named(mut out, g.prefix, path, g.quote, false) } else { bgit.view.paths.named(mut out, "", "${g.lead}${path[g.top.len()..path.len()]}", g.quote, false) }
+    text(out)
+}
+
+priv fn Gone.missed(mut g: Gone, path: str, kind: std.sys.IoKind) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("warning: failed to remove ${g.name(path)}: ${kind.message()}")
+    g.wrong = true
+}
+
+priv fn Gone.folder(mut g: Gone, path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let full = "${g.root}/$path"
+    if !g.nests && housed(full) {
+        if !g.quiet { g.said.push_str("${if g.dry { "Would skip" } else { "Skipping" }} repository ${g.name(path)}\n") }
+        return false
+    }
+    let got: Result<std.os.DirListing, std.sys.IoError> = try std.sys.Fs.list_lossless(full)
+    let dels: Vec<str> = []
+    let gone = true
+    match move got {
+        .Err(_) => {},
+        .Ok(found) => {
+            let std.os.DirListing { entries, invalid } = move found
+            if invalid.len() > 0 {
+                std.sys.Stdio.eprintln("warning: failed to remove ${g.name(path)}: a name in it is not UTF-8 text")
+                g.wrong = true
+                gone = false
+            }
+            for e in entries {
+                let below = "$path/${e.name}"
+                if e.kind is .Dir {
+                    if g.folder(below) { dels.push(g.name(below)) } else { gone = false }
+                    continue
+                }
+                let went: Result<(), std.sys.IoError> = if g.dry { .Ok(()) } else { try std.sys.Fs.remove("${g.root}/$below") }
+                if went is .Err(e2) {
+                    g.missed(below, e2.kind)
+                    gone = false
+                } else { dels.push(g.name(below)) }
+            }
+        },
+    }
+    if gone {
+        if "$path/" == g.stand || g.stand.starts_with("$path/") {
+            if "$path/" == g.stand { g.said.push_str("${if g.dry { "Would refuse" } else { "Refusing" }} to remove current working directory\n") }
+            gone = false
+        } else if !g.dry {
+            let went: Result<(), std.sys.IoError> = try std.sys.Fs.remove(full)
+            if went is .Err(e) {
+                g.missed(path, e.kind)
+                gone = false
+            }
+        }
+    }
+    if !gone && !g.quiet { for one in dels { g.said.push_str("${if g.dry { "Would remove" } else { "Removing" }} $one\n") } }
+    gone
+}
+
+priv fn swept(mut g: Gone, list: Vec<Hit>) needs { std.sys.Fs, std.sys.Stdio } {
+    let word = if g.dry { "Would remove" } else { "Removing" }
+    for h in list {
+        let name = g.name(if h.folder { "${h.path}/" } else { h.path.clone() })
+        if h.folder {
+            if g.stand.starts_with("${h.path}/") {
+                g.top = "${h.path}/"
+                for c in std.bytes.of_str(g.stand[g.top.len()..g.stand.len()]) { if c == '/' { g.lead.push("../") } }
+                if g.lead.is_empty() { g.lead = "./" }
+            }
+            defer {
+                g.top = ""
+                g.lead = ""
+            }
+            if g.folder(h.path) && !g.quiet { g.said.push_str("$word $name\n") }
+            continue
+        }
+        let seen: Map<Vec<u8>, bool> = Map.new()
+        if bgit.plant.linked(g.root, h.path, mut seen) { continue }
+        let went: Result<(), std.sys.IoError> = if g.dry { .Ok(()) } else { try std.sys.Fs.remove("${g.root}/${h.path}") }
+        if went is .Err(e) { g.missed(h.path, e.kind) } else if !g.quiet { g.said.push_str("$word $name\n") }
+    }
+}
+
+pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, bgit.view.look.Screen, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = bgit.view.opts.read("clean", args, TABLE, false)?
+    let d = bgit.cli.stand.opened("clean")?
+    let set = d.home.text.clone()
+    let repo = d.home.repo
+    if repo.root.is_empty() || (d.home.within && !d.home.given) { fail bgit.cli.stand.die("this operation must be run in a work tree") }
+    let forces: u64 = 0
+    for f in g.flags { if f.name == "-f" { forces = if f.off { 0 } else { forces + 1 } } }
+    let dry = g.has("-n")
+    let talk = g.has("-i")
+    let quiet = g.has("-q")
+    if bgit.config.yes(set, "clean", "requireforce", true) && forces == 0 && !dry && !talk { fail bgit.cli.stand.die("clean.requireForce is true and -f not given: refusing to clean") }
+    if g.has("-x") && g.has("-X") { fail bgit.cli.stand.die("options '-x' and '-X' cannot be used together") }
+    let book = bgit.view.shun.Book.new(repo.root, bgit.config.yes(set, "core", "ignorecase", false))
+    if !g.has("-x") { book.usual(d.home)? }
+    for f in g.flags { if f.name == "-e" && !f.off { book.first(f.value, "--exclude option", 0) } }
+    let which = bgit.view.paths.make(d.home, g.words, true)?
+    let x = bgit.index.read_at(d.home.index)?
+    book.lend(d.home, x)
+    let w = Walk { root: repo.root.clone(), book, which, deep: g.has("-d") || g.words.len() > 0, nests: forces > 1, only: g.has("-X"), out: [] }
+    bgit.view.files.unopened(repo.root, w.which, x, mut w.book, w.only)?
+    let _ = w.into(x, "", true, false, 0)?
+    let list = std.mem.take(mut w.out)
+    if talk { list = bgit.cli.menu.chosen(list, repo.prefix, bgit.config.yes(set, "core", "quotepath", true), set)? }
+    let gone = Gone { root: repo.root.clone(), prefix: repo.prefix.clone(), quote: bgit.config.yes(set, "core", "quotepath", true), dry, quiet, nests: forces > 1, said: [], wrong: false, stand: repo.prefix.clone(), top: "", lead: "" }
+    swept(mut gone, list)
+    bgit.out.put(gone.said)?
+    if gone.wrong { 1 } else { 0 }
+}
