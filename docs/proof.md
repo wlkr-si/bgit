@@ -130,16 +130,21 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 - A file that `.gitattributes` marks `-diff` or `binary` can be shown as renamed where Git does not, when only its line ends changed from CRLF to LF.
 - C# hunk headings can differ on rare characters, such as superscript digits.
 - Color can differ in three rare places: a blank line added at the end of a file can be marked as a mistake, and a hunk heading that starts with a no-break space, or ends in a carriage return and a vertical tab, can be colored a little differently.
-- `gc` says what it packed. `clone` of a folder leaves out the last line, `done.`
-- On a terminal, the code that clears the line comes after a server's words, not before.
+- `gc` says what it packed.
+- What a push says while it packs: which deltas are chosen differs, so `Compressing objects`, the sizes and `Total` can have other numbers. `Updating files` is not drawn during a `clone`.
+- When a server will not answer, or the network fails, `curl`'s own words come before bgit's, and they are not always the ones Git's library gives.
+- `GIT_TRACE_CURL`, `GIT_CURL_VERBOSE` and the `trace2` traces print nothing. `GIT_TRACE_PACKET` and `GIT_TRACE_PACKFILE` work.
 - On a Mac, on a branch that holds two names the disk takes for one, `switch` can list the changed files differently.
-- `fetch.output=compact`, `merge.stat=compact` and `color.advice` are ignored.
+- `merge.stat=compact` is ignored, and `color.advice` outside `fetch`, `pull` and `push`.
 
 **What is done**
 
-- `init`, `clone`, `snapshot --to` and `serve --root` refuse a folder that is itself a link and say it is "not a folder". Git follows the link. The real path works, and so does `link/.` ([#13](https://github.com/wlkr-si/bgit/issues/13)).
+- `init`, `snapshot --to` and `serve --root` refuse a folder that is itself a link and say it is "not a folder". Git follows the link. The real path works, and so does `link/.` ([#13](https://github.com/wlkr-si/bgit/issues/13)).
 - When the other branch holds a file name too long for the disk, `switch -f` fails in both programs after some files are rewritten. Git ends on the other branch and bgit stays on yours.
-- A push in which one name is rejected sends nothing. Git sends the others.
+- A shallow push sends only what is new. Git can send pieces the other side has.
+- `fetch`, `pull` and `clone` do not write a commit-graph and do not start Git's tidying, whatever `fetch.writeCommitGraph` and `maintenance.auto` say.
+- A repository that Git's client reads from plain files on a web server is refused.
+- A `reference-transaction` hook here is refused before a name moves.
 - `gc` never removes anything, and packs what nothing points to as well.
 - When an ignore or attributes list is there but cannot be read, commands that would store or write by it refuse. Git often warns and goes on. `log` and `show` go on and say nothing.
 - Where `/bin/sh` is dash, as on Debian and Ubuntu, Ctrl-C while an editor that ignores it is open makes `commit` stop and say that nothing was committed. Git goes on when the editor closes. In `vim` Ctrl-C works as it does with Git.
@@ -148,7 +153,6 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 - Git warns about line endings also for a file written in the same second as the index. bgit does so only when the file is newer.
 - On a Mac, `restore` keeps the folder's spelling of a name, `Foo` for a saved `foo`. Git also changes the spelling.
 - Where a link stands in a submodule's place, `status` answers and Git stops.
-- `fetch`, `pull` and a `file://` clone from another person's folder need `safe.directory`, and are refused when that folder holds a link among its pieces.
 - With a failing disk or an unreadable `HEAD`, a command can say that nothing was changed after its work was done. Nothing was broken in 7,056 such runs, and none said it had worked when it had not.
 - `branch -m` keeps the branch at every step when it is killed. Git, killed at 7 to 10 of its 25 to 29 steps, leaves it without the branch under either name.
 - `commit` does not start `git maintenance` in the background.

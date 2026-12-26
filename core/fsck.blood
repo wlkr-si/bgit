@@ -1,0 +1,582 @@
+namespace bgit.fsck
+
+priv const IGNORE: u8 = 0
+priv const INFO: u8 = 1
+priv const WARN: u8 = 2
+priv const ERROR: u8 = 3
+priv const FATAL: u8 = 4
+
+priv const FATALS: str = "nulInHeader unterminatedHeader"
+priv const ERRORS: str = "badDate badDateOverflow badEmail badGpgsig badHeadTarget badHeaderContinuation badName badObjectSha1 badPackedRefEntry badPackedRefHeader badParentSha1 badRefContent badRefFiletype badRefName badRefOid badReferentName badTimezone badTree badTreeSha1 badType duplicateEntries gitattributesBlob gitattributesLarge gitattributesLineLength gitattributesMissing gitmodulesBlob gitmodulesLarge gitmodulesMissing gitmodulesName gitmodulesPath gitmodulesSymlink gitmodulesUpdate gitmodulesUrl missingAuthor missingCommitter missingEmail missingNameBeforeEmail missingObject missingSpaceBeforeDate missingSpaceBeforeEmail missingTag missingTagEntry missingTree missingType missingTypeEntry multipleAuthors packedRefEntryNotTerminated packedRefUnsorted treeNotSorted unknownType zeroPaddedDate"
+priv const WARNS: str = "badReftableTableName emptyName fullPathname hasDot hasDotdot hasDotgit largePathname nullSha1 nulInCommit zeroPaddedFilemode"
+priv const INFOS: str = "badFilemode badTagName emptyPackedRefsFile gitattributesSymlink gitignoreSymlink gitmodulesParse mailmapSymlink missingTaggerEntry refMissingNewline symlinkRef symrefTargetIsNotARef trailingRefContent"
+priv const IGNORES: str = "extraHeaderEntry"
+
+priv const SHAPES: str = "badTree missingTree badTreeSha1 badParentSha1 missingObject badObjectSha1 missingTypeEntry missingType badType missingTagEntry missingTag"
+
+priv const LONG: u64 = 4096
+priv const WIDE: u64 = 2048
+priv const BULKY: u64 = 104_857_600
+
+pub struct Rules {
+    priv levels: Map<str, u8>
+    priv spared: Set<bgit.Id>
+    priv longest: u64
+    priv strict: bool
+}
+
+pub fn broken(kind: u8, d: [u8]) -> bool {
+    if kind == bgit.vault.COMMIT {
+        if d.len() <= 46 || !begins(d, 0, "tree ") || hex_at(d, 5) is .None || d[45] != '\n' { return true }
+        let at: u64 = 46
+        while at + 48 <= d.len() && begins(d, at, "parent ") {
+            if at + 48 == d.len() || hex_at(d, at + 7) is .None || d[at + 47] != '\n' { return true }
+            at += 48
+        }
+    } else if kind == bgit.vault.TREE {
+        let at: u64 = 0
+        while at < d.len() {
+            let .Some(space) = rowed(d, at) else { return true }
+            at = std.bytes.find_byte(d, space + 1, d.len(), 0) + 21
+        }
+    } else if kind == bgit.vault.TAG {
+        if d.len() < 64 || d[47] != '\n' || bgit.names.target(d) is .None { return true }
+        let at = std.bytes.find_byte(d, 48, d.len(), '\n') + 1
+        return !begins(d, at, "tag ") || std.bytes.find_byte(d, at, d.len(), '\n') >= d.len()
+    }
+    false
+}
+
+priv fn rowed(d: [u8], at: u64) -> Option<u64> {
+    let space = std.bytes.find_byte(d, at, d.len(), ' ')
+    if space == at || space >= d.len() { return .None }
+    for i in at..space { if d[i] < '0' || d[i] > '7' { return .None } }
+    let end = std.bytes.find_byte(d, space + 1, d.len(), 0)
+    if end == space + 1 || end + 21 > d.len() { return .None }
+    .Some(space)
+}
+
+pub fn gathered(faults: [Fault]) -> Vec<str> {
+    let count: Map<str, u64> = Map.new()
+    let first: Map<str, str> = Map.new()
+    for f in faults {
+        let line = told(f)
+        count.insert(f.name.clone(), (count.lookup(f.name) ?? 0) + 1)
+        if first.lookup(f.name) is .Some(was) && was.cmp(line) != .Greater { continue }
+        first.insert(f.name.clone(), line)
+    }
+    let out: Vec<str> = []
+    for name in count.keys_view() {
+        let line = first.lookup(name) ?? ""
+        let more = (count.lookup(name) ?? 1) - 1
+        out.push("${line[42..line.len()]} (${line[0..40]}${if more > 0 { " and $more more" } else { "" }})")
+    }
+    out.sort()
+    out
+}
+
+pub struct Fault {
+    pub id: bgit.Id
+    pub kind: u8
+    pub name: str
+    pub words: str
+    pub stops: bool
+}
+
+priv struct Sheet {
+    faults: Vec<Fault>
+    modules: Set<bgit.Id>
+    marks: Set<bgit.Id>
+    trouble: Option<bgit.Refusal>
+}
+
+priv fn Sheet.new() -> Sheet { Sheet { faults: [], modules: Set.new(), marks: Set.new(), trouble: .None } }
+
+pub fn every(v: bgit.vault.Vault, rules: Rules, ids: [bgit.Id]) -> Vec<Fault> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let parts = std.tasks.run_workers(std.num.clamp(ids.len() / 256 + 1, 1, std.tasks.Tasks.width())) { _w => some(v, rules, ids, next) }
+    let s = Sheet.new()
+    for part in move parts {
+        let Sheet { faults, modules, marks, trouble } = move part
+        if trouble is .Some(t) { fail t }
+        for f in move faults { s.faults.push(move f) }
+        for id in modules.items_view() { let _ = s.modules.insert(id) }
+        for id in marks.items_view() { let _ = s.marks.insert(id) }
+    }
+    let r = bgit.vault.Reader.new()
+    let blobs: Vec<bgit.Id> = []
+    for id in s.modules.items_view() { blobs.push(id) }
+    for id in s.marks.items_view() { if !s.modules.contains(id) { blobs.push(id) } }
+    for id in blobs {
+        let kind = r.load(v, id) catch { bgit.Refusal { code, message } => {
+            if code != "missing" { fail bgit.Refusal { code, message } }
+            absent(rules, mut s, id)
+            continue
+        } }
+        blob(rules, mut s, id, kind, r.data)
+    }
+    std.mem.take(mut s.faults)
+}
+
+priv fn some(v: bgit.vault.Vault, rules: Rules, ids: [bgit.Id], next: std.sync.Atomic<u64>) -> Sheet needs { std.sys.Fs } {
+    let s = Sheet.new()
+    let r = bgit.vault.Reader.new()
+    while s.trouble.is_none() {
+        let from = next.fetch_add(256, std.sync.Ordering.Relaxed)
+        if from >= ids.len() { break }
+        for i in from..std.num.min(from + 256, ids.len()) {
+            try {
+                let kind = if v.find(ids[i]) is .Some(at) { bgit.vault.kind_at(v.pack(at.pack).bytes(), at.offset) } else { 0 }
+                if kind == bgit.vault.BLOB { continue }
+                kind = r.load(v, ids[i])?
+                object(rules, mut s, ids[i], kind, r.data)
+            } catch { bgit.Refusal { code, message } => {
+                s.trouble = .Some(bgit.Refusal { code, message })
+                break
+            } }
+        }
+    }
+    s
+}
+
+pub fn told(f: Fault) -> str { "${f.id.hex()}: ${f.name}: ${f.words}" }
+
+priv fn listed(names: str, name: str) -> Option<str> {
+    for one in names.split(" ") { if std.text.ascii_lower_str(one) == name { return .Some(one.clone()) } }
+    .None
+}
+
+priv fn usual(name: str) -> u8 {
+    if listed(ERRORS, name).is_some() { ERROR } else if listed(WARNS, name).is_some() { WARN } else if listed(INFOS, name).is_some() { INFO } else if listed(FATALS, name).is_some() { FATAL } else { IGNORE }
+}
+
+priv fn known(name: str) -> bool { [ERRORS, WARNS, INFOS, FATALS, IGNORES].any({ names => listed(names, name).is_some() }) }
+
+priv fn no(message: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: message.clone() } }
+
+pub fn Rules.read(text: str, lead: str, base: str, home: str) -> Rules needs { std.sys.Fs } fails { bgit.Refusal } {
+    let r = Rules { levels: Map.new(), spared: Set.new(), longest: LONG, strict: lead != "fsck" }
+    for l in bgit.config.entries(text) {
+        if l.section != lead { continue }
+        let name = l.key.clone()
+        if name == "skiplist" {
+            r.spare(l.value, base, home)?
+            continue
+        }
+        if !known(name) {
+            if lead == "fsck" { fail no("fsck.$name is not a name Git knows") }
+            continue
+        }
+        let cut = l.value.find(":") ?? l.value.len()
+        let word = std.text.ascii_lower_str(l.value[0..cut].clone())
+        if cut < l.value.len() {
+            if name != "largepathname" { fail no("$lead.$name is '${l.value}', which Git does not accept") }
+            r.longest = std.num.parse_u64(l.value[cut + 1..l.value.len()]) catch { _ => fail no("$lead.$name is '${l.value}', which Git does not accept") }
+        }
+        let level = if word == "error" { ERROR } else if word == "warn" { WARN } else if word == "ignore" { IGNORE } else { fail no("$lead.$name is '${l.value}', which is none of error, warn and ignore") }
+        if usual(name) == FATAL && level != ERROR { fail no("$lead.$name cannot be set to ${l.value}") }
+        r.levels.insert(name.clone(), if usual(name) == FATAL { FATAL } else { level })
+    }
+    r
+}
+
+priv fn Rules.spare(mut r: Rules, said: str, base: str, home: str) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let path = if said.starts_with("~/") { bgit.join(home, said[2..said.len()]) } else if said.starts_with("/") { said.clone() } else { bgit.join(base, said) }
+    if path == "/dev/null" { return }
+    let .Some(text) = bgit.disk.text(path)? else { fail no("the list $path of objects to pass over cannot be read") }
+    for line in text.lines() {
+        let word: str = line[0..line.find("#") ?? line.len()].trim().clone()
+        if word.is_empty() { continue }
+        let .Some(id) = bgit.Id.from_hex(word) else { fail no("the list $path has a line that is not an id: $word") }
+        let _ = r.spared.insert(id)
+    }
+}
+
+priv fn Rules.report(r: Rules, mut s: Sheet, id: bgit.Id, kind: u8, name: str, words: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    let set = r.levels.lookup(low)
+    let level = set ?? usual(low)
+    if listed(SHAPES, low).is_some() { level = FATAL }
+    if level == IGNORE || r.spared.contains(id) { return false }
+    let stops = level >= ERROR || (level == WARN && set.is_none())
+    s.faults.push(Fault { id, kind, name: name.clone(), words: words.clone(), stops })
+    stops
+}
+
+priv fn hex_at(d: [u8], at: u64) -> Option<bgit.Id> {
+    if at + 40 > d.len() { return .None }
+    for i in at..at + 40 { if std.enc.hex_nibble(d[i]) is .None { return .None } }
+    bgit.Id.from_hex(std.bytes.of_str(std.text.lower(std.text.from_utf8_lossy(d[at..at + 40]))))
+}
+
+priv fn headed(r: Rules, mut s: Sheet, id: bgit.Id, kind: u8, d: [u8]) -> bool {
+    for i in 0..d.len() {
+        if d[i] == 0 { return !r.report(mut s, id, kind, "nulInHeader", "unterminated header: NUL at offset $i") }
+        if d[i] == '\n' && i + 1 < d.len() && d[i + 1] == '\n' { return true }
+    }
+    if d.len() > 0 && d[d.len() - 1] == '\n' { return true }
+    !r.report(mut s, id, kind, "unterminatedHeader", "unterminated header")
+}
+
+priv fn begins(d: [u8], at: u64, word: str) -> bool { at + word.len() <= d.len() && d[at..at + word.len()].eq(std.bytes.of_str(word)) }
+
+priv fn person(r: Rules, mut s: Sheet, id: bgit.Id, kind: u8, d: [u8], mut at: u64) -> bool {
+    let end = std.bytes.find_byte(d, at, d.len(), '\n')
+    let line = d[at..end]
+    at = std.num.min(end + 1, d.len())
+    let n = line.len()
+    let lead = "invalid author/committer line -"
+    if n > 0 && line[0] == '<' { if r.report(mut s, id, kind, "missingNameBeforeEmail", "$lead missing space before email") { return false } }
+    let i: u64 = 0
+    while i < n && line[i] != '<' && line[i] != '>' { i += 1 }
+    if i < n && line[i] == '>' { return !r.report(mut s, id, kind, "badName", "$lead bad name") }
+    if i >= n { return !r.report(mut s, id, kind, "missingEmail", "$lead missing email") }
+    if i > 0 && line[i - 1] != ' ' { if r.report(mut s, id, kind, "missingSpaceBeforeEmail", "$lead missing space before email") { return false } }
+    i += 1
+    while i < n && line[i] != '<' && line[i] != '>' { i += 1 }
+    if i >= n || line[i] != '>' { return !r.report(mut s, id, kind, "badEmail", "$lead bad email") }
+    i += 1
+    if i >= n || line[i] != ' ' { return !r.report(mut s, id, kind, "missingSpaceBeforeDate", "$lead missing space before date") }
+    i += 1
+    while i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == 11 || line[i] == 12 || line[i] == '\r') { i += 1 }
+    if i >= n || line[i] < '0' || line[i] > '9' { return !r.report(mut s, id, kind, "badDate", "$lead bad date") }
+    if line[i] == '0' && i + 1 < n && line[i + 1] != ' ' { if r.report(mut s, id, kind, "zeroPaddedDate", "$lead zero-padded date") { return false } }
+    let when: u64 = 0
+    let over = false
+    while i < n && line[i] >= '0' && line[i] <= '9' {
+        let digit = (line[i] - '0').to_u64()
+        if when > (std.i64.MAX.to_u64() - digit) / 10 { over = true } else { when = when * 10 + digit }
+        i += 1
+    }
+    if over { if r.report(mut s, id, kind, "badDateOverflow", "$lead date causes integer overflow") { return false } }
+    if i >= n || line[i] != ' ' { return !r.report(mut s, id, kind, "badDate", "$lead bad date") }
+    i += 1
+    let good = n - i == 5 && (line[i] == '+' || line[i] == '-')
+    if good { for k in i + 1..n { if line[k] < '0' || line[k] > '9' { good = false } } }
+    good || !r.report(mut s, id, kind, "badTimezone", "$lead bad time zone")
+}
+
+priv fn commit(r: Rules, mut s: Sheet, id: bgit.Id, d: [u8]) {
+    let kind = bgit.vault.COMMIT
+    if !headed(r, mut s, id, kind, d) { return }
+    if !begins(d, 0, "tree ") {
+        let _ = r.report(mut s, id, kind, "missingTree", "invalid format - expected 'tree' line")
+        return
+    }
+    if hex_at(d, 5) is .None || d.len() <= 45 || d[45] != '\n' { if r.report(mut s, id, kind, "badTreeSha1", "invalid 'tree' line format - bad sha1") { return } }
+    let at = std.num.min(std.bytes.find_byte(d, 5, d.len(), '\n') + 1, d.len())
+    while begins(d, at, "parent ") {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if hex_at(d, at + 7) is .None || end != at + 47 { if r.report(mut s, id, kind, "badParentSha1", "invalid 'parent' line format - bad sha1") { return } }
+        at = std.num.min(end + 1, d.len())
+    }
+    let authors: u64 = 0
+    while begins(d, at, "author ") {
+        authors += 1
+        at += 7
+        if !person(r, mut s, id, kind, d, mut at) { return }
+    }
+    if authors == 0 { if r.report(mut s, id, kind, "missingAuthor", "invalid format - expected 'author' line") { return } }
+    if authors > 1 { if r.report(mut s, id, kind, "multipleAuthors", "invalid format - multiple 'author' lines") { return } }
+    if !begins(d, at, "committer ") {
+        let _ = r.report(mut s, id, kind, "missingCommitter", "invalid format - expected 'committer' line")
+        return
+    }
+    at += 10
+    if !person(r, mut s, id, kind, d, mut at) { return }
+    if std.bytes.find_byte(d, 0, d.len(), 0) < d.len() { let _ = r.report(mut s, id, kind, "nulInCommit", "NUL byte in the commit object body") }
+}
+
+priv fn tag(r: Rules, mut s: Sheet, id: bgit.Id, d: [u8]) {
+    let kind = bgit.vault.TAG
+    if !headed(r, mut s, id, kind, d) { return }
+    if !begins(d, 0, "object ") {
+        let _ = r.report(mut s, id, kind, "missingObject", "invalid format - expected 'object' line")
+        return
+    }
+    if hex_at(d, 7) is .None || d.len() <= 47 || d[47] != '\n' { if r.report(mut s, id, kind, "badObjectSha1", "invalid 'object' line format - bad sha1") { return } }
+    let at = std.num.min(std.bytes.find_byte(d, 7, d.len(), '\n') + 1, d.len())
+    if !begins(d, at, "type ") {
+        let _ = r.report(mut s, id, kind, "missingTypeEntry", "invalid format - expected 'type' line")
+        return
+    }
+    let end = std.bytes.find_byte(d, at, d.len(), '\n')
+    if end >= d.len() {
+        let _ = r.report(mut s, id, kind, "missingType", "invalid format - unexpected end after 'type' line")
+        return
+    }
+    let word = d[at + 5..end]
+    if !["commit", "tree", "blob", "tag"].any({ w => word.eq(std.bytes.of_str(w)) }) { if r.report(mut s, id, kind, "badType", "invalid 'type' value") { return } }
+    at = end + 1
+    if !begins(d, at, "tag ") {
+        let _ = r.report(mut s, id, kind, "missingTagEntry", "invalid format - expected 'tag' line")
+        return
+    }
+    end = std.bytes.find_byte(d, at, d.len(), '\n')
+    if end >= d.len() {
+        let _ = r.report(mut s, id, kind, "missingTag", "invalid format - unexpected end after 'type' line")
+        return
+    }
+    let name = std.text.from_utf8_lossy(d[at + 4..end])
+    if !git.refs.is_safe_ref_name("refs/tags/$name") || name.contains("@{") || name.ends_with(".") || name.split("/").any({ p => p.ends_with(".lock") }) { if r.report(mut s, id, kind, "badTagName", "invalid 'tag' name: $name") { return } }
+    at = end + 1
+    if !begins(d, at, "tagger ") {
+        if r.report(mut s, id, kind, "missingTaggerEntry", "invalid format - expected 'tagger' line") { return }
+    } else {
+        at += 7
+        let _ = person(r, mut s, id, kind, d, mut at)
+    }
+    if at < d.len() && d[at] != '\n' {
+        if begins(d, at, "gpgsig ") || begins(d, at, "gpgsig-sha256 ") {
+            let next = std.bytes.find_byte(d, at, d.len(), '\n')
+            if next >= d.len() {
+                if r.report(mut s, id, kind, "badGpgsig", "invalid format - unexpected end after 'gpgsig' or 'gpgsig-sha256' line") { return }
+            }
+            at = std.num.min(next + 1, d.len())
+            while at < d.len() && d[at] == ' ' {
+                next = std.bytes.find_byte(d, at, d.len(), '\n')
+                if next >= d.len() {
+                    if r.report(mut s, id, kind, "badHeaderContinuation", "invalid format - unexpected end in 'gpgsig' or 'gpgsig-sha256' continuation line") { return }
+                }
+                at = std.num.min(next + 1, d.len())
+            }
+        }
+        if at < d.len() && d[at] != '\n' { let _ = r.report(mut s, id, kind, "extraHeaderEntry", "invalid format - extra header(s) after 'tagger'") }
+    }
+}
+
+priv fn unseen(name: [u8], i: u64) -> bool {
+    if i + 2 >= name.len() { return false }
+    let b = name[i + 1]
+    let c = name[i + 2]
+    if name[i] == 0xEF { return b == 0xBB && c == 0xBF }
+    name[i] == 0xE2 && ((b == 0x80 && ((c >= 0x8C && c <= 0x8F) || (c >= 0xAA && c <= 0xAE))) || (b == 0x81 && c >= 0xAA && c <= 0xAF))
+}
+
+priv fn mac(name: [u8], word: str) -> bool {
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < name.len() {
+        if unseen(name, i) {
+            i += 3
+            continue
+        }
+        if k == word.len() || std.text.ascii_lower(name[i]) != word.byte(k) { return false }
+        i += 1
+        k += 1
+    }
+    k == word.len()
+}
+
+priv fn lower_at(name: [u8], at: u64, word: str) -> bool {
+    if name.len() < at + word.len() { return false }
+    for k in 0..word.len() { if std.text.ascii_lower(name[at + k]) != word.byte(k) { return false } }
+    true
+}
+
+priv fn trails(name: [u8], from: u64) -> bool {
+    for i in from..name.len() {
+        if name[i] == ':' { return true }
+        if name[i] != '.' && name[i] != ' ' { return false }
+    }
+    true
+}
+
+priv fn windows(name: [u8], word: str, short: str) -> bool {
+    if lower_at(name, 0, word) && trails(name, word.len()) { return true }
+    if name.len() < 8 { return false }
+    if lower_at(name, 0, word[1..7]) && name[6] == '~' && name[7] >= '1' && name[7] <= '4' { return trails(name, 8) }
+    let numbered = false
+    let i: u64 = 0
+    while i < 8 {
+        let c = name[i]
+        if numbered {
+            if c < '0' || c > '9' { return false }
+        } else if c == '~' {
+            i += 1
+            if i >= 8 || name[i] < '1' || name[i] > '9' { return false }
+            numbered = true
+        } else if i >= 6 || std.text.ascii_lower(c) != short.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    trails(name, 8)
+}
+
+priv fn called(name: [u8], word: str, short: str) -> bool {
+    let c = if name.len() > 0 { std.text.ascii_lower(name[0]) } else { 0 }
+    (c == '.' || c == 'g' || c == 'm' || c >= 0xE0) && (mac(name, word) || windows(name, word, short))
+}
+
+priv fn dotgit(name: [u8]) -> bool {
+    for i in 0..name.len() { if name[i] == '/' { return false } }
+    !name.eq(".") && !name.eq("..") && name.len() > 0 && !bgit.look.safe_name(name)
+}
+
+priv fn tree(r: Rules, mut s: Sheet, id: bgit.Id, d: [u8]) {
+    let kind = bgit.vault.TREE
+    let null = false
+    let full = false
+    let dot = false
+    let two = false
+    let own = false
+    let padded = false
+    let odd = false
+    let twice = false
+    let mixed = false
+    let long = false
+    let rows: Vec<bgit.compare.Row> = []
+    let at: u64 = 0
+    let torn = d.len() > 0 && (d[d.len() - std.num.min(d.len(), 21)] != 0 || rowed(d, 0) is .None)
+    while at < d.len() {
+        if torn {
+            let _ = r.report(mut s, id, kind, "badTree", "cannot be parsed as a tree")
+            break
+        }
+        let space = rowed(d, at) ?? at
+        if d[at] == '0' { padded = true }
+        let shown: u32 = 0
+        for i in at..space { shown = (shown << 3) | (d[i] - '0').to_u32() }
+        let e = bgit.compare.row(d, mut at)
+        let name = d[e.name..e.end]
+        let to = bgit.Id.at(d, e.end + 1)
+        if to.is_none() { null = true }
+        if std.bytes.find_byte(name, 0, name.len(), '/') < name.len() { full = true }
+        if name.eq(".") { dot = true }
+        if name.eq("..") { two = true }
+        if dotgit(name) { own = true }
+        if name.len() > r.longest { long = true }
+        let link = (e.mode >> 12) == 10
+        if called(name, ".gitmodules", "gi7eba") {
+            if link { let _ = r.report(mut s, id, kind, "gitmodulesSymlink", ".gitmodules is a symbolic link") } else { let _ = s.modules.insert(to) }
+        }
+        if called(name, ".gitattributes", "gi7d29") {
+            if link { let _ = r.report(mut s, id, kind, "gitattributesSymlink", ".gitattributes is a symlink") } else { let _ = s.marks.insert(to) }
+        }
+        if link && called(name, ".gitignore", "gi250a") { let _ = r.report(mut s, id, kind, "gitignoreSymlink", ".gitignore is a symlink") }
+        if link && called(name, ".mailmap", "maba30") { let _ = r.report(mut s, id, kind, "mailmapSymlink", ".mailmap is a symlink") }
+        torn = at < d.len() && rowed(d, at) is .None
+        if torn { continue }
+        shown &= 0xFFFF
+        if ![0o100755u32, 0o100644, 0o120000, 0o040000, 0o160000].any({ m => m == shown }) && (r.strict || shown != 0o100664) { odd = true }
+        if rows.len() > 0 {
+            let p = rows[rows.len() - 1]
+            if d[p.name..p.end].eq(name) { twice = true } else if !(bgit.look.order(d[p.name..p.end], bgit.compare.is_tree(p.mode), name, bgit.compare.is_tree(e.mode)) is .Less) { mixed = true }
+            if bgit.compare.is_tree(e.mode) {
+                let k = rows.len()
+                while k > 0 {
+                    k -= 1
+                    let was = d[rows[k].name..rows[k].end]
+                    if was.eq(name) { twice = true }
+                    if !was.starts_with(name) { break }
+                }
+            }
+        }
+        rows.push(e)
+    }
+    let found: [(bool, str, str); 10] = [
+        (null, "nullSha1", "contains entries pointing to null sha1"), (full, "fullPathname", "contains full pathnames"), (dot, "hasDot", "contains '.'"),
+        (two, "hasDotdot", "contains '..'"), (own, "hasDotgit", "contains '.git'"), (padded, "zeroPaddedFilemode", "contains zero-padded file modes"), (odd, "badFilemode", "contains bad file modes"),
+        (twice, "duplicateEntries", "contains duplicate file entries"), (mixed, "treeNotSorted", "not properly sorted"), (long, "largePathname", "contains excessively large pathname"),
+    ]
+    for one in found { if one.0 { let _ = r.report(mut s, id, kind, one.1, one.2) } }
+}
+
+priv fn object(r: Rules, mut s: Sheet, id: bgit.Id, kind: u8, d: [u8]) {
+    if kind == bgit.vault.COMMIT { commit(r, mut s, id, d) } else if kind == bgit.vault.TREE { tree(r, mut s, id, d) } else if kind == bgit.vault.TAG { tag(r, mut s, id, d) }
+}
+
+priv fn climbs(name: str) -> bool { name.is_empty() || name.replace("\\", "/").split("/").any({ p => p == ".." }) }
+
+priv fn unquoted(text: str) -> str {
+    let d: [u8] = text
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '%' && i + 2 < d.len() && std.enc.hex_nibble(d[i + 1]) is .Some(a) && std.enc.hex_nibble(d[i + 2]) is .Some(b) {
+            out.push(a * 16 + b)
+            i += 3
+            continue
+        }
+        out.push(d[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn harmful(url: str) -> bool {
+    if url.starts_with("-") { return true }
+    let relative = url.starts_with("./") || url.starts_with("../") || url.starts_with(".\\") || url.starts_with("..\\")
+    if relative || url.starts_with("git://") {
+        let plain = unquoted(url)
+        if plain.contains("\n") { return true }
+        if !relative { return false }
+        let rest = url.clone()
+        let ups: u64 = 0
+        while rest.starts_with("./") || rest.starts_with("../") || rest.starts_with(".\\") || rest.starts_with("..\\") {
+            if rest.starts_with("..") { ups += 1 }
+            rest = rest[(if rest.starts_with("..") { 3u64 } else { 2 })..rest.len()].clone()
+        }
+        return ups > 0 && (rest.starts_with(":") || rest.starts_with("/"))
+    }
+    for lead in ["http::", "https::", "ftp::", "ftps::"] { if url.starts_with(lead) { return harmful_web(url[lead.len()..url.len()].clone()) } }
+    if ["http://", "https://", "ftp://", "ftps://"].any({ lead => url.starts_with(lead) }) { return harmful_web(url) }
+    false
+}
+
+priv fn harmful_web(url: str) -> bool {
+    let cut = url.find("://") ?? url.len()
+    if cut == url.len() || unquoted(url).contains("\n") { return true }
+    let host: str = url[cut + 3..url.len()].clone()
+    let end = host.find("/") ?? host.len()
+    host = host[0..end].clone()
+    if host.contains("@") { host = host[(host.find("@") ?? 0) + 1..host.len()].clone() }
+    host.is_empty() || host.starts_with(":")
+}
+
+priv fn absent(r: Rules, mut s: Sheet, id: bgit.Id) {
+    if s.modules.contains(id) { let _ = r.report(mut s, id, bgit.vault.BLOB, "gitmodulesMissing", "unable to read .gitmodules blob") }
+    if s.marks.contains(id) { let _ = r.report(mut s, id, bgit.vault.BLOB, "gitattributesMissing", "unable to read .gitattributes blob") }
+}
+
+priv fn blob(r: Rules, mut s: Sheet, id: bgit.Id, kind: u8, d: [u8]) {
+    let is_modules = s.modules.contains(id)
+    let is_marks = s.marks.contains(id)
+    if kind != bgit.vault.BLOB {
+        if is_modules { let _ = r.report(mut s, id, kind, "gitmodulesBlob", "non-blob found at .gitmodules") }
+        if is_marks { let _ = r.report(mut s, id, kind, "gitattributesBlob", "non-blob found at .gitattributes") }
+        return
+    }
+    if is_modules { modules(r, mut s, id, d) }
+    if is_marks {
+        if d.len() > BULKY {
+            let _ = r.report(mut s, id, kind, "gitattributesLarge", ".gitattributes too large to parse")
+            return
+        }
+        let at: u64 = 0
+        while at < d.len() {
+            let end = std.bytes.find_byte(d, at, d.len(), '\n')
+            if end - at >= WIDE {
+                let _ = r.report(mut s, id, kind, "gitattributesLineLength", ".gitattributes has too long lines to parse")
+                break
+            }
+            at = end + 1
+        }
+    }
+}
+
+priv fn modules(r: Rules, mut s: Sheet, id: bgit.Id, d: [u8]) {
+    let kind = bgit.vault.BLOB
+    let (lines, whole) = bgit.config.parsed(d, true)
+    for l in lines {
+        if !l.section.starts_with("submodule.") { continue }
+        let name: str = l.section[10..l.section.len()].clone()
+        if climbs(name) { let _ = r.report(mut s, id, kind, "gitmodulesName", "disallowed submodule name: $name") }
+        if l.bare { continue }
+        if l.key == "url" && harmful(l.value) { let _ = r.report(mut s, id, kind, "gitmodulesUrl", "disallowed submodule url: ${l.value}") }
+        if l.key == "path" && l.value.starts_with("-") { let _ = r.report(mut s, id, kind, "gitmodulesPath", "disallowed submodule path: ${l.value}") }
+        if l.key == "update" && l.value.starts_with("!") { let _ = r.report(mut s, id, kind, "gitmodulesUpdate", "disallowed submodule update setting: ${l.value}") }
+    }
+    if !whole { let _ = r.report(mut s, id, kind, "gitmodulesParse", "could not parse gitmodules blob") }
+}

@@ -292,9 +292,8 @@ seed; echo n>f; git add f; hook commit-msg "git update-ref refs/heads/main \$(gi
 set +e
 seed; echo n>f; git add f; hook commit-msg "echo other>g; git add g"; $G commit -qm n && [ "$(git ls-files)" = "$(printf "f\ng")" ] && [ "$(git log -1 --format=%s)" = n ]
 
-=== hold fetch-setting-from-environment
-set +e
-seed; git init -q --bare ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git branch saved; ! GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.fetch GIT_CONFIG_VALUE_0=+refs/heads/main:refs/heads/saved $G fetch -q && [ "$(git log -1 --format=%s saved)" = base ]
+=== check fetch-setting-from-environment state
+seed; git init -q --bare ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git branch saved; GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.fetch GIT_CONFIG_VALUE_0=+refs/heads/main:refs/heads/saved $G fetch -q; echo "rc $?"
 
 === check verbose-editor state
 { seed; echo a>a; git add a; echo n>f; } >/dev/null 2>&1; export GIT_EDITOR=cat

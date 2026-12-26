@@ -69,8 +69,10 @@ pub enum Command {
     Snapshot {
         @cli.Command(help: "Folder that holds the repositories")
         root: str,
-        @cli.Command(help: "Where the copy goes; it replaces the copy made last time and must be on the same disk")
+        @cli.Command(help: "Folder that holds the copies; each run adds one, named after the time")
         to: str,
+        @cli.Command(help: "How many copies stay")
+        keep: u64 = 7,
         @cli.Command(help: "Print JSON")
         json: bool = false,
     },
@@ -108,9 +110,16 @@ priv struct Moved {
 
 @derive(std.Json)
 priv struct Copied {
+    copy: str
     repositories: u64
-    beside: Vec<str>
+    copies: u64
+    removed: Vec<str>
+    lost: Vec<str>
+    harmed: Vec<str>
+    unfinished: Vec<str>
     passed: Vec<str>
+    odd: Vec<str>
+    gone: Vec<str>
 }
 
 @derive(std.Json)
@@ -163,22 +172,21 @@ priv fn told(s: bgit.work.Saved) -> Told {
     Told { changed: s.changed, version: if s.version is .Some(v) { .Some(v.to_hex()) } else { .None }, changes: rows(s.changes), skipped: s.skipped.clone() }
 }
 
-priv fn spare(folder: str, offline: bool, json: bool) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn spare(folder: str, offline: bool, json: bool) needs { std.sys.Clock, bgit.mark.Mark, http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let p = bgit.work.open(folder)?
     let out: Vec<Spare> = []
     for r in bgit.upload.refs_of(p.repo)? { if r.name.starts_with(bgit.refs.KEPT) { out.push(Spare { name: r.name.clone(), id: r.oid.to_hex(), here: true, server: false }) } }
-    if !offline && bgit.work.server_of(p.repo) is .Some(url) {
-        reachable(bgit.config.all(p.repo), url, false)?
-        for r in refs_at(url, bgit.upload.FETCH)?.refs {
-            if !r.name.starts_with(bgit.refs.KEPT) { continue }
+    if !offline && bgit.remote.names(bgit.config.all(p.repo)).len() > 0 {
+        for r in asked_there(p.repo, [bgit.refs.KEPT])?.1.refs {
+            if !r.0.starts_with(bgit.refs.KEPT) { continue }
             let known = false
             for s in mut out {
-                if s.name == r.name {
+                if s.name == r.0 {
                     s.server = true
                     known = true
                 }
             }
-            if !known { out.push(Spare { name: r.name.clone(), id: r.oid.to_hex(), here: false, server: true }) }
+            if !known { out.push(Spare { name: r.0.clone(), id: r.1.hex(), here: false, server: true }) }
         }
     }
     let words = if out.len() == 0 { "Nothing has been replaced by force" } else { "" }
@@ -260,16 +268,55 @@ priv fn run_local(c: Command) needs { bgit.view.front.Moves, http.Client, std.sy
     }
 }
 
+priv fn snapped(root: str, to: str, keep: u64, json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let watch = std.sys.Signals.open([.Int, .Term, .Hup, .Usr1])?
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let came: Option<std.sys.Signal> = .None
+    let code: u8 = 0
+    provide { std.sys.Env.Snapshot } {
+        scope {
+            let job = fork {
+                let c = photographed(root, to, keep, json, stop)
+                done.store(true, std.sync.Ordering.Release)
+                bgit.view.stop.wake()
+                c
+            }
+            came = bgit.view.stop.until(watch, done)
+            if came.is_some() { stop.store(true, std.sync.Ordering.Relaxed) }
+            code = job.join_ok()
+        }
+    }
+    std.sys.SignalWatcher.close(move watch) ?? ()
+    if came is .Some(sig) { bgit.view.stop.raise(sig) }
+    code
+}
+
+priv fn photographed(root: str, to: str, keep: u64, json: bool, stop: std.sync.Atomic<bool>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let t = try { bgit.snapshot.take(root, to, keep, stop)? } catch {
+        bgit.Refusal { code, message } => return bgit.view.sorry(code, message, json),
+        std.sys.IoError { kind, path } => return bgit.view.sorry("failed", bgit.view.trouble(path, kind), json),
+        e => return bgit.view.failure(bgit.wrong(e), json),
+    }
+    for one in t.left { std.sys.Stdio.eprintln("unfinished: $one, left by a run that was stopped; it can be removed") }
+    for one in t.passed { std.sys.Stdio.eprintln("not copied: ${bgit.view.legible(one, true)}") }
+    for one in t.odd { std.sys.Stdio.eprintln("odd: ${bgit.view.harmless(one)}") }
+    for one in t.gone { std.sys.Stdio.eprintln("gone: ${bgit.view.harmless(one)}") }
+    let told: Option<()> = try say(Copied { copy: t.path.clone(), repositories: t.count, copies: t.copies, removed: t.removed.clone(), lost: t.lost.clone(), harmed: t.harmed.clone(), unfinished: t.left.clone(), passed: t.passed.clone(), odd: t.odd.clone(), gone: t.gone.clone() }, json, "Copied ${t.count} repositories to ${t.path}")
+    for one in t.lost { std.sys.Stdio.eprintln("LOST: ${bgit.view.harmless(one)}") }
+    for one in t.harmed { std.sys.Stdio.eprintln("DAMAGED: ${bgit.view.harmless(one)}") }
+    if t.lost.len() + t.harmed.len() > 0 {
+        std.sys.Stdio.eprintln("bgit: the new copy is whole, but the lines above need a person; no copy is removed until they are gone, and a copy that is not wanted any more can be removed by hand (refused)")
+        return bgit.view.exit_of("refused")
+    }
+    if told is .None { bgit.view.exit_of("failed") } else { 0 }
+}
+
 priv fn run(c: Command) -> u8 needs { bgit.view.front.Moves, std.sys.Host, std.tasks.Tasks, http.Client, std.sys.FsSys, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError, http.WorkerLimitExceeded } {
     match c {
         .Save { .. } | .Send { .. } | .Receive { .. } | .Kept { .. } | .Recover { .. } => run_local(c)?,
         .Serve { root, listen } => serve(root, read_place(listen)?)?,
-        .Snapshot { root, to, json } => {
-            let t = bgit.snapshot.take(root, to)?
-            for one in t.left { std.sys.Stdio.eprintln("beside it: $one, which bgit leaves alone; a copy that was stopped, or one made by an earlier version, can be removed once you have looked at it") }
-            for one in t.passed { std.sys.Stdio.eprintln("not copied: ${bgit.view.legible(one, true)}, whose name does not end in .git") }
-            say(Copied { repositories: t.count, beside: t.left.clone(), passed: t.passed.clone() }, json, "Copied ${t.count} repositories to $to")?
-        },
+        .Snapshot { root, to, keep, json } => return snapped(root, to, keep, json)?,
         .Skill => bgit.out.put("$SKILL\n")?,
         .Commands { json } => {
             let words = ""
@@ -304,7 +351,7 @@ priv fn again(words: Vec<str>, given: bgit.view.front.Given) needs { std.sys.Env
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, bgit.view.Owners, bgit.view.pager.Wires, bgit.view.front.Moves, bgit.view.look.Screen, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, bgit.view.Owners, bgit.view.pager.Wires, bgit.view.front.Moves, bgit.view.look.Screen, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_stream_body_bytes: .None }) } {
         filled()
         let seed: Vec<u8> = std.sys.Random.bytes(6) catch { std.os.Errno { .. } => [] }
         let word = ""
@@ -383,7 +430,9 @@ priv fn writing(words: Vec<str>, json: bool) -> u8 needs { bgit.view.Owners, bgi
     }
 }
 
-priv fn writes(words: Vec<str>) -> bool { ["add", "commit", "fetch", "push", "pull", "switch", "checkout", "restore", "branch", "gc", "init", "save", "send", "receive", "recover"].any({ w => w == words[0] }) }
+priv fn hosted(verb: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } { provide { Runner } { bgit.cli.host.run(verb, args)? } }
+
+priv fn writes(words: Vec<str>) -> bool { ["receive-pack", "upload-pack", "add", "clone", "commit", "fetch", "push", "pull", "switch", "checkout", "restore", "branch", "gc", "init", "save", "send", "receive", "recover"].any({ w => w == words[0] }) }
 
 priv fn guarded(words: Vec<str>, json: bool) -> u8 needs { bgit.view.Owners, bgit.view.front.Moves, bgit.view.look.Screen, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } {
     let watch = std.sys.Signals.open([.Int, .Term, .Hup, .Quit, .Usr1]) catch { std.sys.IoError { .. } => return writing(words, json) }
@@ -440,17 +489,18 @@ priv fn listed(words: Vec<str>, page: bool, json: bool) -> u8 needs { bgit.view.
 }
 
 priv fn git_command(verb: str, args: [str]) -> Option<u8> needs { bgit.view.look.Screen, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.FsSys, std.sys.Signals, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let known = ["add", "commit", "clone", "fetch", "push", "pull", "switch", "checkout", "restore", "branch", "gc", "init"]
+    let known = ["add", "commit", "clone", "fetch", "push", "pull", "switch", "checkout", "restore", "branch", "gc", "init", "upload-pack", "receive-pack"]
     if !known.any({ k => k == verb }) { return .None }
     if verb == "init" { return .Some(bgit.cli.init.run(args)?) }
     if verb == "clone" { return .Some(bgit.cli.clone.run(args, std.sys.Stdio.is_tty(2))?) }
+    if verb == "upload-pack" || verb == "receive-pack" { return .Some(hosted(verb, args)?) }
     if verb == "gc" { return .Some(bgit.cli.gc.run(args)?) }
     let tty = false
     let at = at_hand(verb, args, mut tty)?
     .Some(match verb {
-        "fetch" => bgit.cli.remote.run_fetch(at, args, std.sys.Stdio.is_tty(2))?,
-        "push" => bgit.cli.remote.run_push(at, args)?,
-        "pull" => bgit.cli.branch.pull(at, args, std.sys.Stdio.is_tty(2))?,
+        "fetch" => bgit.cli.fetch.run(at, args, std.sys.Stdio.is_tty(2))?,
+        "push" => bgit.cli.push.run(at, args, std.sys.Stdio.is_tty(2))?,
+        "pull" => bgit.cli.pull.run(at, args, std.sys.Stdio.is_tty(2))?,
         "switch" => bgit.cli.switch.run(at, args, false)?,
         "checkout" => bgit.cli.switch.run(at, args, true)?,
         "restore" => bgit.cli.switch.restore(at, args)?,

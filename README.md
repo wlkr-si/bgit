@@ -78,7 +78,7 @@ For anything else, use `git` in the same folder. The two can take turns on one r
 - **`gc` never removes a version.** It packs everything, reachable or not, into one pack, reads the new pack back and only then lets go of the old ones. It also writes the commit-graph file that `git` reads too.
 - **`pull` only brings a branch forward.** bgit does not merge or rebase.
 - **Your hooks run** where Git would run them: around `commit`, `switch`, `pull` and `push`.
-- **`clone`, `fetch` and `push`** use your own `ssh`. Public https addresses go through `curl`. Pushing over https needs a password, which bgit does not handle.
+- **`clone`, `fetch`, `pull` and `push`** use your own `ssh`, and `curl` for https. When a server wants a name and a password, bgit asks your credential helpers or `GIT_ASKPASS`, as Git does. It never asks at the terminal. For a repository in a folder on this machine it starts Git's `git-upload-pack` and `git-receive-pack`, so Git has to be installed for that.
 
 ### What it leaves out
 
@@ -91,7 +91,7 @@ bgit stops at all of these, says so and touches nothing. Use `git` for them.
 - **`merge`, `rebase`, `stash`, `tag`, `reset`, `cherry-pick`, `revert`, `rm`, `mv`, `remote`, `config`, `reflog`, `worktree`, `submodule`** and every other command that is not in the table above. bgit's own list of commands is `bgit commands`.
 - **Looking:** `log --follow`, `log -L`, `log -g`, word diffs, `diff -R`, `diff --no-index`, `blame -w`, `blame -C`, `status --ignored`, and `-m` without `--first-parent`.
 - **Changing:** `add -p` and every other `-p` that asks piece by piece, `checkout -m`, `--recurse-submodules`, and `init --separate-git-dir` and `--shared`.
-- **Sharing:** `push --all`, `push --follow-tags`, `fetch --all`, `fetch --depth`, `pull --rebase`, `clone --recurse-submodules`, `clone --mirror`, and pushing to a folder on the same machine.
+- **Sharing:** `pull` when there are commits to merge or replay, `clone --recurse-submodules`, `--filter`, `fetch --update-shallow`, `push --signed`, bundle files and bundle addresses, `git://` addresses, remote helpers such as `ext::`, and servers that only hand out files. In a repository with submodules, `fetch` and `push` ask for `--no-recurse-submodules` where Git would go into them.
 - **Signing** when bringing back an old version: with `commit.gpgsign` on, `recover` stops. `commit` and `save` sign through your own `gpg`, `gpgsm` or `ssh-keygen`, as Git does.
 - **Large file storage and other filters,** and `working-tree-encoding`. `clone` is the exception: it writes those files as they are stored and says how many.
 - **In the middle of a merge or a rebase:** `diff` while a conflict is open, `blame` on uncommitted lines, the long `status` during a rebase or `git am`, committing one of several cherry-picks, a merged annotated tag or a merge with `--autostash` or `rerere`, and `pull` with `merge.autostash` when there are changes to put aside.
@@ -102,9 +102,9 @@ bgit stops at all of these, says so and touches nothing. Use `git` for them.
 
 **Kinds of repository**
 
-- Making one in a folder that is itself a link, with `init` or `clone`. The real path works.
+- Making one in a folder that is itself a link, with `init`. The real path works.
 - SHA-256 names, the `reftable` format, and split or sparse indexes.
-- Fetching into a partial clone. In a sparse checkout, the long `status`.
+- Fetching into a partial clone, and fetching from a shallow one. In a sparse checkout, the long `status`.
 - Replaced versions (`git replace`) and grafts. `fetch` and `push` work, and `pull` when a graft only changes older history.
 - `status` and `diff` when a submodule holds changes of its own.
 - File, branch and tag names that are not UTF-8, commits in an encoding other than UTF-8, Latin-1, Latin-2 or Latin-9, and on a Mac new names spelled with separate accent marks.
@@ -112,9 +112,8 @@ bgit stops at all of these, says so and touches nothing. Use `git` for them.
 
 **Settings**
 
-- `clone` when your own `core.hooksPath` holds a `post-checkout` hook, as with some shared hook folders. `bgit -c core.hooksPath= clone` leaves the hook out.
 - `textconv`, your own diff drivers and external diff programs.
-- Proxies, `fsckObjects`, `core.sharedRepository`, `core.splitIndex`, `core.preferSymlinkRefs`, hooks named with `hook.NAME.event`, `fetch.all` with more than one remote, and a fetch setting that writes into your own branches.
+- `fsckObjects`, `core.sharedRepository`, `core.splitIndex`, `core.preferSymlinkRefs`, hooks named with `hook.NAME.event`, `push.negotiate`, `fetch.bundleURI`, `http.sslVersion` and `http.saveCookies`.
 - Settings that change the output in a way bgit does not draw, such as `diff.orderFile`. bgit names the setting it stopped at.
 - A settings file it cannot read the way Git would. Commands that write or send stop.
 

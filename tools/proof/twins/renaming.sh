@@ -119,9 +119,8 @@ git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > 
 === check fetch-single state
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git branch side; git push -q ../far main side); git clone -q --single-branch "ssh://x$(cd ../far; pwd)" .; $G fetch origin side 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
 
-=== refuse fetch-head-word
+=== check fetch-head-word state
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags)
---- then
 $G fetch origin HEAD
 
 === check fetch-quiet state
@@ -132,9 +131,8 @@ git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > 
 --- then
 $G fetch origin x/y
 
-=== refuse fetch-two-names
+=== check fetch-two-names state
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags)
---- then
 $G fetch origin main side
 
 === check fetch-shallow state
@@ -176,9 +174,8 @@ git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > 
 === check pull-hook state
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); hook post-merge 'echo merged $@ >> ../../ran'; $G pull origin main 2>&1; cat ../ran; [ $? = 0 ] && echo rc=0 || echo rc=bad
 
-=== refuse pull-detached
+=== check pull-detached state
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); git switch -q --detach
---- then
 $G pull origin main
 
 === check many-new state

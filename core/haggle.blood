@@ -1,0 +1,118 @@
+namespace bgit.haggle
+
+priv const COMMON: u8 = 1
+priv const QUEUED: u8 = 2
+priv const TAKEN: u8 = 4
+
+pub struct Haggle {
+    priv h: bgit.history.History
+    priv heap: bgit.history.Walk
+    priv state: Vec<u8>
+    priv theirs: Set<bgit.Id>
+    priv open: u64
+    priv leaps: bool
+    priv stride: Vec<u32>
+    priv left: Vec<u32>
+}
+
+pub fn Haggle.new(v: bgit.vault.Vault, mut r: bgit.vault.Reader, common_dir: str, mine: [bgit.Id], theirs: [bgit.Id], leaps: bool) -> Haggle needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let g = Haggle { h: bgit.history.History.new(), heap: bgit.history.Walk.new(), state: [], theirs: Set.new(), open: 0, leaps, stride: [], left: [] }
+    g.h.shallow(v, common_dir)?
+    for id in theirs { if v.has(id) { let _ = g.theirs.insert(id) } }
+    for id in mine {
+        let c = bgit.names.peel(v, mut r, id, bgit.vault.COMMIT) catch { bgit.Refusal { .. } => continue }
+        if c != id && g.theirs.contains(id) { let _ = g.theirs.insert(c) }
+        let n = g.h.number(v, c)
+        g.enter(v, mut r, n, false)
+    }
+    g
+}
+
+priv fn Haggle.at(mut g: Haggle, n: u32) -> u8 {
+    let i = n.to_u64()
+    if i >= g.state.len() { g.state.resize_u8(std.num.max(i + 1, g.state.len() * 2), 0) }
+    g.state[i]
+}
+
+priv fn Haggle.enter(mut g: Haggle, v: bgit.vault.Vault, mut r: bgit.vault.Reader, n: u32, common: bool) needs { std.sys.Fs, std.tasks.Tasks } {
+    let had = g.at(n)
+    if (had & QUEUED) != 0 {
+        if common { g.share(v, mut r, n) }
+        return
+    }
+    let read: Option<()> = try g.h.load(v, mut r, n)
+    if read is .None { return }
+    let _ = g.at(n)
+    g.state[n.to_u64()] = had | QUEUED | (if common { COMMON } else { 0u8 })
+    if !common { g.open += 1 }
+    g.heap.push(g.h, n)
+}
+
+priv fn Haggle.share(mut g: Haggle, v: bgit.vault.Vault, mut r: bgit.vault.Reader, n: u32) needs { std.sys.Fs, std.tasks.Tasks } {
+    let left: Vec<u32> = [n]
+    while left.try_pop() is .Some(at) {
+        let had = g.at(at)
+        if (had & COMMON) != 0 { continue }
+        if (had & QUEUED) == 0 {
+            g.enter(v, mut r, at, true)
+            continue
+        }
+        g.state[at.to_u64()] = had | COMMON
+        if (had & TAKEN) == 0 {
+            g.open -= 1
+            continue
+        }
+        for k in 0..g.h.parents(at) { left.push(g.h.parent(at, k)) }
+    }
+}
+
+priv fn Haggle.pace(g: Haggle, n: u32) -> u32 { if n.to_u64() < g.stride.len() { g.stride[n.to_u64()] } else { 0 } }
+
+priv fn Haggle.kept(g: Haggle, n: u32) -> u32 { if n.to_u64() < g.left.len() { g.left[n.to_u64()] } else { 0 } }
+
+priv fn Haggle.ends(mut g: Haggle, n: u32) -> bool {
+    for k in 0..g.h.parents(n) { if (g.at(g.h.parent(n, k)) & TAKEN) == 0 { return false } }
+    true
+}
+
+priv fn Haggle.stretch(mut g: Haggle, n: u32, stride: u32, left: u32) {
+    let i = n.to_u64()
+    while g.stride.len() <= i {
+        g.stride.push(0)
+        g.left.push(0)
+    }
+    if g.stride[i] >= stride { return }
+    g.stride[i] = stride
+    g.left[i] = left
+}
+
+pub fn Haggle.next(mut g: Haggle, v: bgit.vault.Vault, mut r: bgit.vault.Reader) -> Option<bgit.Id> needs { std.sys.Fs, std.tasks.Tasks } {
+    while g.open > 0 {
+        let .Some(n) = g.heap.pop() else { break }
+        let had = g.at(n)
+        g.state[n.to_u64()] = had | TAKEN
+        let common = (had & COMMON) != 0
+        if !common { g.open -= 1 }
+        let id = g.h.id(v, n)
+        let known = common || g.theirs.contains(id)
+        let sent = !common && (!g.leaps || known || g.kept(n) == 0 || g.ends(n))
+        let stride = if g.leaps { g.pace(n) } else { 0u32 }
+        let left = if sent { stride } else if g.leaps { g.kept(n) - (if common { 0u32 } else { 1u32 }) } else { 0 }
+        if sent && g.leaps {
+            stride = stride * 3 / 2 + 1
+            left = stride
+        }
+        for k in 0..g.h.parents(n) {
+            let up = g.h.parent(n, k)
+            g.enter(v, mut r, up, known)
+            if g.leaps && !known { g.stretch(up, stride, left) }
+        }
+        if sent { return .Some(id) }
+    }
+    .None
+}
+
+pub fn Haggle.shared(mut g: Haggle, v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = g.h.number(v, id)
+    g.share(v, mut r, n)
+}

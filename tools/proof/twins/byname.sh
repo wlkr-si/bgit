@@ -55,14 +55,12 @@ git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > 
 --- then
 $G fetch origin nope
 
-=== refuse fetch-tag
+=== check fetch-tag state
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags)
---- then
 $G fetch origin v1
 
-=== refuse fetch-refspec
+=== check fetch-refspec state
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .
---- then
 $G fetch origin main:other
 
 === hold pull-diverged-moves-nothing
@@ -161,9 +159,8 @@ seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirna
 --- then
 $G push
 
-=== refuse push-remote-dot
+=== check push-remote-dot state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git config remote.pushDefault .; echo n>f; git commit -qam n
---- then
 $G push
 
 === check push-local-upstream-named state

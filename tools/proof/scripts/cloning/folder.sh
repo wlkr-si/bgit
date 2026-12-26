@@ -14,6 +14,15 @@ refuses() {
     elif [ -e "$T/got" ]; then fail "$what: refused but left a folder"
     else ok "$what: exit $rc $(tail -1 "$T/out" | cut -c1-110)"; fi
 }
+agrees() {
+    local what=$1 theirs=$2 rc=0; shift 2
+    rm -rf "$T/got"
+    limited 30 "$@" > "$T/out" 2>&1 || rc=$?
+    if [ -e "$T/got" ] && grep -rqF "$(cat "$T/secret")" "$T/got"; then fail "$what: the secret is in the copy"
+    elif [ $rc = 0 ] && [ $theirs != 0 ]; then fail "$what: git stops with $theirs, bgit does not"
+    elif [ $rc != 0 ] && [ -e "$T/got" ]; then fail "$what: refused but left a folder"
+    else ok "$what: git exit $theirs, bgit exit $rc"; fi
+}
 plant() {
     local where=$1 src=$2; shift 2
     local P=$T/p; rm -rf "$P"; cp -a "$R" "$P"
@@ -27,7 +36,8 @@ plant() {
     local r=0; rm -rf "$T/got"; limited 30 git clone -q "$P" "$T/got" > "$T/out" 2>&1 || r=$?
     echo "        $where: git clone exit $r"
     refuses "$where, plain folder clone" "$BGIT" clone -q "$P" "$T/got"
-    refuses "$where, file:// clone" "$BGIT" clone -q "file://$P" "$T/got"
+    r=0; rm -rf "$T/got"; limited 30 git clone -q "file://$P" "$T/got" > "$T/out" 2>&1 || r=$?
+    agrees "$where, file:// clone" $r "$BGIT" clone -q "file://$P" "$T/got"
     rm -rf "$T/moved-objects"
 }
 for w in loose stray fifo objects pack; do plant $w x; done
@@ -35,9 +45,13 @@ P=$T/p; rm -rf "$P"; cp -a "$R" "$P"; mkdir -p "$P/.git/objects/aa"; ln -s "$T/s
 for verb in fetch pull; do
     rm -rf "$T/c"; cp -a "$T/mine-bgit" "$T/c"; mine "$T/c"
     before=$(git -C "$T/c" for-each-ref; git -C "$T/c" rev-parse HEAD)
-    git -C "$T/c" remote set-url origin "$P"; rc=0; (cd "$T/c" && limited 30 "$BGIT" $verb -q > "$T/out" 2>&1) || rc=$?
-    after=$(git -C "$T/c" for-each-ref; git -C "$T/c" rev-parse HEAD)
-    if [ $rc != 0 ] && [ "$before" = "$after" ] && [ ! -e "$T/c/.git/objects/aa/00000000000000000000000000000000000000" ]; then ok "$verb from a folder with a planted link: exit $rc, nothing moved"; else fail "$verb from a folder with a planted link: exit $rc $(head -2 "$T/out")"; fi
+    git -C "$T/c" remote set-url origin "$P"; cp -a "$T/c" "$T/c2"; theirs=0; (cd "$T/c2" && limited 30 git $verb -q > "$T/out" 2>&1) || theirs=$?
+    rc=0; (cd "$T/c" && limited 30 "$BGIT" $verb -q > "$T/out" 2>&1) || rc=$?
+    after=$(git -C "$T/c" for-each-ref; git -C "$T/c" rev-parse HEAD); wanted=$(git -C "$T/c2" for-each-ref; git -C "$T/c2" rev-parse HEAD); rm -rf "$T/c2"
+    if [ -e "$T/c/.git/objects/aa/00000000000000000000000000000000000000" ] || grep -rqF "$(cat "$T/secret")" "$T/c"; then fail "$verb from a folder with a planted link: the link came along"
+    elif [ $rc = $theirs ] && [ "$after" = "$wanted" ]; then ok "$verb from a folder with a planted link: exit $rc, as git"
+    elif [ $rc != 0 ] && [ "$before" = "$after" ]; then ok "$verb from a folder with a planted link: exit $rc, nothing moved"
+    else fail "$verb from a folder with a planted link: exit $rc, git $theirs $(head -2 "$T/out")"; fi
 done
 for n in git bgit; do
     c=git; [ $n = bgit ] && c=$BGIT
@@ -71,7 +85,9 @@ done
 : > "$T/cfg"
 for verb in fetch pull; do
     rm -rf "$T/c"; cp -a "$T/mine-bgit" "$T/c"; git -C "$T/c" remote set-url origin "$T/other.git"
-    before=$(git -C "$T/c" for-each-ref); rc=0; (cd "$T/c" && as "$BGIT" $verb -q > "$T/out" 2>&1) || rc=$?
+    before=$(git -C "$T/c" for-each-ref); cp -a "$T/c" "$T/c2"; theirs=0; (cd "$T/c2" && as git $verb -q > "$T/out" 2>&1) || theirs=$?; rm -rf "$T/c2"
+    rc=0; (cd "$T/c" && as "$BGIT" $verb -q > "$T/out" 2>&1) || rc=$?
+    [ $rc = 0 ] && [ $theirs = 0 ] && ok "$verb from another user's repository: exit 0, as git" && continue
     [ $rc != 0 ] && [ "$before" = "$(git -C "$T/c" for-each-ref)" ] && ok "$verb from another user's repository: exit $rc, nothing moved: $(tail -1 "$T/out" | cut -c1-80)" || fail "$verb from another user's repository: exit $rc"
 done
 unshare --map-root-user --map-auto rm -rf "$T/got" "$O" "$T/other.git" "$T/c"

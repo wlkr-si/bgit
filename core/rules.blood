@@ -1,0 +1,229 @@
+namespace bgit.rules
+
+priv const TRUTHS: str = "commitgraph.readchangedpaths extensions.preciousobjects extensions.worktreeconfig fetch.writecommitgraph gc.writecommitgraph grep.column grep.fullname grep.linenumber http.getanyfile http.receivepack http.uploadpack index.skiphash pack.readreverseindex pack.usebitmapboundarytraversal pack.usepathwalk pack.usesparse promisor.advertise receive.advertiseatomic receive.advertisepushoptions receive.autogc receive.denydeletes receive.denynonfastforwards receive.fsckobjects receive.shallowupdate receive.updateserverinfo transfer.advertiseobjectinfo transfer.advertisesid transfer.fsckobjects uploadpack.allowanysha1inwant uploadpack.allowfilter uploadpack.allowreachablesha1inwant uploadpack.allowrefinwant uploadpack.allowsidebandall uploadpack.allowtipsha1inwant uploadpackfilter.allow user.useconfigonly"
+
+priv const NUMBERS: str = "commitgraph.changedpathsversion commitgraph.generationversion core.maxtreedepth receive.certnonceslop receive.keepalive receive.maxinputsize receive.unpacklimit transfer.unpacklimit uploadpack.keepalive"
+
+priv const TEXTS: str = "core.hookspath core.worktree receive.certnonceseed receive.hiderefs receive.procreceiverefs transfer.hiderefs uploadpack.hiderefs"
+
+priv const REFUSED: str = "receive.certnonceseed receive.procreceiverefs uploadpack.packobjectshook uploadpack.blobpackfileuri"
+
+priv const RECEIVE: str = "advertiseatomic advertisepushoptions autogc certnonceseed certnonceslop denycurrentbranch denydeletecurrent denydeletes denynonfastforwards fsckobjects hiderefs keepalive maxinputsize procreceiverefs shallowupdate unpacklimit updateserverinfo"
+
+priv const TRANSFER: str = "advertiseobjectinfo advertisesid bundleuri credentialsinurl fsckobjects hiderefs unpacklimit"
+
+pub const ALLOW: u8 = 0
+pub const WARN: u8 = 1
+pub const REFUSE: u8 = 2
+pub const UNSAID: u8 = 3
+pub const FOLLOW: u8 = 4
+
+pub struct World {
+    pub text: str
+    pub home: str
+}
+
+pub fn around() -> World needs { std.sys.Fs, std.sys.Env } { World { text: bgit.config.outside(), home: std.sys.home_dir() ?? "" } }
+
+pub struct Rules {
+    pub world: World
+    pub deletes: bool
+    pub backwards: bool
+    pub atomic: bool
+    pub options: bool
+    pub session: bool
+    pub sizes: bool
+    pub listing: bool
+    pub shallow: bool
+    pub delete_current: u8
+    pub current: u8
+    pub loose: u64
+    pub most: u64
+    pub check: bool
+    pub logs: str
+    pub pushes: bool
+    pub closed: str
+    pub fetches: bool
+    pub filters: bool
+    pub any: bool
+    pub tips: bool
+    pub reachable: bool
+    pub unborn: u8
+    pub by_name: bool
+    pub keeps: bool
+    pub live: u8
+    pub who: str
+    pub root: str
+    pub text: str
+    priv hidden: Vec<(u8, str)>
+}
+
+priv const BOTH: u8 = 0
+priv const PUSH: u8 = 1
+priv const FETCH: u8 = 2
+
+priv fn listed(names: str, name: str) -> bool { names.contains(name) && names.split(" ").any({ one => one == name }) }
+
+priv fn no(l: bgit.config.Line, why: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "${l.section}.${l.key} is ${if l.bare { "set to nothing" } else { "'${l.value}'" }}, $why" } }
+
+pub fn number(value: str) -> Option<i64> {
+    let word = std.text.ascii_lower_str(value).trim().clone()
+    let scale: i64 = if word.ends_with("k") { 1024 } else if word.ends_with("m") { 1_048_576 } else if word.ends_with("g") { 1_073_741_824 } else { 1 }
+    if scale > 1 { word = word[0..word.len() - 1].clone() }
+    if word.starts_with("+") { word = word[1..word.len()].clone() }
+    let n: Option<i64> = try std.num.parse_i64(word)
+    let .Some(k) = n else { return .None }
+    if k > std.i64.MAX / scale || k < std.i64.MIN / scale { return .None }
+    .Some(k * scale)
+}
+
+priv fn space_word(word: str) -> bool { ["no", "ignore-space-change", "ignore-space-at-eol", "ignore-all-space", "allow-indentation-change"].any({ one => one == word.trim() }) }
+
+priv fn styled(text: str, value: str) -> bool {
+    if ["oneline", "short", "medium", "full", "fuller", "reference", "email", "mboxrd", "raw"].any({ one => value.starts_with(one) }) || value.contains("%") || value.starts_with("format:") || value.starts_with("tformat:") { return true }
+    bgit.config.get(text, "pretty", std.text.ascii_lower_str(value)).is_some()
+}
+
+priv fn accepted(text: str, l: bgit.config.Line) -> bool {
+    let cut = l.section.find(".") ?? l.section.len()
+    let head: str = l.section[0..cut].clone()
+    let whole = cut == l.section.len()
+    let name = "${l.section}.${l.key}"
+    let truth = l.bare || bgit.config.truth(l.value).is_some()
+    if whole && listed(TRUTHS, name) { return truth }
+    if whole && listed(NUMBERS, name) { return !l.bare && number(l.value).is_some() }
+    if whole && listed(TEXTS, name) { return !l.bare }
+    if name == "receive.denycurrentbranch" { return truth || ["ignore", "warn", "refuse", "updateinstead"].any({ w => w == std.text.ascii_lower_str(l.value) }) }
+    if name == "receive.denydeletecurrent" { return truth || ["ignore", "warn", "refuse", "updateinstead"].any({ w => w == std.text.ascii_lower_str(l.value) }) }
+    if name == "lsrefs.unborn" { return !l.bare && ["advertise", "allow", "ignore"].any({ w => w == l.value }) }
+    if name == "fetch.negotiationalgorithm" { return !l.bare && ["consecutive", "skipping", "noop", "default"].any({ w => w == std.text.ascii_lower_str(l.value) }) }
+    if name == "diff.colormovedws" { return !l.bare && l.value.split(",").all({ w => space_word(w) }) }
+    if name == "format.pretty" { return !l.bare && styled(text, l.value) }
+    if head == "uploadpackfilter" && !whole { return if l.key == "maxdepth" { !l.bare && (number(l.value) ?? -1) >= 0 } else if l.key == "allow" { truth } else { true } }
+    if head == "remote" && !whole { return if l.key == "promisor" { truth } else { l.key != "partialclonefilter" || !l.bare } }
+    if head == "diff" && !whole {
+        if l.key == "binary" { return truth || l.value == "auto" }
+        if l.key == "cachetextconv" || l.key == "trustexitcode" { return truth }
+        if ["command", "textconv", "wordregex", "xfuncname", "funcname"].any({ k => k == l.key }) { return !l.bare }
+    }
+    if head == "extensions" { return whole && ((l.key == "objectformat" && l.value == "sha1") || (l.key == "refstorage" && l.value == "files") || l.key == "noop" || l.key == "preciousobjects" || l.key == "worktreeconfig" || l.key == "relativeworktrees") && !(l.bare && l.key != "noop") }
+    true
+}
+
+pub fn sound(text: str) fails { bgit.Refusal } {
+    for l in bgit.config.entries(text) {
+        if l.section == "bgit" { fail bgit.Refusal { code: "damaged", message: "the settings cannot be read (${l.value})" } }
+        if l.section == "color.advice" { let _ = bgit.tint.named(l.section, l.key, l.value, l.bare)? }
+        if !accepted(text, l) { fail no(l, "which Git does not accept or bgit does not know") }
+    }
+    bgit.settings.sound(text)?
+}
+
+priv fn choice(l: bgit.config.Line) -> u8 {
+    let word = std.text.ascii_lower_str(l.value)
+    if word == "warn" { return WARN }
+    if word == "updateinstead" { return FOLLOW }
+    if word == "refuse" { return REFUSE }
+    if word != "ignore" && (l.bare || bgit.config.truth(l.value) == .Some(true)) { REFUSE } else { ALLOW }
+}
+
+priv fn trimmed(ref: str) -> str {
+    let out = ref.clone()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+pub fn usual() -> Rules {
+    Rules {
+        world: World { text: "", home: "" },
+        deletes: true, backwards: true, atomic: true, options: false, session: false, sizes: false, listing: false, shallow: false, delete_current: UNSAID, current: UNSAID, loose: 100, most: 0, check: true, logs: "",
+        pushes: true, closed: "", fetches: true, filters: false, any: true, tips: true, reachable: true, unborn: REFUSE, by_name: false, keeps: true, live: 0, who: "", root: "", text: "", hidden: [],
+    }
+}
+
+pub fn read(repo: git.Repo, world: World) -> Rules needs { std.sys.Fs } fails { bgit.Refusal } {
+    let own = bgit.config.local(repo)
+    for l in bgit.config.entries(own) { if l.section == "include" { fail no(l, "and settings that take in another file are not followed here") } }
+    let text = "${world.text}\n$own"
+    for l in bgit.config.entries(text) { if l.section.starts_with("includeif.") { fail no(l, "and settings that take in another file are not followed here") } }
+    let r = usual()
+    r.world = world.clone()
+    gathered(text, mut r, true)?
+    if bgit.config.yes(text, "core", "bare", true) == false || bgit.config.get(text, "core", "worktree").is_some() { fail bgit.Refusal { code: "unsupported", message: "it has a working folder, and bgit serves only bare repositories" } }
+    r
+}
+
+pub fn mine(text: str, home: str, who: str, root: str) -> Rules fails { bgit.Refusal } {
+    let r = Rules { check: false, any: false, tips: false, reachable: false, keeps: false, who: who.clone(), root: root.clone(), world: World { text: "", home: home.clone() }, ..usual() }
+    gathered(text, mut r, false)?
+    r
+}
+
+priv fn gathered(text: str, mut r: Rules, check: bool) fails { bgit.Refusal } {
+    sound(text)?
+    let transfer_limit: Option<i64> = .None
+    let receive_limit: Option<i64> = .None
+    let transfer_check: Option<bool> = .None
+    let receive_check: Option<bool> = .None
+    let any_said = false
+    for l in bgit.config.entries(text) {
+        let name = "${l.section}.${l.key}"
+        let on = l.bare || bgit.config.truth(l.value) == .Some(true)
+        if listed(REFUSED, name) { fail no(l, "which bgit does not follow") }
+        if (l.section == "receive" && !listed(RECEIVE, l.key)) || (l.section == "transfer" && !listed(TRANSFER, l.key)) { fail no(l, "which bgit does not know") }
+        if l.section.starts_with("receive.") && l.section != "receive.fsck" { fail no(l, "which bgit does not know") }
+        if name == "receive.denydeletes" { r.deletes = !on }
+        if name == "receive.denynonfastforwards" { r.backwards = !on }
+        if name == "receive.denydeletecurrent" { r.delete_current = choice(l) }
+        if name == "receive.denycurrentbranch" { r.current = choice(l) }
+        if name == "receive.advertiseatomic" { r.atomic = on }
+        if name == "receive.advertisepushoptions" { r.options = on }
+        if name == "receive.updateserverinfo" { r.listing = on }
+        if name == "receive.shallowupdate" { r.shallow = on }
+        if name == "receive.fsckobjects" { receive_check = .Some(on) }
+        if name == "transfer.fsckobjects" { transfer_check = .Some(on) }
+        if name == "receive.unpacklimit" { receive_limit = number(l.value) }
+        if name == "transfer.unpacklimit" { transfer_limit = number(l.value) }
+        if name == "receive.maxinputsize" { r.most = std.num.max(number(l.value) ?? 0, 0).to_u64() }
+        if name == "transfer.advertisesid" { r.session = on }
+        if name == "transfer.advertiseobjectinfo" { r.sizes = on }
+        if name == "transfer.hiderefs" { r.hidden.push((BOTH, trimmed(l.value))) }
+        if name == "receive.hiderefs" { r.hidden.push((PUSH, trimmed(l.value))) }
+        if name == "uploadpack.hiderefs" { r.hidden.push((FETCH, trimmed(l.value))) }
+        if name == "core.sharedrepository" { r.closed = if ["umask", "false", "0", "no", "off", ""].any({ w => w == std.text.ascii_lower_str(l.value) }) && !l.bare { "" } else { "core.sharedRepository is set, which bgit does not follow, so nothing can be sent to it" } }
+        if name == "http.receivepack" { r.pushes = on }
+        if name == "http.uploadpack" { r.fetches = on }
+        if name == "uploadpack.allowfilter" { r.filters = on }
+        if name == "uploadpack.allowrefinwant" { r.by_name = on }
+        if name == "uploadpack.advertisebundleuris" && on { fail no(l, "which bgit does not follow") }
+        if name == "uploadpack.allowtipsha1inwant" { r.tips = on }
+        if name == "uploadpack.allowreachablesha1inwant" { r.reachable = on }
+        if name == "uploadpack.allowanysha1inwant" {
+            any_said = true
+            r.any = on
+            r.tips = on
+            r.reachable = on
+        }
+        if name == "core.logallrefupdates" { r.logs = if l.value == "always" { "always" } else if on { "true" } else { "" } }
+        if name == "lsrefs.unborn" { r.unborn = if l.value == "ignore" { ALLOW } else if l.value == "allow" { WARN } else { REFUSE } }
+    }
+    if check && !any_said && (!r.tips || !r.reachable) { r.any = false }
+    let limit = if receive_limit.is_some() { receive_limit } else { transfer_limit }
+    if limit is .Some(n) { r.loose = if n < 0 { 100 } else { n.to_u64() } }
+    r.check = receive_check ?? (transfer_check ?? check)
+    r.text = text.clone()
+}
+
+pub fn Rules.hides(r: Rules, name: str, push: bool) -> bool {
+    let i = r.hidden.len()
+    while i > 0 {
+        i -= 1
+        let (side, rule) = (r.hidden[i].0, r.hidden[i].1.clone())
+        if side == (if push { FETCH } else { PUSH }) { continue }
+        let shown = rule.starts_with("!")
+        if shown { rule = rule[1..rule.len()].clone() }
+        if rule.starts_with("^") { rule = rule[1..rule.len()].clone() }
+        if name.starts_with(rule) && (name.len() == rule.len() || name.byte(rule.len()) == '/') { return !shown }
+    }
+    false
+}
