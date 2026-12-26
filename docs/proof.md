@@ -78,7 +78,7 @@ That was done at [`ae6f844`](https://github.com/wlkr-si/bgit/commit/ae6f844). Th
 - **USB sticks and other ExFAT or FAT disks.** They have no hard links, so after a `kill -9` bgit cannot prove that a lock is its own. It leaves it and names the file to delete. Of 120 commits killed at random, 54 on ExFAT and 64 on FAT32 left one, against 22 and 36 with Git. On other disks bgit clears its own locks.
 - **Huge files need memory.** Git streams large files and bgit holds them. Adding five new files of 1.1 GB took 2.1 GB of memory against Git's 11 MB, and cloning five such files took 1.2 GB against 16 MB. Over plain `http` the whole answer is held as well. Files over 2 GiB are refused.
 - **Some things are slower than in Git.**
-  - Asking for a few results, such as `log -5 -- PATH` or `blame -L`: up to 15 times in [the table below](#where-bgit-is-slower).
+  - Asking for a few results, such as `log -5 -- PATH` or `blame -L`: up to 45 times in [the tables below](#where-bgit-is-slower).
   - Small commits, because bgit waits for the disk before it says "committed" and Git mostly does not. On a Mac, `commit` after `add` took 41 ms against 25, and `commit -a` of one file 50 ms against 26. On six Linux cores with the whole kernel source, `commit -a` of one file took 143 ms against 115.
   - Changing branch on Linux with btrfs, about twice on a busy machine. Each file is written inside `.git` and moved into place, so a kill leaves no half-written file.
   - `gc` when the cores are busy. On git/git it took 3.9 s against 6.5 s, but 24 s of processor against 7 s.
@@ -200,7 +200,7 @@ The table published for 0.2.3 had lower times for it than it gave here, `log` in
 
 ### Where bgit is slower
 
-A command that stops after a few results can take several times as long as Git. Six cores, the same kernel without a commit-graph, 0.3.0, 5 runs, output to a file:
+A command that stops after a few results can take many times as long as Git. Six cores, the same kernel without a commit-graph, 0.3.0, 5 runs, output to a file:
 
 | | git | bgit |
 | --- | ---: | ---: |
@@ -219,6 +219,17 @@ A command that stops after a few results can take several times as long as Git. 
 | `log --oneline -3 -- arch/alpha/kernel/time.c` | 495 ms | 1,943 ms |
 | `blame -L 1,10 README` | 601 ms | 1,926 ms |
 | `blame -L 100,120 kernel/sched/core.c` | 780 ms | 2,377 ms |
+
+A later check went looking for worse, with the released 0.3.0 on the same kind of machine and a clone with as many commits. Of 166 such commands, 16 took more than 15 times as long as with Git. These are the worst it timed again, 7 runs each. The machine was not quiet, with a load of 3 to 4, mostly from the check itself, so they are less exact than the numbers above:
+
+| | git | bgit | |
+| --- | ---: | ---: | ---: |
+| `log --oneline -100 -- tools` | 41 ms | 1,826 ms | 45 times slower |
+| `log --oneline -100 -- MAINTAINERS` | 47 ms | 1,914 ms | 41 times slower |
+| `log --oneline -500 --grep=Fixes:` | 54 ms | 1,912 ms | 35 times slower |
+| `log --oneline -5 -- 'Documentation/*.rst'` | 12 ms | 292 ms | 25 times slower |
+| `log --oneline -5 --author=Andrew` | 84 ms | 1,910 ms | 23 times slower |
+| `log --oneline -1 -- '*.yaml'` | 7 ms | 150 ms | 22 times slower |
 
 ### Writing
 
