@@ -83,6 +83,19 @@ priv fn left(packs: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
     out
 }
 
+priv enum Need { Nothing, Loose, Whole }
+
+priv fn due(repo: git.Repo) -> Need needs { std.sys.Fs, std.sys.Env } {
+    let set = bgit.config.all(repo)
+    let most = bgit.count(bgit.config.get(set, "gc", "auto") ?? "6700", 0)
+    if most == 0 { return .Nothing }
+    let packs: u64 = 0
+    let limit = bgit.count(bgit.config.get(set, "gc", "autopacklimit") ?? "50", 0)
+    for e in std.sys.Fs.list(repo.packs_dir()) ?? [] { if e.name.ends_with(".pack") && !(std.sys.Fs.exists("${repo.packs_dir()}/${e.name[0..e.name.len() - 5]}.keep") ?? false) { packs += 1 } }
+    if limit > 0 && packs > limit { return .Whole }
+    if (std.sys.Fs.list("${repo.objects_dir()}/17") ?? []).len() > (most + 255) / 256 { .Loose } else { .Nothing }
+}
+
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.sys.FsSys, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let asked = bgit.cli.words.read("gc", args)?
     let repo = bgit.house.find(".")?
@@ -91,13 +104,18 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, st
     bgit.cli.guard.ready(repo, "gc", args)?
     bgit.cli.guard.pointed(repo)?
     bgit.config.trouble(bgit.config.all(repo), true)?
+    let need: Need = if asked.has("--auto") { due(repo) } else { .Whole }
+    if asked.has("--auto") {
+        if need is .Nothing || !bgit.cli.hook.run(repo, "pre-auto-gc", [])? { return 0 }
+        if !asked.has("-q") { std.sys.Stdio.eprintln("Auto packing the repository for optimum performance.\nSee \"git help gc\" for manual housekeeping.") }
+    }
     let mine = "${std.os.current_pid()} ${host()}"
     let turn = take(repo, mine)?
     defer bgit.mark.Mark.drop(turn)
-    let r = bgit.tidy.run(repo, asked.has("--all"))?
+    let r = if need is .Loose { bgit.tidy.loose(repo)? } else { bgit.tidy.run(repo, asked.has("--all"))? }
     graph(repo)?
     for one in left(repo.packs_dir()) { std.sys.Stdio.eprintln("warning: $one was left by a bgit that was stopped, so its pack stays as it is; if nothing else is running, remove that file") }
-    if asked.has("-q") { return 0 }
+    if asked.has("-q") || asked.has("--auto") { return 0 }
     if r.after == 0 {
         bgit.out.put("Already tidy: ${r.pieces} pieces in ${r.packs} pack${if r.packs == 1 { "" } else { "s" }}\n")?
     } else {

@@ -48,18 +48,22 @@ The guess is then proved. The first section starts at a known place, so its chai
 ## Writing
 
 - A commit's pieces are on the disk before the branch moves to it.
-- Every change happens under one lock with a journal, so a command that was killed is tidied up by the next one.
-- A lock bgit finds is removed only when it can be nothing but bgit's own: a hard link of a draft the journal names for this machine, or a file that still holds the mark bgit wrote into it, which no other program writes. The run that made a lock also knows it by the bytes it has itself put there, but no later run takes a number, a size or any bytes as proof, so on a disk without hard links, such as FAT32 or ExFAT, a lock killed after it was filled stays and bgit names the file to delete. Version 0.1.0 left only a number, so its locks are also cleared by number, in a bare repository on a disk with hard links.
-- bgit removes or replaces only what this run made, or what a list left by an earlier run shows that bgit made. A name proves nothing. A draft is created so that it must not exist yet, and `ledger` writes down its path and inode before anything goes in. The next run clears what is on such a list and still the same file, and leaves everything else. The lists are `made` in the run's own folder `.git/bgit-desk-*`, which the journal names, and `objects/bgit-scratch` for drafts among the pieces. A clone keeps its list in the folder for temporary files.
+- **A file of the repository changes the way Git changes it.** `lock` makes `X.lock` so that it must not exist yet, before X is read and also when there is no X. The new text goes in, is flushed, and is renamed over X. Git, an editor that runs Git and another bgit all see the same lock and stop. bgit stops at theirs too, names the file, and waits only where Git waits: a tenth of a second for a branch, a second for `packed-refs`, or what `core.filesRefLockTimeout` and `core.packedRefsTimeout` say.
+- **Branches move in one step.** `refs.reserve` takes the lock of every name a command will move, in the order Git takes them, and compares each with the value it expects. `land` writes the history of each name and renames the locks. Until then nothing has moved, and dropping the reservation takes the locks away.
+- **What a run made is on a list in memory.** `mark` writes down each lock and draft with its inode as it is made, and forgets it when it has been renamed into place. A command that fails, or that a signal stops, takes away what is on the list and is still the same file. Nothing on the disk says what bgit was doing, and no run looks for what an earlier one left. A run that is killed outright leaves what a killed Git leaves, such as a lock, and the next one names it and stops. `tools/kill` and `tools/faults` hold Git to the same rules beside bgit.
+- **What 0.3.0 and earlier left is left alone.** `bgit.lock`, `bgit-switching` and `bgit-desk-*` in `.git`, and `objects/bgit-scratch`, are no longer read, changed or removed, and stop nothing. They can be deleted once no older bgit runs there.
+- **One function changes the working folder.** `turn.between` takes the old tree, the new tree, the index and the sparse rules, and gives a plan, or Git's own list of the files in the way. Nothing is touched before the whole plan is known. `Plan.ready` reads every piece that is about to be written, `Plan.carry` removes files and writes the new ones in place, as Git does, and `Plan.entered` gives the index that goes with them. `switch`, `checkout`, `restore`, `pull`, `receive` and `recover` all use it. The index is locked first and lands after the files, then the branch, then its settings, then `HEAD`.
+- A pack of new pieces has a `.keep` beside it until the command that wrote it ends, so a `git repack` at that moment leaves it alone. A killed command leaves the `.keep`, as a killed `git fetch` does; `bgit gc` works around it and names it.
+- What a command changes is on the disk before it prints. `out.put` is the one place that writes a result: a pipe nobody reads ends with Git's 141, a full disk with 128, and a closed output is no error.
 - Of what is stored, bgit removes only what it has just read through in another place. `gc` unpacks every pack whole, checks it against its list and finds each of its pieces in the new pack before the old one goes. `snapshot` removes its oldest copy only if that copy still holds exactly what its list says, the newest holds all its branches lead to, and enough newer ones have passed the whole check again in the same run.
 - Every setting a command needs is read, and what a new branch will follow is worked out, before the first change. "Nothing was changed" is said only when that is so.
 - A piece found on the disk counts as saved only once it has been unpacked and agrees with its name. That is checked before a branch moves to it.
 - More than 100 new files go into one pack instead of 100 small files.
-- `switch`, `restore` and `pull` look at every file first and touch nothing if your changes would be lost. Every incoming file is unpacked and compared with its name before the first old one goes.
+- Every incoming file is unpacked and compared with its name before the first old one goes.
 - A rename takes the locks of both names, `HEAD`, `packed-refs` and the settings before it writes any of them, and puts everything back if the disk fails partway.
 - The whole command line is checked against one table (`cli/words`) before the repository is opened: each flag, whether it takes a value, which exclude each other and how many names. An empty value or name is refused and never taken for none. Only what is typed is read as a pattern, never the folder it is typed in.
 - `receive` and `recover` change only the index entries of files that differ between the two versions, and refuse if one of those holds a version that is only staged.
-- A dry run takes no lock and writes nothing under `.git`. `receive --dry-run` looks at what the server sends in a folder of its own that it takes away again.
+- `save`, `receive` and `recover` with `--dry-run` take no lock and write nothing under `.git`. `commit --dry-run` takes the lock of the index for a moment, as Git does. `receive --dry-run` looks at what the server sends in a folder of its own that it takes away again.
 - Which local name follows which remote branch comes from the fetch settings, read in one place, `names`. A setting bgit cannot follow is refused before anything is fetched, pruned or deleted.
 - A clone that fails takes away only the files on its list, and stops at a file it needs that something else has put there.
 - A version that holds a file name such as `../x` or `.git/config`, or two names your disk cannot tell apart, is refused before anything is written.
@@ -80,10 +84,12 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `vault` `history` `choose` `same` `names` | Packs, commits, which commits, which paths, what a name means |
 | `compare` `renames` `lines` `patch` `combine` `attrs` `blame` `pretty` | Trees, renamed files, text, patches, merges and what they look like |
 | `index` `state` `spec` `dress` | The index, the working folder, path patterns, line endings |
-| `stow` `stage` `tree` `plant` `ledger` | Writing pieces, staging, trees, checking files out, what a run made |
+| `lock` `mark` `refs` | Git's locks, what this run made, moving branches |
+| `turn` `sparse` `plant` | The plan for a change of the working folder, which files a sparse checkout has, writing them |
+| `stow` `stage` `tree` `guard` `ledger` | Writing pieces, staging, trees, holding a new pack, what a clone made |
 | `fetch` `unpack` `bundle` | The wire, indexing what arrives, packing what leaves |
 | `delta` `tidy` `chart` | Delta compression, `gc`, the commit-graph |
 | `upload` `receive` `rules` `house` `snapshot` `fsck` | The server, what a repository allows, the backup, what is wrong with a piece |
-| `refs` `shelf` | Branches and what is flushed |
-| `folder` `lay` `work` `graph` `ask` | `save`, `send`, `receive` and `recover` |
-| `settings` `config` | What the settings say, and which values Git accepts |
+| `shelf` | What is flushed, and storing what `receive` brings |
+| `folder` `work` `graph` `ask` | `save`, `send`, `receive` and `recover` |
+| `settings` `config` `ident` | What the settings say, which values Git accepts, and whose name goes on a commit |
