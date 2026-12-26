@@ -153,7 +153,8 @@ def scenario(name,base,out,tool):
         S['cmds']=[push]; return S
     if name.startswith('snapshot'):
         os.makedirs(base+'/srv'); repo(out+'/c'); git(out,'clone','-q','--bare','c',base+'/srv/s.git')
-        if name=='snapshot-again': run(base,B,'snapshot','--root',base+'/srv','--to',base+'/copy')
+        if name=='snapshot-again':
+            mnt=os.path.dirname(base)+'/mnt'; os.rmdir(mnt); os.rename(base,mnt); run(mnt,B,'snapshot','--root',mnt+'/srv','--to',mnt+'/copy'); os.rename(mnt,base); os.mkdir(mnt)
         news(out+'/c','news',True); git(out+'/c','push','-q',base+'/srv/s.git','main')
         S.update(cmds=[[B,'snapshot','--root','srv','--to','copy']],cwd='.',watch=['copy/s.git','srv/s.git'],either=name=='snapshot-again',new=name=='snapshot-first'); return S
     r=base+'/r'; repo(r)
@@ -235,7 +236,7 @@ def one(name,tool,strict=False):
         i,op,a,b,model,returned,pic=job; at=tempfile.mkdtemp(dir=W); build(pic,at); bad=[]
         seen={w:look(at,w) for w in S['watch']}
         if S.get('either'):
-            copies=[look(at,x+'/s.git') for x in ('copy','copy.old','copy.new')]
+            copies=[look(at,x+'/s.git') for x in sorted(os.listdir(at)) if x=='copy' or x.startswith(('copy.old','copy.new'))]
             whole=[c for c in copies if c[1] is not None and not c[0] and c[1]['refs'] in (before['copy/s.git']['refs'],final['copy/s.git']['refs'])]
             if not whole: bad.append('no whole copy is left in copy, copy.old or copy.new: '+str([c[0][:1] for c in copies]))
         for w,(wrong,now) in seen.items():
