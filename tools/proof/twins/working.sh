@@ -258,3 +258,6 @@ seed; git branch o; echo n > n; git add n; git commit -qm n; git worktree add -q
 seed; echo v > f; git add f; touch .git/index.lock 
 --- then
  "$G" restore --staged --worktree f
+
+=== check old-gc-log state
+for v in 5.days 2.days never now; do rm -rf .git; git init -q -b main; echo a > a; git add a; git commit -qm a; git repack -q; echo b > b; git add b; git commit -qm b; git repack -q; echo why > .git/gc.log; python3 -c "import os, time; t = time.time() - 345600; os.utime('.git/gc.log', (t, t))"; "$G" -c gc.autopacklimit=1 -c gc.logexpiry="$v" gc --auto 2>&1 | grep -v "Auto\|See" | head -3; sleep 1; ls .git/objects/pack/*.pack | wc -l; done; rm -rf .git; git init -q -b main; git commit -q --allow-empty -m x
