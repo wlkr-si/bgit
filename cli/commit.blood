@@ -29,6 +29,10 @@ priv struct Ask {
     rewrites: bool
     paths: Vec<str>
     listed: bool
+    trailers: Vec<str>
+    sign: Option<str>
+    unsigned: bool
+    verbose: Option<u64>
 }
 
 priv fn bad(message: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: message.clone() } }
@@ -52,6 +56,14 @@ priv fn read(args: [str]) -> Ask needs { std.sys.Fs, std.sys.Stdio } fails { bgi
         sign_off: r.has("-s"), reuse: r.value("-C") ?? "", redo: r.value("-c") ?? "", fixup: r.value("--fixup") ?? "", squash: r.value("--squash") ?? "", template: r.value("-t") ?? "",
         status: if r.has("--no-status") { .Some(false) } else if r.has("--status") { .Some(true) } else { .None }, cleanup: r.value("--cleanup") ?? "", dry: r.has("--dry-run") || shape.len() > 0, shape,
         loose: if r.has("-u") { "-u${r.value("-u") ?? ""}" } else { "" }, rewrites: !r.has("--no-post-rewrite"), paths, listed: listed.is_some(),
+        trailers: [], sign: .None, unsigned: false, verbose: .None,
+    }
+    for one in r.flags {
+        if one.0 == "--trailer" { a.trailers.push(one.1.clone()) }
+        if one.0 == "-S" { a.sign = .Some(one.1.clone()) }
+        if one.0 == "-S" || one.0 == "--no-gpg-sign" { a.unsigned = one.0 != "-S" }
+        if one.0 == "-v" { a.verbose = .Some((a.verbose ?? 0) + 1) }
+        if one.0 == "--no-verbose" { a.verbose = .Some(0) }
     }
     if a.all && a.paths.len() > 0 { fail bad("paths and -a do not go together") }
     if (a.also || a.only) && a.paths.len() == 0 && !(a.only && (a.amend || a.empty)) { fail bad("--include and --only need paths") }
@@ -67,11 +79,13 @@ priv fn setting(repo: git.Repo, section: str, key: str) -> Option<str> needs { s
 priv fn unusable(message: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: message.clone() } }
 
 pub fn plainly(repo: git.Repo) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    readable(repo)?
+    if bgit.config.yes(bgit.config.all(repo), "commit", "gpgsign", false) { fail unusable("this repository signs its commits (commit.gpgsign), which bgit does only in bgit commit; use git for this one") }
+}
+
+priv fn readable(repo: git.Repo) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
     let t = bgit.config.all(repo)
     if bgit.config.get(t, "diff", "algorithm") is .Some(how) && bgit.lines.way_of(how) is .None { fail unusable("diff.algorithm is set to something Git does not accept; use git for this one") }
-    if bgit.config.yes(t, "commit", "gpgsign", false) || (bgit.config.get(t, "commit", "gpgsign").is_some() && bgit.config.yes(t, "commit", "gpgsign", true)) {
-        fail unusable("this repository signs its commits (commit.gpgsign), which bgit does not do; use git for this one")
-    }
     if bgit.config.get(t, "i18n", "commitencoding") is .Some(e) {
         let low = std.text.lower(e)
         if low != "utf-8" && low != "utf8" { fail unusable("i18n.commitEncoding is set, which bgit does not write; use git for this one") }
@@ -109,9 +123,12 @@ priv fn trailer(line: str) -> bool {
     i < b.len() && b[i] == ':'
 }
 
-pub fn signed(words: str, me: str, set: str) -> str {
-    let mine = "Signed-off-by: $me"
-    let body = words.trim()
+pub fn signed(words: str, me: str, set: str) -> str { trailed(words, "Signed-off-by: $me", set) }
+
+priv fn trailed(words: str, mine: str, set: str) -> str {
+    let end = words.len()
+    while end > 0 && bgit.blank(words.byte(end - 1)) { end -= 1 }
+    let body = words[0..end].clone()
     let lines = body.split("\n")
     let from = lines.len()
     while from > 0 && !lines[from - 1].trim().is_empty() { from -= 1 }
@@ -134,7 +151,22 @@ pub fn signed(words: str, me: str, set: str) -> str {
     "$body\n${if block { "" } else { "\n" }}$mine\n"
 }
 
-priv fn signed_above(text: str, me: str, mark: str, set: str) -> str {
+priv fn trailer_of(text: str) -> str fails { bgit.Refusal } {
+    let cut: u64 = 0
+    let spaced = false
+    while cut < text.len() && text.byte(cut) != ':' && text.byte(cut) != '=' {
+        let c = std.text.ascii_lower(text.byte(cut))
+        let gap = c == ' ' || c == '\t'
+        if !gap && (spaced || !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) { return "${text.trim()}: " }
+        if gap && cut == 0 { return "${text.trim()}: " }
+        spaced = gap
+        cut += 1
+    }
+    if cut == 0 { fail bgit.Refusal { code: "fatal", message: if text.trim().is_empty() { "error: empty trailer token in trailer '$text'\nfatal: unable to pass trailers to --trailers" } else { "error: invalid trailer '$text': missing key before separator\nfatal: unable to pass trailers to --trailers" } } }
+    "${text[0..cut].trim()}: ${if cut < text.len() { text[cut + 1..text.len()].trim().clone() } else { "" }}"
+}
+
+priv fn put_above(text: str, mine: str, mark: str, set: str) -> str {
     let line = "$mark $SCISSORS\n"
     let cut = if text.starts_with(line) { 0 } else if text.contains("\n$line") { (text.find("\n$line") ?? 0) + 1 } else { text.len() }
     let head: str = text[0..cut].clone()
@@ -143,7 +175,7 @@ priv fn signed_above(text: str, me: str, mark: str, set: str) -> str {
     while n > 0 && (lines[n - 1].trim().is_empty() || lines[n - 1].starts_with(mark)) { n -= 1 }
     let upper = std.text.join(lines.slice(0, n), "\n")
     let rest = std.text.join(lines.slice(n, lines.len()), "\n")
-    "${signed(upper, me, set)}${if rest.trim().is_empty() { "" } else { "\n$rest" }}${text[cut..text.len()]}"
+    "${trailed(upper, mine, set)}${if rest.trim().is_empty() { "" } else { "\n$rest" }}${text[cut..text.len()]}"
 }
 
 pub fn person(repo: git.Repo, role: str) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } { bgit.ident.strict(bgit.config.all(repo), role)? }
@@ -562,10 +594,24 @@ priv fn commented(mark: str, text: str) -> str {
 
 priv const SCISSORS: str = "------------------------ >8 ------------------------"
 
+priv fn cut_line(mark: str) -> str { commented(mark, "$SCISSORS\nDo not modify or remove the line above.\nEverything below it will be ignored.\n") }
+
+priv fn shown_patch(at: bgit.cli.look.Where, v: bgit.vault.Vault, x: bgit.index.Index, from: bgit.Id) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let show = bgit.cli.look.read_args("diff", bgit.cli.words.read("diff", [])?, false, at.set)?.show.clone()
+    show.patch = true
+    show.digits = v.short()
+    let press = bgit.patch.Press.under([], at.repo.root, bgit.attrs.habits(at.repo))
+    let list = bgit.state.staged(v, x, from)?
+    press.refine(v, show, mut list)?
+    let out: Vec<u8> = []
+    press.patches(mut out, v, show, list)?
+    out
+}
+
 priv fn advice(mark: str, how: str, merging: bool, facts: str, bare: bool) -> str {
     let out = "\n"
     if merging { out.push(if how == "scissors" { "" } else { commented(mark, "\nIt looks like you may be committing a merge.\nIf this is not correct, please run\n\tgit update-ref -d MERGE_HEAD\nand try again.\n\n") }) }
-    if how == "scissors" { out.push(commented(mark, "$SCISSORS\nDo not modify or remove the line above.\nEverything below it will be ignored.\n")) }
+    if how == "scissors" { out.push(cut_line(mark)) }
     else if how == "whitespace" || how == "verbatim" { out.push(commented(mark, "Please enter the commit message for your changes. Lines starting\nwith '$mark' will be kept; you may remove them yourself if you want to.\n${if bare { "" } else { "An empty message aborts the commit.\n" }}")) }
     else { out.push(commented(mark, "Please enter the commit message for your changes. Lines starting\nwith '$mark' will be ignored${if bare { "" } else { ", and an empty message aborts the commit" }}.\n")) }
     if !facts.is_empty() { out.push("$mark\n${commented(mark, facts)}") }
@@ -573,23 +619,23 @@ priv fn advice(mark: str, how: str, merging: bool, facts: str, bare: bool) -> st
     out
 }
 
-priv fn edited(repo: git.Repo, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+pub fn edited(repo: git.Repo, path: str, after: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let editor = std.sys.Env.var("GIT_EDITOR") ?? setting(repo, "core", "editor") ?? std.sys.Env.var("VISUAL") ?? std.sys.Env.var("EDITOR") ?? "vi"
     if editor == ":" { return }
     bgit.mark.Mark.deafen(true)
     let ended: Result<bool, bgit.Refusal> = try bgit.cli.hook.call("/bin/sh", ["-c", "$editor \"$@\"", editor.clone(), path.clone()], repo.root)
     bgit.mark.Mark.deafen(false)
-    if !ended? { fail bgit.cli.switch.stopped("error: there was a problem with the editor '$editor'\nPlease supply the message using either -m or -F option.\n") }
+    if !ended? { fail bgit.cli.switch.stopped("error: there was a problem with the editor '$editor'\n$after") }
 }
 
-priv fn cleaned(text: str, how: str, mark: str) -> str {
-    if how == "verbatim" { return text.clone() }
+priv fn cleaned(text: str, how: str, mark: str, cut_off: bool) -> str {
     let kept = text.clone()
-    if how == "scissors" {
+    if how == "scissors" || cut_off {
         let line = "$mark $SCISSORS\n"
         let cut = kept.find("\n$line") ?? kept.len()
         if kept.starts_with(line) { kept = "" } else if cut < kept.len() { kept = kept[0..cut + 1].clone() }
     }
+    if how == "verbatim" { return kept }
     tidy(kept, if how == "strip" { mark } else { "" })
 }
 
@@ -618,7 +664,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     let repo = at.repo
     if repo.root.is_empty() { fail bad(bgit.cli.front.nowhere(repo)) }
     let a = read(args)?
-    plainly(repo)?
+    readable(repo)?
     let set = bgit.config.all(repo)
     let mark = comment_mark(set)?
     let others = heads("${repo.git_dir}/MERGE_HEAD")?
@@ -628,8 +674,11 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     if (bgit.disk.text("${repo.git_dir}/MERGE_RR")? ?? "").len() > 0 { fail unusable("rerere is waiting to record how a conflict was settled, which bgit does not do; use git commit") }
     if a.amend && others.len() + picked.len() > 0 { fail bad("a merge or a cherry-pick is under way, so there is nothing to amend") }
     if a.paths.len() > 0 && !a.also && others.len() + picked.len() > 0 { fail bad("only part of a merge or a cherry-pick cannot be committed") }
+    if a.trailers.len() > 0 && bgit.config.entries(set).any({ l => l.section == "trailer" || l.section.starts_with("trailer.") }) { fail unusable("trailer settings say how --trailer behaves here, which bgit does not follow; use git for this one") }
     let how = if a.cleanup.is_empty() { bgit.config.get(set, "commit", "cleanup") ?? "default" } else { a.cleanup.clone() }
     if !["default", "strip", "whitespace", "verbatim", "scissors"].any({ one => one == how }) { fail bad("there is no way of cleaning a message called $how") }
+    let loud = a.verbose ?? bgit.count(bgit.config.get(set, "commit", "verbose") ?? "0", if bgit.config.yes(set, "commit", "verbose", false) { 1 } else { 0 })
+    if loud > 1 { fail unusable("commit -vv also shows what is not staged, which bgit does not; use git for this one") }
     let ordinary = if repo.git_dir == "${repo.root}/.git" { ".git/index" } else { "${repo.git_dir}/index" }
     let head = bgit.names.read(repo, "HEAD")?
     if a.amend && head.is_none() { fail bad("there is nothing to amend yet") }
@@ -662,6 +711,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
         let drawn = bgit.cli.status.text(at, shape, tty, bgit.cli.status.Drawn { index: if b.held { if b.spare is .Some(l) { l.at.clone() } else { "${repo.git_dir}/index.lock" } } else { "${repo.git_dir}/index" }, base })?
         let items: Vec<bgit.stow.Item> = []
         let tree = bgit.tree.build(mut b.cache, v0, b.index, mut items)?
+        if loud > 0 { drawn.push_bytes(shown_patch(at, v0, b.index, base_tree)?) }
         bgit.out.put(drawn)?
         return if tree == base_tree && !(head.is_none() && b.index.entries.len() > 0) && others.len() == 0 { 1 } else { 0 }
     }
@@ -741,7 +791,9 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     let near = bgit.cli.hook.near(repo, path)
     let mode = if how == "scissors" && !editing { "whitespace" } else if how == "default" { if editing { "strip" } else { "whitespace" } } else { how.clone() }
     let start = if how == "verbatim" { words.text.clone() } else { tidy(words.text, "") }
-    if a.sign_off { start = signed_above(start, me, mark, set) }
+    if a.sign_off { start = put_above(start, "Signed-off-by: $me", mark, set) }
+    let tight = start.is_empty() && a.trailers.len() > 0
+    for one in a.trailers { start = if start.is_empty() { "\n${trailer_of(one)?}\n" } else { put_above(start, trailer_of(one)?, mark, set) } }
     if editing && !std.sys.Stdio.is_tty(0) && std.sys.Env.var("GIT_EDITOR").is_none() { fail bad("there is no message; use -m") }
     let told = start.clone()
     if editing && (a.status ?? bgit.config.yes(set, "commit", "status", true)) {
@@ -756,8 +808,13 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
             b.spare = .Some(move own)
         }
         let shown = bgit.cli.status.text(at, loose, false, bgit.cli.status.Drawn { index: drawn_from, base, template: true })?
-        told.push(advice(mark, if how == "default" { "strip" } else { how }, others.len() > 0, facts, a.no_words))
+        let lead = advice(mark, if how == "default" { "strip" } else { how }, others.len() > 0, facts, a.no_words)
+        told.push(if tight { lead[1..lead.len()].clone() } else { lead })
         told.push(commented(mark, unhinted(std.text.from_utf8_lossy(shown))))
+        if loud > 0 {
+            if how != "scissors" { told.push(cut_line(mark)) }
+            told.push(std.text.from_utf8_lossy(shown_patch(at, v, b.index, base_tree)?))
+        }
     }
     std.sys.Fs.close(std.sys.Fs.open(path, .Truncate)?)?
     std.sys.write_text(path, told)?
@@ -767,13 +824,13 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
         if !words.from.is_empty() { said.push(words.from.clone()) }
         if !let_through(repo, "prepare-commit-msg", said, b, given)? { return 1 }
     }
-    if editing { edited(repo, path)? }
+    if editing { edited(repo, path, "Please supply the message using either -m or -F option.\n")? }
     if asks(repo, a, "commit-msg") {
         if !let_through(repo, "commit-msg", [near.clone()], b, given)? { return 1 }
     }
-    let text = cleaned(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, mode, mark)
+    let text = cleaned(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, mode, mark, loud > 0)
     if words.kind == "template" && !a.no_words && editing {
-        let untouched = cleaned(words.template, mode, mark)
+        let untouched = cleaned(words.template, mode, mark, false)
         let after: str = if text.starts_with(untouched) { text[untouched.len()..text.len()].clone() } else { "x" }
         if only_signed(after) {
             std.sys.Stdio.eprintln("Aborting commit; you did not edit the message.")
@@ -788,7 +845,11 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     let raw: Vec<u8> = []
     raw.push_str("tree ${tree.hex()}\n")
     for p in parents { raw.push_str("parent ${p.hex()}\n") }
-    raw.push_str("author $author\ncommitter $me $now_stamp\n\n$text")
+    raw.push_str("author $author\ncommitter $me $now_stamp\n")
+    let whole = raw.clone()
+    whole.push_str("\n$text")
+    if bgit.cli.sign.asked(set, a.sign.clone(), a.unsigned) is .Some(key) { raw.push_str(bgit.cli.sign.sign(repo, set, key, me, whole)?) }
+    raw.push_str("\n$text")
     let id = bgit.Id.hash_of("commit", raw)
     items.push(bgit.stow.Item { kind: bgit.vault.COMMIT, id, data: raw.clone() })
     bgit.stow.keep(repo, items)?
