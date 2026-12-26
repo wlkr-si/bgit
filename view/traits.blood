@@ -1,0 +1,262 @@
+namespace bgit.view.traits
+
+@derive(Copy, Eq)
+pub enum Set { Unknown, On, Off, Unset, Text }
+
+priv struct State {
+    attr: u64
+    set: Set
+    text: Vec<u8>
+}
+
+priv struct Rule {
+    macro: bool
+    own: u64
+    base: Vec<u8>
+    pattern: Option<bgit.wild.Pattern>
+    states: Vec<State>
+}
+
+pub struct Value {
+    pub set: Set
+    pub text: Vec<u8>
+}
+
+pub struct Traits {
+    pub names: Vec<str>
+    priv lists: Vec<Vec<Rule>>
+    priv dirs: Map<str, u64>
+    priv above: u64
+    priv root: str
+    priv fold: bool
+    priv spare: Map<str, Vec<u8>>
+    priv stored: bool
+}
+
+priv fn no(why: str) -> bgit.Refusal { bgit.view.home.no(why) }
+
+pub fn spelled(name: str) -> bool {
+    let d: [u8] = name
+    d.len() > 0 && d[0] != '-' && d.all({ c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' })
+}
+
+pub fn Traits.attr(mut t: Traits, name: str) -> u64 {
+    for i in 0..t.names.len() { if t.names[i] == name { return i } }
+    t.names.push(name.clone())
+    t.names.len() - 1
+}
+
+pub fn unquoted(line: [u8], mut at: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    at += 1
+    while at < line.len() && line[at] != '"' {
+        let c = line[at]
+        at += 1
+        if c != '\\' {
+            out.push(c)
+            continue
+        }
+        if at >= line.len() { return .None }
+        let n = line[at]
+        at += 1
+        match n {
+            'a' => out.push(7),
+            'b' => out.push(8),
+            'f' => out.push(12),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push(11),
+            '\\' | '"' => out.push(n),
+            _ => {
+                if n < '0' || n > '3' || at + 1 >= line.len() || line[at] < '0' || line[at] > '7' || line[at + 1] < '0' || line[at + 1] > '7' { return .None }
+                out.push(((n - '0') << 6) | ((line[at] - '0') << 3) | (line[at + 1] - '0'))
+                at += 2
+            },
+        }
+    }
+    if at >= line.len() { return .None }
+    at += 1
+    .Some(out)
+}
+
+priv fn gap(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+priv fn Traits.read(mut t: Traits, base: str, text: [u8], from: str, tops: bool) -> Vec<Rule> fails { bgit.Refusal } {
+    let out: Vec<Rule> = []
+    let at: u64 = if text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { 3 } else { 0 }
+    let number: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..end]
+        at = end + 1
+        number += 1
+        if line.len() >= 2048 { fail no("a line of $from is too long for Git") }
+        let i: u64 = 0
+        while i < line.len() && gap(line[i]) { i += 1 }
+        if i >= line.len() || line[i] == '#' { continue }
+        let name: Vec<u8> = []
+        if line[i] == '"' {
+            let k = i
+            if unquoted(line, mut k) is .Some(got) {
+                name = got
+                i = k
+            }
+        }
+        if name.len() == 0 {
+            let start = i
+            while i < line.len() && !gap(line[i]) { i += 1 }
+            name = line[start..i].to_vec()
+        }
+        let rule = Rule { macro: false, own: 0, base: std.bytes.of_str(base), pattern: .None, states: [] }
+        if name.view_of().starts_with("[attr]") && name.len() > 6 {
+            if !tops { fail no("$from:$number makes a macro where Git does not allow one") }
+            let own = std.text.from_utf8_lossy(name.view_range(6, name.len()))
+            if !spelled(own) { fail no("$from:$number names an attribute Git warns about") }
+            rule.macro = true
+            rule.own = t.attr(own)
+        } else {
+            let p = bgit.wild.Pattern.read(name)
+            if p.negative { fail no("$from:$number has a pattern that starts with !, which Git warns about") }
+            rule.pattern = .Some(p)
+        }
+        while i < line.len() {
+            while i < line.len() && gap(line[i]) { i += 1 }
+            if i >= line.len() { break }
+            let start = i
+            while i < line.len() && !gap(line[i]) { i += 1 }
+            let word = line[start..i]
+            let cut = std.bytes.find_byte(word, 0, word.len(), '=')
+            let set: Set = .On
+            let label = word[0..cut]
+            let body: Vec<u8> = []
+            if label.len() > 0 && label[0] == '-' {
+                set = .Off
+                label = label[1..label.len()]
+            } else if label.len() > 0 && label[0] == '!' {
+                set = .Unset
+                label = label[1..label.len()]
+            } else if cut < word.len() {
+                set = .Text
+                body = word[cut + 1..word.len()].to_vec()
+            }
+            let own = std.text.from_utf8_lossy(label)
+            if !spelled(own) || own.starts_with("builtin_") { fail no("$from:$number names an attribute Git warns about") }
+            rule.states.push(State { attr: t.attr(own), set, text: body })
+        }
+        out.push(rule)
+    }
+    out
+}
+
+pub fn open(h: bgit.view.home.Home, words: [str], stored: bool, spare: Vec<(Vec<u8>, Vec<u8>)>) -> Traits needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let held: Map<str, Vec<u8>> = Map.new()
+    for one in spare { held.insert(std.text.from_utf8_lossy(one.0), one.1.clone()) }
+    let t = Traits { names: [], lists: [], dirs: Map.new(), above: 0, root: h.repo.root.clone(), fold: bgit.config.yes(h.text, "core", "ignorecase", false), spare: held, stored }
+    for w in words { let _ = t.attr(w) }
+    t.lists.push(t.read("", "[attr]binary -diff -merge -text", "[builtin]", true)?)
+    let habits = bgit.attrs.habits(h.repo)
+    let common = bgit.view.setting.attributes()
+    for path in [if std.sys.Env.var("GIT_ATTR_NOSYSTEM").is_some() { "" } else { common }, habits.below] {
+        if path.is_empty() { continue }
+        let (text, why) = bgit.disk.listing(path)
+        if why is .Some(w) { fail no("$path cannot be read ($w)") }
+        t.lists.push(t.read("", text.view_of(), path, true)?)
+    }
+    t.lists.push(t.book("")?)
+    let (text, why) = bgit.disk.listing(habits.above)
+    if why is .Some(w) { fail no("${habits.above} cannot be read ($w)") }
+    t.lists.push(t.read("", text.view_of(), habits.above, true)?)
+    t.above = t.lists.len() - 1
+    t
+}
+
+priv fn Traits.book(mut t: Traits, dir: str) -> Vec<Rule> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let name: str = if dir.is_empty() { ".gitattributes" } else { "$dir/.gitattributes" }
+    if t.stored || t.root.is_empty() {
+        let held = t.spare.get_cloned(name) ?? []
+        return t.read(dir, held, name, dir.is_empty())?
+    }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${t.root}/$name")
+    if st.is_none() {
+        let held = t.spare.get_cloned(name) ?? []
+        return t.read(dir, held, name, dir.is_empty())?
+    }
+    let (text, passed) = bgit.disk.rules("${t.root}/$name")
+    if !passed.is_empty() { fail no("Git warns that $name cannot be read ($passed)") }
+    let .Some(bytes) = text else { fail no("$name cannot be read") }
+    t.read(dir, bytes.view_of(), name, dir.is_empty())?
+}
+
+priv fn Traits.apply(t: Traits, list: u64, path: [u8], name: u64, folder: bool, mut got: Vec<Value>) {
+    let i = t.lists[list].len()
+    while i > 0 {
+        i -= 1
+        if t.lists[list][i].macro { continue }
+        let hit = if t.lists[list][i].pattern is .Some(p) { p.hits(t.lists[list][i].base, path, name, folder, t.fold) } else { false }
+        if hit { t.fill(t.lists[list][i].states, mut got, 0) }
+    }
+}
+
+priv fn Traits.fill(t: Traits, states: [State], mut got: Vec<Value>, depth: u64) {
+    if depth > 100 { return }
+    let i = states.len()
+    while i > 0 {
+        i -= 1
+        let k = states[i].attr
+        while got.len() <= k { got.push(Value { set: .Unknown, text: [] }) }
+        if !(got[k].set is .Unknown) { continue }
+        got[k] = Value { set: states[i].set, text: states[i].text.clone() }
+        if states[i].set is .On { t.expand(k, mut got, depth + 1) }
+    }
+}
+
+priv fn Traits.expand(t: Traits, attr: u64, mut got: Vec<Value>, depth: u64) {
+    let turn: Vec<u64> = [t.above]
+    let k = t.above
+    while k > 0 {
+        k -= 1
+        turn.push(k)
+    }
+    for list in turn {
+        let i = t.lists[list].len()
+        while i > 0 {
+            i -= 1
+            if t.lists[list][i].macro && t.lists[list][i].own == attr {
+                t.fill(t.lists[list][i].states, mut got, depth)
+                return
+            }
+        }
+    }
+}
+
+pub fn Traits.of(mut t: Traits, path: [u8]) -> Vec<Value> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let folder = path.len() > 0 && path[path.len() - 1] == '/'
+    let bare = if folder { path[0..path.len() - 1] } else { path }
+    let name = bare.len()
+    while name > 0 && bare[name - 1] != '/' { name -= 1 }
+    let chain: Vec<u64> = []
+    for i in 0..bare.len() {
+        if bare[i] != '/' { continue }
+        let dir = std.text.from_utf8_lossy(bare[0..i])
+        if t.dirs.get_cloned(dir) is .Some(k) {
+            chain.push(k)
+            continue
+        }
+        let rules = t.book(dir)?
+        t.lists.push(rules)
+        t.dirs.insert(dir, t.lists.len() - 1)
+        chain.push(t.lists.len() - 1)
+    }
+    let got: Vec<Value> = []
+    for _ in t.names { got.push(Value { set: .Unknown, text: [] }) }
+    t.apply(t.above, bare, name, folder, mut got)
+    chain.reverse()
+    for k in chain { t.apply(k, bare, name, folder, mut got) }
+    let k = t.above
+    while k > 0 {
+        k -= 1
+        t.apply(k, bare, name, folder, mut got)
+    }
+    got
+}

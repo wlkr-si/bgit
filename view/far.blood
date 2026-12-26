@@ -1,0 +1,218 @@
+namespace bgit.view.far
+
+priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
+
+priv fn usage(text: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: text.clone() } }
+
+pub struct Remote {
+    pub name: str
+    pub urls: Vec<str>
+    pub pushes: Vec<str>
+    pub filter: str
+    pub known: bool
+}
+
+priv fn longest(lines: Vec<bgit.config.Line>, key: str, url: str) -> Option<str> {
+    let best: Option<str> = .None
+    let size: u64 = 0
+    for l in lines {
+        if !l.section.starts_with("url.") || l.key != key || !url.starts_with(l.value) { continue }
+        if best.is_none() || l.value.len() > size {
+            size = l.value.len()
+            best = .Some("${l.section[4..l.section.len()]}${url[l.value.len()..url.len()]}")
+        }
+    }
+    best
+}
+
+pub fn find(lines: Vec<bgit.config.Line>, name: str) -> Remote {
+    let r = Remote { name: name.clone(), urls: [], pushes: [], filter: "", known: false }
+    let raw: Vec<str> = []
+    let own: Vec<str> = []
+    let promised = false
+    for l in lines {
+        if l.section != "remote.$name" { continue }
+        r.known = true
+        match l.key {
+            "url" => if l.value.is_empty() { raw.clear() } else { raw.push(l.value.clone()) },
+            "pushurl" => if l.value.is_empty() { own.clear() } else { own.push(l.value.clone()) },
+            "promisor" => promised = bgit.config.truth(l.value) == .Some(true),
+            "partialclonefilter" => r.filter = l.value.clone(),
+            _ => {},
+        }
+    }
+    if !promised { r.filter = "" }
+    for u in own { r.pushes.push(longest(lines, "insteadof", u) ?? u.clone()) }
+    for u in raw {
+        r.urls.push(longest(lines, "insteadof", u) ?? u.clone())
+        if own.len() == 0 { r.pushes.push(longest(lines, "pushinsteadof", u) ?? (longest(lines, "insteadof", u) ?? u.clone())) }
+    }
+    r
+}
+
+pub fn names(lines: Vec<bgit.config.Line>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in lines { if l.section.starts_with("remote.") {
+        let name: str = l.section[7..l.section.len()].clone()
+        if !out.contains(name) && !(l.key == "pushdefault") { out.push(name) }
+    } }
+    out.sort()
+    out
+}
+
+pub fn reads(args: [str]) -> bool {
+    let words: Vec<str> = []
+    for a in args { if a != "-v" && a != "--verbose" { words.push(a.clone()) } }
+    words.len() == 0 || words[0] == "get-url" || (words[0] == "show" && words.len() == 1)
+}
+
+pub fn remote(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    if !reads(args) { fail usage("bgit remote lists remotes and their addresses here; use git for this one") }
+    let loud = args.len() > 0 && (args[0] == "-v" || args[0] == "--verbose")
+    let rest = if loud { args[1..args.len()] } else { args }
+    if rest.len() > 0 && rest[0].starts_with("-") { fail usage("bgit remote does not know '${rest[0]}' here; use git for this one") }
+    let d = bgit.view.ask.opened(["remote"])?
+    if d.home.repo.common_dir.len() > 0 && ((bgit.disk.list("${d.home.repo.common_dir}/remotes")?).len() > 0 || (bgit.disk.list("${d.home.repo.common_dir}/branches")?).len() > 0) { fail bgit.view.home.no("this repository names remotes in files, which bgit does not read") }
+    let lines = d.find.lines.clone()
+    if rest.len() > 0 && rest[0] == "get-url" {
+        let g = bgit.view.opts.read("remote get-url", rest[1..rest.len()], ["--push", "--all"], false)?
+        if g.words.len() != 1 { fail usage("bgit remote get-url takes one name") }
+        let r = find(lines, g.words[0])
+        if !r.known { fail bgit.view.home.stop(2, "error: No such remote '${g.words[0]}'\n") }
+        let list = if g.has("--push") { r.pushes.clone() } else { r.urls.clone() }
+        if list.len() == 0 { list.push(r.name.clone()) }
+        if !g.has("--all") { list.truncate(1) }
+        for u in list { out.push_str("$u\n") }
+        return 0
+    }
+    if rest.len() > 1 { fail usage("bgit remote show needs the network for a name; use git for this one") }
+    for name in names(lines) {
+        if !loud {
+            out.push_str("$name\n")
+            continue
+        }
+        let r = find(lines, name)
+        if r.urls.len() == 0 && r.pushes.len() == 0 {
+            out.push_str("$name\t\n")
+            continue
+        }
+        if r.urls.len() > 0 { out.push_str("$name\t${r.urls[0]} (fetch)${if r.filter.is_empty() { "" } else { " [${r.filter}]" }}\n") } else { out.push_str("$name\t\n") }
+        for u in r.pushes { out.push_str("$name\t$u (push)\n") }
+    }
+    0
+}
+
+priv fn absent(url: str) -> bgit.Refusal {
+    bgit.view.home.stop(128, "fatal: '$url' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n")
+}
+
+priv struct Named {
+    name: str
+    id: bgit.Id
+    link: str
+}
+
+pub fn listed(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let g = bgit.view.opts.read("ls-remote", args, ["-q --quiet", "-t --tags", "-b --branches --heads", "--refs", "--get-url", "--sort=", "--exit-code", "--symref"], true)?
+    let found = bgit.view.home.seek()?
+    let alone = found is .Err(_)
+    let text = ""
+    let own: Option<bgit.view.home.Home> = .None
+    if found is .Ok(h) {
+        let d = bgit.view.ask.seated(h.clone(), ["ls-remote"])?
+        text = d.home.text.clone()
+        own = .Some(d.home.clone())
+    } else {
+        text = bgit.config.outside()
+        bgit.settings.checked(text, ["always", "ls-remote"])?
+    }
+    let lines = bgit.config.entries(text)
+    let named = ""
+    if g.words.len() > 0 { named = g.words[0].clone() } else {
+        let .Some(h) = own else { fail die("No remote configured to list refs from.") }
+        let f = bgit.view.revs.Finder.new(h, bgit.view.look.now())
+        named = f.remote_for(f.branch()? ?? "", false)
+        if !lines.any({ l => l.section == "remote.$named" && l.key == "url" }) { fail die("No remote configured to list refs from.") }
+    }
+    let r = find(lines, named)
+    let url = if r.urls.len() > 0 { r.urls[0].clone() } else { longest(lines, "insteadof", named) ?? named.clone() }
+    if g.has("--get-url") {
+        out.push_str("$url\n")
+        return 0
+    }
+    let place = if url.starts_with("file://") { url[7..url.len()].clone() } else { url.clone() }
+    let first: str = place[0..(place.find("/") ?? place.len())].clone()
+    if !url.starts_with("file://") && (url.contains("://") || first.contains(":")) { fail usage("bgit ls-remote reads only a repository on this disk here; use git for this one") }
+    let base = if own is .Some(h) && !h.repo.root.is_empty() && !h.outside() { h.repo.root.clone() } else { "." }
+    let at = if place.starts_with("/") { place.clone() } else { "$base/$place" }
+    let dir = ""
+    for end in ["/.git", "", ".git/.git", ".git"] {
+        if !dir.is_empty() { continue }
+        let one = "$at$end"
+        let st = bgit.view.home.seen(one)
+        if st is .Some(s) && s.kind is .Dir && bgit.view.home.valid(one) { dir = one } else if st is .Some(s) && s.kind is .File && end.ends_with(".git") { if bgit.view.home.resolved(one)? is .Some(to) { dir = to } }
+    }
+    if dir.is_empty() {
+        if bgit.view.home.seen(at) is .Some(s) && s.kind is .File { fail bgit.view.home.no("'$url' is a file, which may be a bundle") }
+        fail absent(url)
+    }
+    let real = std.path.resolve(dir) catch { std.sys.IoError { .. } => dir.clone() }
+    let common = bgit.view.home.shared(real)
+    let repo = git.Repo { root: if real.ends_with("/.git") { real[0..real.len() - 5].clone() } else { "" }, git_dir: real.clone(), common_dir: common.clone(), prefix: "", bare: false }
+    bgit.view.trusted(repo)?
+    let home = bgit.view.home.Home { repo: repo.clone(), shown: real.clone(), given: true, here: real.clone(), within: true, naked: true, index: "$real/index", objects: "$common/objects", own: bgit.config.local(repo), text: "" }
+    home.settle()
+    home.fit()?
+    bgit.settings.checked(home.text, ["always", "ls-remote"])?
+    for l in bgit.config.entries(home.text) { if (l.section == "transfer" || l.section == "uploadpack") && l.key.starts_with("hiderefs") { fail bgit.view.home.no("the other repository hides some names, which bgit does not follow") } }
+    let store = bgit.view.tips.Store.new(real, common)
+    let v = bgit.vault.open(home.objects)?
+    defer bgit.vault.close(move v)
+    let reader = bgit.vault.Reader.new()
+    let list: Vec<Named> = []
+    let head = store.follow("HEAD")?
+    if head.state is .Fine { list.push(Named { name: "HEAD", id: head.id, link: if head.link.is_empty() { "" } else { head.name } }) }
+    for t in store.list("refs/")? {
+        if t.state is .Dangling | .Lost { continue }
+        if !(t.state is .Fine) || !v.has(t.id) { fail bgit.view.home.no("the other repository has a broken name, ${t.name}") }
+        let to = if t.link.is_empty() { "" } else { store.follow(t.name)?.name }
+        list.push(Named { name: t.name.clone(), id: t.id, link: to })
+        if g.has("--refs") { continue }
+        if v.find(t.id) is .Some(spot) && bgit.vault.kind_at(v.pack(spot.pack).bytes(), spot.offset) is 1 | 2 | 3 { continue }
+        if reader.load(v, t.id)? == bgit.vault.TAG { list.push(Named { name: "${t.name}^{}", id: bgit.names.peel(v, mut reader, t.id, 0)?, link: "" }) }
+    }
+    let words = g.words.slice(std.num.min(1, g.words.len()), g.words.len())
+    let heads = g.has("-b")
+    let tags = g.has("-t")
+    let kept: Vec<u64> = []
+    for i in 0..list.len() {
+        let name = list[i].name.clone()
+        if (heads || tags) && !(heads && name.starts_with("refs/heads/")) && !(tags && name.starts_with("refs/tags/")) { continue }
+        if g.has("--refs") && name == "HEAD" { continue }
+        if words.len() > 0 && !words.any({ w => bgit.wild.matches("*/$w", "/$name", false, false) }) { continue }
+        kept.push(i)
+    }
+    let sorts: Vec<str> = []
+    for f in g.flags { if f.name == "--sort" && !f.off { sorts.push(f.value.clone()) } }
+    if sorts.len() > 1 { fail usage("bgit ls-remote takes one --sort") }
+    if sorts.len() == 1 {
+        let down = sorts[0].starts_with("-")
+        let field: str = if down { sorts[0][1..sorts[0].len()].clone() } else { sorts[0].clone() }
+        let version = field == "version:refname" || field == "v:refname"
+        if !version && field != "refname" { fail usage("bgit ls-remote sorts only by refname and version:refname; use git for this one") }
+        if version && lines.any({ l => l.section == "versionsort" }) { fail bgit.view.home.no("versionsort.suffix changes the order here, which bgit does not follow") }
+        kept.sort_by({ a, b => {
+            let way = if version { bgit.view.format.versions(list[a].name, list[b].name) } else { std.bytes.cmp(list[a].name, list[b].name) }
+            let turned: std.Ordering = if !down { way } else { match way { .Less => .Greater, .Greater => .Less, .Equal => .Equal } }
+            if turned is .Equal { std.bytes.cmp(list[a].name, list[b].name) } else { turned }
+        } })
+    }
+    if g.words.len() == 0 && !g.has("-q") { std.sys.Stdio.eprintln("From $url") }
+    for i in kept {
+        if g.has("--symref") && !list[i].link.is_empty() { out.push_str("ref: ${list[i].link}\t${list[i].name}\n") }
+        list[i].id.push_hex(mut out, 40)
+        out.push_str("\t${list[i].name}\n")
+    }
+    if kept.len() == 0 && g.has("--exit-code") { return 2 }
+    0
+}
