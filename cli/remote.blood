@@ -45,15 +45,23 @@ priv fn far(repo: git.Repo, asked: str, pushing: bool) -> Far needs { std.sys.Fs
     } else if bgit.config.get(text, "remotes", std.text.lower(name)).is_some() { fail unfollowed("$name is a group of remotes, which bgit does not reach at once; use git for this one") }
     let urls = bgit.config.every(text, "remote.$name", "url")
     let listed = urls.len() > 0
-    if !listed { for l in t { if l.section.starts_with("remote.") && (l.key == "url" || l.key == "pushurl") && (l.value == name || (rewritten(t, l.value, "insteadof") ?? l.value) == (rewritten(t, name, "insteadof") ?? name)) { fail unfollowed("that is the address of ${l.section[7..l.section.len()]}; name it, since Git would note there what it finds") } } }
     if !listed && !asked.contains("/") && !asked.contains(":") { fail bgit.Refusal { code: "not-found", message: "there is no remote called '$name'" } }
     let others = bgit.config.every(text, "remote.$name", "pushurl")
     if urls.len() > 1 || others.len() > 1 { fail unfollowed("$name has more than one address, which bgit does not handle; use git for this one") }
     let written = if listed { urls[0].clone() } else { asked.clone() }
     let url = rewritten(t, written, "insteadof") ?? written.clone()
     let push_url = if others.len() > 0 { rewritten(t, others[0], "insteadof") ?? others[0].clone() } else { rewritten(t, written, "pushinsteadof") ?? url.clone() }
-    if !listed { return Far { name: "", url, push_url, from: "refs/heads/*", to: "" } }
-    let rules = bgit.names.rules(text, name)?
+    let owner = name.clone()
+    if !listed {
+        let known: Set<str> = Set.new()
+        for l in t { if pushing && l.section.starts_with("remote.") && (l.key == "url" || l.key == "pushurl") && (l.value == name || (rewritten(t, l.value, "insteadof") ?? l.value) == url) { let _ = known.insert(l.section[7..l.section.len()].clone()) } }
+        if known.len() > 1 { fail unfollowed("$name is the address of more than one remote; name the one you mean, or use git") }
+        if known.len() == 0 { return Far { name: "", url, push_url, from: "refs/heads/*", to: "" } }
+        owner = known.items_view()[0].clone()
+        if bgit.config.every(text, "remote.$owner", "url").len() != 1 || bgit.config.get(text, "remote.$owner", "pushurl").is_some() { fail unfollowed("that is the address of $owner, which has another one too; name it, or use git") }
+        name = ""
+    }
+    let rules = bgit.names.rules(text, owner)?
     if rules.len() > 1 { fail unfollowed("$name has more than one fetch setting, which bgit does not handle; use git for this one") }
     if rules.len() == 0 { return Far { name, url, push_url, from: "refs/heads/*", to: "" } }
     let from = rules[0].from.clone()
@@ -467,7 +475,7 @@ pub fn fetch(repo: git.Repo, asked: str, prune: bool, quiet: bool, loud: bool, a
         moves = first
     }
     std.sys.Fs.write("${repo.git_dir}/FETCH_HEAD", std.bytes.of_str(merged_first(note)))?
-    if !named { follow_head(repo, held, f, h.offer.head, settings, who, when)? }
+    if !named { follow_head(repo, held, f, h.offer.head, settings, who, when) catch { bgit.Refusal { code, message } => fail bgit.Refusal { code, message: late("the branches were fetched, but which one is the usual one there was not noted", message) }, _ => ? } }
     bgit.refs.finish(held)?
     if !quiet { tell(f.url, moves, "From", v.short()) }
     if moved.len() > 0 { fail bgit.Refusal { code: "conflict", message: "the rest was fetched, but these tags differ here and there and were left as they are: ${std.text.join(moved, " ")}" } }
@@ -630,6 +638,8 @@ priv fn in_turn(orders: Vec<Order>, o: bgit.fetch.Offer) -> Vec<Order> {
 
 priv fn same_order(one: Order) -> Order { Order { from: one.from, to: one.to.clone(), shown: one.shown.clone(), forced: one.forced, loose: one.loose, kind: one.kind.clone(), branch: one.branch.clone() } }
 
+priv fn late(lead: str, message: str) -> str { "$lead: ${message.replace(", so nothing was changed", "").replace(", and nothing was changed", "").replace("; nothing was changed", "")}" }
+
 priv struct Aim {
     from: Option<str>
     to: Option<str>
@@ -723,6 +733,7 @@ pub fn run_push(at: bgit.cli.look.Where, args: [str]) -> u8 needs { http.Client,
     let when = bgit.cli.commit.moment(repo, "COMMITTER")?
     let f = far(repo, if words.len() > 0 { words[0] } else { "" }, true)?
     pushable(repo, f)?
+    if lease && f.name.is_empty() { fail bad("--force-with-lease needs a remote by its name, not an address") }
     let tagging = bgit.config.yes(bgit.config.all(repo), "push", "followtags", false)
     let settings = bgit.config.all(repo)
     bgit.cli.guard.reach(settings, f.name, f.push_url, true, false)?
@@ -775,7 +786,7 @@ pub fn run_push(at: bgit.cli.look.Where, args: [str]) -> u8 needs { http.Client,
     }
     if tags {
         for t in bgit.names.all(repo, "refs/tags/")? {
-            if orders.any({ one => one.from == .Some(t.id) && (one.to == t.name || one.loose && "refs/tags/${one.to}" == t.name) }) { continue }
+            if orders.any({ one => one.from == .Some(t.id) && (one.to == t.name || one.loose && one.kind == "refs/tags/" && "refs/tags/${one.to}" == t.name) }) { continue }
             orders.push(Order { from: .Some(t.id), to: t.name.clone(), shown: t.name.clone() })
         }
     }
@@ -841,50 +852,55 @@ pub fn run_push(at: bgit.cli.look.Where, args: [str]) -> u8 needs { http.Client,
     let refused: Set<str> = Set.new()
     let who = bgit.cli.commit.person(repo, "COMMITTER") catch { bgit.Refusal { .. } => "bgit <bgit>" }
     if active.len() > 0 && !dry && !answer.any({ l => l == "unpack ok" }) { fail bgit.Refusal { code: "failed", message: "the server could not store it: ${if answer.len() > 0 { answer[0] } else { "no answer" }}" } }
-    let held = if dry { std.sys.Fs.open(repo.common_dir, .Read)? } else { bgit.refs.hold(repo)? }
-    defer std.sys.Fs.close_quiet(move held)
-    if !dry { bgit.refs.begin(held)? }
-    let k: u64 = 0
-    for i in 0..orders.len() {
-        if labels[i] == "" {
-            if !dry && mapped(f, orders[i].to) is .Some(t) {
+    try {
+        let held = if dry { std.sys.Fs.open(repo.common_dir, .Read)? } else { bgit.refs.hold(repo)? }
+        defer std.sys.Fs.close_quiet(move held)
+        if !dry { bgit.refs.begin(held)? }
+        let k: u64 = 0
+        for i in 0..orders.len() {
+            if labels[i] == "" {
+                if !dry && mapped(f, orders[i].to) is .Some(t) {
+                    let old = bgit.names.read(repo, t)?
+                    if old != orders[i].from && orders[i].from is .Some(n) {
+                        bgit.cli.commit.log_ready(repo, t)?
+                        bgit.refs.put_logged(repo, held, t, if old is .Some(o) { .Some(o.oid()) } else { .None }, n.oid(), bgit.cli.commit.entry(repo, [t.clone()], old, n, who, when, "update by push"))?
+                    }
+                }
+                continue
+            }
+            let one = orders[i].to.clone()
+            k += 1
+            let good = dry || answer.any({ l => l == "ok $one" })
+            let why = ""
+            for l in answer { if l.starts_with("ng $one ") { why = l[one.len() + 4..l.len()].clone() } }
+            if !good { let _ = refused.insert(one.clone()) }
+            moves.push((Move { from: orders[i].shown.clone(), to: one.clone(), old: .None, new: orders[i].from }, if good { labels[i].clone() } else { "! [remote rejected]" }, if good { if labels[i].starts_with("+") { " (forced update)" } else { "" } } else { " (${if why.is_empty() { "no reason given" } else { why }})" }))
+            if good && !dry && mapped(f, one) is .Some(t) {
                 let old = bgit.names.read(repo, t)?
-                if old != orders[i].from && orders[i].from is .Some(n) {
-                    bgit.cli.commit.log_ready(repo, t)?
-                    bgit.refs.put_logged(repo, held, t, if old is .Some(o) { .Some(o.oid()) } else { .None }, n.oid(), bgit.cli.commit.entry(repo, [t.clone()], old, n, who, when, "update by push"))?
-                }
-            }
-            continue
-        }
-        let one = orders[i].to.clone()
-        k += 1
-        let good = dry || answer.any({ l => l == "ok $one" })
-        let why = ""
-        for l in answer { if l.starts_with("ng $one ") { why = l[one.len() + 4..l.len()].clone() } }
-        if !good { let _ = refused.insert(one.clone()) }
-        moves.push((Move { from: orders[i].shown.clone(), to: one.clone(), old: .None, new: orders[i].from }, if good { labels[i].clone() } else { "! [remote rejected]" }, if good { if labels[i].starts_with("+") { " (forced update)" } else { "" } } else { " (${if why.is_empty() { "no reason given" } else { why }})" }))
-        if good && !dry && mapped(f, one) is .Some(t) {
-            let old = bgit.names.read(repo, t)?
-            if old != orders[i].from {
-                let was: Option<git.Oid> = if old is .Some(o) { .Some(o.oid()) } else { .None }
-                if orders[i].from is .Some(n) {
-                    bgit.refs.put_logged(repo, held, t, was, n.oid(), bgit.cli.commit.entry(repo, [t.clone()], old, n, who, when, "update by push"))?
-                } else {
-                    bgit.refs.put(repo, held, t, was, .None)?
+                if old != orders[i].from {
+                    let was: Option<git.Oid> = if old is .Some(o) { .Some(o.oid()) } else { .None }
+                    if orders[i].from is .Some(n) {
+                        bgit.refs.put_logged(repo, held, t, was, n.oid(), bgit.cli.commit.entry(repo, [t.clone()], old, n, who, when, "update by push"))?
+                    } else {
+                        bgit.refs.put(repo, held, t, was, .None)?
+                    }
                 }
             }
         }
-    }
-    if !quiet { tell(f.push_url, moves, "To", v.short()) }
-    if follow {
-        let taken = orders.filter { one => !refused.contains(one.to) }
-        let rebase = bgit.cli.switch.rebasing(settings, f.name)?
-        let edits = upstreams(f, taken, rebase)
-        if edits.len() > 0 {
-            let _ = bgit.config.save(repo, held, "${repo.common_dir}/config", edits) catch { bgit.Refusal { code, message } => fail bgit.Refusal { code, message: "it was pushed, but not set as the upstream: $message" }, _ => ? }
-            if !quiet { for one in taken { if follows(one) { std.sys.Stdio.write_out("branch '${one.branch}' set up to track '${f.name}/${plain(one.to)}'${if rebase { " by rebasing" } else { "" }}.\n") ?? () } } }
+        if !quiet { tell(f.push_url, moves, "To", v.short()) }
+        if follow {
+            let taken = orders.filter { one => !refused.contains(one.to) }
+            let rebase = bgit.cli.switch.rebasing(settings, f.name)?
+            let edits = upstreams(f, taken, rebase)
+            if edits.len() > 0 {
+                let _ = bgit.config.save(repo, held, "${repo.common_dir}/config", edits) catch { bgit.Refusal { code, message } => fail bgit.Refusal { code, message: "it was pushed, but not set as the upstream: $message" }, _ => ? }
+                if !quiet { for one in taken { if follows(one) { std.sys.Stdio.write_out("branch '${one.branch}' set up to track '${f.name}/${plain(one.to)}'${if rebase { " by rebasing" } else { "" }}.\n") ?? () } } }
+            }
         }
+        if !dry { bgit.refs.finish(held)? }
+    } catch {
+        bgit.Refusal { code, message } => fail bgit.Refusal { code, message: if dry || active.len() == 0 { message } else { late("it was sent, but not all of it was noted here", message) } },
+        _ => ?,
     }
-    if !dry { bgit.refs.finish(held)? }
     if refused.len() > 0 { 1 } else { 0 }
 }
