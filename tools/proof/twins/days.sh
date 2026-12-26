@@ -97,11 +97,9 @@ seed; echo "TEMPLATE" > t; git config commit.template t; echo x > f1; git add f1
 === check useconfigonly
 seed; git config user.useConfigOnly true; echo x > f1; $G commit -qam z; [ $? = 0 ] && echo rc=0 || echo rc=bad
 
-=== hold init-template
-set +e
+=== check init-template
 mkdir -p ../tpl/hooks; printf "#!/bin/sh\necho secret found; exit 1\n" > ../tpl/hooks/pre-commit; chmod +x ../tpl/hooks/pre-commit; git config --global init.templateDir $(cd ../tpl; pwd)
-if $G init -q r; then exit 1; fi
-[ ! -e r/.git ]
+$G init -q r 2>&1; echo rc=$?; find r | sort; cat r/.git/config; ls -l r/.git/hooks | cut -c1-10; $G init r/more --template=../tpl 2>&1; echo rc=$?; find r/more | sort
 
 === refuse clone-template
 seed; far; mkdir -p ../tpl/hooks; printf "#!/bin/sh\nexit 1\n" > ../tpl/hooks/pre-commit; chmod +x ../tpl/hooks/pre-commit; git config --global init.templateDir $(cd ../tpl; pwd); $G clone -q ssh://x$(cd ../far; pwd) ../w; echo "clone rc $?"; git config --global --unset init.templateDir; cd ../w; echo a > a; git add a
@@ -274,20 +272,18 @@ trail
 
 "; try $G commit -a -m "a" -m "b"; echo "# only comment" > m; try $G commit -aF m; printf "crlf\r\nline\r\n" > m; try $G commit -aF m; try $G commit --allow-empty-message -am ""; try $G commit --amend --no-edit -a; try $G commit -a --author "Ann <a@x.y>" --date "2020-01-02T03:04:05+0200" -m dated; git log -1 --format="%an %ae %ad"; try $G commit -am "Signed-off-by: T <t@example.invalid>" -s
 
-=== refuse symref-branch
-seed; git symbolic-ref refs/heads/master refs/heads/main; git switch -q master; echo x > f1
---- then
-$G commit -qam viaalias
+=== check symref-branch state
+{ seed; git symbolic-ref refs/heads/master refs/heads/main; git switch -q master; echo x > f1; } >/dev/null 2>&1
+$G commit -qam viaalias 2>&1; echo rc=$?
 
 === refuse symref-branch-rename
 seed; git symbolic-ref refs/heads/master refs/heads/main
 --- then
 $G branch -m master old
 
-=== refuse symref-force
-seed; git commit -q --allow-empty -m two; git switch -q --detach; git symbolic-ref refs/heads/master refs/heads/main
---- then
-$G branch -f master HEAD~1
+=== check symref-force state
+{ seed; git commit -q --allow-empty -m two; git switch -q --detach; git symbolic-ref refs/heads/master refs/heads/main; } >/dev/null 2>&1
+$G branch -f master HEAD~1 2>&1; echo rc=$?
 
 === refuse reftable
 git init -q --ref-format=reftable -b main .; echo a > a; git add a

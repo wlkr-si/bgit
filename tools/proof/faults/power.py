@@ -126,7 +126,7 @@ def look(where, r):
         if x.returncode: wrong.append('the index cannot be read: '+x.stderr.decode()[:100])
         s['index']=x.stdout
         l=run(r,'git','reflog','--format=%H %gs',check=False); s['reflog']=l.stdout
-        if l.returncode or b'warning' in l.stderr: wrong.append('the reflog cannot be read: '+l.stderr.decode()[:80])
+        if s['head'].strip()!=b'HEAD' and (l.returncode or b'warning' in l.stderr): wrong.append('the reflog cannot be read: '+l.stderr.decode()[:80])
     return wrong,s
 def scenario(name,base,out,tool):
     S={'cmds':[],'watch':['r'],'serve':False,'new':False,'cwd':'r'}

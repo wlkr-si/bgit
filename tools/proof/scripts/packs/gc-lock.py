@@ -49,7 +49,7 @@ for name,text,age,refuses in (('git gc running here',f'{sleeper.pid} {socket.get
     if os.path.exists(P): os.remove(P)
 sleeper.kill()
 open(G+'/objects/maintenance.lock','w').close()
-g=run([B,'gc']); say(g.returncode==3 and not os.path.exists(P), f'git tidying in the background: bgit gc exit {g.returncode}'); os.remove(G+'/objects/maintenance.lock')
+g=run([B,'gc']); say(g.returncode==0 and not os.path.exists(P) and os.path.exists(G+'/objects/maintenance.lock'), f'maintenance.lock is there, which git gc does not look at: bgit gc exit {g.returncode}'); os.remove(G+'/objects/maintenance.lock')
 open(G+'/gc.pid.lock','w').close()
 g=run([B,'gc']); say(g.returncode==3 and os.path.exists(G+'/gc.pid.lock'), f'gc.pid.lock held by someone: bgit gc exit {g.returncode}'); os.remove(G+'/gc.pid.lock')
 fill(5,'d'); os.chmod(G+'/objects/pack',0o500)

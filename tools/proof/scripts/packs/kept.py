@@ -50,7 +50,11 @@ p=subprocess.Popen([B,'add','many'],cwd=r,env=E,stdout=subprocess.DEVNULL,stderr
 while p.poll() is None and not any(f.endswith('.keep') for f in os.listdir(packs)): pass
 p.kill(); p.wait()
 left=keeps()
-q=run([B,'add','many']); say(q.returncode==0 and not keeps() and sound(), f'killed while holding: {len(left)} left behind, none after the next bgit add: exit {q.returncode} {keeps()}')
+if os.path.exists(r+'/.git/index.lock'): os.remove(r+'/.git/index.lock')
+q=run([B,'add','many']); say(q.returncode==0 and keeps()==left and sound(), f'killed while holding: {len(left)} left behind, and the next bgit add works and leaves them alone: exit {q.returncode} {keeps()}')
+q=run([B,'gc']); say(q.returncode==0 and all(k in q.stderr for k in left if k.endswith('.keep')) and sound(), f'bgit gc names them: exit {q.returncode} {q.stderr.strip()[:160]}')
+for k in left:
+    if os.path.exists(packs+'/'+k): os.remove(packs+'/'+k)
 git('commit','-qm','after')
 for what in (['repack','-a','-d','-q'],['repack','-A','-d','-q'],['repack','-d','-l','-q','--cruft','--cruft-expiration=2.weeks.ago']):
     git('repack','-adq'); fresh('twice '+' '.join(what)); run([B,'add','many']); git('reset','-q')

@@ -6,15 +6,13 @@ hook() { mkdir -p .git/hooks; printf '#!/bin/sh\n%s\n' "$2" > .git/hooks/$1; chm
 export -f seed hook
 
 
-=== refuse symref-commit
-seed; git symbolic-ref refs/heads/alias refs/heads/main; git symbolic-ref HEAD refs/heads/alias; echo n>f; git add f
---- then
-$G commit -qm n
+=== check symref-commit state
+{ seed; git symbolic-ref refs/heads/alias refs/heads/main; git symbolic-ref HEAD refs/heads/alias; echo n>f; git add f; } >/dev/null 2>&1
+$G commit -qm n 2>&1; echo rc=$?
 
-=== refuse symref-branch-f
-seed; git branch o; git symbolic-ref refs/heads/alias refs/heads/o; echo n>f; git commit -qam n
---- then
-$G branch -f alias main
+=== check symref-branch-f state
+{ seed; git branch o; git symbolic-ref refs/heads/alias refs/heads/o; echo n>f; git commit -qam n; } >/dev/null 2>&1
+$G branch -f alias main 2>&1; echo rc=$?
 
 === check symref-delete state 
 seed; git symbolic-ref refs/heads/alias refs/heads/main; $G branch -d alias
@@ -51,10 +49,9 @@ seed; git branch a
 --- then
 $G branch a/b
 
-=== refuse rename-a-into-itself
-seed; git branch a
---- then
-$G branch -m a a/b
+=== check rename-a-into-itself state
+{ seed; git branch a; } >/dev/null 2>&1
+$G branch -m a a/b 2>&1; echo rc=$?
 
 === check rename-self-forced state 
 seed; git switch -qc x; echo n>f; git commit -qam only-on-x; git switch -q main; $G branch -f -m x x; [ $? = 0 ] && echo rc=0 || echo rc=bad; git log -1 --format=%s x
