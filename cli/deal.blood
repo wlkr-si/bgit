@@ -1,0 +1,329 @@
+namespace bgit.cli.deal
+
+pub struct Got {
+    pub bytes: u64
+    pub shut: Vec<bgit.Id>
+    pub opened: Vec<bgit.Id>
+}
+
+priv fn broken(raw: [u8]) -> bgit.Refusal { bgit.cli.pipe.fatal("remote error: ${std.text.from_utf8_lossy(bgit.wire.clean(bgit.wire.chomp(raw)))}") }
+
+priv fn strange() -> bgit.Refusal { bgit.Refusal { code: "failed", message: "the server's answer is not Git" } }
+
+pub fn relayed(mut held: Vec<u8>, words: [u8], last: bool, wipe: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    held.push_bytes(words)
+    let from: u64 = 0
+    for i in 0..held.len() {
+        if held[i] != '\n' && held[i] != '\r' { continue }
+        out.push_str("remote: ")
+        if i > from {
+            out.push_bytes(bgit.wire.clean(held[from..i]))
+            if wipe {
+                out.push(27)
+                out.push_str("[K")
+            } else {
+                out.push_str("        ")
+            }
+        }
+        out.push(held[i])
+        from = i + 1
+    }
+    held.consume(from)
+    if last && held.len() > 0 {
+        out.push_str("remote: ")
+        out.push_bytes(bgit.wire.clean(held))
+        out.push('\n')
+        held.clear()
+    }
+    out
+}
+
+pub fn wipes() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let term = std.sys.Env.var("TERM") ?? "dumb"
+    std.sys.Stdio.is_tty(2) && term != "dumb"
+}
+
+
+pub fn offered(mut road: bgit.cli.pipe.Road, prefixes: Vec<str>, options: Vec<str>, listing: bool) -> bgit.fetch.Offer needs { std.sys.Process, std.sys.Env, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
+    let o = road.greet()?
+    if o.version != 2 {
+        if options.len() > 0 { fail bgit.cli.pipe.fatal("server options require protocol version 2 or later") }
+        return o
+    }
+    if options.len() > 0 && !o.has("server-option") { fail bgit.cli.pipe.fatal("server doesn't support 'server-option'") }
+    if !listing { return o }
+    road.say(bgit.fetch.listing(o, prefixes, options))
+    while true {
+        match road.line()? {
+            .Data { from, to } => {
+                let text = bgit.wire.chomp(road.buf.view_range(from, to))
+                if text.starts_with("ERR ") { fail broken(text[4..text.len()]) }
+                o.listed(text)?
+            },
+            .Flush => break,
+            .End => fail bgit.cli.pipe.fatal("expected flush after ref listing"),
+            _ => fail strange(),
+        }
+    }
+    o
+}
+
+priv struct Reel {
+    held: Vec<u8>
+    pack: Vec<u8>
+    bytes: u64
+    wipe: bool
+}
+
+priv fn Reel.speak(mut x: Reel, words: [u8], last: bool) needs { std.sys.Stdio } {
+    let said = relayed(mut x.held, words, last, x.wipe)
+    if said.len() > 0 { std.sys.Stdio.write_err_bytes(said) ?? () }
+}
+
+priv fn Reel.keep(mut x: Reel, fd: std.os.Fd, last: bool) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if x.pack.len() == 0 || (!last && x.pack.len() < 1_048_576) { return }
+    std.sys.Fs.write_all(fd, x.pack) catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "what arrives cannot be written: ${kind.message()}" } }
+    x.bytes += x.pack.len()
+    x.pack.clear()
+}
+
+priv fn filled(mut road: bgit.cli.pipe.Road, banded: bool, fd: std.os.Fd) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
+    let x = Reel { held: [], pack: [], bytes: 0, wipe: wipes() }
+    if !banded {
+        while true {
+            x.pack.push_bytes(road.buf.view_range(road.at, road.buf.len()))
+            road.at = road.buf.len()
+            x.keep(fd, false)?
+            if !road.more()? { break }
+        }
+        x.keep(fd, true)?
+        return x.bytes
+    }
+    while true {
+        match road.line()? {
+            .Flush | .End => break,
+            .Data { from, to } => {
+                if to == from { continue }
+                match road.buf.byte(from) {
+                    1 => {
+                        x.pack.push_bytes(road.buf.view_range(from + 1, to))
+                        x.keep(fd, false)?
+                    },
+                    2 => x.speak(road.buf.view_range(from + 1, to), false),
+                    3 => {
+                        x.speak([], true)
+                        fail broken(road.buf.view_range(from + 1, to))
+                    },
+                    _ => {
+                        let text = road.buf.view_range(from, to)
+                        if text.starts_with("ERR ") { fail broken(text[4..text.len()]) }
+                        fail strange()
+                    },
+                }
+            },
+            _ => fail strange(),
+        }
+    }
+    x.speak([], true)
+    x.keep(fd, true)?
+    x.bytes
+}
+
+priv fn limits(line: [u8], mut got: Got) -> bool {
+    if line.starts_with("shallow ") && bgit.Id.from_hex(line[8..line.len()]) is .Some(id) {
+        if !got.shut.contains(id) { got.shut.push(id) }
+        return true
+    }
+    if line.starts_with("unshallow ") && bgit.Id.from_hex(line[10..line.len()]) is .Some(id) {
+        if !got.opened.contains(id) { got.opened.push(id) }
+        return true
+    }
+    false
+}
+
+priv const FIRST: u64 = 32
+priv const MOST: u64 = 16_384
+priv const VAIN: u64 = 256
+
+priv struct Turn {
+    known: Vec<bgit.Id>
+    batch: Vec<bgit.Id>
+    size: u64
+    vain: u64
+    met: bool
+    last: bool
+    ready: bool
+}
+
+priv fn Turn.next(mut t: Turn, mut g: bgit.haggle.Haggle, v: bgit.vault.Vault, mut r: bgit.vault.Reader) needs { std.sys.Fs, std.tasks.Tasks } {
+    t.batch.clear()
+    if t.met && t.vain >= VAIN {
+        t.last = true
+        return
+    }
+    while t.batch.len() < t.size {
+        let .Some(id) = g.next(v, mut r) else {
+            t.last = true
+            break
+        }
+        t.batch.push(id)
+    }
+    if t.size < MOST { t.size *= 2 }
+}
+
+priv fn Turn.heard(mut t: Turn, line: [u8], mut g: bgit.haggle.Haggle, v: bgit.vault.Vault, mut r: bgit.vault.Reader) needs { std.sys.Fs, std.tasks.Tasks } {
+    if line.len() < 44 || !line.starts_with("ACK ") { return }
+    let .Some(id) = bgit.Id.from_hex(line[4..44]) else { return }
+    if line[44..line.len()].eq(" ready") { t.ready = true }
+    if !t.known.contains(id) {
+        t.known.push(id)
+        t.vain = 0
+    }
+    t.met = true
+    g.shared(v, mut r, id)
+}
+
+priv fn older(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer, w: bgit.fetch.Want, v: bgit.vault.Vault, mut g: bgit.haggle.Haggle, mut got: Got) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.Client } fails { bgit.Refusal } {
+    let r = bgit.vault.Reader.new()
+    let head = bgit.fetch.wanting(o, w)
+    let t = Turn { known: [], batch: [], size: FIRST, vain: 0, met: false, last: false, ready: false }
+    let bounds = w.deepens()
+    if !road.web { road.say(head) }
+    let detailed = o.has("multi_ack_detailed")
+    while true {
+        t.next(mut g, v, mut r)
+        let ask: Vec<u8> = []
+        if road.web {
+            ask.push_bytes(head)
+            bgit.fetch.having(t.known, mut ask)
+        }
+        bgit.fetch.having(t.batch, mut ask)
+        if t.last { bgit.wire.push(mut ask, "done\n") } else { bgit.wire.flush(mut ask) }
+        road.say(ask)
+        if bounds {
+            while true {
+                match road.line()? {
+                    .Data { from, to } => {
+                        let line = bgit.wire.chomp(road.buf.view_range(from, to))
+                        if line.starts_with("ERR ") { fail broken(line[4..line.len()]) }
+                        if !limits(line, mut got) { fail strange() }
+                    },
+                    .Flush => break,
+                    _ => fail bgit.cli.pipe.fatal("the remote end hung up unexpectedly"),
+                }
+            }
+            if !road.web { bounds = false }
+        }
+        if t.last { return }
+        let before = t.known.len()
+        while true {
+            match road.line()? {
+                .Data { from, to } => {
+                    let line = bgit.wire.chomp(road.buf.view_range(from, to))
+                    if line.starts_with("ERR ") { fail broken(line[4..line.len()]) }
+                    if line.eq("NAK") { break }
+                    t.heard(line, mut g, v, mut r)
+                    if !detailed {
+                        t.ready = true
+                        break
+                    }
+                },
+                .Flush | .End => break,
+                _ => fail strange(),
+            }
+        }
+        if t.known.len() == before { t.vain += t.batch.len() }
+        if t.ready { t.last = true }
+        if t.last {
+            let end: Vec<u8> = []
+            if road.web {
+                end.push_bytes(head)
+                bgit.fetch.having(t.known, mut end)
+            }
+            bgit.wire.push(mut end, "done\n")
+            road.say(end)
+            if bounds { while road.line()? is .Data { from: _, to: _ } {} }
+            return
+        }
+    }
+}
+
+priv fn answered(mut road: bgit.cli.pipe.Road) -> bool needs { std.sys.Process, std.sys.Env, http.Client } fails { bgit.Refusal } {
+    while true {
+        while road.buf.len() - road.at < 4 { if !road.more()? { fail bgit.cli.pipe.fatal("the remote end hung up unexpectedly") } }
+        if road.buf.view_range(road.at, road.at + 4).eq("PACK") { return false }
+        let back = road.at
+        match road.line()? {
+            .Data { from, to } => {
+                let line = road.buf.view_range(from, to)
+                if line.starts_with("ERR ") { fail broken(line[4..line.len()]) }
+                if line.starts_with("ACK ") || line.starts_with("NAK") { continue }
+                road.at -= to - from + 4
+                return true
+            },
+            .End => fail bgit.cli.pipe.fatal("the remote end hung up unexpectedly"),
+            _ => {},
+        }
+        let _ = back
+    }
+    true
+}
+
+priv fn newer(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer, w: bgit.fetch.Want, v: bgit.vault.Vault, mut g: bgit.haggle.Haggle, mut got: Got) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.Client } fails { bgit.Refusal } {
+    let r = bgit.vault.Reader.new()
+    let t = Turn { known: [], batch: [], size: FIRST, vain: 0, met: false, last: false, ready: false }
+    while true {
+        t.next(mut g, v, mut r)
+        let haves = t.known.clone()
+        for id in t.batch { haves.push(id) }
+        road.say(bgit.fetch.fetching(o, w, haves, t.last))
+        let before = t.known.len()
+        let more = true
+        let section = ""
+        while more {
+            match road.line()? {
+                .Data { from, to } => {
+                    let line = bgit.wire.chomp(road.buf.view_range(from, to))
+                    if line.starts_with("ERR ") { fail broken(line[4..line.len()]) }
+                    if section.is_empty() {
+                        section = std.text.from_utf8_lossy(line)
+                        if section == "packfile" { return }
+                        if section != "acknowledgments" && section != "shallow-info" { fail strange() }
+                        continue
+                    }
+                    if section == "shallow-info" {
+                        if !limits(line, mut got) { fail strange() }
+                    } else if line.eq("ready") { t.ready = true } else { t.heard(line, mut g, v, mut r) }
+                },
+                .Delim => section = "",
+                .Flush => more = false,
+                _ => fail bgit.cli.pipe.fatal("the remote end hung up unexpectedly"),
+            }
+        }
+        if t.last { fail strange() }
+        if t.known.len() == before { t.vain += t.batch.len() }
+    }
+}
+
+pub fn bring(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer, w: bgit.fetch.Want, v: bgit.vault.Vault, common_dir: str, mine: Vec<bgit.Id>, fd: std.os.Fd) -> Got needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.Client } fails { bgit.Refusal } {
+    bgit.fetch.able(o, w)?
+    let r = bgit.vault.Reader.new()
+    let theirs: Vec<bgit.Id> = []
+    for x in o.refs { theirs.push(x.1) }
+    if o.head_id is .Some(id) { theirs.push(id) }
+    let g = bgit.haggle.Haggle.new(v, mut r, common_dir, mine, theirs)?
+    let got = Got { bytes: 0, shut: [], opened: [] }
+    let banded = true
+    if o.version == 2 { newer(mut road, o, w, v, mut g, mut got)? } else {
+        older(mut road, o, w, v, mut g, mut got)?
+        banded = answered(mut road)? && o.has("side-band-64k")
+    }
+    got.bytes = filled(mut road, banded, fd)?
+    got
+}
+
+pub fn leave(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer) needs { std.sys.Process } {
+    if o.version != 2 && !road.web { road.say("0000") }
+    road.hush()
+}
