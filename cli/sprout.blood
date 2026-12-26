@@ -1,0 +1,312 @@
+namespace bgit.cli.sprout
+
+priv fn die(text: str) -> bgit.Refusal { bgit.cli.stand.die(text) }
+
+priv fn said(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+priv fn hint(set: str, text: str) needs { std.sys.Env, std.sys.Stdio } {
+    let out: Vec<str> = []
+    for line in text.split("\n") { out.push(if line.is_empty() { "hint:" } else { "hint: $line" }) }
+    bgit.cli.add.advise(set, std.text.join(out, "\n"))
+}
+
+priv fn advised(set: str, key: str) -> bool { bgit.config.yes(set, "advice", key, true) }
+
+priv fn base(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let whole: str = path[0..end].clone()
+    bgit.cli.grove.leaf(whole)
+}
+
+pub fn label(name: str) -> str {
+    let out: Vec<u8> = []
+    let last: u8 = 0
+    for c in std.bytes.of_str(name) {
+        if c == '.' {
+            if last == '.' { continue }
+            out.push(if out.len() == 0 { '-' } else { '.' })
+        } else if c < 33 || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' || (c == '{' && last == '@') { out.push('-') } else { out.push(c) }
+        last = c
+    }
+    let text = std.text.from_utf8_lossy(out)
+    while text.ends_with(".lock") { text = text[0..text.len() - 5].clone() }
+    text
+}
+
+priv fn standing(mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, name: str) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let .Some(id) = d.find.store.id(name)? else { return .None }
+    if v.has(id) && d.find.deref(v, id)? is .Some((at, kind)) && kind == bgit.vault.COMMIT { .Some(at) } else { .None }
+}
+
+priv fn rooted(mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, lead: str) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    for t in d.find.store.list(lead)? { if t.state is .Fine && v.has(t.id) { return true } }
+    false
+}
+
+priv struct Plan {
+    path: str
+    at: str
+    from: str
+    new: str = ""
+    start: str = ""
+    reset: bool = false
+    asked: bool = false
+    orphan: bool = false
+    warned: bool = false
+}
+
+priv fn local(mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, mut p: Plan, quiet: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    if standing(mut d, v, "HEAD")?.is_some() { return true }
+    if !rooted(mut d, v, "refs/heads/")? { return false }
+    if !quiet && !p.warned { said("warning: HEAD points to an invalid (or orphaned) reference.\n") }
+    p.warned = true
+    true
+}
+
+priv fn guessed(repo: git.Repo, set: str, name: str, shown: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    let hits = bgit.cli.switch.remotes_with(repo, name)?
+    if hits.len() == 0 { return .None }
+    if hits.len() == 1 { return .Some(hits[0].1.clone()) }
+    if advised(set, "checkoutambiguousremotebranchname") {
+        let text = "Branch name '$name' appears in multiple remotes:\n"
+        for one in hits { text.push("  ${one.0}\n") }
+        hint(set, "${text}If you meant to create a worktree from a remote tracking branch on\n<remote>, you can do so by:\n\n    git worktree add -b $name $shown <remote>/$name\n\nIf you'd like to always prefer some remote, e.g. 'origin',\nconsider setting checkout.defaultRemote=origin in your config.")
+    }
+    fail die("'$name' matched multiple (${hits.len()}) remote tracking branches")
+}
+
+priv fn barren(mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, mut p: Plan, g: bgit.view.opts.Given, guess: bool, far: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    if local(mut d, v, mut p, g.has("-q"))? { return false }
+    if far && guess {
+        if rooted(mut d, v, "refs/remotes/")? { return false }
+        if !g.has("-f") && bgit.remote.names(d.home.text).len() > 0 { fail die("No local or remote refs exist despite at least one remote\npresent, stopping; use 'add -f' to override or fetch a remote first") }
+    }
+    if !g.has("-q") { said("No possible source branch, inferring '--orphan'") }
+    if g.flags.any({ f => f.name == "--track" }) { fail die("options '--orphan' and '--track' cannot be used together") }
+    if g.flags.any({ f => f.name == "--checkout" && f.off }) { fail die("options '--orphan' and '--no-checkout' cannot be used together") }
+    true
+}
+
+priv fn invalid(set: str, name: str) -> str { "fatal: '$name' is not a valid branch name${if advised(set, "refsyntax") { "\nhint: See 'git help check-ref-format'\nhint: Disable this message with \"git config set advice.refSyntax false\"" } else { "" }}" }
+
+priv fn proper(name: str) -> bool { !name.is_empty() && !name.starts_with("-") && name != "HEAD" && bgit.refs.sound("refs/heads/$name") }
+
+pub fn run(args: [str], table: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.FsSys, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let d = bgit.cli.stand.opened("worktree")?
+    let g = bgit.view.opts.read("worktree add", args, table, false)?
+    let away = g.has("-d")
+    let tracks = g.flags.any({ f => f.name == "--track" })
+    let bare = g.flags.any({ f => f.name == "--checkout" && f.off }) && !g.has("--checkout")
+    let quiet = g.has("-q")
+    let force: u64 = 0
+    for f in g.flags { if f.name == "-f" { force = if f.off { 0 } else { force + 1 } } }
+    let plain = g.last("-b")
+    let hard = g.last("-B")
+    let ways: u64 = (if away { 1u64 } else { 0 }) + (if plain.is_some() { 1u64 } else { 0 }) + (if hard.is_some() { 1u64 } else { 0 })
+    if ways > 1 { fail die("options '-b', '-B', and '--detach' cannot be used together") }
+    let alone = g.has("--orphan")
+    if alone && away { fail die("options '--orphan' and '--detach' cannot be used together") }
+    if alone && tracks { fail die("options '--orphan' and '--track' cannot be used together") }
+    if alone && bare { fail die("options '--orphan' and '--no-checkout' cannot be used together") }
+    if alone && g.words.len() == 2 { fail die("option '--orphan' and commit-ish cannot be used together") }
+    if g.last("--reason").is_some() && !g.has("--lock") { fail die("the option '--reason' requires '--lock'") }
+    if g.words.len() == 0 || g.words.len() > 2 { fail bgit.cli.stand.usage("bgit worktree add takes a path, and perhaps a version") }
+    let repo = d.home.repo
+    let set = d.home.text.clone()
+    bgit.cli.stand.renames(repo)?
+    let all = bgit.cli.grove.forest(repo)?
+    let common = all[0].dir.clone()
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    let few = g.words.len() < 2
+    let p = Plan { path: bgit.cli.grove.shown(d, g.words[0]), at: bgit.cli.grove.near(d, g.words[0])?, from: if few { "HEAD" } else if g.words[1] == "-" { "@{-1}" } else { g.words[1].clone() }, orphan: alone }
+    if hard is .Some(name) {
+        p.new = name.clone()
+        p.reset = true
+        p.asked = true
+        if force == 0 && proper(name) { if bgit.cli.grove.holder(repo, all, name)? is .Some(at) { fail die("'$name' is already used by worktree at '$at'") } }
+    } else if plain is .Some(name) {
+        p.new = name
+        p.asked = true
+    }
+    let guess = bgit.config.yes(set, "worktree", "guessremote", false)
+    for f in g.flags { if f.name == "--guess-remote" { guess = !f.off } }
+    let leaf = base(p.path)
+    if p.orphan { if !p.asked { p.new = leaf.clone() } } else if few && !away {
+        if p.asked { p.orphan = barren(mut d, v, mut p, g, guess, false)? } else if proper(leaf) && d.find.store.id("refs/heads/$leaf")?.is_some() { p.from = leaf.clone() } else {
+            p.new = leaf.clone()
+            if guess { if guessed(repo, set, leaf, p.path)? is .Some(far) { p.from = far } }
+            if p.from == "HEAD" { p.orphan = barren(mut d, v, mut p, g, guess, true)? }
+        }
+    }
+    let id = bgit.NONE
+    let short = ""
+    if !p.orphan {
+        let hit: Option<bgit.view.revs.Hit> = d.find.find(v, p.from, .Any, false)?
+        let top: Option<(bgit.Id, u8)> = if hit is .Some(h) && d.find.has(v, h.id)? { d.find.deref(v, h.id)? } else { .None }
+        let good = if top is .Some(one) { one.1 == bgit.vault.COMMIT } else { false }
+        if !good { if top is .Some(one) { bgit.cli.stand.complain("object ${one.0.hex()} is a ${bgit.view.revs.kind_name(one.1)}, not a commit") } }
+        if !good && !few && !away && p.new.is_empty() {
+            if guessed(repo, set, p.from, p.path)? is .Some(far) {
+                p.new = p.from.clone()
+                p.from = far.clone()
+                top = if standing(mut d, v, far)? is .Some(at) { .Some((at, bgit.vault.COMMIT)) } else { .None }
+                good = top.is_some()
+            }
+        }
+        if p.from == "HEAD" { let _ = local(mut d, v, mut p, quiet)? }
+        if !good {
+            if few && !quiet && advised(set, "worktreeaddorphan") {
+                hint(set, "If you meant to create a worktree containing a new unborn branch\n(branch with no commits) for this repository, you can do so\nusing the --orphan flag:\n\n    git worktree add --orphan ${if p.asked { "-b ${p.new} " } else { "" }}${p.path}\n\nDisable this message with \"git config set advice.worktreeAddOrphan false\"")
+            }
+            fail die("invalid reference: ${p.from}")
+        }
+        if top is .Some(one) { id = one.0 }
+        short = bgit.cli.stand.short(v, id)
+    }
+    let branch = p.new.clone()
+    if branch.is_empty() && !away && !p.asked {
+        let name = d.find.spell(p.from)? ?? p.from.clone()
+        if name.starts_with("refs/heads/") && p.from != name { name = name[11..name.len()].clone() }
+        if proper(name) && d.find.store.id("refs/heads/$name")?.is_some() { branch = name }
+    }
+    let made = p.asked || !p.new.is_empty()
+    let had: Option<bgit.Id> = if made && !branch.is_empty() && proper(branch) { d.find.store.id("refs/heads/$branch")? } else { .None }
+    let past: Option<bgit.Id> = .None
+    if p.reset && !branch.is_empty() { if d.find.find(v, branch, .Any, false)? is .Some(h) && d.find.has(v, h.id)? && d.find.deref(v, h.id)? is .Some((at, kind)) && kind == bgit.vault.COMMIT { past = .Some(at) } }
+    if !quiet {
+        said(if past is .Some(was) { "Preparing worktree (resetting branch '$branch'; was at ${bgit.cli.stand.short(v, was)})" } else if made { "Preparing worktree (new branch '$branch')" } else if !branch.is_empty() { "Preparing worktree (checking out '${p.from}')" } else { "Preparing worktree (detached HEAD $short)" })
+    }
+    if made {
+        let code: u8 = if p.orphan { 128 } else { 255 }
+        if branch.starts_with("-") { fail bgit.cli.stand.usage("a branch cannot be called '$branch'") }
+        if !proper(branch) { fail bgit.cli.stand.stop(code, invalid(set, branch)) }
+        if had.is_some() && !p.reset {
+            if p.orphan && force == 0 { if bgit.cli.grove.holder(repo, all, branch)? is .Some(at) { fail die("'$branch' is already used by worktree at '$at'") } }
+            fail bgit.cli.stand.stop(code, "fatal: a branch named '$branch' already exists")
+        }
+        if had.is_some() { if bgit.cli.grove.holder(repo, all, branch)? is .Some(at) { fail bgit.cli.stand.stop(code, "fatal: cannot force update the branch '$branch' used by worktree at '$at'") } }
+    } else if tracks { fail die("--[no-]track can only be used if a new branch is created") }
+    let old = bgit.cli.grove.vacant(d, all, p.at, p.path, force, "add")?
+    let up = p.at.clone()
+    while up.len() > 1 {
+        up = std.path.parent(up) ?? "/"
+        if !bgit.ledger.there(up) { continue }
+        if !bgit.cli.grove.is_folder(up) { fail die("could not create leading directories of '${p.path}/.git': Not a directory") }
+        break
+    }
+    if !branch.is_empty() && !made && force == 0 { if bgit.cli.grove.holder(repo, all, branch)? is .Some(at) { fail die("'${p.from}' is already used by worktree at '$at'") } }
+    let title = label(base(p.path))
+    if title.is_empty() || title == "@" || title.contains("/") { fail bgit.cli.stand.no("a worktree cannot be called '${base(p.path)}'") }
+    let r = bgit.vault.Reader.new()
+    let tree = if p.orphan { bgit.NONE } else { bgit.names.peel(v, mut r, id, bgit.vault.TREE)? }
+    if !p.orphan && !bare && bgit.config.yes(set, "submodule", "recurse", false) && bgit.names.inside(v, mut r, tree, ".gitmodules")? is .Some(_) { fail bgit.cli.stand.no("submodule.recurse is set, and bgit does not change the files inside submodules") }
+    let who = bgit.cli.stand.teller(set)?
+    if made && !p.orphan {
+        let whole = bgit.names.full(repo, p.from)?
+        let mode = if g.has("--track") { "direct" } else if tracks { "no" } else { "" }
+        let route = bgit.cli.switch.routed(repo, branch, bgit.cli.switch.real_name(repo, whole ?? "")?, mode)?
+        defer route.drop()
+        bgit.refs.move_all(repo, who, [bgit.refs.Change { name: "refs/heads/$branch", old: .Some(had), new: .Some(id), about: "branch: ${if had.is_some() { "Reset to" } else { "Created from" }} ${p.from}" }])?
+        route.land()?
+        if !route.warning().is_empty() { said(route.warning()) }
+        if !quiet { bgit.out.put(route.words(branch))? }
+    }
+    if old is .Some(k) { bgit.cli.grove.forgotten(common, all[k].id)? }
+    let slack = bgit.config.yes(set, "worktree", "userelativepaths", false)
+    for f in g.flags { if f.name == "--relative-paths" { slack = !f.off } }
+    if slack { bgit.cli.grove.extended(repo)? }
+    let seed = Seed { common: common.clone(), title, branch: branch.clone(), id, slack, lock: if !g.has("--lock") { .None } else { .Some(g.last("--reason") ?? "added with --lock") } }
+    let (dir, land) = seed.sown(d, p.at)?
+    let done = false
+    defer { if !done {
+        let _: Option<()> = try bgit.cli.grove.forgotten(common, bgit.cli.grove.leaf(dir))
+        cleared(land.path)
+        bgit.place.unmade(land)
+        bgit.cli.grove.emptied(common)
+    } }
+    let own = git.Repo { root: land.path.clone(), git_dir: dir.clone(), common_dir: common.clone(), prefix: "", bare: false }
+    if !p.orphan && bgit.refs.logs(git.Repo { git_dir: dir.clone(), ..repo.clone() }, set, "HEAD") { bgit.refs.append(bgit.refs.log_of(own, "HEAD"), bgit.refs.line(.None, .Some(id), who, ""))? }
+    if !bare {
+        let k = bgit.cli.add.take(own)?
+        defer k.leave()
+        let plan = bgit.turn.between(own, v, k.index, bgit.NONE, tree, true)?
+        if plan.blocked.any() { fail die(plan.blocked.once()) }
+        plan.ready(own, v)?
+        let fresh = plan.carry(own, v, k.index)?
+        k.index = plan.entered(own.root, k.index, move fresh, mut k.cache)
+        bgit.cli.add.give(own, mut k, true)?
+        if !plan.unlike().is_empty() { said(plan.unlike()) }
+        if !p.orphan {
+            bgit.refs.move_all(own, who, [bgit.refs.Change { name: "ORIG_HEAD", new: .Some(id), about: "updating ORIG_HEAD" }])?
+            if !branch.is_empty() && bgit.refs.logs(own, set, "HEAD") { bgit.refs.append(bgit.refs.log_of(own, "HEAD"), bgit.refs.line(.Some(id), .Some(id), who, "reset: moving to HEAD"))? }
+            if !quiet { bgit.out.put("HEAD is now at ${bgit.cli.switch.subject(v, mut r, id)?}\n")? }
+        }
+    }
+    done = true
+    if seed.lock.is_none() { std.sys.Fs.remove("$dir/locked")? }
+    if bare || p.orphan { return 0 }
+    if bgit.cli.hook.run(git.Repo { git_dir: "${own.root}/.git", ..own.clone() }, "post-checkout", ["0000000000000000000000000000000000000000", id.hex(), "1"])? { 0 } else { 1 }
+}
+
+priv fn cleared(root: str) needs { std.sys.Fs } {
+    let all: Vec<(str, bool)> = []
+    let _: Option<()> = try bgit.cli.grove.counted(root, 0, mut all)
+    for one in all { std.sys.Fs.remove(one.0) ?? () }
+}
+
+priv struct Seed {
+    common: str
+    title: str
+    branch: str
+    id: bgit.Id
+    slack: bool
+    lock: Option<str>
+}
+
+priv fn Seed.sown(s: Seed, d: bgit.view.ask.Desk, at: str) -> (str, bgit.place.Folder) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal, std.sys.IoError } {
+    let shelf = "${s.common}/worktrees"
+    if !bgit.ledger.there(shelf) { std.sys.Fs.create_dir(shelf) ?? () }
+    let dir = "$shelf/${s.title}"
+    let n: u64 = 0
+    while true {
+        let made = try { std.sys.Fs.create_dir(dir)?; true } catch { std.sys.IoError { kind, path } => if kind is .Exists { false } else { fail std.sys.IoError { kind, path: path.clone() } } }
+        if made { break }
+        n += 1
+        dir = "$shelf/${s.title}$n"
+    }
+    let whole = false
+    defer { if !whole {
+        cleared(dir)
+        std.sys.Fs.remove(dir) ?? ()
+    } }
+    let why = s.lock ?? "initializing"
+    bgit.disk.lay("$dir/locked", if why.is_empty() || why.ends_with("\n") { why } else { "$why\n" })?
+    let land = bgit.place.folder(at)?
+    errdefer bgit.place.unmade(land)
+    std.sys.Fs.create_dir("$dir/refs")?
+    bgit.disk.lay("$dir/HEAD", if s.branch.is_empty() { "${s.id.hex()}\n" } else { "ref: refs/heads/${s.branch}\n" })?
+    bgit.disk.lay("$dir/commondir", "../..\n")?
+    let here = d.home.repo.git_dir.clone()
+    if bgit.config.yes(d.home.text, "extensions", "worktreeconfig", false) {
+        let text = bgit.disk.maybe("$here/config.worktree")
+        if text is .Some(was) {
+            let now: Vec<u8> = std.bytes.of_str(was)
+            if bgit.config.yes(was, "core", "bare", false) { now = bgit.config.edited(now, .Unset { head: "core", sub: "", key: "bare" })? }
+            now = bgit.config.edited(now, .Unset { head: "core", sub: "", key: "worktree" })?
+            bgit.disk.lay("$dir/config.worktree", now)?
+        }
+    }
+    let sparse: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("$here/info/sparse-checkout", 16_777_216)
+    if sparse is .Some(rules) {
+        std.sys.Fs.create_dir("$dir/info")?
+        bgit.disk.lay("$dir/info/sparse-checkout", rules.view_of())?
+    }
+    bgit.disk.lay("$dir/gitdir", "${bgit.cli.grove.between(dir, "${land.path}/.git", s.slack)}\n")?
+    bgit.disk.lay("${land.path}/.git", "gitdir: ${bgit.cli.grove.between(land.path, dir, s.slack)}\n")?
+    bgit.shelf.durable(dir)?
+    bgit.shelf.durable(shelf)?
+    whole = true
+    (dir.clone(), move land)
+}

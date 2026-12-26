@@ -1,0 +1,332 @@
+namespace bgit.cli.plot
+
+priv const ADDS: [str; 12] = ["-f --force", "-b=", "-B=", "--orphan", "-d --detach", "--checkout", "--lock", "--reason=", "-q --quiet", "--track", "--guess-remote", "--relative-paths"]
+
+priv fn die(text: str) -> bgit.Refusal { bgit.cli.stand.die(text) }
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { bgit.ledger.there(path) }
+
+priv fn usage(verb: str, what: str) -> bgit.Refusal { bgit.cli.stand.usage("bgit worktree $verb takes $what") }
+
+priv fn forces(g: bgit.view.opts.Given) -> u64 {
+    let n: u64 = 0
+    for f in g.flags { if f.name == "-f" { n = if f.off { 0 } else { n + 1 } } }
+    n
+}
+
+priv fn until(text: Option<str>) -> i64 needs { std.sys.Clock } fails { bgit.Refusal } { if text is .Some(one) { bgit.cli.past.when(one)? } else { std.i64.MAX } }
+
+priv fn list(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let d = bgit.cli.stand.opened("worktree")?
+    let g = bgit.view.opts.read("worktree list", args, ["--porcelain", "-v --verbose", "--expire=", "-z"], false)?
+    if g.words.len() > 0 { fail usage("list", "no names") }
+    let plain = g.has("--porcelain")
+    let loud = g.has("-v")
+    if loud && plain { fail die("options '--verbose' and '--porcelain' cannot be used together") }
+    if g.has("-z") && !plain { fail die("the option '-z' requires '--porcelain'") }
+    let repo = d.home.repo
+    let quote = bgit.config.yes(d.home.text, "core", "quotepath", true)
+    let strict = bgit.config.yes(d.home.text, "core", "warnambiguousrefs", true)
+    let limit = until(g.last("--expire"))?
+    let common = bgit.cli.grove.real(repo.common_dir)
+    let all = bgit.cli.grove.forest(repo)?
+    let rest = all.slice(1, all.len())
+    rest.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    all.truncate(1)
+    for t in rest { all.push(t.clone()) }
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    let out: Vec<u8> = []
+    let names: Vec<Vec<u8>> = []
+    let marks: Vec<str> = []
+    let wide: u64 = 0
+    let digits: u64 = 0
+    for t in all {
+        let one: Vec<u8> = []
+        bgit.patch.push_path(mut one, "", t.path, quote)
+        wide = std.num.max(wide, bgit.view.format.wide(one))
+        names.push(move one)
+        let sha = bgit.cli.stand.short(v, t.head)
+        digits = std.num.max(digits, sha.len())
+        marks.push(sha)
+    }
+    let end: u8 = if g.has("-z") { 0 } else { '\n' }
+    for i in 0..all.len() {
+        let t = all[i].clone()
+        let why = if i == 0 || t.lock.is_some() { "" } else { bgit.cli.grove.wilted(common, t.id, limit).0 }
+        if plain {
+            let rows: Vec<str> = ["worktree ${t.path}"]
+            if t.bare { rows.push("bare") } else {
+                rows.push("HEAD ${t.head.hex()}")
+                if t.loose { rows.push("detached") } else if !t.link.is_empty() { rows.push("branch ${t.link}") }
+            }
+            if t.lock is .Some(reason) {
+                if reason.is_empty() { rows.push("locked") } else if end == 0 { rows.push("locked $reason") } else {
+                    let said: Vec<u8> = []
+                    bgit.patch.push_path(mut said, "", reason, quote)
+                    rows.push("locked ${std.text.from_utf8_lossy(said)}")
+                }
+            }
+            if !why.is_empty() { rows.push("prunable $why") }
+            for row in rows {
+                out.push_str(row)
+                out.push(end)
+            }
+            out.push(end)
+            continue
+        }
+        out.push_bytes(names[i])
+        for _ in bgit.view.format.wide(names[i])..wide { out.push(' ') }
+        out.push(' ')
+        if t.bare { out.push_str("(bare)") } else {
+            out.push_str(marks[i])
+            for _ in marks[i].len()..digits { out.push(' ') }
+            out.push_str(if t.loose { " (detached HEAD)" } else if t.link.is_empty() { " (error)" } else { " [${bgit.names.brief(repo, t.link, strict)?}]" })
+        }
+        if t.lock is .Some(reason) { out.push_str(if loud && !reason.is_empty() { "\n\tlocked: $reason" } else { " locked" }) }
+        if !why.is_empty() { out.push_str(if loud { "\n\tprunable: $why" } else { " prunable" }) }
+        out.push('\n')
+    }
+    bgit.out.put(out)?
+    0
+}
+
+priv fn lock(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let d = bgit.cli.stand.opened("worktree")?
+    let g = bgit.view.opts.read("worktree lock", args, ["--reason="], false)?
+    if g.words.len() != 1 { fail usage("lock", "one working folder") }
+    let all = bgit.cli.grove.forest(d.home.repo)?
+    let word = g.words[0].clone()
+    let .Some(i) = bgit.cli.grove.found(d, all, word)? else { fail die("'$word' is not a working tree") }
+    if i == 0 { fail die("The main working tree cannot be locked or unlocked") }
+    if all[i].lock is .Some(why) { fail die("'$word' is already locked${if why.is_empty() { "" } else { ", reason: $why" }}") }
+    let text = g.last("--reason") ?? ""
+    if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+    bgit.lock.replace("${all[i].dir}/locked", text)?
+    0
+}
+
+priv fn unlock(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let d = bgit.cli.stand.opened("worktree")?
+    let g = bgit.view.opts.read("worktree unlock", args, [], false)?
+    if g.words.len() != 1 { fail usage("unlock", "one working folder") }
+    let all = bgit.cli.grove.forest(d.home.repo)?
+    let word = g.words[0].clone()
+    let .Some(i) = bgit.cli.grove.found(d, all, word)? else { fail die("'$word' is not a working tree") }
+    if i == 0 { fail die("The main working tree cannot be locked or unlocked") }
+    if all[i].lock.is_none() { fail die("'$word' is not locked") }
+    std.sys.Fs.remove("${all[i].dir}/locked")?
+    0
+}
+
+priv fn held(t: bgit.cli.grove.Tree, verb: str) fails { bgit.Refusal } {
+    let .Some(why) = t.lock else { return }
+    fail die("cannot $verb a locked working tree${if why.is_empty() { ";" } else { ", lock reason: $why" }}\nuse '$verb -f -f' to override or unlock first")
+}
+
+priv fn move_to(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let d = bgit.cli.stand.opened("worktree")?
+    let g = bgit.view.opts.read("worktree move", args, ["-f --force", "--relative-paths"], false)?
+    if g.words.len() != 2 { fail usage("move", "a working folder and where it goes") }
+    let force = forces(g)
+    let repo = d.home.repo
+    let all = bgit.cli.grove.forest(repo)?
+    let common = all[0].dir.clone()
+    let word = g.words[0].clone()
+    let .Some(i) = bgit.cli.grove.found(d, all, word)? else { fail die("'$word' is not a working tree") }
+    if i == 0 { fail die("'$word' is a main working tree") }
+    let t = all[i].clone()
+    let to = bgit.cli.grove.near(d, g.words[1])?
+    let name = bgit.cli.grove.shown(d, g.words[1])
+    if bgit.cli.grove.is_folder(to) {
+        let leaf: str = "/${bgit.cli.grove.leaf(t.path)}"
+        while to.ends_with("/") { to = to[0..to.len() - 1].clone() }
+        while name.ends_with("/") { name = name[0..name.len() - 1].clone() }
+        to = "$to$leaf"
+        name = "$name$leaf"
+    }
+    let old = bgit.cli.grove.vacant(d, all, to, name, force, "move")?
+    bgit.cli.grove.nesting(t)?
+    if force < 2 { held(t, "move")? }
+    let odd = bgit.cli.grove.sound(t, common, false)
+    if !odd.is_empty() { fail die("validation failed, cannot move working tree: $odd") }
+    if old is .Some(k) { if k != i { bgit.cli.grove.forgotten(common, all[k].id)? } }
+    std.sys.Fs.rename(t.path, to) catch { std.sys.IoError { kind, .. } => fail die("failed to move '${t.path}' to '$name': ${kind.message()}") }
+    bgit.cli.grove.tie(repo, bgit.cli.grove.real(to), t.dir, slack(g, d.home.text))?
+    0
+}
+
+priv fn slack(g: bgit.view.opts.Given, set: str) -> bool {
+    for f in g.flags { if f.name == "--relative-paths" { return !f.off } }
+    bgit.config.yes(set, "worktree", "userelativepaths", false)
+}
+
+priv fn remove(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let d = bgit.cli.stand.opened("worktree")?
+    let g = bgit.view.opts.read("worktree remove", args, ["-f --force"], false)?
+    if g.words.len() != 1 { fail usage("remove", "one working folder") }
+    let force = forces(g)
+    let all = bgit.cli.grove.forest(d.home.repo)?
+    let common = all[0].dir.clone()
+    let word = g.words[0].clone()
+    let .Some(i) = bgit.cli.grove.found(d, all, word)? else { fail die("'$word' is not a working tree") }
+    if i == 0 { fail die("'$word' is a main working tree") }
+    let t = all[i].clone()
+    if force < 2 { held(t, "remove")? }
+    let odd = bgit.cli.grove.sound(t, common, true)
+    if !odd.is_empty() { fail die("validation failed, cannot remove working tree: $odd") }
+    if there(t.path) {
+        if force == 0 {
+            bgit.cli.grove.nesting(t)?
+            if bgit.state.muddy(t.path, .Normal, 0)? { fail die("'$word' contains modified or untracked files, use --force to delete it") }
+        }
+        bgit.cli.grove.razed(t.path, "${t.path}/.git")?
+    }
+    bgit.cli.grove.forgotten(common, t.id)?
+    bgit.cli.grove.emptied(common)
+    0
+}
+
+priv fn prune(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let d = bgit.cli.stand.opened("worktree")?
+    let g = bgit.view.opts.read("worktree prune", args, ["-n --dry-run", "-v --verbose", "--expire="], false)?
+    if g.words.len() > 0 { fail usage("prune", "no names") }
+    let dry = g.has("-n")
+    let common = bgit.cli.grove.real(d.home.repo.common_dir)
+    let limit = until(g.last("--expire"))?
+    let gone: Vec<(str, str)> = []
+    let kept: Vec<(str, str)> = [(common.clone(), "")]
+    for id in bgit.cli.grove.ids(common)? {
+        let (why, at) = bgit.cli.grove.wilted(common, id, limit)
+        if !why.is_empty() { gone.push((id.clone(), why)) } else if !at.is_empty() { kept.push((at, id.clone())) }
+    }
+    kept.sort_by { a, b => if a.0 == b.0 { std.bytes.cmp(a.1, b.1) } else { std.bytes.cmp(a.0, b.0) } }
+    for i in 1..kept.len() { if kept[i].0 == kept[i - 1].0 { gone.push((kept[i].1.clone(), "duplicate entry")) } }
+    for one in gone {
+        if dry || g.has("-v") { std.sys.Stdio.eprintln("Removing worktrees/${one.0}: ${one.1}") }
+        if !dry { bgit.cli.grove.forgotten(common, one.0)? }
+    }
+    if !dry { bgit.cli.grove.emptied(common) }
+    0
+}
+
+priv struct Mend {
+    wrong: bool
+    relative: bool
+}
+
+priv fn Mend.tell(mut m: Mend, bad: bool, path: str, what: str) needs { std.sys.Stdio } {
+    if bad { m.wrong = true }
+    std.sys.Stdio.eprintln("${if bad { "error" } else { "repair" }}: $what: $path")
+}
+
+priv fn Mend.back(mut m: Mend, repo: git.Repo, common: str, at: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let root = bgit.cli.grove.real(at)
+    if root == bgit.cli.grove.bared(common) || root == common { return }
+    let file = "$root/.git"
+    if !bgit.cli.grove.is_folder(root) && !there(file) {
+        m.tell(true, at, "not a valid path")
+        return
+    }
+    let told = (bgit.disk.maybe(file) ?? "").trim_end().clone()
+    let id = bgit.cli.grove.leaf(told)
+    let near = if told.starts_with("gitdir: ") && !id.is_empty() && told.ends_with("/worktrees/$id") { "$common/worktrees/$id" } else { "" }
+    if !near.is_empty() && !bgit.cli.grove.is_folder(near) { near = "" }
+    let dir = match bgit.cli.grove.gate(file) {
+        .Good { dir } => if near.is_empty() { dir.clone() } else { near },
+        .Bad { code } => {
+            if code == 2 {
+                m.tell(true, file, "unable to locate repository; .git is not a file")
+                return
+            }
+            if code != 7 {
+                m.tell(true, file, "unable to locate repository; .git file broken")
+                return
+            }
+            if near.is_empty() {
+                m.tell(true, file, "unable to locate repository; .git file does not reference a repository")
+                return
+            }
+            near
+        },
+    }
+    let up = std.path.parent(dir) ?? ""
+    if !up.ends_with("/worktrees") {
+        m.tell(true, file, "unable to locate repository; .git file does not reference a repository")
+        return
+    }
+    let text = bgit.disk.maybe("$dir/gitdir") ?? ""
+    let was = text.trim_end().clone()
+    let why = if !there("$dir/gitdir") { "gitdir unreadable" } else if was.starts_with("/") == m.relative { "gitdir absolute/relative path mismatch" } else if (bgit.cli.grove.spot(dir) ?? "") != file { "gitdir incorrect" } else { return }
+    m.tell(false, "$dir/gitdir", why)
+    bgit.cli.grove.tie(repo, root, dir, m.relative)?
+}
+
+priv fn Mend.forth(mut m: Mend, repo: git.Repo, common: str, t: bgit.cli.grove.Tree) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    if !there(t.path) { return }
+    if !bgit.cli.grove.is_folder(t.path) {
+        m.tell(true, t.path, "not a directory")
+        return
+    }
+    let file = "${t.path}/.git"
+    let why = match bgit.cli.grove.gate(file) {
+        .Bad { code } => if code == 2 {
+            m.tell(true, t.path, ".git is not a file")
+            return
+        } else { ".git file broken" },
+        .Good { dir } => {
+            let text = bgit.disk.maybe(file) ?? ""
+            if dir != t.dir { ".git file incorrect" } else if text.starts_with("gitdir: /") == m.relative { ".git file absolute/relative path mismatch" } else { return }
+        },
+    }
+    m.tell(false, t.path, why)
+    bgit.cli.grove.tie(repo, t.path, t.dir, m.relative)?
+}
+
+priv fn repair(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let d = bgit.cli.stand.opened("worktree")?
+    let g = bgit.view.opts.read("worktree repair", args, ["--relative-paths"], false)?
+    let repo = d.home.repo
+    let common = bgit.cli.grove.real(repo.common_dir)
+    let m = Mend { wrong: false, relative: slack(g, d.home.text) }
+    if g.words.len() == 0 { m.back(repo, common, if repo.root.is_empty() { bgit.place.here()? } else { repo.root.clone() })? }
+    for w in g.words {
+        let at = if w.starts_with("/") { w.clone() } else { "${if repo.root.is_empty() { bgit.place.here()? } else { repo.root.clone() }}/$w" }
+        let parts = at.split("/")
+        let lead = ""
+        for i in 1..parts.len() - 1 {
+            if parts[i].is_empty() { continue }
+            lead = "$lead/${parts[i]}"
+            if bgit.cli.grove.is_folder(lead) { continue }
+            fail die(if there(lead) { "Invalid path '${bgit.cli.grove.real(at)}': Not a directory" } else { "Invalid path '${bgit.cli.grove.real(lead)}': No such file or directory" })
+        }
+        if !there(at) {
+            m.tell(true, w, "not a valid path")
+            continue
+        }
+        if !bgit.cli.grove.is_folder(at) {
+            m.tell(true, w, "not a valid path")
+            continue
+        }
+        m.back(repo, common, at)?
+    }
+    let all = bgit.cli.grove.forest(repo)?
+    for i in 1..all.len() { m.forth(repo, common, all[i])? }
+    if m.wrong { 1 } else { 0 }
+}
+
+pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, bgit.view.look.Screen, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.FsSys, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if args.len() == 0 { fail bgit.cli.stand.usage("bgit worktree needs one of add, list, lock, move, prune, remove, repair and unlock") }
+    let rest = args[1..args.len()]
+    match args[0] {
+        "add" => bgit.cli.sprout.run(rest, ADDS)?,
+        "list" => list(rest)?,
+        "lock" => lock(rest)?,
+        "move" => move_to(rest)?,
+        "prune" => prune(rest)?,
+        "remove" => remove(rest)?,
+        "repair" => repair(rest)?,
+        "unlock" => unlock(rest)?,
+        word => fail bgit.cli.stand.usage("bgit worktree does not know '$word'"),
+    }
+}
