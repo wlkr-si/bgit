@@ -181,6 +181,13 @@ priv fn covered(path: str, mut listed: Set<str>) -> u64 needs { std.sys.Fs } {
     std.bytes.load_u32_be(raw, fan + 1020).to_u64()
 }
 
+pub fn listed(path: str) -> Set<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Set<str> = Set.new()
+    let _ = covered(path, mut out)
+    if out.len() == 0 && bgit.disk.there(path)? { fail bgit.Refusal { code: "unsupported", message: "$path cannot be understood, so nothing was changed; use git for this one" } }
+    out
+}
+
 priv fn first_kind(path: str) -> bool needs { std.sys.Fs } {
     let raw = try { bgit.disk.bytes(path)? } catch { std.sys.IoError { .. } => return false }
     raw.len() >= 1064 && std.bytes.load_u32_be(raw, 0) != 0xFF74_4F63 && raw.len() == 1064 + std.bytes.load_u32_be(raw, 1020).to_u64() * 24
@@ -390,6 +397,35 @@ pub fn Vault.named(v: Vault, pack: u64, offset: u64) -> Option<bgit.Id> {
 }
 
 pub fn Pack.bytes(p: Pack) -> [u8] { p.pack.view_of() }
+
+pub fn Pack.proven(p: Pack) -> Vec<u8> needs { std.tasks.Tasks } fails { bgit.Refusal } {
+    let at = "${p.home}/${p.name}"
+    let table = bgit.unpack.read(p.bytes()) catch { bgit.Refusal { code, message } =>
+        fail bgit.Refusal { code: if code == "too-large" || message.contains("too large") { "unsupported" } else { "damaged" }, message: "$at.pack cannot be read whole ($message), so nothing was changed" }
+    }
+    let (listed, order) = bgit.unpack.index(table)
+    if p.idx.view_of().eq(listed) { return order }
+    if p.twice(table, listed) { return [] }
+    fail damaged("$at.idx does not list what its pack holds, so nothing was changed; git index-pack $at.pack writes the list again")
+}
+
+priv fn Pack.twice(p: Pack, t: bgit.unpack.Table, listed: [u8]) -> bool {
+    let raw = p.idx.view_of()
+    let rows = 1032 + p.count * 20
+    let end = raw.len()
+    if end != listed.len() || !raw[0..rows].eq(listed[0..rows]) || !raw[end - 40..end - 20].eq(listed[end - 40..end - 20]) { return false }
+    let own = std.crypto.sha1(raw[0..end - 20])
+    if !raw[end - 20..end].eq(own) { return false }
+    let used: Vec<u8> = Vec.zeroed_u8(p.count)
+    for n in 0..p.count {
+        let .Some(k) = bgit.unpack.place_of(t.offsets, p.offset(n)) else { return false }
+        if used[k] != 0 || t.ids[k] != p.id(n) || t.crcs[k] != std.bytes.load_u32_be(raw, rows + n * 4) { return false }
+        used[k] = 1
+    }
+    true
+}
+
+pub fn Pack.ordered(p: Pack, order: [u8]) -> bool { p.rev.view_of().eq(order) }
 
 pub fn Pack.offset(p: Pack, n: u64) -> u64 {
     let raw = p.idx.view_of()
@@ -875,6 +911,15 @@ priv fn Reader.loose(mut r: Reader, v: Vault, id: bgit.Id) -> u8 needs { std.sys
     fail bgit.Refusal { code: "missing", message: "a saved piece is missing: $hex${bgit.MEND}" }
 }
 
+pub fn Reader.alone(mut r: Reader, v: Vault, id: bgit.Id) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let hex = id.hex()
+    let at = "${v.dirs[0]}/${hex[0..2]}/${hex[2..40]}"
+    let kind = r.loose(v, id) catch { bgit.Refusal { code, message } =>
+        fail bgit.Refusal { code: if code == "too-large" { "unsupported" } else { "damaged" }, message: "$at cannot be read whole ($message), so nothing was changed" }
+    }
+    if bgit.Id.hash_of(bgit.stow.name_of(kind), r.data) != id { fail damaged("$at is not what its name says, so nothing was changed") }
+}
+
 priv fn Vault.moved(v: Vault) -> bool needs { std.sys.Fs } {
     let have: Set<str> = Set.new()
     for i in 0..v.packs.len_linear() { let _ = have.insert(v.packs[i].name.clone()) }
@@ -1040,7 +1085,7 @@ priv fn touched(path: str) -> bool needs { std.sys.Fs } {
     done is .Some(_)
 }
 
-pub fn Vault.renew(v: Vault, id: bgit.Id) -> bool needs { std.sys.Fs } {
+priv fn Vault.touch(v: Vault, id: bgit.Id) -> bool needs { std.sys.Fs } {
     let done = v.renewed.view_of()
     for i in 0..v.packs.len_linear() {
         if v.packs[i].find(id) is .None { continue }
@@ -1057,6 +1102,19 @@ pub fn Vault.renew(v: Vault, id: bgit.Id) -> bool needs { std.sys.Fs } {
     let b: view str = hex[2..40]
     for dir in v.dirs { if touched("$dir/$a/$b") { return true } }
     false
+}
+
+pub fn Vault.held(v: Vault, mut r: Reader, id: bgit.Id) -> u8 needs { std.sys.Fs } fails { bgit.Refusal } {
+    if !v.touch(id) { return 0 }
+    r.proven(v, id) catch { bgit.Refusal { code, message } =>
+        fail bgit.Refusal { code: code.clone(), message: "the saved copy of ${id.hex()} cannot be read back ($message), so nothing was recorded; if a file here still holds the same, move the damaged copy out of the objects folder, and git hash-object -w FILE saves it again" }
+    }
+}
+
+pub fn Vault.renew(v: Vault, id: bgit.Id) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    if !v.touch(id) { return false }
+    let r = Reader.new()
+    v.held(mut r, id)? != 0
 }
 
 pub fn Vault.has(v: Vault, id: bgit.Id) -> bool needs { std.sys.Fs } {
