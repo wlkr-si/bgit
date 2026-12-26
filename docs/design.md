@@ -35,16 +35,18 @@ The guess is then proved. The first section starts at a known place, so its chai
 - A commit's pieces are on the disk before the branch moves to it.
 - Every change happens under one lock with a journal, so a command that was killed is tidied up by the next one.
 - A lock bgit finds is removed only when it can be nothing but bgit's own: a hard link of a draft the journal names for this machine, or a file that still holds the mark bgit wrote into it, which no other program writes. The run that made a lock also knows it by the bytes it has itself put there, but no later run takes a number, a size or any bytes as proof, so on a disk without hard links, such as FAT32 or ExFAT, a lock killed after it was filled stays and bgit names the file to delete. Version 0.1.0 left only a number, so its locks are also cleared by number, in a bare repository on a disk with hard links.
-- Of what is stored, bgit removes only what it made itself in the run that removes it, or what it has just read through in another place. `gc` unpacks every pack whole, checks it against its list and finds each of its pieces in the new pack before the old one goes. `snapshot` replaces its last copy only if a checksum over every file in it still agrees, and removes just those files. A name that looks like one of bgit's own proves nothing, except for temporary files among Git's objects, which Git clears by name as well.
+- bgit removes or replaces only what this run made, or what a list left by an earlier run shows that bgit made. A name proves nothing. A draft is created so that it must not exist yet, and `ledger` writes down its path and inode before anything goes in. The next run clears what is on such a list and still the same file, and leaves everything else. The lists are `made` in the run's own folder `.git/bgit-desk-*`, which the journal names, and `objects/bgit-scratch` for drafts among the pieces. A clone keeps its list in the folder for temporary files.
+- Of what is stored, bgit removes only what it has just read through in another place. `gc` unpacks every pack whole, checks it against its list and finds each of its pieces in the new pack before the old one goes. `snapshot` replaces its last copy only if a checksum over the contents of every file in it still agrees, and publishes a new one only if it holds exactly the files this run made.
+- Every setting a command needs is read, and what a new branch will follow is worked out, before the first change. "Nothing was changed" is said only when that is so.
 - A piece found on the disk counts as saved only once it has been unpacked and agrees with its name. That is checked before a branch moves to it.
 - More than 100 new files go into one pack instead of 100 small files.
 - `switch`, `restore` and `pull` look at every file first and touch nothing if your changes would be lost. Every incoming file is unpacked and compared with its name before the first old one goes.
 - A rename takes the locks of both names, `HEAD`, `packed-refs` and the settings before it writes any of them, and puts everything back if the disk fails partway.
-- The whole command line is checked against one table (`cli/words`) before the repository is opened. Only what is typed is read as a pattern, never the folder it is typed in.
+- The whole command line is checked against one table (`cli/words`) before the repository is opened: each flag, whether it takes a value, which exclude each other and how many names. An empty value or name is refused and never taken for none. Only what is typed is read as a pattern, never the folder it is typed in.
 - `receive` and `recover` change only the index entries of files that differ between the two versions, and refuse if one of those holds a version that is only staged.
 - A dry run takes no lock and writes nothing under `.git`. `receive --dry-run` looks at what the server sends in a folder of its own that it takes away again.
 - Which local name follows which remote branch comes from the fetch settings, read in one place, `names`. A setting bgit cannot follow is refused before anything is fetched, pruned or deleted.
-- A clone that fails takes away only what it laid down itself.
+- A clone that fails takes away only the files on its list, and stops at a file it needs that something else has put there.
 - A version that holds a file name such as `../x` or `.git/config`, or two names your disk cannot tell apart, is refused before anything is written.
 
 ## Files
@@ -54,7 +56,7 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `vault` `history` `choose` `same` `names` | Packs, commits, which commits, which paths, what a name means |
 | `compare` `renames` `lines` `patch` `combine` `attrs` `blame` `pretty` | Trees, renamed files, text, patches, merges and what they look like |
 | `index` `state` `spec` `dress` | The index, the working folder, path patterns, line endings |
-| `stow` `stage` `tree` `plant` | Writing pieces, staging, trees, checking files out |
+| `stow` `stage` `tree` `plant` `ledger` | Writing pieces, staging, trees, checking files out, what a run made |
 | `fetch` `unpack` `bundle` | The wire, indexing what arrives, packing what leaves |
 | `delta` `tidy` `chart` | Delta compression, `gc`, the commit-graph |
 | `upload` `receive` `refs` `shelf` `house` `snapshot` | The server, branches, the lock and its journal |
