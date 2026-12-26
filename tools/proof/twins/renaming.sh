@@ -200,3 +200,25 @@ git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > 
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; h=$(git rev-parse HEAD); for x in 351b 350c 352a; do git update-ref "refs/heads/$(printf "x\\$x")" $h; done; git pack-refs --all; (cd ../s; for i in $(seq 30); do git branch b$i; done; git push -q ../far --all)
 --- then
 $G fetch -q
+
+=== check layout-unset state
+seed; git branch -q topic; git branch -q up; printf '[branch "topic"]\n\tremote = .\n\t[branch "main"]\n  \n[branch "topic"]\n\tmerge = refs/heads/up\n[merge]\n\tff = true\n' >> .git/config; $G branch --unset-upstream topic 2>&1; echo rc=$?; cat .git/config
+
+=== check layout-half state
+seed; git branch -q topic; git branch -q up; printf '[branch "topic"]\n\tremote = .\n' >> .git/config; $G branch --unset-upstream topic 2>&1; echo rc=$?; git switch -q --detach; $G branch --unset-upstream 2>&1; echo rc=$?; cat .git/config
+
+=== check layout-follow state
+seed; git branch -q topic; git branch -q up; printf '[branch "topic"]\n\trebase = true\n[merge]\n\tff = true\n[branch "topic"]\n\tmerge = refs/heads/main\n[branch "topic"]\n\tdescription = d\n' >> .git/config; $G branch -u up topic 2>&1; echo rc=$?; cat .git/config
+
+=== check layout-copy state
+seed; git branch -q topic; git branch -q up; printf '[branch "topic"] # why\n\tremote = .\n[merge]\n\tff = true\n[branch "topic"]\n\tmerge = refs/heads/up\n' >> .git/config; $G branch -c topic new 2>&1; echo rc=$?; cat .git/config
+
+=== refuse layout-open-end
+seed; git branch -q topic; git branch -q up; printf '[branch "topic"]\n\tdescription = d' >> .git/config
+--- then
+$G branch -c topic new
+
+=== refuse layout-crowded
+seed; git branch -q topic; git branch -q up; printf '[branch "topic"] rebase = true\n' >> .git/config
+--- then
+$G branch -u up topic
