@@ -49,6 +49,7 @@ pub struct Show {
     pub cut: bool = false
     pub sought: bool = false
     pub text: bool = false
+    pub whole: bool = false
     pub compact: bool = false
     pub sign_new: u8 = '+'
     pub sign_old: u8 = '-'
@@ -393,7 +394,7 @@ pub fn Press.refine(mut p: Press, v: bgit.vault.Vault, show: Show, mut list: Vec
             let now = p.marked(c.path, c.new_mode)?
             if was.outside || now.outside { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(c.path)} has a diff driver that changes what is searched, which bgit does not run; use git for this one" } }
             if unsearched(was, p.a, show.text) || unsearched(now, p.b, show.text) { continue }
-            if show.context == 0 { p.shorten() }
+            if show.context == 0 && !show.whole { p.shorten() }
             p.work.way = bgit.lines.MYERS
             p.work.ease = 0
             bgit.lines.compare(mut p.work, p.a, p.b)
@@ -468,11 +469,11 @@ pub fn Press.visible(mut p: Press, v: bgit.vault.Vault, show: Show, mut c: bgit.
     let kind = p.marked(c.path, c.new_mode)?
     if kind.outside { return true }
     if unsearched(kind, p.a, show.text) || unsearched(kind, p.b, show.text) { return !p.a.view_of().eq(p.b) }
-    if show.context == 0 { p.shorten() }
+    if show.context == 0 && !show.whole { p.shorten() }
     p.work.way = show.way
     p.work.ease = show.ease
     bgit.lines.compare(mut p.work, p.a, p.b)
-    blocks(p.work, p.a, p.b, show).len() > 0
+    blocks(p.work, p.a, p.b, show, kind.driver, p.wide, false).len() > 0
 }
 
 pub struct Tally {
@@ -579,12 +580,12 @@ pub fn Press.tally(mut p: Press, v: bgit.vault.Vault, c: bgit.compare.Change, sh
         return t
     }
     if c.old == c.new && !c.new.is_none() { return t }
-    if show.context == 0 { p.shorten() }
+    if show.context == 0 && !show.whole { p.shorten() }
     p.work.way = show.way
     p.work.ease = show.ease
     if show.picks() {
         bgit.lines.compare(mut p.work, p.a, p.b)
-        for one in blocks(p.work, p.a, p.b, show) { for k in one.0..one.1 {
+        for one in blocks(p.work, p.a, p.b, show, kind.driver, p.wide, false) { for k in one.from..one.to {
             t.gone += p.work.edits[k].a_end - p.work.edits[k].a
             t.added += p.work.edits[k].b_end - p.work.edits[k].b
         } }
@@ -623,53 +624,128 @@ priv fn overlooked(w: bgit.lines.Work, a: [u8], b: [u8], show: Show, e: bgit.lin
     show.idle.len() > 0 && idle_run(a, w.a, e.a, e.a_end, show.idle) && idle_run(b, w.b, e.b, e.b_end, show.idle)
 }
 
-priv fn blocks(w: bgit.lines.Work, a: [u8], b: [u8], show: Show) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = []
+@derive(Copy)
+priv struct Block {
+    from: u64
+    to: u64
+    a0: u64
+    a1: u64
+    b0: u64
+    b1: u64
+}
+
+priv fn grouped(w: bgit.lines.Work, show: Show, idle: Vec<bool>, start: u64) -> Option<(u64, u64)> {
     let many = w.edits.len()
     let reach = show.context * 2 + show.between
-    let i: u64 = 0
-    if !show.picks() {
-        while i < many {
-            let j = i + 1
-            while j < many && w.edits[j].a - w.edits[j - 1].a_end <= reach { j += 1 }
-            out.push((i, j))
-            i = j
-        }
-        return out
-    }
-    let idle: Vec<bool> = []
-    for e in w.edits { idle.push(overlooked(w, a, b, show, e)) }
-    while i < many {
-        let k = i
-        while k < many && idle[k] {
-            if k + 1 == many || w.edits[k + 1].a - w.edits[k].a_end >= show.context { i = k + 1 }
-            k += 1
-        }
-        if i >= many { break }
-        let last = i
-        let extra: u64 = 0
+    let i = start
+    if idle.len() == 0 {
+        if i == many { return .None }
         let j = i + 1
-        while j < many {
-            let gap = w.edits[j].a - w.edits[j - 1].a_end
-            if gap > reach { break }
-            let near = gap < show.context
-            if near && (!idle[j] || last + 1 == j) {
-                last = j
-                extra = 0
-            } else if near {
-                extra += w.edits[j].b_end - w.edits[j].b
-            } else if last + 1 != j && w.edits[j].a + extra - w.edits[last].a_end > reach {
-                break
-            } else if !idle[j] {
-                last = j
-                extra = 0
-            } else {
-                extra += w.edits[j].b_end - w.edits[j].b
-            }
-            j += 1
+        while j < many && w.edits[j].a - w.edits[j - 1].a_end <= reach { j += 1 }
+        return .Some((i, j))
+    }
+    let k = i
+    while k < many && idle[k] {
+        if k + 1 == many || w.edits[k + 1].a - w.edits[k].a_end >= show.context { i = k + 1 }
+        k += 1
+    }
+    if i >= many { return .None }
+    let last = i
+    let extra: u64 = 0
+    let j = i + 1
+    while j < many {
+        let gap = w.edits[j].a - w.edits[j - 1].a_end
+        if gap > reach { break }
+        let near = gap < show.context
+        if near && (!idle[j] || last + 1 == j) {
+            last = j
+            extra = 0
+        } else if near {
+            extra += w.edits[j].b_end - w.edits[j].b
+        } else if last + 1 != j && w.edits[j].a + extra - w.edits[last].a_end > reach {
+            break
+        } else if !idle[j] {
+            last = j
+            extra = 0
+        } else {
+            extra += w.edits[j].b_end - w.edits[j].b
         }
-        out.push((i, last + 1))
-        i = last + 1
+        j += 1
+    }
+    .Some((i, last + 1))
+}
+
+priv struct Seams {
+    driver: bgit.attrs.Driver
+    wide: bool
+    title: Vec<u8>
+}
+
+priv fn Seams.starts(mut s: Seams, d: [u8], starts: Vec<u32>, i: u64) -> bool { bgit.heading.title(s.driver, d[starts[i].to_u64()..starts[i + 1].to_u64()], s.wide, mut s.title) }
+
+priv fn bare_line(d: [u8], starts: Vec<u32>, i: u64) -> bool { blank_line(d[starts[i].to_u64()..starts[i + 1].to_u64()], bgit.lines.ALL) }
+
+priv fn blocks(w: bgit.lines.Work, a: [u8], b: [u8], show: Show, driver: bgit.attrs.Driver, wide: bool, whole: bool) -> Vec<Block> {
+    let out: Vec<Block> = []
+    if w.edits.len() == 0 { return out }
+    let idle: Vec<bool> = []
+    if show.picks() { for e in w.edits { idle.push(overlooked(w, a, b, show, e)) } }
+    let many_a = w.a.len() - 1
+    let many_b = w.b.len() - 1
+    let seams = Seams { driver, wide, title: [] }
+    let at: u64 = 0
+    while grouped(w, show, idle, at) is .Some(found) {
+        let (i, j) = found
+        let one = Block { from: i, to: j, a0: 0, a1: 0, b0: 0, b1: 0 }
+        while true {
+            let first = w.edits[one.from]
+            one.a0 = first.a - std.num.min(show.context, first.a)
+            one.b0 = first.b - std.num.min(show.context, first.b)
+            if !whole { break }
+            let p = first.a
+            if p >= many_a {
+                let fresh = false
+                for n in first.b..many_b { if !fresh && seams.starts(b, w.b, n) { fresh = true } }
+                if fresh || many_a == 0 { break }
+                p = many_a - 1
+            }
+            while p > 0 && !seams.starts(a, w.a, p) { p -= 1 }
+            while p > 0 && !bare_line(a, w.a, p - 1) && !seams.starts(a, w.a, p - 1) { p -= 1 }
+            if p >= one.a0 { break }
+            one.b0 = one.b0 - std.num.min(one.a0 - p, one.b0)
+            one.a0 = p
+            let k = at
+            while k < one.from && w.edits[k].a_end <= one.a0 && w.edits[k].b_end <= one.b0 { k += 1 }
+            if k == one.from { break }
+            one.from = k
+        }
+        while true {
+            let last = w.edits[one.to - 1]
+            let trail = std.num.min(show.context, std.num.min(many_a - last.a_end, many_b - last.b_end))
+            one.a1 = last.a_end + trail
+            one.b1 = last.b_end + trail
+            if !whole { break }
+            let p = last.a_end
+            while p < many_a && !seams.starts(a, w.a, p) { p += 1 }
+            if p < many_a { while p > 0 && bare_line(a, w.a, p - 1) { p -= 1 } }
+            if p > one.a1 {
+                one.b1 = std.num.min(one.b1 + p - one.a1, many_b)
+                one.a1 = p
+            }
+            if one.to == w.edits.len() { break }
+            let n = std.num.min(w.edits[one.to].a, many_a - std.num.min(many_a, 1))
+            if n > one.a1 + show.context {
+                let apart = false
+                while n > one.a1 && !apart {
+                    if seams.starts(a, w.a, n) { apart = true }
+                    n -= 1
+                }
+                if apart { break }
+            }
+            one.to += 1
+        }
+        out.push(one)
+        at = one.to
     }
     out
 }
@@ -1023,7 +1099,7 @@ priv fn hollow(d: [u8], starts: Vec<u32>) -> u64 {
     n - k
 }
 
-priv fn hunks(mut out: Vec<u8>, mut held: bgit.moved.Held, w: bgit.lines.Work, some: Vec<(u64, u64)>, a: [u8], b: [u8], show: Show, driver: bgit.attrs.Driver, wide: bool, rule: u32) {
+priv fn hunks(mut out: Vec<u8>, mut held: bgit.moved.Held, w: bgit.lines.Work, some: Vec<Block>, a: [u8], b: [u8], show: Show, driver: bgit.attrs.Driver, wide: bool, rule: u32) {
     let many_a = w.a.len() - 1
     let many_b = w.b.len() - 1
     let tail_a = std.u64.MAX
@@ -1039,18 +1115,13 @@ priv fn hunks(mut out: Vec<u8>, mut held: bgit.moved.Held, w: bgit.lines.Work, s
     let looked: u64 = 0
     let title: Vec<u8> = []
     for one in some {
-        let (i, j) = one
-        let first = w.edits[i]
-        let last = w.edits[j - 1]
-        let trail = std.num.min(show.context, std.num.min(many_a - last.a_end, many_b - last.b_end))
-        let a0 = first.a - std.num.min(show.context, first.a)
-        let b0 = first.b - std.num.min(show.context, first.b)
-        let bare = last.a_end + trail == a0
+        let (a0, b0) = (one.a0, one.b0)
+        let bare = one.a1 == a0
         if show.color { out.push_str(show.tint.frag) }
         out.push_str("@@ -")
-        range(mut out, a0, last.a_end + trail - a0)
+        range(mut out, a0, one.a1 - a0)
         out.push_str(" +")
-        range(mut out, b0, last.b_end + trail - b0)
+        range(mut out, b0, one.b1 - b0)
         out.push_str(" @@")
         if show.color { out.push_str(PLAIN) }
         let l = a0
@@ -1078,14 +1149,14 @@ priv fn hunks(mut out: Vec<u8>, mut held: bgit.moved.Held, w: bgit.lines.Work, s
         }
         out.push('\n')
         let at = b0
-        for k in i..j {
+        for k in one.from..one.to {
             let e = w.edits[k]
             for n in at..e.b { push_line(mut out, mut held, show, ' ', b[w.b[n].to_u64()..w.b[n + 1].to_u64()], rule, false) }
             for n in e.a..e.a_end { push_line(mut out, mut held, show, '-', a[w.a[n].to_u64()..w.a[n + 1].to_u64()], rule, false) }
             for n in e.b..e.b_end { push_line(mut out, mut held, show, '+', b[w.b[n].to_u64()..w.b[n + 1].to_u64()], rule, n >= tail_b && if bare { e.a_end > tail_a } else { e.a_end >= tail_a }) }
             at = e.b_end
         }
-        for n in at..last.b_end + trail { push_line(mut out, mut held, show, ' ', b[w.b[n].to_u64()..w.b[n + 1].to_u64()], rule, false) }
+        for n in at..one.b1 { push_line(mut out, mut held, show, ' ', b[w.b[n].to_u64()..w.b[n + 1].to_u64()], rule, false) }
     }
 }
 
@@ -1174,11 +1245,16 @@ priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Sho
         out.push_str(" differ\n")
         return
     }
-    if show.context == 0 { p.shorten() }
+    if show.context == 0 && !show.whole { p.shorten() }
     p.work.way = show.way
     p.work.ease = show.ease
     bgit.lines.compare(mut p.work, p.a, p.b)
-    let some = blocks(p.work, p.a, p.b, show)
+    let driver = kind.driver
+    if c.renamed {
+        let first = p.marked(c.old_path, c.old_mode)?.driver
+        if !(first is .Plain) { driver = first }
+    }
+    let some = blocks(p.work, p.a, p.b, show, driver, p.wide, show.whole)
     if some.len() == 0 {
         if show.lenient() && !c.renamed && c.old_mode == c.new_mode { out.truncate(began) }
         return
@@ -1189,11 +1265,6 @@ priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Sho
     meta(mut out, show, "+++ ")
     if c.new_mode == 0 { out.push_str("/dev/null") } else { push_path(mut out, after, now, show.quote) }
     if c.new_mode != 0 && std.bytes.find_byte(now, 0, now.len(), ' ') < now.len() { tabbed(mut out, show) } else { close(mut out, show) }
-    let driver = kind.driver
-    if c.renamed {
-        let first = p.marked(c.old_path, c.old_mode)?.driver
-        if !(first is .Plain) { driver = first }
-    }
     hunks(mut out, mut p.held, p.work, some, p.a, p.b, show, driver, p.wide, ruled(kind.space, show.space))
 }
 
