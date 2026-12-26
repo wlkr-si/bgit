@@ -34,6 +34,9 @@ pub linear struct Road {
     pub loud: bool
     pub buf: std.bytes.Bytes
     pub at: u64
+    pub paper: str
+    pub first: Vec<(bgit.Id, str)>
+    mark: u64
 }
 
 @derive(Copy)
@@ -251,14 +254,77 @@ priv fn by_ssh(h: Hail, host: str, port: str, what: str) -> std.sys.IoChild need
     started(calm, start, false)?
 }
 
-priv fn myself() -> str needs { std.sys.Process } fails { bgit.Refusal } { try { std.sys.Process.self_path()? } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "bgit cannot find itself (${kind.message()})" } } }
+pub fn myself() -> str needs { std.sys.Process } fails { bgit.Refusal } { try { std.sys.Process.self_path()? } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "bgit cannot find itself (${kind.message()})" } } }
+
+priv const TITLES: [str; 2] = ["# v2 git bundle\n", "# v3 git bundle\n"]
+
+pub fn paper(url: str) -> bool needs { std.sys.Fs } {
+    if url.is_empty() || url.contains("://") { return false }
+    try {
+        if !(std.sys.Fs.stat(url)?.kind is .File) { return false }
+        let fd = std.sys.Fs.open(url, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, 16, mut head)?
+        TITLES.any({ one => head.len() >= one.len() && head.view_range(0, one.len()).eq(one) })
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn Road.leafed(mut r: Road) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    let some = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(r.paper, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, r.mark, 1_048_576, mut some)?
+    } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "${r.paper} cannot be read: ${kind.message()}" } }
+    r.mark += some.len()
+    r.buf.push_bytes(some.view_of())
+    if some.len() == 0 { r.ended = true }
+    some.len() > 0
+}
+
+priv fn Road.titled(mut r: Road) -> bgit.fetch.Offer needs { std.sys.Fs } fails { bgit.Refusal } {
+    let o = bgit.fetch.Offer.new()
+    let rows: Vec<(str, bgit.Id)> = []
+    let title = true
+    loop {
+        let end = std.bytes.find_byte(r.buf.view_of(), r.at, r.buf.len(), '\n')
+        if end >= r.buf.len() {
+            let from = r.at
+            if !r.leafed()? { fail fatal("${r.paper} ends in the middle of its list") }
+            r.at = from
+            continue
+        }
+        let line = std.text.from_utf8_lossy(r.buf.view_range(r.at, end))
+        r.at = end + 1
+        if title {
+            title = false
+            continue
+        }
+        if line.is_empty() { break }
+        if line.starts_with("@") {
+            if line == "@object-format=sha1" { continue }
+            fail bgit.Refusal { code: "unsupported", message: "${r.paper} asks for '${line[1..line.len()]}', which bgit does not read; use git for this one" }
+        }
+        let from = if line.starts_with("-") { 1u64 } else { 0u64 }
+        let .Some(id) = bgit.Id.from_hex(line[from..std.num.min(from + 40, line.len())]) else { fail fatal("unrecognized header: $line") }
+        let rest: str = if line.len() > from + 41 { line[from + 41..line.len()].clone() } else { "" }
+        if from == 1 { r.first.push((id, rest)) } else { rows.push((rest, id)) }
+    }
+    while rows.try_pop() is .Some(one) { if one.0 == "HEAD" || bgit.wire.ref_name(one.0) { o.keep(one.0, one.1)? } }
+    o
+}
 
 pub fn open(road: Way, h: Hail) -> Road needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
     let program = if h.program.is_empty() { h.service.clone() } else { h.program.clone() }
-    let r = Road { tale: bgit.cli.trace.tale(h.who), side: false, packed: false, kids: [], bodies: Vec.new_linear(), waiting: [], ended: false, secure: false, base: "", hail: h.clone(), key: .None, user: "", pass: "", scratch: "", gate: "", web: false, loud: false, buf: std.bytes.Bytes.new(), at: 0 }
+    let r = Road { tale: bgit.cli.trace.tale(h.who), side: false, packed: false, kids: [], bodies: Vec.new_linear(), waiting: [], ended: false, secure: false, base: "", hail: h.clone(), key: .None, user: "", pass: "", scratch: "", gate: "", web: false, loud: false, buf: std.bytes.Bytes.new(), at: 0, paper: "", mark: 0, first: [] }
     errdefer Road.shut_down(move r)
     match road {
         .Local { path } => {
+            if h.service == "git-upload-pack" && paper(h.url) {
+                r.paper = path.clone()
+                return move r
+            }
             let what = "$program ${quoted(path)}"
             let words: Vec<str> = if h.program.is_empty() { [myself()?, h.service[4..h.service.len()].clone(), path.clone()] } else { ["/bin/sh", "-c", what.clone(), what] }
             r.kids.push(started(h, words, false)?)
@@ -725,6 +791,7 @@ priv fn Road.heard(mut r: Road, data: [u8]) needs { std.sys.Fs, std.sys.Stdio, s
 }
 
 pub fn Road.say(mut r: Road, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if !r.paper.is_empty() { return }
     if !r.tale.to.is_empty() {
         let at: u64 = 0
         while true {
@@ -758,6 +825,7 @@ pub fn Road.more(mut r: Road) -> bool needs { std.sys.Process, std.sys.Env, std.
         r.at = 0
     }
     if r.ended { return false }
+    if !r.paper.is_empty() { return r.leafed()? }
     if r.bodies.len_linear() > 0 {
         let c = http.Client.read_body(mut r.bodies[0], 262_144) catch { _ => fail broke() }
         r.buf.push_bytes(c.data)
@@ -812,6 +880,7 @@ pub fn Road.line(mut r: Road) -> Line needs { std.sys.Process, std.sys.Env, std.
 }
 
 pub fn Road.greet(mut r: Road) -> bgit.fetch.Offer needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
+    if !r.paper.is_empty() { return r.titled()? }
     let o = bgit.fetch.Offer.new()
     if r.web { r.first()? }
     let begun = false

@@ -5,6 +5,7 @@ priv fn fatal(message: str) -> bgit.Refusal { bgit.cli.pipe.fatal(message) }
 priv fn no(message: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: message.clone() } }
 
 priv struct Plan {
+    nested: Vec<str>
     url: str
     reach: str
     local: Option<git.Repo>
@@ -267,7 +268,6 @@ priv fn mapped(o: bgit.fetch.Offer, all: Vec<bgit.refspec.Rule>, only: str, mut 
         if r.barred { continue }
         for x in o.refs {
             if !only.is_empty() && x.0 != only { continue }
-            if bgit.refspec.barred(all, x.0) { continue }
             if bgit.refspec.swap(if r.from.is_empty() { "HEAD" } else { r.from.clone() }, r.to, x.0) is .Some(to) { if !to.is_empty() { out.push(Take { from: x.0.clone(), id: x.1, to: bgit.refspec.local(to) }) } }
         }
     }
@@ -294,16 +294,17 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
     if !std.sys.Fs.exists(p.dir)? { folder(p.dir)? }
     if !std.sys.Fs.exists(p.git_dir)? { folder(p.git_dir)? }
     if !p.quiet { std.sys.Stdio.eprintln("Cloning into${if p.bare { " bare repository" } else { "" }} '${std.text.from_utf8_lossy(bgit.wire.clean(p.named))}'...") }
-    for one in p.grumbles { std.sys.Stdio.eprintln(one) }
     let _ = bgit.house.build(p.git_dir, bgit.house.Plot { bare: p.bare, branch: p.start[11..p.start.len()].clone(), template: p.template.clone(), hold: true })?
     if !p.apart.is_empty() { put("${p.dir}/.git", "gitdir: ${p.git_dir}\n")? }
     let config = "${p.git_dir}/config"
     let early = settings_given(p.set)?
+    for one in p.nested { early.push(.Add { head: "submodule", sub: "", key: "active", value: one.clone() }) }
     if early.len() > 0 { renewed(config, configured(bgit.disk.text(config)? ?? "", early)?)? }
     let repo = if p.bare { git.open_bare(p.git_dir)? } else { git.open(p.dir)? }
     let settings = bgit.config.all(repo)
     bgit.config.trouble(settings, true)?
     if !bgit.refspec.named("refs/remotes/${p.origin}/test") || p.origin.is_empty() { fail fatal("'${p.origin}' is not a valid remote name") }
+    for one in p.grumbles { std.sys.Stdio.eprintln(one) }
     let section = "remote.${p.origin}"
     for key in ["url", "vcs", "proxy"] { if bgit.config.get(settings, section, key).is_some() { fail no("your settings already describe a remote called ${p.origin}, which bgit clone does not follow; use git clone") } }
     for l in bgit.config.entries(settings) { if l.section == section && l.bare { fail no("$section.${l.key} has no value, which Git does not accept") } }
@@ -365,7 +366,11 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
             bgit.mark.Mark.adopt(path)
             defer std.sys.Fs.close_quiet(move fd)
             defer std.sys.Fs.remove(path) ?? ()
-            let got = bgit.cli.deal.bring(mut road, o, w, v, repo.common_dir, base, fd, 0)?
+            let got = bgit.cli.deal.bring(mut road, o, w, v, repo.common_dir, base, fd, 0) catch { bgit.Refusal { code, message } => {
+                if code != "lacking" { fail bgit.Refusal { code, message } }
+                std.sys.Stdio.eprintln(message)
+                fail fatal("remote transport reported error")
+            } }
             if got.bytes == 0 { fail bgit.Refusal { code: "failed", message: "the server sent nothing" } }
             let landed = bgit.cli.deal.landed(repo, path, fd, v, std.sys.Env.hostname() ?? "unknown", 0, p.loud)?
             keep = landed.keep.clone()
@@ -589,8 +594,10 @@ pub fn run(args: [str], loud: bool) -> u8 needs { std.sys.FsSys, http.Client, st
     let folder_there = !url.contains("://") && std.sys.Fs.exists(url)?
     if folder_there { far = repository(url) } else if !url.contains("://") && !url.contains(":") { far = repository(url) }
     if far.is_none() && !url.contains(":") {
-        if folder_there && std.sys.Fs.stat(url)?.kind is .File { fail no("$url is a file, such as a bundle, which bgit does not read; use git clone") }
-        fail fatal("repository '$url' does not exist")
+        let sheet = if bgit.cli.pipe.paper(url) { url.clone() } else if bgit.cli.pipe.paper("$url.bundle") { "$url.bundle" } else { "" }
+        if sheet.is_empty() { fail fatal("repository '$url' does not exist") }
+        url = absolute(url)?
+        reach = absolute(sheet)?
     }
     if far.is_some() {
         url = absolute(url)?
@@ -599,6 +606,7 @@ pub fn run(args: [str], loud: bool) -> u8 needs { std.sys.FsSys, http.Client, st
     bgit.cli.pipe.secrets(set, url)?
     let named = if said.words.len() == 2 { said.words[1].clone() } else {
         let base = spoken(said.words[0])
+        if bgit.cli.pipe.paper(reach) && base.ends_with(".bundle") { base = base[0..base.len() - 7].clone() }
         if base.is_empty() || base == "/" { fail fatal("No directory name could be guessed.\nPlease specify a directory on the command line") }
         "$base${if bare { ".git" } else { "" }}"
     }
@@ -632,7 +640,12 @@ pub fn run(args: [str], loud: bool) -> u8 needs { std.sys.FsSys, http.Client, st
             }
         }
     }
-    if far.is_some() && use_local { deep = 0 }
+    if (far.is_some() && use_local) || bgit.cli.pipe.paper(reach) {
+        if far.is_none() && local == .Some(true) { grumbles.push("warning: --local is ignored") }
+        deep = 0
+        since = ""
+        without = []
+    }
     let borrow: Vec<str> = []
     let refs: Vec<(str, bool)> = []
     for one in said.flags {
@@ -652,8 +665,13 @@ pub fn run(args: [str], loud: bool) -> u8 needs { std.sys.FsSys, http.Client, st
         if one.1 { wrong = why } else { grumbles.push("info: Could not add alternate for '${one.0}': $why") }
     }
     if said.has("--dissociate") { borrow.clear() }
+    let nested = bgit.cli.nested.aims(said)?
+    if nested.len() > 0 && (borrow.len() > 0 || said.has("--dissociate")) { fail no("bgit clone does not lend to submodules, so it does not take --recurse-submodules with --reference; use git clone") }
+    if nested.len() > 0 && bare { fail no("a bare clone has no folder to put submodules in, and bgit does not take --recurse-submodules with it; use git clone") }
+    if bgit.config.yes(set, "fetch", "fsckobjects", bgit.config.yes(set, "transfer", "fsckobjects", false)) { fail no("fetch.fsckObjects or transfer.fsckObjects asks for every piece to be checked, which bgit does not do; use git clone") }
+    if nested.len() > 0 && (bgit.config.yes(set, "extensions", "submodulepathconfig", false) || bgit.config.yes(set, "submodule", "stickyrecursiveclone", false)) { fail no("extensions.submodulePathConfig or submodule.stickyRecursiveClone is set, which bgit does not follow; use git clone") }
     let p = Plan {
-        url, reach, local: if use_local { far } else { .None }, named, dir, git_dir, apart: apart.clone(), origin: bgit.cli.fetch.latest(said, "-o", "") ?? bgit.config.get(set, "clone", "defaultremotename") ?? "origin",
+        nested: nested.clone(), url, reach, local: if use_local { far } else { .None }, named, dir, git_dir, apart: apart.clone(), origin: bgit.cli.fetch.latest(said, "-o", "") ?? bgit.config.get(set, "clone", "defaultremotename") ?? "origin",
         bare, mirror, files: !bare && !said.has("-n"), quiet, loud: bgit.cli.fetch.switched(said, "--progress", "--no-progress") ?? (loud && !quiet), branch, revision, single: single || !revision.is_empty(),
         tags: bgit.cli.fetch.switched(said, "--tags", "--no-tags") ?? true, links: !said.has("--no-hardlinks"), shared: said.has("-s") && !said.has("--dissociate"), whole, alone: said.has("--dissociate"), borrow, set: bgit.cli.fetch.every(said, "-c", ""),
         template: bgit.cli.init.template(said, set), program: used, options: bgit.cli.fetch.every(said, "--server-option", ""), family: if said.has("-4") { "-4" } else if said.has("-6") { "-6" } else { "" },
@@ -670,5 +688,9 @@ pub fn run(args: [str], loud: bool) -> u8 needs { std.sys.FsSys, http.Client, st
         if !p.quiet { std.sys.Stdio.eprintln("Cloning into${if p.bare { " bare repository" } else { "" }} '${p.named}'...") }
         fail fatal(if !wrong.is_empty() { wrong } else { "options '--revision' and '${if p.mirror { "--mirror" } else { "--branch" }}' cannot be used together" })
     }
-    work(p)?
+    let code = work(p)?
+    if code != 0 || nested.len() == 0 || !p.files { return code }
+    bgit.mark.Mark.rest()
+    let how = bgit.cli.nested.Way { quiet, loud: bgit.cli.fetch.switched(said, "--progress", "--no-progress"), shallow: if said.has("--shallow-submodules") { .Some(true) } else if said.has("--no-shallow-submodules") { .Some(false) } else { .None }, single: bgit.cli.fetch.switched(said, "--single-branch", "--no-single-branch"), family: p.family.clone() }
+    bgit.cli.nested.all(git.open(p.dir)?, "", nested, how)?
 }

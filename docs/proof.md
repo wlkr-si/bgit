@@ -141,6 +141,14 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 
 - `init`, `snapshot --to` and `serve --root` refuse a folder that is itself a link and say it is "not a folder". Git follows the link. The real path works, and so does `link/.` ([#13](https://github.com/wlkr-si/bgit/issues/13)).
 - When the other branch holds a file name too long for the disk, `switch -f` fails in both programs after some files are rewritten. Git ends on the other branch and bgit stays on yours.
+- `receive` and `recover` stop at an ignored file they would have to replace. `pull` and `restore` replace it, as Git does.
+- A `fetch` that would move a branch through a symbolic tracking name is refused, and a `push` that deletes a branch on the server does not delete one here through such a name. Git does both.
+- When the branch you are on cannot be moved because its lock is there, `pull` leaves the files as they were. Git has already changed them, or has moved the branch and left the files behind.
+- When a disk fills while files are being written, `pull` and `switch` name the files that were already written. The branch and the index stay as they were.
+- `upload-pack` does not speak for a repository with SHA-256 names or in the `reftable` format, and a name longer than a file path can be is not read.
+- Which commits a fetch names to the server can differ in number or order, so `warning: no common commits` can be missing with versions 0 and 1 of the protocol.
+- `fetch` goes into the submodules the index holds. Git also goes into one that only the new commits hold, if its repository is under `.git/modules`.
+- Over plain `http`, `-v` does not print the number of bytes of each request, and Git's line about an unexpected status with a refspec that leaves names out is not printed.
 - A shallow push sends only what is new. Git can send pieces the other side has.
 - `fetch`, `pull` and `clone` do not write a commit-graph and do not start Git's tidying, whatever `fetch.writeCommitGraph` and `maintenance.auto` say.
 - A repository that Git's client reads from plain files on a web server is refused.

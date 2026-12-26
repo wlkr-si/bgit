@@ -1,0 +1,301 @@
+namespace bgit.cli.nested
+
+pub struct Way {
+    pub quiet: bool
+    pub loud: Option<bool>
+    pub shallow: Option<bool>
+    pub single: Option<bool>
+    pub family: str
+}
+
+priv struct Part {
+    name: str
+    path: str
+    url: str
+    id: bgit.Id
+    shown: str
+    thin: bool
+}
+
+priv fn fatal(message: str) -> bgit.Refusal { bgit.cli.pipe.fatal(message) }
+
+priv fn no(message: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: message.clone() } }
+
+pub fn aims(said: bgit.view.words.Read) -> Vec<str> fails { bgit.Refusal } {
+    let out: Vec<str> = []
+    for one in said.flags {
+        if one.0 == "--no-recurse-submodules" { out.clear() }
+        if one.0 != "--recurse-submodules" { continue }
+        let word = if one.1.is_empty() { "." } else { one.1.clone() }
+        if word.starts_with(":") || ["*", "?", "["].any({ c => word.contains(c) }) { fail no("bgit clone takes --recurse-submodules with a plain path, not '$word'; use git clone") }
+        if !out.contains(word) { out.push(word) }
+    }
+    out
+}
+
+priv fn under(path: str, aim: str) -> bool {
+    let want = aim.clone()
+    while want.len() > 1 && want.ends_with("/") { want = want[0..want.len() - 1].clone() }
+    want == "." || path == want || path.starts_with("$want/")
+}
+
+priv fn told(text: str) -> Vec<bgit.config.Line> needs { std.sys.Stdio } {
+    let out: Vec<bgit.config.Line> = []
+    for l in bgit.config.entries(text) {
+        if !l.section.starts_with("submodule.") { continue }
+        let name: str = l.section[10..l.section.len()].clone()
+        if name.is_empty() || name.replace("\\", "/").split("/").any({ one => one == ".." }) {
+            std.sys.Stdio.eprintln("warning: ignoring suspicious submodule name: $name")
+            continue
+        }
+        if (l.key == "path" || l.key == "url") && l.value.starts_with("-") {
+            std.sys.Stdio.eprintln("warning: ignoring '${l.section}.${l.key}' which may be interpreted as a command-line option: ${l.value}")
+            continue
+        }
+        out.push(l.clone())
+    }
+    out
+}
+
+priv fn resolved(base: str, url: str) -> str fails { bgit.Refusal } {
+    if !url.starts_with("./") && !url.starts_with("../") { return url.clone() }
+    let at = base.clone()
+    while at.len() > 1 && at.ends_with("/") { at = at[0..at.len() - 1].clone() }
+    let rest = url.clone()
+    let colon = false
+    while true {
+        if rest.starts_with("../") {
+            rest = rest[3..rest.len()].clone()
+            let cut: Option<u64> = .None
+            for i in 0..at.len() { if at.byte(i) == '/' { cut = .Some(i) } }
+            if cut is .Some(i) { at = at[0..i].clone() } else {
+                for i in 0..at.len() { if at.byte(i) == ':' { cut = .Some(i) } }
+                let .Some(i) = cut else { fail fatal("cannot strip one component off url '$at'") }
+                at = at[0..i].clone()
+                colon = true
+            }
+        } else if rest.starts_with("./") { rest = rest[2..rest.len()].clone() } else { break }
+    }
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    if rest.is_empty() { at } else { "$at${if colon { ":" } else { "/" }}$rest" }
+}
+
+priv fn away(from: str, to: str) -> str {
+    let a = from.split("/").filter { one => !one.is_empty() }
+    let b = to.split("/").filter { one => !one.is_empty() }
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    let out: Vec<str> = []
+    for _ in same..a.len() { out.push("..") }
+    for i in same..b.len() { out.push(b[i].clone()) }
+    std.text.join(out, "/")
+}
+
+priv fn ran(cwd: str, words: Vec<str>, extra: str) -> bool needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
+    let cmd = std.sys.command("/usr/bin/env")
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"] {
+        cmd.args.push("-u")
+        cmd.args.push(name.clone())
+    }
+    if !extra.is_empty() { cmd.args.push(extra.clone()) }
+    cmd.args.push(bgit.cli.pipe.myself()?)
+    for one in words { cmd.args.push(one.clone()) }
+    cmd.cwd = cwd.clone()
+    try {
+        let exit = std.sys.IoChild.wait(move std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?)?
+        exit is .Code { code: 0 }
+    } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "bgit cannot start itself: ${kind.message()}" } }
+}
+
+priv fn parts(repo: git.Repo, lead: str, aims: Vec<str>, base: str, w: Way) -> Vec<Part> needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    let told = told(bgit.disk.text("${repo.root}/.gitmodules")? ?? "")
+    let seen: Map<Vec<u8>, bool> = Map.new()
+    let out: Vec<Part> = []
+    let x = bgit.index.read(repo.git_dir)?
+    for i in 0..x.entries.len() {
+        if x.entries[i].mode != bgit.index.LINK { continue }
+        let path = std.text.from_utf8_lossy(x.path(i))
+        if !aims.any({ one => under(path, one) }) { continue }
+        let name = ""
+        for l in told { if l.section.starts_with("submodule.") && l.key == "path" && l.value == path { name = l.section[10..l.section.len()].clone() } }
+        if name.is_empty() { continue }
+        let text = ""
+        let how = ""
+        let thin = false
+        for l in told {
+            if l.section != "submodule.$name" { continue }
+            if l.key == "url" { text = l.value.clone() }
+            if l.key == "update" { how = l.value.clone() }
+            if l.key == "shallow" { thin = l.bare || bgit.config.truth(l.value) == .Some(true) }
+        }
+        if text.is_empty() { fail fatal("No url found for submodule path '$lead$path' in .gitmodules") }
+        if !how.is_empty() && how != "checkout" { fail no("submodule.$name.update is '$how', which bgit does not follow; the folder is cloned and its submodules are not, so use git submodule update --init --recursive") }
+        if bgit.plant.linked(repo.root, x.path(i), mut seen) { fail fatal("the submodule $lead$path is behind a link, so it was not cloned") }
+        out.push(Part { name, path, url: resolved(base, text)?, id: x.entries[i].id, shown: "$lead$path", thin: w.shallow ?? thin })
+    }
+    for p in out { for q in out { if p.name != q.name && q.name.starts_with("${p.name}/") { fail fatal("submodule git dir '${repo.git_dir}/modules/${q.name}' is inside git dir '${repo.git_dir}/modules/${p.name}'") } } }
+    out
+}
+
+priv fn cloned(repo: git.Repo, p: Part, w: Way) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let home = "${repo.git_dir}/modules/${p.name}"
+    let dir = "${repo.root}/${p.path}"
+    std.sys.Fs.make_dir_all(std.path.parent(home) ?? repo.git_dir)?
+    let words: Vec<str> = ["clone", "--no-checkout"]
+    if w.quiet { words.push("--quiet") }
+    if w.loud is .Some(yes) { words.push(if yes { "--progress" } else { "--no-progress" }) }
+    if p.thin { words.push("--depth=1") }
+    if w.single is .Some(yes) { words.push(if yes { "--single-branch" } else { "--no-single-branch" }) }
+    if !w.family.is_empty() { words.push(w.family.clone()) }
+    for one in ["--separate-git-dir", home.clone(), "--", p.url.clone(), dir.clone()] { words.push(one.clone()) }
+    if !ran(repo.root, words, if std.sys.Env.var("GIT_PROTOCOL_FROM_USER").is_none() { "GIT_PROTOCOL_FROM_USER=0" } else { "" })? {
+        std.sys.Stdio.eprintln("fatal: clone of '${p.url}' into submodule path '$dir' failed")
+        return false
+    }
+    let config = "$home/config"
+    bgit.lock.replace(config, bgit.config.edited(std.bytes.of_str(bgit.disk.text(config)? ?? ""), .Put { head: "core", sub: "", key: "worktree", value: away(home, dir) })?)?
+    bgit.lock.replace("$dir/.git", "gitdir: ${away(dir, home)}\n")?
+    true
+}
+
+pub fn all(repo: git.Repo, lead: str, aims: Vec<str>, w: Way) -> u8 needs { std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let settings = bgit.config.local(repo)
+    let origin = bgit.config.get(settings, "remote.${bgit.config.get(settings, "branch.${bgit.names.branch(repo) ?? ""}", "remote") ?? "origin"}", "url") ?? repo.root.clone()
+    let list = parts(repo, lead, aims, origin, w)?
+    if list.len() == 0 { return 0 }
+    let text: Vec<u8> = std.bytes.of_str(bgit.disk.text("${repo.common_dir}/config")? ?? "")
+    for p in list {
+        if !lead.is_empty() { text = bgit.config.edited(text, .Put { head: "submodule", sub: p.name.clone(), key: "active", value: "true" })? }
+        text = bgit.config.edited(text, .Put { head: "submodule", sub: p.name.clone(), key: "url", value: p.url.clone() })?
+        if !w.quiet { std.sys.Stdio.eprintln("Submodule '${p.name}' (${p.url}) registered for path '${p.shown}'") }
+    }
+    bgit.lock.replace("${repo.common_dir}/config", text)?
+    let left: Vec<u64> = []
+    for i in 0..list.len() {
+        if cloned(repo, list[i], w)? { continue }
+        std.sys.Stdio.eprintln("Failed to clone '${list[i].path}'. Retry scheduled")
+        left.push(i)
+    }
+    for i in left {
+        if cloned(repo, list[i], w)? { continue }
+        std.sys.Stdio.eprintln("Failed to clone '${list[i].path}' a second time, aborting")
+        return 1
+    }
+    let code: u8 = 0
+    for p in list {
+        let dir = "${repo.root}/${p.path}"
+        let sub = git.open(dir)?
+        if !here(sub, p.id)? {
+            let near: Vec<str> = if p.thin { ["--depth=1"] } else { [] }
+            let _ = ran(dir, joined(["fetch", "--quiet"], near, []), "")?
+            if !here(sub, p.id)? && !ran(dir, joined(["fetch"], near, ["origin", p.id.hex()]), "")? {
+                std.sys.Stdio.eprintln("fatal: Fetched in submodule path '${p.shown}', but it did not contain ${p.id.hex()}. Direct fetching of that commit failed.")
+                return 128
+            }
+        }
+        if !ran(dir, ["checkout", "-q", "-f", p.id.hex()], "")? {
+            std.sys.Stdio.eprintln("fatal: Unable to checkout '${p.id.hex()}' in submodule path '${p.shown}'")
+            code = 1
+            continue
+        }
+        if !w.quiet { bgit.out.put("Submodule path '${p.shown}': checked out '${p.id.hex()}'\n")? }
+        let deeper = all(git.open(dir)?, "${p.shown}/", ["."], w)?
+        if deeper != 0 {
+            std.sys.Stdio.eprintln("fatal: Failed to recurse into submodule path '${p.shown}'")
+            return deeper
+        }
+    }
+    code
+}
+
+priv fn joined(a: Vec<str>, b: Vec<str>, c: Vec<str>) -> Vec<str> {
+    let out = a.clone()
+    for one in b { out.push(one.clone()) }
+    for one in c { out.push(one.clone()) }
+    out
+}
+
+priv fn here(repo: git.Repo, id: bgit.Id) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    v.has(id)
+}
+
+priv fn at(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, path: str) -> bgit.Id needs { std.sys.Fs } {
+    let now = tree
+    let words = path.split("/")
+    for i in 0..words.len() {
+        let read: Option<()> = try r.expect(v, now, bgit.vault.TREE)
+        if read is .None { return bgit.NONE }
+        let .Some(e) = bgit.names.entry(r.data, std.bytes.of_str(words[i])) else { return bgit.NONE }
+        if i + 1 == words.len() { return if e.0 == bgit.index.LINK { e.1 } else { bgit.NONE } }
+        now = e.1
+    }
+    bgit.NONE
+}
+
+priv fn turned(repo: git.Repo, before: Vec<bgit.Id>, tips: Vec<bgit.Id>, paths: Vec<str>) -> Vec<Vec<bgit.Id>> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let out: Vec<Vec<bgit.Id>> = []
+    for _ in paths { out.push([]) }
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let h = bgit.history.History.new()
+    h.shallow(v, repo.common_dir)?
+    let starts: Vec<bgit.Id> = []
+    let hide: Vec<bgit.Id> = []
+    for id in tips { if bgit.names.tip(v, mut r, id, "")? is .Some(c) { starts.push(c) } }
+    for id in before {
+        let c: Option<bgit.Id> = try bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)
+        if c is .Some(one) { hide.push(one) }
+    }
+    if starts.len() == 0 { return out }
+    let plain = bgit.same.Same.new([], false)
+    for n in bgit.choose.between(mut h, v, mut r, starts, hide, false, .None, mut plain)? {
+        let tree = bgit.names.peel(v, mut r, h.id(v, n), bgit.vault.TREE)?
+        let ups: Vec<bgit.Id> = []
+        for k in 0..h.parents(n) {
+            let up: Option<bgit.Id> = try bgit.names.peel(v, mut r, h.id(v, h.parent(n, k)), bgit.vault.TREE)
+            if up is .Some(one) { ups.push(one) }
+        }
+        for i in 0..paths.len() {
+            let id = at(v, mut r, tree, paths[i])
+            if id.is_none() || out[i].contains(id) { continue }
+            let known = false
+            for up in ups { if at(v, mut r, up, paths[i]) == id { known = true } }
+            if !known { out[i].push(id) }
+        }
+    }
+    out
+}
+
+pub fn follow(repo: git.Repo, before: Vec<bgit.Id>, tips: Vec<bgit.Id>, every: bool, lead: str, words: Vec<str>, action: str, quiet: bool) -> u8 needs { std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let paths: Vec<str> = []
+    let x = bgit.index.read(repo.git_dir)?
+    for i in 0..x.entries.len() {
+        if x.entries[i].mode != bgit.index.LINK { continue }
+        let path = std.text.from_utf8_lossy(x.path(i))
+        if std.sys.Fs.exists("${repo.root}/$path/.git")? { paths.push(path) }
+    }
+    if paths.len() == 0 { return 0 }
+    let moved = turned(repo, before, tips, paths)?
+    let bad: Vec<str> = []
+    for i in 0..paths.len() {
+        let dir = "${repo.root}/${paths[i]}"
+        if !every {
+            let sub = git.open(dir)?
+            let lacking = false
+            for id in moved[i] { if !here(sub, id)? { lacking = true } }
+            if !lacking { continue }
+        }
+        if !quiet { std.sys.Stdio.eprintln("Fetching submodule $lead${paths[i]}") }
+        if !ran(dir, joined(words, ["--submodule-prefix=$lead${paths[i]}/"], []), if action.is_empty() { "" } else { "GIT_REFLOG_ACTION=$action" })? { bad.push(paths[i].clone()) }
+        let sub = git.open(dir)?
+        let left: Vec<str> = [bgit.cli.fetch.far(sub, bgit.config.all(sub), "")?.name.clone()]
+        for id in moved[i] { if !here(sub, id)? { left.push(id.hex()) } }
+        if left.len() > 1 && !ran(dir, joined(words, ["--submodule-prefix=$lead${paths[i]}/"], left), if action.is_empty() { "" } else { "GIT_REFLOG_ACTION=$action" })? { bad.push(paths[i].clone()) }
+    }
+    if bad.len() == 0 { return 0 }
+    std.sys.Stdio.eprintln("Errors during submodule fetch:\n\t${std.text.join(bad, "\n\t")}")
+    1
+}

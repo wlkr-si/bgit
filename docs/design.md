@@ -118,17 +118,23 @@ The guess is then proved. The first section starts at a known place, so its chai
 
 ## Another repository
 
-`clone`, `fetch`, `pull`, `push`, `send` and `receive` are one road with different ends.
+`clone`, `fetch`, `pull`, `push`, `send` and `receive` are one road with different ends. `send` is `push` and `receive` is `pull --ff-only`, from the first setting to the last name. They decide nothing of their own: they only say in their own words what the table of the push or the fetch says really happened. Where they promise more than Git, the road itself is asked to be careful: before `receive` moves anything it looks at every path it would replace, ignored files too, and `recover` does the same.
 
-- **One place says what an address means.** `remote` reads the settings of a remote, `url.X.insteadOf` and the old forms, and `pipe` turns the result into ssh, http, https, a folder or a refusal, by the rules of `protocol.allow`. An address that would be taken for an option is refused.
+- **One place says what an address means.** `remote` reads the settings of a remote, `url.X.insteadOf` and the old forms, and `pipe` turns the result into ssh, http, https, a folder, a bundle file or a refusal, by the rules of `protocol.allow`. An address that would be taken for an option is refused. An address several remotes push to belongs to none of them.
 - **One place says what a refspec means.** `refspec` reads, matches, turns round and shortens them. What to fetch, what to push, what to prune, what `@{u}` is and what a clone writes all come from it.
-- **`pipe` is the road.** It starts the program or makes the request, asks a credential helper or `GIT_ASKPASS` when the other side wants a name, and never asks at the terminal. A password goes to `curl` on its standard input, not on its command line. https goes through `curl`, plain http through Blood's own client. What arrives over http is read as it comes and never held whole.
+- **The settings come first.** What `clone -c` says is read before the address, the name of the remote or the folder is chosen. Every `http.*` setting and variable is in one table in `settings`, as followed, without effect here, or refused, and a value Git does not accept is refused before anything is asked.
+- **A folder is asked by bgit itself.** `pipe` starts `bgit upload-pack` or `bgit receive-pack` there, two commands with Git's names, options and bytes. They are the parts of the server without its keeping: `upload`, `receive` and `rules`, with `cli/host` for what only a folder has, such as a checked-out branch that a push updates, hooks that speak as they run, and `proc-receive`.
+- **`pipe` is the road.** It starts the program or makes the request, asks a credential helper or `GIT_ASKPASS` when the other side wants a name, and never asks at the terminal. Passwords and headers from the settings go to `curl` on its standard input, not on its command line. https goes through `curl`, plain http through Blood's own client. What arrives over http is read as it comes and never held whole.
 - **`deal` speaks the protocol,** versions 0, 1 and 2. `haggle` picks which commits to name, in Git's order for `consecutive`, `skipping` and `noop`, and stops where Git stops, so a fetch of a few commits takes one or two questions however long the history is.
-- **What arrives goes to a draft on the disk** and is indexed there. Nothing moves until every new name leads to a whole history, checked as far back as what was here before. A fetch that is stopped leaves the names as they were.
-- **`settle` moves the names,** each with the value it had when it was read, through `refs.reserve`. One name that cannot move does not hold up the others unless `--atomic` says so, as in Git.
-- **`bundle` makes the pack,** for a push and for the server. It reuses the stored form of a piece and its delta where the other side has the base or will get it, keeps chains of deltas from closing in a ring, and hands the pack out in batches, so a push holds a few megabytes of it and not all.
+- **What arrives goes to a draft on the disk** and is indexed there. Nothing moves until every new name leads to a whole history, checked as far back as what was here before. A fetch that is stopped leaves the names as they were. An answer that ends before its last mark is a failure, also when everything seems to be there.
+- **`settle` moves the names,** each with the value it had when it was read, through `refs.reserve`. One name that cannot move does not hold up the others unless `--atomic` says so, as in Git. With `--atomic` deletions, tags and updates are one reservation, and a failure of any is in the exit code and leaves all as they were.
+- **A name is what it leads to.** Whether a tracking name is symbolic, loose or packed, and what it leads to, is known before it is written. A refspec with a `*` passes over a symbolic name, one without writes through it, and a fetch that would move a branch that way is refused.
+- **`pull` moves the branch last.** If the fetch itself maps the branch you are on, its name waits until the files can follow.
+- **`bundle` makes the pack,** for a push and for the server. It reuses the stored form of a piece and its delta where the other side has the base or will get it, keeps chains of deltas from closing in a ring, and hands the pack out in batches, so a push holds a few megabytes of it and not all. What was seen is one bit a piece, by its place in the packs, shared by all workers.
 - **What may be left out is decided once.** The other side has a piece only if a commit it named leads to it, and a folder counts as sent only when all of it was. The section below says why.
-- **A shallow edge belongs to both sides.** The commits a server closes or opens are taken from its answer and written through the lock of `shallow` with the pack that goes with them. A server that opens a commit which is not here is an error, as in Git.
+- **A shallow edge belongs to both sides.** The commits a server closes or opens are taken from its answer and written through the lock of `shallow` with the pack that goes with them. A server that opens a commit which is not here is an error, as in Git. When the other side is itself only part of a history, the names that need its edge are left out and told, or its edge is taken over with `--update-shallow`.
+- **Submodules** are `cli/nested`. A clone puts each into `.git/modules` by starting bgit again, and a fetch looks at which of the new commits move a submodule and fetches there only what is lacking. Names, addresses and paths that could lead outside are refused.
+- **When nothing reads what bgit says,** a closed standard error ends `clone`, `push`, `switch` and the other writing commands at that word, as the signal ends Git. `fetch` and `pull` go on, as in Git.
 - `GIT_TRACE_PACKET` and `GIT_TRACE_PACKFILE` show the talk in Git's own form.
 
 ## The server and the backup
@@ -160,6 +166,7 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `shelf` | What is flushed, and storing what `receive` brings |
 | `folder` `work` `graph` | `save`, `send`, `receive` and `recover` |
 | `cli/pipe` `cli/deal` `cli/settle` `cli/meter` `cli/trace` | The road to another repository, the talk on it, moving names, progress, traces |
+| `cli/host` `cli/pour` `cli/nested` | `upload-pack` and `receive-pack`, sending a pack, submodules |
 | `settings` `config` `tongue` | What the settings say, which values Git accepts, and whether Git would speak another language |
 | `ident` | Whose name goes on a commit |
 | `shape` | Whether the commit-graph and the multi-pack-index are whole |
