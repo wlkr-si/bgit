@@ -242,7 +242,7 @@ priv struct Read {
 
 priv fn table(fd: std.os.Fd, v: bgit.vault.Vault) -> Read needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_fd(fd)?
-    let first: Result<bgit.unpack.Scan, bgit.Refusal> = try bgit.unpack.scan(map.view_of())
+    let first: Result<bgit.unpack.Scan, bgit.Refusal> = try bgit.unpack.scan(map.view_of(), map)
     let s = match move first {
         .Ok(t) => t,
         .Err(e) => {
@@ -253,7 +253,7 @@ priv fn table(fd: std.os.Fd, v: bgit.vault.Vault) -> Read needs { std.sys.Fs, st
     let need: Vec<bgit.Id> = []
     for id in s.outside() { if v.has(id) { need.push(id) } }
     if need.len() == 0 {
-        let whole: Result<bgit.unpack.Table, bgit.Refusal> = try (move s).settled(map.view_of())
+        let whole: Result<bgit.unpack.Table, bgit.Refusal> = try (move s).settled(map.view_of(), map)
         let _ = try std.ReadMap.close(move map)
         return Read { t: whole?, old: [] }
     }
@@ -262,7 +262,7 @@ priv fn table(fd: std.os.Fd, v: bgit.vault.Vault) -> Read needs { std.sys.Fs, st
     let sum = thickened(fd, v, mut s, need, size)?
     s.t.sum = bgit.Id.at(sum, 0)
     let again = std.sys.Fs.mmap_ro_fd(fd)?
-    let whole: Result<bgit.unpack.Table, bgit.Refusal> = try (move s).settled(again.view_of())
+    let whole: Result<bgit.unpack.Table, bgit.Refusal> = try (move s).settled(again.view_of(), again)
     let _ = try std.ReadMap.close(move again)
     Read { t: whole?, old: need }
 }
@@ -360,7 +360,7 @@ pub fn set_down(repo: git.Repo, path: str, sum: str, idx: Vec<u8>, rev: Vec<u8>)
 
 priv fn gone(id: bgit.Id) -> bgit.Refusal { bgit.Refusal { code: "damaged", message: "pieces of that history are not here, such as ${id.hex()}, so nothing was moved or written${bgit.MEND}" } }
 
-priv fn there(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, before: Vec<bgit.Id>, mut seen: Set<bgit.Id>, depth: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn there(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, before: Vec<bgit.Id>, mut seen: Set<bgit.Id>, links: std.sync.Atomic<bool>, depth: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
     if depth > 512 { fail bgit.Refusal { code: "unsupported", message: "folders are nested too deeply" } }
     if before.contains(tree) || seen.contains(tree) || bgit.bundle.hollow(tree) { return }
     try { r.expect(v, tree, bgit.vault.TREE)? } catch { bgit.Refusal { .. } => fail gone(tree) }
@@ -379,7 +379,6 @@ priv fn there(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, befo
     while at < data.len() {
         let e = bgit.compare.row(data, mut at)
         if e.end + 21 > data.len() { fail gone(tree) }
-        if (e.mode >> 12) == 14 { continue }
         let id = bgit.Id.at(data, e.end + 1)
         let known = false
         let under: Vec<bgit.Id> = []
@@ -400,7 +399,11 @@ priv fn there(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, befo
             }
         }
         if known { continue }
-        if bgit.compare.is_tree(e.mode) { there(v, mut r, id, under, mut seen, depth + 1)? } else if !v.has(id) { fail gone(id) }
+        if (e.mode >> 12) == 14 {
+            links.store(true, std.sync.Ordering.Relaxed)
+            continue
+        }
+        if bgit.compare.is_tree(e.mode) { there(v, mut r, id, under, mut seen, links, depth + 1)? } else if !v.has(id) { fail gone(id) }
     }
     let _ = seen.insert(tree)
 }
@@ -411,12 +414,19 @@ priv struct Commit {
 }
 
 pub fn whole(v: bgit.vault.Vault, common: str, tips: Vec<bgit.Id>, old: Vec<bgit.Id>) -> Set<bgit.Id> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
-    connected(v, bgit.history.cuts(common)?, tips, old)?
+    let Sure { ids, links: _ } = connected(v, bgit.history.cuts(common)?, tips, old)?
+    ids
 }
 
-pub fn connected(v: bgit.vault.Vault, cuts: Vec<bgit.Id>, tips: Vec<bgit.Id>, old: Vec<bgit.Id>) -> Set<bgit.Id> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+pub struct Sure {
+    pub ids: Set<bgit.Id>
+    pub links: bool
+}
+
+pub fn connected(v: bgit.vault.Vault, cuts: Vec<bgit.Id>, tips: Vec<bgit.Id>, old: Vec<bgit.Id>) -> Sure needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     let fresh: Set<bgit.Id> = Set.new()
-    if tips.len() == 0 { return fresh }
+    if tips.len() == 0 { return Sure { ids: fresh, links: false } }
+    let links: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let r = bgit.vault.Reader.new()
     let starts: Vec<bgit.Id> = []
     let work: Vec<Commit> = []
@@ -442,9 +452,11 @@ pub fn connected(v: bgit.vault.Vault, cuts: Vec<bgit.Id>, tips: Vec<bgit.Id>, ol
     }
     let h = bgit.history.History.new()
     if cuts.len() > 0 { h.cut(v, cuts) }
+    h.light = true
     let none = bgit.same.Same.new([], false)
     let found = bgit.choose.between(mut h, v, mut r, starts, hide, false, .None, mut none)?
     for n in found {
+        if work.len() % 512 == 0 { v.ease() }
         let id = h.id(v, n)
         if !v.has(id) { fail gone(id) }
         let _ = fresh.insert(id)
@@ -457,21 +469,23 @@ pub fn connected(v: bgit.vault.Vault, cuts: Vec<bgit.Id>, tips: Vec<bgit.Id>, ol
         let tree = bgit.names.peel(v, mut r, id, bgit.vault.TREE) catch { bgit.Refusal { .. } => fail gone(id) }
         work.push(Commit { tree, before })
     }
+    v.ease()
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-    let parts = std.tasks.run_workers(std.num.clamp(work.len() / 64 + 1, 1, std.tasks.Tasks.width())) { _n =>
-        let reader = bgit.vault.Reader.new()
+    let parts = std.tasks.run_workers(std.num.clamp(work.len() / 64 + 1, 1, std.num.min(std.tasks.Tasks.width(), 8))) { _n =>
+        let reader = bgit.vault.Reader.modest(2_097_152)
         let seen: Set<bgit.Id> = Set.new()
         let trouble: Option<bgit.Refusal> = .None
         while trouble.is_none() {
             let from = next.fetch_add(64, std.sync.Ordering.Relaxed)
             if from >= work.len() { break }
+            v.ease()
             for i in from..std.num.min(from + 64, work.len()) {
                 if trouble.is_some() { break }
-                try { there(v, mut reader, work[i].tree, work[i].before, mut seen, 0)? } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
+                try { there(v, mut reader, work[i].tree, work[i].before, mut seen, links, 0)? } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
             }
         }
         trouble
     }
     for part in move parts { if part is .Some(t) { fail t } }
-    fresh
+    Sure { ids: fresh, links: links.load(std.sync.Ordering.Relaxed) }
 }

@@ -33,9 +33,10 @@ priv struct Kit {
     made: u64
     most: u64
     room: u64
+    read: u64
 }
 
-priv fn kit() -> Kit { Kit { scratch: std.compress.deflate.InflateScratch.new(), data: [], made: 0, most: 0, room: 0 } }
+priv fn kit() -> Kit { Kit { scratch: std.compress.deflate.InflateScratch.new(), data: [], made: 0, most: 0, room: 0, read: 0 } }
 
 priv fn open_up(body: [u8], at: u64, size: u64, mut k: Kit) -> u64 fails { bgit.Refusal } {
     k.data.clear()
@@ -158,7 +159,7 @@ priv struct Frame {
 
 priv fn inflate_at(body: [u8], at: u64, mut k: Kit) fails { bgit.Refusal } {
     let h = bgit.vault.head(body, at)?
-    let _ = open_up(body, h.body, h.size, mut k)?
+    k.read += open_up(body, h.body, h.size, mut k)? + 4096
 }
 
 priv fn count_in(mut k: Kit, n: u64) fails { bgit.Refusal } {
@@ -244,7 +245,7 @@ priv fn branch(
             if line.try_pop() is .Some(f) {
                 let Frame { node: _, next: _, named: _, data, dropped: _ } = move f
                 held -= data.len()
-                if data.cap() < 4_194_304 { spare.push(move data) }
+                if data.cap() < 131_072 && spare.len() < 8 { spare.push(move data) }
             }
             continue
         }
@@ -267,7 +268,7 @@ priv fn branch(
             held += made.len()
             line.push(Frame { node: kid, next: starts[kid.to_u64()], named: more, data: made, dropped: false })
             trim(mut line, mut held, k.room)
-        } else if made.cap() < 4_194_304 {
+        } else if made.cap() < 131_072 && spare.len() < 8 {
             spare.push(move made)
         }
     }
@@ -291,7 +292,20 @@ pub struct Scan {
     large: Vec<(u64, u64)>
 }
 
-pub fn read(body: [u8]) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal } { (move scan(body)?).settled(body)? }
+priv const HANDS: u64 = 8
+priv const PACE: u64 = 8_388_608
+priv const ROOM: u64 = 33_554_432
+
+priv fn passed(map: std.ReadMap, done: std.sync.Atomic<u64>, n: u64) {
+    let before = done.fetch_add(n, std.sync.Ordering.Relaxed)
+    if before / PACE != (before + n) / PACE { let _ = try map.advise(.DontNeed) }
+}
+
+pub fn read(body: [u8]) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal } {
+    let none = std.ReadMap.empty()
+    defer std.ReadMap.close(move none) ?? ()
+    (move scan(body, none)?).settled(body, none)?
+}
 
 pub fn Scan.outside(s: Scan) -> Vec<bgit.Id> {
     let left: Set<bgit.Id> = Set.new()
@@ -311,31 +325,40 @@ pub fn Scan.add(mut s: Scan, offset: u64, crc: u32, id: bgit.Id, kind: u8) {
     s.backs.push(0)
 }
 
-pub fn Scan.settled(move s: Scan, body: [u8]) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal } {
+pub fn Scan.settled(move s: Scan, body: [u8], map: std.ReadMap) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal } {
     let Scan { t, codes, backs, names, large } = move s
-    settle(body, mut t, codes, backs, move names, large, std.sync.Semaphore.new(bgit.ROOM))?
+    settle(body, mut t, codes, backs, move names, large, std.sync.Semaphore.new(bgit.ROOM), map)?
     t
 }
 
-pub fn scan(body: [u8]) -> Scan needs { std.tasks.Tasks } fails { bgit.Refusal } {
+pub fn scan(body: [u8], map: std.ReadMap) -> Scan needs { std.tasks.Tasks } fails { bgit.Refusal } {
     let count = check_head(body)?
     let end = body.len() - 20
     let size = std.num.max((end - 12) / 512, 1_048_576)
     let many = (end - 12 + size - 1) / size
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let sums: std.sync.Mutex<[u8; 20]> = std.sync.Mutex.new([0; 20])
     let gate = std.sync.Semaphore.new(bgit.ROOM)
-    let hauls = std.tasks.run_workers(std.num.clamp(many + 1, 1, std.tasks.Tasks.width())) { w =>
+    let hauls = std.tasks.run_workers(std.num.clamp(many + 1, 1, std.num.min(std.tasks.Tasks.width(), HANDS))) { w =>
         let out: Vec<(u64, Part)> = []
         let k = kit()
         if w == 0 {
-            let sum = std.crypto.sha1(body[0..end])
-            keep_sum(sums, sum)
+            let h = std.crypto.Sha1.new()
+            let from: u64 = 0
+            while from < end {
+                let to = std.num.min(from + 4_194_304, end)
+                h.update(body[from..to])
+                passed(map, done, to - from)
+                from = to
+            }
+            keep_sum(sums, h.finish())
         }
         while true {
             let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
             if i >= many { break }
             out.push((i, read_part(body, 12 + i * size, std.num.min(12 + i * size + size, end), i == 0, gate, mut k)))
+            passed(map, done, size)
         }
         out
     }
@@ -405,7 +428,7 @@ priv fn heavy(up: Vec<u32>, codes: Vec<u8>, large: Vec<(u64, u64)>) -> Heavy {
     h
 }
 
-priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move names: Vec<(u64, bgit.Id)>, large: Vec<(u64, u64)>, gate: std.sync.Semaphore) needs { std.tasks.Tasks } fails { bgit.Refusal } {
+priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move names: Vec<(u64, bgit.Id)>, large: Vec<(u64, u64)>, gate: std.sync.Semaphore, map: std.ReadMap) needs { std.tasks.Tasks } fails { bgit.Refusal } {
     let n = t.offsets.len()
     let up: Vec<u32> = std.Vec.filled(n, NOBODY)
     let wrong: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -444,9 +467,10 @@ priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move n
     let roots: Vec<u32> = []
     for i in 0..n { if codes[i] < 5 && (starts[i] < starts[i + 1] || wait.lists.contains(t.ids[i])) { roots.push(i.to_u32()) } }
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-    let width = std.num.clamp(roots.len() / 4 + 1, 1, std.tasks.Tasks.width())
+    let width = std.num.clamp(roots.len() / 4 + 1, 1, std.num.min(std.tasks.Tasks.width(), HANDS))
     let most = std.num.max(274_877_906_944, body.len() * 2000)
-    let room = std.num.max(268_435_456, 4_294_967_296 / width)
+    let room = std.num.max(2_097_152, ROOM / width)
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let weighed = heavy(up, codes, large)
     let hauls = std.tasks.run_workers(width) { _w =>
         let k = kit()
@@ -458,6 +482,8 @@ priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move n
         while trouble.is_none() {
             let c = next.fetch_add(16, std.sync.Ordering.Relaxed)
             if c >= roots.len() { break }
+            passed(map, done, k.read)
+            k.read = 0
             for i in c..std.num.min(c + 16, roots.len()) {
                 let most_here = std.num.max(weighed.roots.lookup(roots[i].to_u64()) ?? 0, weighed.any)
                 let weight = std.num.min(most_here * 2, bgit.ROOM)

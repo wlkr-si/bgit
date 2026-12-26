@@ -82,11 +82,21 @@ priv fn link(from: str, to: str, links: bool, made: std.sync.Mutex<Vec<str>>) ne
         return
     }
     if !(std.sys.Fs.lstat(from)?.kind is .File) { fail planted(from) }
-    let _ = std.sys.Fs.copy_file(from, to)?
-    let fd = std.sys.Fs.open(to, .Read)?
-    let done: Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, .Ordered)
+    let source = std.sys.Fs.open(from, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, 0o666)?
+    let some = std.bytes.Bytes.new()
+    let done: Result<(), std.sys.IoError> = try {
+        while std.sys.Fs.read_some(source, mut some)? > 0 {
+            std.sys.Fs.write_all(fd, some.view_of())?
+            some.clear()
+        }
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
     std.sys.Fs.close_quiet(move fd)
     done?
+    let when = std.sys.FileTime.At { value: std.sys.Fs.lstat(from)?.modified }
+    std.sys.Fs.set_times(to, when, when)?
 }
 
 priv fn copy_all(a: str, b: str, under: str, links: bool, made: std.sync.Mutex<Vec<str>>) needs { std.sys.Fs, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
@@ -113,6 +123,7 @@ priv fn borrowed(objects: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Ref
 }
 
 priv fn near(there: git.Repo) -> bgit.fetch.Offer needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if bgit.cli.fetch.partial(there, bgit.config.local(there), "")? { fail no("that repository is a partial copy, which bgit does not clone; use git for this one") }
     if !(there.object_format()? is .Sha1) { fail no("that repository uses names bgit does not read; use git for this one") }
     try { bgit.names.parsed(there)? } catch { bgit.Refusal { message, .. } => fail no(message) }
     let o = bgit.fetch.Offer { head_id: bgit.names.read(there, "HEAD")?, ..bgit.fetch.Offer.new() }
@@ -422,6 +433,7 @@ priv fn work(p: Plan, made: std.sync.Mutex<Vec<str>>) -> u8 needs { std.sys.FsSy
         picked = usual.clone()
         start = o.find(usual)
     }
+    let _ = std.mem.trim_heap()
     if p.local is .Some(there) {
         if !p.shared { copy_all(there.objects_dir(), objects, "", p.links, made)? }
         if !p.shared && p.alone { for one in borrowed(there.objects_dir())? { copy_all(one, objects, "", p.links, made)? } }
@@ -445,7 +457,7 @@ priv fn work(p: Plan, made: std.sync.Mutex<Vec<str>>) -> u8 needs { std.sys.FsSy
     for t in takes { tips.push(t.id) }
     if start is .Some(id) { tips.push(id) }
     if p.local.is_none() || p.borrow.len() > 0 {
-        let checked: Result<Set<bgit.Id>, bgit.Refusal> = try bgit.fetch.connected(v, cuts, tips, [])
+        let checked: Result<bgit.fetch.Sure, bgit.Refusal> = try bgit.fetch.connected(v, cuts, tips, [])
         if checked is .Err(e) {
             if e.code != "damaged" && e.code != "missing" { fail bgit.Refusal { code: e.code.clone(), message: e.message.clone() } }
             fail fatal("remote did not send all necessary objects")

@@ -56,6 +56,7 @@ pub struct Order {
     pub tips: Vec<str> = []
     pub sure: Vec<str> = []
     pub pulling: bool = false
+    pub nested: bool = false
 }
 
 pub struct Done {
@@ -357,7 +358,7 @@ priv fn stands(repo: git.Repo, dir: str) -> str needs { std.sys.Fs } {
     if told.ends_with("/.git") { told[0..told.len() - 5].clone() } else { dir.clone() }
 }
 
-priv fn partial(repo: git.Repo, settings: str, name: str) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+pub fn partial(repo: git.Repo, settings: str, name: str) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     bgit.config.get(settings, "extensions", "partialclone").is_some() || bgit.config.get(settings, "remote.$name", "partialclonefilter").is_some() || bgit.config.yes(settings, "remote.$name", "promisor", false) || bgit.disk.list(repo.packs_dir())?.any({ e => e.name.ends_with(".promisor") })
 }
 
@@ -546,17 +547,19 @@ pub fn run_one(repo: git.Repo, given: bgit.remote.Remote, asked: Order) -> Done 
     } else { bgit.cli.deal.leave(mut road, o) }
     left = true
     defer if !keep.is_empty() { std.sys.Fs.remove(keep) ?? () }
+    let _ = std.mem.trim_heap()
     let fresh = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move fresh)
     fresh.asked = v.asked
     let _ = first
     let tips: Vec<bgit.Id> = []
     for t in takes { tips.push(t.id) }
-    let sure: Result<Set<bgit.Id>, bgit.Refusal> = try bgit.fetch.connected(fresh, cuts, tips, if limited { [] } else { mine.clone() })
+    let sure: Result<bgit.fetch.Sure, bgit.Refusal> = try bgit.fetch.connected(fresh, cuts, tips, if limited { [] } else { mine.clone() })
     if sure is .Err(e) {
         if e.code != "damaged" && e.code != "missing" { fail bgit.Refusal { code: e.code.clone(), message: e.message.clone() } }
         fail bgit.Refusal { code: "error", message: "${bgit.remote.plain_url(url)} did not send all necessary objects" }
     }
+    if q.nested && sure is .Ok(all) { if all.links { fail no("what was fetched moves a submodule that is checked out here, and git would fetch into it too; add --no-recurse-submodules, or use git for this one") } }
     if limited && !q.dry { bgit.cli.settle.shallow(repo, cuts)? }
     if near {
         let extra = near_tags(o, had, fresh, takes)
@@ -772,12 +775,15 @@ priv fn follow_head(repo: git.Repo, settings: str, m: bgit.remote.Remote, o: bgi
     bgit.cli.commit.log_move(repo, name, old, id, who, when, "fetch")?
 }
 
-priv fn has_modules(repo: git.Repo) -> bool needs { std.sys.Fs } {
-    if !repo.root.is_empty() && (std.sys.Fs.exists("${repo.root}/.gitmodules") ?? true) { return true }
-    std.sys.Fs.exists("${repo.common_dir}/modules") ?? true
+pub fn has_modules(repo: git.Repo) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    if bgit.disk.list("${repo.common_dir}/modules")?.len() > 0 { return true }
+    if repo.root.is_empty() { return false }
+    let x = bgit.index.read(repo.git_dir)?
+    for i in 0..x.entries.len() { if x.entries[i].mode == bgit.index.LINK && (std.sys.Fs.exists("${repo.root}/${std.text.from_utf8_lossy(x.path(i))}/.git") ?? true) { return true } }
+    false
 }
 
-pub fn alone(repo: git.Repo, settings: str, said: bgit.cli.words.Read) needs { std.sys.Fs } fails { bgit.Refusal } {
+pub fn alone(repo: git.Repo, settings: str, said: bgit.cli.words.Read) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     let how = "on-demand"
     if bgit.config.get(settings, "submodule", "recurse") is .Some(v) { how = if bgit.config.truth(v) == .Some(true) { "yes" } else { "no" } }
     if bgit.config.get(settings, "fetch", "recursesubmodules") is .Some(v) { how = std.text.lower(v) }
@@ -786,7 +792,10 @@ pub fn alone(repo: git.Repo, settings: str, said: bgit.cli.words.Read) needs { s
         if one.0 == "--no-recurse-submodules" { how = "no" }
     }
     if switched(said, "--porcelain", "--no-porcelain") == .Some(true) && said.flags.any({ f => f.0 == "--recurse-submodules" && f.1 != "no" }) && how != "no" { fail fatal("options '--porcelain' and '--recurse-submodules' cannot be used together") }
-    if how == "on-demand" || how == "yes" || bgit.config.truth(how) == .Some(true) { if has_modules(repo) { fail no("this repository has submodules, which bgit does not fetch into; add --no-recurse-submodules, or use git for this one") } } else if bgit.config.truth(how) != .Some(false) { fail fatal("bad recurse-submodules argument: $how") }
+    if how == "on-demand" { return has_modules(repo)? }
+    let .Some(yes) = bgit.config.truth(how) else { fail fatal("bad recurse-submodules argument: $how") }
+    if yes && has_modules(repo)? { fail no("this repository has submodules, which bgit does not fetch into; add --no-recurse-submodules, or use git for this one") }
+    false
 }
 
 pub fn level(said: bgit.cli.words.Read) -> i64 {
@@ -960,8 +969,9 @@ pub fn run(at: bgit.cli.look.Where, args: [str], loud: bool) -> u8 needs { std.s
     let repo = at.repo
     let said = bgit.cli.words.read("fetch", args)?
     let settings = bgit.config.all(repo)
-    alone(repo, settings, said)?
+    let nested = alone(repo, settings, said)?
     let q = order(settings, said, "fetch${if args.len() > 0 { " " } else { "" }}${std.text.join(args.to_vec(), " ")}", at.wide, loud)?
+    q.nested = nested
     let words = said.words.clone()
     let all = switched(said, "--all", "--no-all") ?? (words.len() == 0 && !said.has("--multiple") && bgit.config.yes(settings, "fetch", "all", false))
     let names: Vec<str> = []
