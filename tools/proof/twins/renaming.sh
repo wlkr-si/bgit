@@ -46,15 +46,13 @@ $G branch -M zz
 === check M-packed state
 seed; git branch -q other; echo n > f; git commit -qam n; git pack-refs --all; $G branch -M other 2>&1; git gc -q; [ $? = 0 ] && echo rc=0 || echo rc=bad
 
-=== refuse M-into-folder
-seed; git branch -q other; echo n > f; git commit -qam n
---- then
-$G branch -M other other/deep
+=== check M-into-folder state
+{ seed; git branch -q other; echo n > f; git commit -qam n; } >/dev/null 2>&1
+$G branch -M other other/deep 2>&1; echo rc=$?
 
-=== refuse M-folder-to-parent
-seed; git branch -q other; echo n > f; git commit -qam n; git branch a/b
---- then
-$G branch -M a/b a
+=== check M-folder-to-parent state
+{ seed; git branch -q other; echo n > f; git commit -qam n; git branch a/b; } >/dev/null 2>&1
+$G branch -M a/b a 2>&1; echo rc=$?
 
 === refuse M-under-taken
 seed; git branch -q other; echo n > f; git commit -qam n; git branch a

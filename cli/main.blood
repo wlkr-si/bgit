@@ -168,6 +168,11 @@ priv fn quoting(folder: str) -> bool needs { std.sys.Fs, std.sys.Env } {
 }
 
 pub fn sorry(code: str, message: str, json: bool) -> u8 needs { std.sys.Stdio } {
+    if code == "pipe" { return exit_of(code) }
+    if !json && (code == "stopped" || (code == "fatal" && message.starts_with("fatal: "))) {
+        std.sys.Stdio.eprintln(if message.ends_with("\n") { message[0..message.len() - 1].clone() } else { message })
+        return exit_of(code)
+    }
     if json { std.sys.Stdio.write_out("${std.json.encode(Sorry { error: Trouble { code: code.clone(), message: message.clone() } })}\n") ?? () }
     if code == "told" { return 128 }
     if code == "fatal" || code == "fatal1" || code == "error" {
@@ -370,7 +375,7 @@ pub fn main() -> u8 {
         for b in seed { word.push("${b % 10}${b / 10 % 10}") }
         if word.is_empty() { word = "${std.sys.Fs.temp_seed("run").1}" }
         let named = std.sys.Env.hostname() ?? "unknown"
-        provide { bgit.mark.Mark.At(bgit.mark.told(named, word)) } {
+        provide { bgit.mark.Mark.At(bgit.mark.told(named, word), move bgit.mark.none(), move std.sync.Atomic.new(false)) } {
             let words = std.os.args()
             let page = try { bgit.cli.front.read(mut words)? } catch { bgit.Refusal { code, message } => return sorry(code, message, words.any({ a => a == "--json" })) }
             try { bgit.cli.front.expand(mut words)? } catch { bgit.Refusal { code, message } => return sorry(code, message, words.any({ a => a == "--json" })) }
@@ -385,7 +390,7 @@ pub fn main() -> u8 {
             let json = words.any({ a => a == "--json" })
             words = try { bgit.cli.words.settled(words)? } catch { bgit.Refusal { code, message } => return sorry(code, message, json) }
             if page && paged(words) is .Some(code) { return code }
-            if locked_in(words) is .Some(common) { provide { std.sys.Env.Snapshot } { return guarded(common, words, json) } }
+            if writes(words) { provide { std.sys.Env.Snapshot } { return guarded(words, json) } }
             if as_git(words, json) is .Some(code) { return code }
             match try cli.parse<Command>(words) {
                 .Err(usage) => if json && usage.code != 0 { sorry("usage", usage.message.trim(), true) } else { cli.report(usage) },
@@ -428,17 +433,9 @@ priv fn writing(words: Vec<str>, json: bool) -> u8 needs { bgit.cli.front.Moves,
     }
 }
 
-priv fn locked_in(words: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let verb = words[0].clone()
-    if !["add", "fetch", "push", "pull", "switch", "checkout", "restore", "branch", "gc", "init", "save", "send", "receive", "recover"].any({ w => w == verb }) { return .None }
-    let asked = bgit.cli.words.read(verb, words[1..words.len()]) catch { bgit.Refusal { .. } => return .None }
-    let at = if verb == "init" && asked.words.len() > 0 { asked.words[0].clone() } else { asked.value("--folder") ?? "." }
-    let found: Option<git.Repo> = try bgit.house.find(at)
-    let .Some(repo) = found else { return .None }
-    .Some(repo.common_dir.clone())
-}
+priv fn writes(words: Vec<str>) -> bool { ["add", "clone", "commit", "fetch", "push", "pull", "switch", "checkout", "restore", "branch", "gc", "init", "save", "send", "receive", "recover"].any({ w => w == words[0] }) }
 
-priv fn guarded(common: str, words: Vec<str>, json: bool) -> u8 needs { bgit.cli.front.Moves, bgit.cli.look.Screen, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } {
+priv fn guarded(words: Vec<str>, json: bool) -> u8 needs { bgit.cli.front.Moves, bgit.cli.look.Screen, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } {
     let watch = std.sys.Signals.open([.Int, .Term, .Hup, .Quit, .Usr1]) catch { std.sys.IoError { .. } => return writing(words, json) }
     let late = std.sys.Signals.open([.Usr1]) catch { std.sys.IoError { .. } => {
         std.sys.SignalWatcher.close(move watch) ?? ()
@@ -453,16 +450,13 @@ priv fn guarded(common: str, words: Vec<str>, json: bool) -> u8 needs { bgit.cli
             bgit.cli.stop.wake()
             c
         }
-        let stop = bgit.cli.stop.until(common, watch, done)
+        let stop = bgit.cli.stop.until(watch, done)
         if stop is .Some(sig) {
-            let shut = bgit.refs.let_go(common)
+            bgit.mark.Mark.halt()
             std.sys.SignalWatcher.close(move watch) ?? ()
             bgit.cli.stop.raise(sig)
-            match move shut {
-                .Some(fd) => std.sys.Fs.close_quiet(move fd),
-                .None => {},
-            }
         } else {
+            bgit.mark.Mark.halt()
             std.sys.SignalWatcher.close(move watch) ?? ()
         }
         code = job.join_ok()

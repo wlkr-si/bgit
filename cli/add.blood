@@ -3,7 +3,7 @@ namespace bgit.cli.add
 pub struct Desk {
     pub index: bgit.index.Index
     pub cache: bgit.tree.Cache
-    pub lock: str
+    pub lock: Option<bgit.lock.Lock> = .None
 }
 
 priv fn bad(message: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: message.clone() } }
@@ -11,25 +11,39 @@ priv fn bad(message: str) -> bgit.Refusal { bgit.Refusal { code: "usage", messag
 pub fn desk(repo: git.Repo) -> Desk needs { std.sys.Fs } fails { bgit.Refusal } {
     let index = bgit.index.read(repo.git_dir)?
     let cache = bgit.tree.Cache.read(index.cache)
-    Desk { index, cache, lock: "" }
+    Desk { index, cache }
 }
 
-pub fn take(repo: git.Repo, held: std.os.Fd) -> Desk needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    let lock = bgit.stage.claim(repo, held)?
-    errdefer bgit.refs.unlock(held, lock)
+pub fn take(repo: git.Repo) -> Desk needs { std.sys.Fs, std.sys.Env, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let lock = bgit.lock.take("${repo.git_dir}/index")?
+    errdefer lock.drop()
     let d = desk(repo)?
-    d.lock = lock.clone()
+    let sparse = bgit.state.returning(bgit.config.all(repo))
+    for i in 0..d.index.entries.len() { if sparse && d.index.entries[i].skipped() && !bgit.state.away(d.index.entries[i], "${repo.root}/${std.text.from_utf8_lossy(d.index.path(i))}", true) { d.index.entries[i].extra = d.index.entries[i].extra & 0xBFFF } }
+    d.lock = .Some(move lock)
     d
 }
 
-pub fn give(repo: git.Repo, held: std.os.Fd, mut d: Desk) needs { std.sys.Fs, bgit.mark.Mark, std.sys.FsSys, std.sys.Env } fails { bgit.Refusal, std.sys.IoError } {
-    let lock = d.lock.clone()
-    d.lock = ""
-    errdefer bgit.refs.unlock(held, lock)
-    bgit.stage.publish(repo, lock, mut d.index, d.cache)?
+pub fn give(repo: git.Repo, mut d: Desk, files: bool) needs { std.sys.Fs, bgit.mark.Mark, std.sys.FsSys, std.sys.Env, std.sys.Process } fails { bgit.Refusal, std.sys.IoError } {
+    fill(repo, mut d)?
+    let .Some(lock) = std.mem.take(mut d.lock) else { return }
+    errdefer lock.drop()
+    lock.land()?
+    let _ = bgit.cli.hook.run(repo, "post-index-change", [if files { "1" } else { "0" }, "0"])?
 }
 
-pub fn leave(held: std.os.Fd, d: Desk) needs { std.sys.Fs, bgit.mark.Mark } { if !d.lock.is_empty() { bgit.refs.unlock(held, d.lock) } }
+pub fn fill(repo: git.Repo, mut d: Desk) needs { std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { bgit.Refusal, std.sys.IoError } {
+    let .Some(lock) = d.lock else { return }
+    bgit.stage.fill(repo, lock, mut d.index, d.cache)?
+}
+
+pub fn land(repo: git.Repo, mut d: Desk) needs { std.sys.Fs, bgit.mark.Mark, std.sys.Env, std.sys.Process } fails { bgit.Refusal, std.sys.IoError } {
+    let .Some(lock) = std.mem.take(mut d.lock) else { return }
+    lock.land()?
+    let _ = bgit.cli.hook.run(repo, "post-index-change", ["0", "0"])?
+}
+
+pub fn Desk.leave(d: Desk) needs { bgit.mark.Mark } { if d.lock is .Some(l) { l.drop() } }
 
 priv fn unruled(root: str, x: bgit.index.Index) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: Vec<Vec<u8>> = []
@@ -57,11 +71,13 @@ pub fn update(repo: git.Repo, v: bgit.vault.Vault, mut d: Desk) needs { std.sys.
     seeing.habits.spare = bgit.plant.books(v, d.index, unruled(repo.root, d.index)?)?
     let found = bgit.state.look(repo.root, d.index, .None, seeing)
     found.sound()?
+    let rules = bgit.sparse.read(repo)?
     let paths: Vec<Vec<u8>> = []
     let gone: Vec<Vec<u8>> = []
     for l in found.local {
         let path: Vec<u8> = []
         path.push_bytes(d.index.path(l.entry.to_u64()))
+        if !rules.has(path) { continue }
         if l.what == 'D' { gone.push(path) } else { paths.push(path) }
     }
     let last: Vec<u8> = []
@@ -71,8 +87,8 @@ pub fn update(repo: git.Repo, v: bgit.vault.Vault, mut d: Desk) needs { std.sys.
         last.push_bytes(d.index.path(i))
         if standing(repo.root, last)? { paths.push(last.clone()) } else { gone.push(last.clone()) }
     }
+    let _ = bgit.stage.redate(repo.root, mut d.index, bgit.stage.seen(d.index, found))
     if paths.len() > 0 || gone.len() > 0 { put(repo, v, mut d, paths, gone)? }
-    bgit.stage.smudge(repo, mut d.index)
 }
 
 priv fn bytes(s: str) -> Vec<u8> {
@@ -81,15 +97,19 @@ priv fn bytes(s: str) -> Vec<u8> {
     out
 }
 
-pub fn put(repo: git.Repo, v: bgit.vault.Vault, mut d: Desk, paths: Vec<Vec<u8>>, gone: Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    let edits: Vec<bgit.stage.Edit> = []
-    for path in gone { edits.push(.Cut { path: path.clone() }) }
+pub fn edits(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, paths: Vec<Vec<u8>>, gone: Vec<Vec<u8>>) -> Vec<bgit.stage.Edit> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let out: Vec<bgit.stage.Edit> = []
+    for path in gone { out.push(.Cut { path: path.clone() }) }
     let modes = bgit.config.yes(bgit.config.all(repo), "core", "filemode", true)
-    for fresh in move bgit.stage.gather(repo, v, d.index, paths, gone)? {
-        if !modes && (fresh.mode >> 12) == 8 { fresh.mode = if d.index.ours(fresh.path) is .Some(e) && (e.mode >> 12) == 8 { e.mode } else { 0o100644 } }
-        edits.push(.Put { fresh })
+    for fresh in move bgit.stage.gather(repo, v, x, paths, gone)? {
+        if !modes && (fresh.mode >> 12) == 8 { fresh.mode = if x.ours(fresh.path) is .Some(e) && (e.mode >> 12) == 8 { e.mode } else { 0o100644 } }
+        out.push(.Put { fresh })
     }
-    d.index = bgit.stage.apply(d.index, move edits, mut d.cache)
+    out
+}
+
+pub fn put(repo: git.Repo, v: bgit.vault.Vault, mut d: Desk, paths: Vec<Vec<u8>>, gone: Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    d.index = bgit.stage.apply(d.index, move edits(repo, v, d.index, paths, gone)?, mut d.cache)
 }
 
 priv fn folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }
@@ -196,6 +216,11 @@ pub fn advise(set: str, text: str) needs { std.sys.Env, std.sys.Stdio } {
     for line in text.split("\n") { std.sys.Stdio.eprintln(if line.starts_with("hint:") { "\x1b[33m$line\x1b[m" } else { line.clone() }) }
 }
 
+pub fn hinted(repo: git.Repo, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if text.is_empty() { return }
+    advise(bgit.config.all(repo), if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text })
+}
+
 priv fn advised(repo: git.Repo, key: str) -> bool needs { std.sys.Fs, std.sys.Env } { bgit.config.yes(bgit.config.all(repo), "advice", key, true) }
 
 priv fn embedded(repo: git.Repo, list: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
@@ -226,6 +251,7 @@ priv fn refused(repo: git.Repo, mut list: Vec<str>) needs { std.sys.Fs, std.sys.
 }
 
 pub struct Swept {
+    pub dated: Vec<bgit.stage.Seen>
     pub paths: Vec<Vec<u8>>
     pub gone: Vec<Vec<u8>>
     pub had: Set<Vec<u8>>
@@ -296,11 +322,67 @@ pub fn sweep(repo: git.Repo, x: bgit.index.Index, shared: bgit.state.Shared, onl
             }
         }
     }
-    if bgit.cli.switch.sparse(repo) && paths.any({ p => x.find(p).is_none() }) { fail bgit.Refusal { code: "unsupported", message: "this is a sparse checkout, where bgit cannot tell which new files belong; nothing was staged, use git for this one" } }
-    Swept { paths, gone, had, inner, nested, odd }
+    let dated = bgit.stage.seen(x, found)
+    dated.retain { one => specs.has(one.path) }
+    Swept { dated, paths, gone, had, inner, nested, odd }
 }
 
-pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+pub struct Kept {
+    pub loose: Vec<str>
+    pub known: Vec<str>
+}
+
+pub fn within_reach(repo: git.Repo, x: bgit.index.Index, mut paths: Vec<Vec<u8>>, mut gone: Vec<Vec<u8>>) -> Kept needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let out = Kept { loose: [], known: [] }
+    let rules = bgit.sparse.read(repo)?
+    if !rules.on { return out }
+    let some: Vec<Vec<u8>> = []
+    for path in paths {
+        if rules.has(path) { some.push(path.clone()) } else if x.find(path).is_none() { out.loose.push(std.text.from_utf8_lossy(path)) } else { out.known.push(std.text.from_utf8_lossy(path)) }
+    }
+    paths = move some
+    gone.retain { path => rules.has(path) }
+    out
+}
+
+priv fn beyond(repo: git.Repo, list: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let text = "The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout definition, so will not be\nupdated in the index:"
+    for name in list { text.push("\n$name") }
+    if advised(repo, "updatesparsepath") { text.push("\nhint: If you intend to update such entries, try one of the following:\nhint: * Use the --sparse option.\nhint: * Disable or modify the sparsity rules.\nhint: Disable this message with \"git config set advice.updateSparsePath false\"") }
+    advise(bgit.config.all(repo), text)
+}
+
+priv fn promised(repo: git.Repo, paths: Vec<Vec<u8>>, gone: Vec<Vec<u8>>) -> Vec<bgit.stage.Edit> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal, std.sys.IoError } {
+    let out: Vec<bgit.stage.Edit> = []
+    for path in gone { out.push(.Cut { path: path.clone() }) }
+    let modes = bgit.config.yes(bgit.config.all(repo), "core", "filemode", true)
+    for path in paths {
+        let name = std.text.from_utf8_lossy(path)
+        let st = std.sys.Fs.lstat("${repo.root}/$name")?
+        if st.kind is .Dir { fail bgit.Refusal { code: "refused", message: "$name is a repository of its own; use git for this one" } }
+        if !bgit.look.safe_path(path) { fail bgit.Refusal { code: "refused", message: "Git will not store anything called $name, so nothing was staged" } }
+        let mode = bgit.state.mode_of(st)
+        out.push(.Put { fresh: bgit.stage.Fresh { path: path.clone(), id: bgit.Id.hash_of("blob", []), mode: if !modes && mode == 0o100755 { 0o100644 } else { mode }, st: std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }, extra: 0x2000 } })
+    }
+    out
+}
+
+priv fn turned(repo: git.Repo, mut d: Desk, specs: bgit.spec.Specs, bit: str, broad: bool) -> bool needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let rules = bgit.sparse.read(repo)?
+    let want: u32 = if bit == "+x" { 0o100755 } else { 0o100644 }
+    let any = false
+    for i in 0..d.index.entries.len() {
+        let e = d.index.entries[i]
+        if !specs.has(d.index.path(i)) || e.stage() != 0 || e.mode == want || (!broad && (e.skipped() || !rules.has(d.index.path(i)))) { continue }
+        if (e.mode >> 12) != 8 { fail bgit.Refusal { code: "refused", message: "${std.text.from_utf8_lossy(d.index.path(i))} is not an ordinary file, so $bit means nothing for it and nothing was staged" } }
+        d.index.entries[i].mode = want
+        d.cache.spoil(d.index.path(i))
+        any = true
+    }
+    any
+}
+
+pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
     if repo.root.is_empty() { fail bad(bgit.cli.front.nowhere(repo)) }
     let asked = bgit.cli.words.read("add", args)?
@@ -309,8 +391,19 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
     let dry = asked.has("-n")
     let loud = asked.has("-v")
     let force = asked.has("-f")
+    let broad = asked.has("--sparse")
+    let intent = asked.has("-N")
+    let bit = asked.value("--chmod") ?? ""
+    if asked.has("--ignore-missing") && !dry { fail bad("--ignore-missing goes only with --dry-run") }
+    let lax = bgit.config.get(bgit.config.all(repo), "add", "ignoreerrors") ?? (bgit.config.get(bgit.config.all(repo), "add", "ignore-errors") ?? "false")
+    if bgit.config.truth(lax) != .Some(false) { fail bgit.Refusal { code: "unsupported", message: "add.ignoreErrors is set, which bgit does not follow; use git for this one" } }
     let specs = bgit.spec.Specs.new()
-    for w in asked.words { specs.add(repo.prefix, w)? }
+    let words = asked.words.clone()
+    if bgit.cli.paths.given(asked)? is .Some(more) {
+        if words.len() > 0 { fail bad("--pathspec-from-file and names on the command line do not go together") }
+        words = more.clone()
+    }
+    for w in words { specs.add(repo.prefix, w)? }
     if specs.items.len() == 0 {
         if !everything && !only_known {
             std.sys.Stdio.eprintln("Nothing specified, nothing added.")
@@ -321,28 +414,48 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
     }
     let shared = bgit.state.shared(repo)
     if !only_known && !force { bgit.state.guessing(shared, "nothing was staged")? }
-    let held = if dry { std.sys.Fs.open(repo.common_dir, .Read)? } else { bgit.refs.hold(repo)? }
-    defer std.sys.Fs.close_quiet(move held)
-    let had = bgit.guard.holding(repo.packs_dir())
-    defer bgit.guard.release(repo.packs_dir(), had)
-    if !dry { bgit.refs.begin(held)? }
     let v = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move v)
-    let d = if dry { desk(repo)? } else { take(repo, held)? }
-    defer leave(held, d)
+    let d = if dry { desk(repo)? } else { take(repo)? }
+    defer d.leave()
     folder_only(repo.root, d.index, specs)?
     within(repo.root, d.index, specs)?
     shared.habits.spare = bgit.plant.books(v, d.index, unruled(repo.root, d.index)?)?
     if !specs.every && !specs.globbed() && specs.items.all({ one => std.bytes.of_str(one.text).view_of().all({ c => c < 128 }) }) {
         for one in specs.items { shared.reach.push(if shared.fold { std.text.ascii_lower_str(one.text) } else { one.text.clone() }) }
     }
-    let Swept { paths, gone, had, inner, nested, odd } = sweep(repo, d.index, shared, only_known, specs)?
+    let Swept { dated, paths, gone, had, inner, nested, odd } = sweep(repo, d.index, shared, only_known, specs)?
+    let far = if broad { Kept { loose: [], known: [] } } else { within_reach(repo, d.index, mut paths, mut gone)? }
+    let rules = bgit.sparse.read(repo)?
+    let sparse = bgit.state.returning(bgit.config.all(repo))
+    let passed: Vec<str> = []
     if odd.len() > 0 { fail bgit.Refusal { code: "unsupported", message: bgit.state.unspeakable(odd[0]) } }
+    if asked.has("--ignore-removal") {
+        for one in specs.items { if gone.any({ g => g.view_of().eq(one.text) && d.index.find(g) is .Some(k) && d.index.entries[k].stage() != 0 }) { fail bgit.Refusal { code: "not-found", message: "${one.text} has a conflict and is not here, so there is nothing to add" } } }
+        gone = []
+    }
+    if intent { paths.retain { p => d.index.find(p).is_none() } }
     if force && !only_known { for one in forced(repo.root, d.index, specs)? { if had.insert(one.clone()) { paths.push(one.clone()) } } }
     if shared.compose && paths.any({ p => bgit.state.apart(p) && d.index.find(p).is_none() }) { fail bgit.Refusal { code: "unsupported", message: "a new file name is spelled with separate accent marks, which Git joins into one letter; nothing was staged, use git for this one" } }
     let ignored: Vec<str> = []
-    for one in specs.items {
+    for n in 0..specs.items.len() {
+        let one: view bgit.spec.Spec = specs.items[n]
         let w = one.text.clone()
+        if !broad && !paths.any({ p => one.has(p) }) && !gone.any({ p => one.has(p) }) {
+            let near = false
+            let beyond_it = false
+            for k in 0..d.index.entries.len() {
+                if !one.has(d.index.path(k)) { continue }
+                if (!asked.has("--refresh") && !rules.has(d.index.path(k))) || bgit.state.away(d.index.entries[k], "${repo.root}/${std.text.from_utf8_lossy(d.index.path(k))}", sparse) { beyond_it = true } else {
+                    near = true
+                    break
+                }
+            }
+            if beyond_it && !near {
+                passed.push(words[n].clone())
+                continue
+            }
+        }
         if w.is_empty() {
             if only_known && d.index.entries.len() == 0 { fail bgit.Refusal { code: "not-found", message: "nothing here is known to Git yet" } }
             continue
@@ -363,7 +476,6 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
                 for k in 0..d.index.entries.len() {
                     let known = std.text.from_utf8_lossy(d.index.path(k))
                     if std.text.lower(known) == std.text.lower(w) {
-                        if !dry { bgit.refs.finish(held)? }
                         fail bgit.Refusal { code: "refused", message: "Git has $w as $known; name it that way" }
                     }
                 }
@@ -374,13 +486,14 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
             }
             if folder && !only_known { continue }
         }
-        if !dry { bgit.refs.finish(held)? }
+        if asked.has("--ignore-missing") {
+            if bgit.state.shut_out(repo.root, shared, w) is .Some(name) { ignored.push(name) }
+            continue
+        }
         fail bgit.Refusal { code: "not-found", message: if only_known { "nothing Git knows matches '$w'" } else { "nothing here matches '$w'" } }
     }
     let refusing = ignored.len() > 0
-    if refusing { refused(repo, mut ignored) }
-    embedded(repo, inner)
-    let status: u8 = if refusing { 1 } else { 0 }
+    let status: u8 = if refusing || passed.len() > 0 || far.loose.len() > 0 { 1 } else { 0 }
     let said: Vec<u8> = []
     if dry || loud {
         let lines: Vec<(Vec<u8>, bool)> = []
@@ -399,15 +512,23 @@ pub fn run(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.s
         }
         said = move out
     }
-    if dry {
-        std.sys.Stdio.write_out(said)?
-        return status
+    if dry && !bit.is_empty() {
+        let copy = desk(repo)?
+        let _ = turned(repo, mut copy, specs, bit, broad)?
+        for p in paths { if specs.has(p) && !(std.sys.Fs.lstat("${repo.root}/${std.text.from_utf8_lossy(p)}")?.kind is .File) { fail bgit.Refusal { code: "refused", message: "${std.text.from_utf8_lossy(p)} is not an ordinary file, so $bit means nothing for it" } } }
     }
-    if paths.len() > 0 || gone.len() > 0 {
-        put(repo, v, mut d, paths, gone)?
-        give(repo, held, mut d)?
+    if !dry {
+        let touched = bgit.stage.redate(repo.root, mut d.index, dated)
+        let only_dates = asked.has("--refresh")
+        if intent { bgit.stow.loose(repo, [bgit.stow.Item { kind: bgit.vault.BLOB, id: bgit.Id.hash_of("blob", []), data: [] }])? }
+        if intent { d.index = bgit.stage.apply(d.index, move promised(repo, paths, gone)?, mut d.cache) } else if !only_dates && (paths.len() > 0 || gone.len() > 0) { put(repo, v, mut d, paths, gone)? }
+        let flipped = !bit.is_empty() && turned(repo, mut d, specs, bit, broad)?
+        if touched || flipped || (!only_dates && (paths.len() > 0 || gone.len() > 0)) { give(repo, mut d, false)? }
     }
-    std.sys.Stdio.write_out(said)?
-    bgit.refs.finish(held)?
+    if refusing { refused(repo, mut ignored) }
+    embedded(repo, inner)
+    if passed.len() > 0 { beyond(repo, passed) }
+    if far.loose.len() > 0 { beyond(repo, far.loose) }
+    bgit.out.put(said)?
     status
 }

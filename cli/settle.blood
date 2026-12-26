@@ -9,41 +9,6 @@ pub struct Step {
 
 priv const MANY: u64 = 16
 
-priv fn above(name: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for i in 0..name.len() { if name.byte(i) == '/' { out.push(name[0..i].clone()) } }
-    out
-}
-
-priv fn logged(repo: git.Repo, settings: str, name: str) -> bool needs { std.sys.Fs } {
-    if std.sys.Fs.exists("${repo.common_dir}/logs/$name") ?? false { return try { std.sys.Fs.stat("${repo.common_dir}/logs/$name")?.kind is .File } catch { std.sys.IoError { .. } => false } }
-    let how = std.text.lower(bgit.config.get(settings, "core", "logallrefupdates") ?? "")
-    if how == "always" { return true }
-    if how.is_empty() { if repo.root.is_empty() { return false } } else if bgit.config.truth(how) != .Some(true) { return false }
-    name.starts_with("refs/heads/") || name.starts_with("refs/remotes/") || name.starts_with("refs/notes/")
-}
-
-priv fn line(s: Step, who: str, when: str) -> Vec<u8> {
-    let out: Vec<u8> = []
-    (s.old ?? bgit.NONE).push_hex(mut out, 40)
-    out.push(' ')
-    (s.new ?? bgit.NONE).push_hex(mut out, 40)
-    out.push_str(" $who $when\t${s.about.replace("\n", " ").trim()}\n")
-    out
-}
-
-priv fn oid(id: Option<bgit.Id>) -> Option<git.Oid> { if id is .Some(x) { .Some(x.oid()) } else { .None } }
-
-priv fn forget_log(repo: git.Repo, name: str) needs { std.sys.Fs } {
-    std.sys.Fs.remove("${repo.common_dir}/logs/$name") ?? ()
-    let up = above(name)
-    while up.len() > 3 {
-        let folder = up.pop() catch { NotFound => break }
-        let gone: Option<()> = try std.sys.Fs.remove("${repo.common_dir}/logs/$folder")
-        if gone is .None { break }
-    }
-}
-
 pub const CROWDED: str = "crowded"
 
 priv fn settled(repo: git.Repo, name: str) -> str needs { std.sys.Fs } {
@@ -56,76 +21,110 @@ priv fn settled(repo: git.Repo, name: str) -> str needs { std.sys.Fs } {
     at
 }
 
-pub fn move_refs(repo: git.Repo, given: Vec<Step>, who: str, when: str, together: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let steps: Vec<Step> = []
-    let wrong: Vec<str> = []
-    for s in given {
-        let real = if s.new.is_some() { settled(repo, s.name) } else { s.name.clone() }
-        let twice = real != s.name && given.any({ o => o.name == real && o.new.is_some() })
-        steps.push(Step { name: real, old: s.old, new: if twice { s.old } else { s.new }, about: s.about.clone() })
-        wrong.push("")
+priv fn change(s: Step) -> bgit.refs.Change { bgit.refs.Change { name: s.name.clone(), old: .Some(s.old), new: s.new, itself: s.new.is_none(), about: s.about.clone() } }
+
+priv fn reason(repo: git.Repo, s: Step, e: bgit.Refusal) -> str needs { std.sys.Fs } {
+    if e.code == "busy" { return "cannot lock ref '${s.name}': Unable to create '${repo.common_dir}/${s.name}.lock': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale" }
+    if e.message.ends_with(" a folder of the other") || e.message.contains(" is a folder that is not empty, so ") { return CROWDED.clone() }
+    let found: Option<Option<bgit.Id>> = try bgit.names.read(repo, s.name)
+    if found is .Some(now) && now != s.old {
+        if now is .Some(id) { if s.old is .Some(old) { return "cannot lock ref '${s.name}': is at ${id.hex()} but expected ${old.hex()}" } }
+        return "cannot lock ref '${s.name}': ${if now.is_some() { "reference already exists" } else { "unable to resolve reference '${s.name}'" }}"
     }
-    if steps.len() == 0 { return wrong }
-    let settings = bgit.config.all(repo)
-    let held = bgit.refs.hold(repo)?
-    defer std.sys.Fs.close_quiet(move held)
+    e.message.clone()
+}
+
+priv fn tried(repo: git.Repo, s: Step, who: str, go: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } {
+    try {
+        let r = bgit.refs.reserve(repo, who, [change(s)])?
+        if go { r.land()? } else { r.drop() }
+        ""
+    } catch {
+        bgit.Refusal { code, message } => reason(repo, s, bgit.Refusal { code, message }),
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}",
+    }
+}
+
+priv fn crowd(repo: git.Repo, steps: Vec<Step>) -> Set<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Set<str> = Set.new()
     let names: Set<str> = Set.new()
-    let folders: Map<str, u64> = Map.new()
-    let seen = bgit.refs.Listed { dirs: Set.new(), entries: Set.new() }
-    let going: Set<str> = Set.new()
-    for s in steps { if s.new.is_none() { let _ = going.insert(s.name.clone()) } }
+    let folders: Set<str> = Set.new()
     for one in bgit.names.all(repo, "refs/")? {
-        if going.contains(one.name) { continue }
+        for f in above(one.name) { let _ = folders.insert(f.clone()) }
         let _ = names.insert(one.name.clone())
-        for f in above(one.name) { folders.insert(f.clone(), 1) }
     }
-    for i in 0..steps.len() {
-        if steps[i].new.is_none() || names.contains(steps[i].name) { continue }
-        let name = steps[i].name.clone()
-        if folders.contains(name) || above(name).any({ f => names.contains(f) }) || !bgit.refs.spelled_in(repo, name, mut seen)? {
-            wrong[i] = CROWDED.clone()
+    for s in steps {
+        if s.new.is_none() || names.contains(s.name) { continue }
+        if folders.contains(s.name) || above(s.name).any({ f => names.contains(f) }) {
+            let _ = out.insert(s.name.clone())
             continue
         }
-        let _ = names.insert(name.clone())
-        for f in above(name) { folders.insert(f.clone(), 1) }
+        let _ = names.insert(s.name.clone())
+        for f in above(s.name) { let _ = folders.insert(f.clone()) }
     }
-    if together && wrong.any({ w => !w.is_empty() }) { return wrong }
-    bgit.refs.begin(held)?
-    let gone: Vec<(str, git.Oid)> = []
-    for s in steps { if s.new.is_none() && s.old is .Some(was) { gone.push((s.name.clone(), was.oid())) } }
-    if gone.len() >= MANY { bgit.refs.drop_many(repo, held, gone.clone())? } else { for one in gone { bgit.refs.put(repo, held, one.0, .Some(one.1), .None)? } }
-    for one in gone { forget_log(repo, one.0) }
-    let fresh: Vec<(str, git.Oid)> = []
-    for i in 0..steps.len() { if wrong[i].is_empty() && steps[i].old.is_none() && steps[i].new is .Some(id) { fresh.push((steps[i].name.clone(), id.oid())) } }
-    let packed = fresh.len() >= MANY
-    if packed { bgit.refs.add_packed(repo, held, fresh)? }
+    out
+}
+
+priv fn above(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..name.len() { if name.byte(i) == '/' { out.push(name[0..i].clone()) } }
+    out
+}
+
+priv fn shelved(repo: git.Repo, steps: Vec<Step>, who: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let news: Vec<(str, bgit.Id)> = []
+    for s in steps { if s.new is .Some(id) { news.push((s.name.clone(), id)) } }
+    bgit.refs.pack_new(repo, news)?
+    let settings = bgit.config.all(repo)
+    if who.is_empty() { return }
+    for s in steps { if bgit.refs.logs(repo, settings, s.name) { bgit.refs.append(bgit.refs.log_of(repo, s.name), bgit.refs.line(.None, s.new, who, s.about))? } }
+}
+
+pub fn move_refs(repo: git.Repo, given: Vec<Step>, who: str, together: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let wrong: Vec<str> = []
+    let steps: Vec<Step> = []
+    let where: Vec<u64> = []
+    let fresh: Vec<Step> = []
+    for i in 0..given.len() {
+        let s = given[i]
+        wrong.push("")
+        let real = if s.new.is_some() { settled(repo, s.name) } else { s.name.clone() }
+        if s.new == s.old || (real != s.name && given.any({ o => o.name == real && o.new.is_some() })) { continue }
+        let one = Step { name: real, old: s.old, new: s.new, about: s.about.clone() }
+        if s.old.is_none() { fresh.push(one) } else {
+            steps.push(one)
+            where.push(i)
+        }
+    }
+    let crowded = if fresh.len() >= MANY { crowd(repo, fresh)? } else { Set.new<str>() }
+    if together || fresh.len() < MANY || crowded.len() > 0 {
+        for s in fresh {
+            for i in 0..given.len() { if given[i].old.is_none() && settled(repo, given[i].name) == s.name { where.push(i) } }
+            steps.push(Step { name: s.name.clone(), old: s.old, new: s.new, about: s.about.clone() })
+        }
+    } else { shelved(repo, fresh, who)? }
+    if steps.len() == 0 { return wrong }
+    let all: Vec<bgit.refs.Change> = []
+    for s in steps { all.push(change(s)) }
+    let whole: Result<(), bgit.Refusal> = try {
+        bgit.refs.reserve(repo, who, all)?.land()?
+        .Ok(())
+    } catch {
+        bgit.Refusal { code, message } => .Err(bgit.Refusal { code, message }),
+        std.sys.IoError { kind, path } => .Err(bgit.Refusal { code: "failed", message: "$path: ${kind.message()}" }),
+    }
+    let .Err(e) = whole else { return wrong }
+    if e.code == "failed" && together { fail e }
+    let any = false
     for i in 0..steps.len() {
-        if !wrong[i].is_empty() || steps[i].new.is_none() || steps[i].new == steps[i].old { continue }
-        let s = Step { name: steps[i].name.clone(), old: steps[i].old, new: steps[i].new, about: steps[i].about.clone() }
-        let e = bgit.refs.Entry { line: line(s, who, when), files: if logged(repo, settings, s.name) { ["${repo.common_dir}/logs/${s.name}"] } else { [] } }
-        let lock = "${repo.common_dir}/${s.name}.lock"
-        if std.sys.Fs.exists(lock) ?? false {
-            wrong[i] = "cannot lock ref '${s.name}': Unable to create '$lock': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale"
-            if together { fail bgit.Refusal { code: "error", message: wrong[i].clone() } }
-            continue
-        }
-        try {
-            if e.files.len() > 0 { let _ = bgit.refs.clear_empty(e.files[0])? }
-            if packed && s.old.is_none() { bgit.refs.record(e, s.name)? } else { bgit.refs.put_logged(repo, held, s.name, oid(s.old), (s.new ?? bgit.NONE).oid(), move e)? }
-        } catch {
-            bgit.Refusal { code: _, message } => {
-                if together { fail bgit.Refusal { code: "failed", message } }
-                wrong[i] = if message.ends_with(" is already a group of branches") || message.contains(" cannot sit under ") { CROWDED.clone() } else { message }
-            },
-            std.sys.IoError { kind, path } => wrong[i] = "$path: ${kind.message()}",
-            _ => wrong[i] = "${s.name} cannot be moved",
-        }
+        wrong[where[i]] = tried(repo, steps[i], who, !together)
+        if !wrong[where[i]].is_empty() { any = true }
     }
-    bgit.refs.finish(held)?
+    if together && !any { wrong[where[0]] = reason(repo, steps[0], e) }
     wrong
 }
 
-pub fn shallow(repo: git.Repo, cuts: Vec<bgit.Id>) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+pub fn shallow(repo: git.Repo, cuts: Vec<bgit.Id>) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let path = "${repo.common_dir}/shallow"
     let list: Vec<str> = []
     for id in cuts { list.push(id.hex()) }
@@ -133,25 +132,13 @@ pub fn shallow(repo: git.Repo, cuts: Vec<bgit.Id>) needs { std.sys.Fs } fails { 
     let text = ""
     for one in list { text.push("$one\n") }
     if (bgit.disk.text(path)? ?? "") == text { return }
-    swapped(path, text)?
-}
-
-pub fn swapped(path: str, text: str) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
-    let lock = "$path.lock"
-    let fd = std.sys.Fs.open(lock, .CreateNew) catch { e => {
-        if e.kind is .Exists { fail bgit.Refusal { code: "busy", message: "$lock is there, so another program is at work on it; if none is, delete it" } }
-        fail e
-    } }
-    errdefer std.sys.Fs.remove(lock) ?? ()
-    let wrote: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.write_all(fd, text)?
-        std.sys.Fs.sync(fd, .Ordered)?
-    }
-    std.sys.Fs.close(move fd)?
-    wrote?
+    let l = bgit.lock.take(path)?
+    defer l.drop()
     if text.is_empty() {
-        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
-        std.sys.Fs.remove(lock)?
-    } else { std.sys.Fs.rename(lock, path)? }
-    bgit.shelf.durable(std.path.parent(path) ?? ".")?
+        std.sys.Fs.remove(path)?
+        bgit.shelf.durable(repo.common_dir)?
+        return
+    }
+    l.fill(text)?
+    l.land()?
 }

@@ -28,21 +28,14 @@ priv fn holder(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.
     .Some("process $pid on ${words[1]}")
 }
 
-priv fn take(repo: git.Repo, held: std.os.Fd, mine: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    let busy = "${repo.objects_dir()}/maintenance.lock"
-    if std.sys.Fs.exists(busy)? { fail bgit.Refusal { code: "busy", message: "git is tidying here; try again in a moment, and if it is not running, remove $busy" } }
+priv fn take(repo: git.Repo, mine: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let path = bgit.join(repo.common_dir, "gc.pid")
-    let lock = bgit.refs.lock_file(repo, held, path)?
-    if holder(path)? is .Some(who) {
-        bgit.refs.unlock(held, lock)
-        fail bgit.Refusal { code: "busy", message: "git gc is running here as $who; if it is not, remove $path" }
-    }
-    bgit.refs.seal(lock, path, mine)?
-    path
-}
-
-priv fn give_back(path: str, mine: str) needs { std.sys.Fs } {
-    if bgit.disk.maybe(path) is .Some(text) && text == mine { std.sys.Fs.remove(path) ?? () }
+    let lock = bgit.lock.take(path)?
+    errdefer lock.drop()
+    if holder(path)? is .Some(who) { fail bgit.Refusal { code: "busy", message: "git gc is running here as $who; if it is not, remove $path" } }
+    lock.fill(mine)?
+    bgit.mark.Mark.shift(lock.at, lock.path)?
+    lock.path
 }
 
 priv fn size(n: u64) -> str {
@@ -60,22 +53,34 @@ priv fn size(n: u64) -> str {
     "${tenths / 10}.${tenths % 10} $unit"
 }
 
-priv fn graph(repo: git.Repo, held: std.os.Fd) needs { std.sys.Fs, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+priv fn graph(repo: git.Repo) needs { std.sys.Fs, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let info = "${repo.objects_dir()}/info"
     let chain = "$info/commit-graphs"
     std.sys.Fs.make_dir_all(chain)?
-    let taken: Option<str> = try bgit.refs.lock_file(repo, held, "$chain/commit-graph-chain")
+    let taken: Option<bgit.lock.Lock> = try bgit.lock.take("$chain/commit-graph-chain")
     if taken is .Some(first) {
-        defer bgit.refs.unlock(held, first)
-        let more: Option<str> = try bgit.refs.lock_file(repo, held, "$info/commit-graph")
+        defer first.drop()
+        let more: Option<bgit.lock.Lock> = try bgit.lock.take("$info/commit-graph")
         if more is .Some(second) {
-            defer bgit.refs.unlock(held, second)
+            defer second.drop()
             let v = bgit.vault.open(repo.objects_dir())?
             defer bgit.vault.close(move v)
             let _ = bgit.chart.write(repo, v)?
         }
     }
     let _: Option<()> = try std.sys.Fs.remove(chain)
+}
+
+priv fn left(packs: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(packs) ?? [] {
+        if !e.name.ends_with(".keep") { continue }
+        let words = (std.sys.Fs.read_text("$packs/${e.name}") ?? "").split(" ")
+        if words.len() < 2 || words[0] != "bgit" { continue }
+        let pid = std.num.parse_u64(words[1]) ?? 0
+        if pid > 0 && pid <= 2_147_483_647 && !alive(pid) { out.push("$packs/${e.name}") }
+    }
+    out
 }
 
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.sys.FsSys, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -86,21 +91,17 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, st
     bgit.cli.guard.ready(repo, "gc", args)?
     bgit.cli.guard.pointed(repo)?
     bgit.config.trouble(bgit.config.all(repo), true)?
-    let held = bgit.refs.hold(repo)?
-    defer std.sys.Fs.close_quiet(move held)
-    bgit.refs.begin(held)?
     let mine = "${std.os.current_pid()} ${host()}"
-    let turn = take(repo, held, mine)?
-    defer give_back(turn, mine)
-    let r = bgit.tidy.run(repo, held, asked.has("--all"))?
-    graph(repo, held)?
-    bgit.guard.sweep(repo.objects_dir())?
-    bgit.refs.finish(held)?
+    let turn = take(repo, mine)?
+    defer bgit.mark.Mark.drop(turn)
+    let r = bgit.tidy.run(repo, asked.has("--all"))?
+    graph(repo)?
+    for one in left(repo.packs_dir()) { std.sys.Stdio.eprintln("warning: $one was left by a bgit that was stopped, so its pack stays as it is; if nothing else is running, remove that file") }
     if asked.has("-q") { return 0 }
     if r.after == 0 {
-        std.sys.Stdio.write_out("Already tidy: ${r.pieces} pieces in ${r.packs} pack${if r.packs == 1 { "" } else { "s" }}\n")?
+        bgit.out.put("Already tidy: ${r.pieces} pieces in ${r.packs} pack${if r.packs == 1 { "" } else { "s" }}\n")?
     } else {
-        std.sys.Stdio.write_out("Packed ${r.pieces} pieces into ${size(r.after)}; every version is still there\n")?
+        bgit.out.put("Packed ${r.pieces} pieces into ${size(r.after)}; every version is still there\n")?
     }
     0
 }

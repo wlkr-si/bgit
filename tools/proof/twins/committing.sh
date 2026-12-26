@@ -15,15 +15,13 @@ seed; git switch -q --detach; echo n>f; $G commit -qam n
 === check editor state 
 seed; echo n>f; git add f; GIT_EDITOR=$ED $G commit -q; git log -1 --format=%B
 
-=== refuse editor-commentchar
-seed; git config core.commentChar ";"; echo n>f; git add f
---- then
-GIT_EDITOR=$ED $G commit -q
+=== check editor-commentchar state
+{ seed; git config core.commentChar ";"; echo n>f; git add f; } >/dev/null 2>&1
+GIT_EDITOR=$ED $G commit -q 2>&1; echo rc=$?
 
-=== refuse cleanup-verbatim
-seed; git config commit.cleanup verbatim; echo n>f; git add f
---- then
-$G commit -qm "  a  "
+=== check cleanup-verbatim state
+{ seed; git config commit.cleanup verbatim; echo n>f; git add f; } >/dev/null 2>&1
+$G commit -qm "  a  " 2>&1; echo rc=$?
 
 === refuse commit-encoding
 seed; git config i18n.commitEncoding ISO-8859-1; echo n>f; git add f
@@ -146,10 +144,9 @@ seed; git switch -qc o; echo n>n; git add n; git commit -qm o; git switch -q mai
 === check squash-then-commit state 
 seed; git switch -qc o; echo n>n; git add n; git commit -qm o; git switch -q main; git merge -q --squash o >/dev/null 2>&1; $G commit -qm s; ls .git/SQUASH_MSG 2>/dev/null
 
-=== refuse cherry-pick
-seed; git switch -qc o; echo o>f; GIT_AUTHOR_NAME=Other git commit -qam theirs; git switch -q main; echo m>f; git commit -qam m; git cherry-pick o; echo r>f; git add f
---- then
-$G commit -qm picked
+=== check cherry-pick state
+{ seed; git switch -qc o; echo o>f; GIT_AUTHOR_NAME=Other git commit -qam theirs; git switch -q main; echo m>f; git commit -qam m; git cherry-pick o; echo r>f; git add f; } >/dev/null 2>&1
+$G commit -qm picked 2>&1; echo rc=$?
 
 === refuse cherry-pick-amend
 seed; git switch -qc o; echo o>f; git commit -qam theirs; git switch -q main; echo m>f; git commit -qam m; git cherry-pick o; echo r>f; git add f
@@ -167,20 +164,18 @@ seed; git branch x; git switch -qc o; echo n>n; git add n; git commit -qm o; git
 --- then
 $G switch x
 
-=== refuse checkout-while-merging
-seed; git branch x; git switch -qc o; echo n>n; git add n; git commit -qm o; git switch -q main; echo m>m; git add m; git commit -qm m; git merge -q --no-commit o
---- then
-$G checkout x
+=== check checkout-while-merging state
+{ seed; git branch x; git switch -qc o; echo n>n; git add n; git commit -qm o; git switch -q main; echo m>m; git add m; git commit -qm m; git merge -q --no-commit o; } >/dev/null 2>&1
+$G checkout x 2>&1; echo rc=$?
 
 === refuse switch-while-rebasing
 seed; git branch x; git switch -qc o; echo o>f; git commit -qam o; git switch -q main; echo m>f; git commit -qam m; git switch -q o; git rebase main
 --- then
 $G switch -f x
 
-=== refuse reset-branch-being-rebased
-seed; git switch -qc topic; echo t>f; git commit -qam t; git switch -q main; echo m>f; git commit -qam m; git switch -q topic; git rebase main; echo r>f; git add f
---- then
-$G checkout -B topic main
+=== check reset-branch-being-rebased state
+{ seed; git switch -qc topic; echo t>f; git commit -qam t; git switch -q main; echo m>f; git commit -qam m; git switch -q topic; git rebase main; echo r>f; git add f; } >/dev/null 2>&1
+$G checkout -B topic main 2>&1; echo rc=$?
 
 === check a-partial state 
 seed; echo s>f; git add f; echo w>f; echo u>untracked; $G commit -qam n; git show HEAD:f
@@ -203,15 +198,13 @@ seed; echo i>i; git add -N i; echo n>f; git add f; $G commit -qm n
 === check skip-worktree state 
 seed; git update-index --skip-worktree f; rm f; echo n>n; git add n; $G commit -qam n; git ls-tree HEAD
 
-=== refuse paths-given
-seed; echo n>f
---- then
-$G commit -qm x f
+=== check paths-given state
+{ seed; echo n>f; } >/dev/null 2>&1
+$G commit -qm x f 2>&1; echo rc=$?
 
-=== refuse dash-dash
-seed; echo n>f
---- then
-$G commit -qm x -- f
+=== check dash-dash state
+{ seed; echo n>f; } >/dev/null 2>&1
+$G commit -qm x -- f 2>&1; echo rc=$?
 
 === check file-becomes-folder state 
 seed; rm f; mkdir f; echo draft>f/new; git add -A; $G commit -qm r; git ls-tree -r HEAD
@@ -281,17 +274,15 @@ seed; git switch -qc x; echo n>f; git commit -qam n; git switch -q --detach main
 --- then
 $G branch -d x
 
-=== hold killed-in-hook
-set +e
-seed; echo staged>f; git add f; echo working>f; hook pre-commit "kill -9 \$PPID; sleep 1"; $G commit -qam x; rm .git/hooks/pre-commit; [ "$(git show :f)" = staged ] && $G branch after && [ ! -e .git/index.lock ] && [ "$(git show :f)" = staged ] && [ "$(cat f)" = working ] && git commit -qm after && git fsck --full
+=== check killed-in-hook state
+seed; echo staged>f; git add f; echo working>f; hook pre-commit "kill -9 \$PPID; sleep 1"; { $G commit -qam x; echo rc=$?; } 2>/dev/null; rm .git/hooks/pre-commit; find .git -name '*.lock' | sort; git show :f; cat f; $G commit -qm y 2>/dev/null || echo stopped; rm -f .git/index.lock; $G commit -qm z; echo rc=$?
 
 === hold killed-in-hook-plain
 set +e
-seed; echo staged>f; git add f; hook commit-msg "kill -9 \$PPID; sleep 1"; $G commit -qm x; rm .git/hooks/commit-msg; [ "$(git show :f)" = staged ] && $G commit -qm again && [ "$(git log -1 --format=%s)" = again ] && [ -z "$(find .git -name "*.lock" ! -name bgit.lock)" ] && git fsck --full
+seed; echo staged>f; git add f; hook commit-msg "kill -9 \$PPID; sleep 1"; $G commit -qm x; rm .git/hooks/commit-msg; [ "$(git show :f)" = staged ] && $G commit -qm again && [ "$(git log -1 --format=%s)" = again ] && [ -z "$(find .git -name "*.lock")" ] && git fsck --full
 
-=== hold hook-moves-head-to-a-new-branch
-set +e
-seed; echo n>f; git add f; hook prepare-commit-msg "git checkout -q -b other"; ! $G commit -qm n && [ "$(git log -1 --format=%s main)" = base ] && [ "$(git log -1 --format=%s other)" = base ] && [ "$(git show :f)" = n ]
+=== check hook-moves-head-to-a-new-branch state
+seed; echo n>f; git add f; hook prepare-commit-msg "git checkout -q -b other"; $G commit -qm n 2>&1; echo rc=$?
 
 === hold hook-moves-the-branch
 set +e

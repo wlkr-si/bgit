@@ -17,7 +17,7 @@ state ()
 { 
     plain_state;
     echo "--dir";
-    ls .git | grep -Ev '^(bgit\.lock|index|ORIG_HEAD|COMMIT_EDITMSG)$'
+    ls .git | grep -Ev '^(index|ORIG_HEAD|COMMIT_EDITMSG)$'
 }
 export -f state
 export count="GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.host:\$(dirname \"\$PWD\")/other.git.insteadOf GIT_CONFIG_VALUE_0=host:\$(dirname \"\$PWD\")/far.git"
@@ -36,7 +36,7 @@ unchanged ()
         cp -a . ../copy
     };
     chmod -R u+rwX ../copy;
-    ( cd ../copy && find . -type f ! -name 'bgit.lock' ! -name 'bgit-*' -exec sha1sum {} + | sort -k2 )
+    ( cd ../copy && find . -type f -exec sha1sum {} + | sort -k2 )
 }
 export -f unchanged
 stop () 
@@ -57,7 +57,6 @@ r=p.wait(); print("ended",signal.Signals(-r).name if r<0 else r)
 }
 export -f stop
 export tool="mkdir -p tools; printf \"#!/bin/sh\\necho ran \$0 >> ../ran\\nexit 1\\n\" > tools/check; chmod +x tools/check"
-
 
 === check merge-editor state
 seed; git switch -qc side; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam m; git merge side >/dev/null 2>&1; echo done > f; git add f; GIT_EDITOR=true $G commit -q
@@ -102,10 +101,9 @@ seed; echo a > f; git commit -qam a; echo g > g; git add g; git commit -qm g; ec
 --- then
 $G commit -qm done
 
-=== refuse cherry-pick-conflict
-seed; git switch -qc side; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam m; git cherry-pick side >/dev/null 2>&1; echo done > f; git add f
---- then
-$G commit -qm done
+=== check cherry-pick-conflict state
+{ seed; git switch -qc side; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam m; git cherry-pick side >/dev/null 2>&1; echo done > f; git add f; } >/dev/null 2>&1
+$G commit -qm done 2>&1; echo rc=$?
 
 === refuse rerere
 git init -q -b main . ; git config rerere.enabled true; seed; git switch -qc side; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam m; git merge side >/dev/null 2>&1; echo done > f; git add f
@@ -247,7 +245,7 @@ git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > 
 
 === hold clone-stopped-while-writing-files
 set +e
-git init -q -b main ../s; (cd ../s; for i in $(seq 3000); do echo "blob $i" > a$i; done; git add .; git commit -qm many); git clone -q --bare ../s ../far 2>/dev/null; bad=0; for t in 0.05 0.1 0.2 0.3 0.45 0.6; do rm -rf ../w; timeout -s INT $t $B clone -q "ssh://x$(cd ../far; pwd)" ../w 2>/dev/null; r=$?; if [ $r != 0 ] && [ -e ../w ]; then git -C ../w rev-parse -q --verify HEAD >/dev/null && [ -z "$(find ../w/.git -name '*.lock' ! -name bgit.lock)" ] && git -C ../w restore --source=HEAD --staged --worktree :/ && [ -z "$(git -C ../w status --porcelain)" ] || { echo broken at $t rc $r; bad=1; }; fi; done; [ $bad = 0 ]
+git init -q -b main ../s; (cd ../s; for i in $(seq 3000); do echo "blob $i" > a$i; done; git add .; git commit -qm many); git clone -q --bare ../s ../far 2>/dev/null; bad=0; for t in 0.05 0.1 0.2 0.3 0.45 0.6; do rm -rf ../w; timeout -s INT $t $B clone -q "ssh://x$(cd ../far; pwd)" ../w 2>/dev/null; r=$?; if [ $r != 0 ] && [ -e ../w ]; then git -C ../w rev-parse -q --verify HEAD >/dev/null && [ -z "$(find ../w/.git -name '*.lock')" ] && git -C ../w restore --source=HEAD --staged --worktree :/ && [ -z "$(git -C ../w status --porcelain)" ] || { echo broken at $t rc $r; bad=1; }; fi; done; [ $bad = 0 ]
 
 === check linked-hook state
 seed; eval "$tool"; ln -s ../../tools/check .git/hooks/pre-commit; echo n>f; git add f; $G commit -qm n >/dev/null 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad; cat ../ran | sed "s|.*/in/|in/|"
@@ -273,15 +271,15 @@ seed; eval "$tool"; mkdir kept; cp tools/check kept/pre-commit; rm -rf .git/hook
 === hold fetch-and-branch-while-editing
 seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; git init -q --bare ../far; git remote add origin "ssh://x$(pwd)/../far"; git push -q origin main; NAP=3 $B commit -qa & for _ in $(seq 200); do [ -e "$UP" ] && break; sleep 0.05; done; $B fetch -q && $B branch other && wait && [ "$(git log -1 --format=%s)" = words ] && git fsck --full
 
-=== hold lock-taken-away-while-editing
-seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; NAP=3 $B commit -qa 2>../err & p=$!; for _ in $(seq 200); do [ -e "$UP" ] && break; sleep 0.05; done; rm .git/index.lock; echo theirs > .git/index.lock; ! wait $p && grep -q 'took away' ../err && [ "$(cat .git/index.lock)" = theirs ] && [ "$(git log -1 --format=%s)" = base ]
+=== check lock-taken-away-while-editing state
+seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; { NAP=3 $G commit -qa 2>&1; echo rc=$?; } & p=$!; for _ in $(seq 200); do [ -e "$UP" ] && break; sleep 0.05; done; rm .git/index.lock; wait $p; ls .git; cat f
 
 === hold branch-moved-while-editing
-seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; git commit -q --allow-empty -m second; NAP=3 $B commit -qa 2>../err & p=$!; for _ in $(seq 200); do [ -e "$UP" ] && break; sleep 0.05; done; git update-ref refs/heads/main HEAD~1; ! wait $p && grep -q 'moved HEAD' ../err && [ ! -e .git/index.lock ] && [ "$(git log -1 --format=%s)" = base ]
+seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; git commit -q --allow-empty -m second; NAP=3 $B commit -qa 2>../err & p=$!; for _ in $(seq 200); do [ -e "$UP" ] && break; sleep 0.05; done; git update-ref refs/heads/main HEAD~1; ! wait $p && grep -q 'changed since' ../err && [ ! -e .git/index.lock ] && [ "$(git log -1 --format=%s)" = base ]
 
 === hold term-while-editing
 set +e
-seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; NAP=2 $B commit -qa & p=$!; for _ in $(seq 200); do [ -e "$UP" ] && break; sleep 0.05; done; kill -TERM $p; wait $p; [ $? = 143 ] && [ "$(git log -1 --format=%s)" = base ] && [ -z "$(find .git -name '*.lock' ! -name bgit.lock)" ]
+seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; NAP=2 $B commit -qa & p=$!; for _ in $(seq 200); do [ -e "$UP" ] && break; sleep 0.05; done; kill -TERM $p; wait $p; [ $? = 143 ] && [ "$(git log -1 --format=%s)" = base ] && [ -z "$(find .git -name '*.lock')" ]
 
 === hold int-while-editing
 seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; NAP=2 $B commit -qa & p=$!; for _ in $(seq 200); do [ -e "$UP" ] && break; sleep 0.05; done; kill -INT $p; wait $p && [ "$(git log -1 --format=%s)" = words ]
@@ -290,10 +288,10 @@ seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; NAP=2 $B commit -qa & p=$
 seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; trap '' HUP; NAP=2 $B commit -qa & p=$!; for _ in $(seq 200); do [ -e "$UP" ] && break; sleep 0.05; done; kill -HUP $p; wait $p && [ "$(git log -1 --format=%s)" = words ]
 
 === hold failed-editor
-seed; echo x > f; ! GIT_EDITOR=false $B commit -qa 2>../err && [ -z "$(find .git -name '*.lock' ! -name bgit.lock)" ] && [ "$(git status --porcelain)" = ' M f' ]
+seed; echo x > f; ! GIT_EDITOR=false $B commit -qa 2>../err && [ -z "$(find .git -name '*.lock')" ] && [ "$(git status --porcelain)" = ' M f' ]
 
 === hold hook-adds-then-says-no
-seed; echo x > f; hook pre-commit 'echo g > g; git add g; exit 1'; ! $B commit -qam n && [ -z "$(find .git -name '*.lock' ! -name bgit.lock)" ] && git commit -qam after -n
+seed; echo x > f; hook pre-commit 'echo g > g; git add g; exit 1'; ! $B commit -qam n && [ -z "$(find .git -name '*.lock')" ] && git commit -qam after -n
 
 === hold hook-adds
 seed; echo x > f; hook pre-commit 'echo g > g; git add g'; $B commit -qam n && [ "$(git ls-files)" = "$(printf 'f\ng')" ] && [ -z "$(git status --porcelain)" ]

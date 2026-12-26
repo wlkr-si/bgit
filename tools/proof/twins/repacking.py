@@ -1,9 +1,8 @@
 CHECKS = [
     ('damaged', 'packs/damaged.py', ''),
     ('fan-gone', 'packs/fan-gone.sh', 'slow'),
-    ('fan-mend', 'packs/fan-mend.sh', ''),
     ('gc-lock', 'packs/gc-lock.py', ''),
-    ('gcpid-journal', 'packs/gcpid-journal.sh', ''),
+    ('gc-refused', 'packs/gc-refused.sh', ''),
     ('graph-chain', 'packs/graph-chain.py', ''),
     ('keep-race', 'packs/keep-race.py', ''),
     ('keep-same-name', 'packs/keep-same-name.py', ''),

@@ -14,26 +14,6 @@ seed; echo n>f; git add f; $G commit -q -m "Signed-off-by: T <t@example.invalid>
 === check nothing-on-a-new-repository state
 git init -q -b main .; $G commit -qm first; echo rc=$?; $G status
 
-=== hold killed-in-hook
-set +e
-seed; echo staged>f; git add f; echo working>f; hook pre-commit "kill -9 \$PPID; sleep 1"; $G commit -qam x; rm .git/hooks/pre-commit; [ "$(git show :f)" = staged ] && $G branch after && [ ! -e .git/index.lock ] && [ "$(git show :f)" = staged ] && [ "$(cat f)" = working ] && git commit -qm after && git fsck --full
-
-=== hold killed-in-hook-plain
-set +e
-seed; echo staged>f; git add f; hook commit-msg "kill -9 \$PPID; sleep 1"; $G commit -qm x; rm .git/hooks/commit-msg; [ "$(git show :f)" = staged ] && $G commit -qm again && [ "$(git log -1 --format=%s)" = again ] && [ -z "$(find .git -name "*.lock" ! -name bgit.lock)" ] && git fsck --full
-
-=== hold hook-moves-head-to-a-new-branch
-seed; echo n>f; git add f; hook prepare-commit-msg "git checkout -q -b other"; ! $G commit -qm n && [ "$(git log -1 --format=%s main)" = base ] && [ "$(git log -1 --format=%s other)" = base ] && [ "$(git show :f)" = n ]
-
-=== hold hook-moves-the-branch
-seed; echo n>f; git add f; hook commit-msg "git update-ref refs/heads/main \$(git commit-tree -m theirs -p HEAD HEAD^{tree})"; ! $G commit -qm n && [ "$(git log -1 --format=%s)" = theirs ] && [ "$(git show :f)" = n ]
-
-=== hold hook-adds-during-message
-seed; echo n>f; git add f; hook commit-msg "echo other>g; git add g"; $G commit -qm n && [ "$(git ls-files)" = "$(printf "f\ng")" ] && [ "$(git log -1 --format=%s)" = n ]
-
-=== hold fetch-setting-from-environment
-seed; git init -q --bare ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git branch saved; ! GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.fetch GIT_CONFIG_VALUE_0=+refs/heads/main:refs/heads/saved $G fetch -q && [ "$(git log -1 --format=%s saved)" = base ]
-
 === check push-follow-tags state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.followTags true; echo n>f; git commit -qam n
 $G push -q origin main

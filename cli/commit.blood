@@ -4,27 +4,62 @@ priv struct Ask {
     messages: Vec<str>
     file: str
     all: bool
+    also: bool
+    only: bool
     amend: bool
     empty: bool
     no_words: bool
     quiet: bool
-    keep_words: bool
+    edit: Option<bool>
     skip_hooks: bool
     author: str
     date: str
+    fresh: bool
     sign_off: bool
+    reuse: str
+    redo: str
+    fixup: str
+    squash: str
+    template: str
+    status: Option<bool>
+    cleanup: str
+    dry: bool
+    shape: Vec<str>
+    loose: str
+    rewrites: bool
+    paths: Vec<str>
+    listed: bool
 }
 
 priv fn bad(message: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: message.clone() } }
 
-priv fn read(args: [str]) -> Ask fails { bgit.Refusal } {
+priv fn read(args: [str]) -> Ask needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
     let r = bgit.cli.words.read("commit", args)?
     let messages: Vec<str> = []
     for one in r.flags { if one.0 == "-m" { messages.push(one.1.clone()) } }
-    Ask {
-        messages, file: r.value("-F") ?? "", all: r.has("-a"), amend: r.has("--amend"), empty: r.has("--allow-empty"), no_words: r.has("--allow-empty-message"), quiet: r.has("-q"),
-        keep_words: r.has("--no-edit"), skip_hooks: r.has("-n"), author: r.value("--author") ?? "", date: r.value("--date") ?? "", sign_off: r.has("-s"),
+    let shape: Vec<str> = []
+    for one in ["--short", "--long", "--porcelain", "--branch", "-z"] { if r.has(one) { shape.push(if one == "--porcelain" && !(r.value(one) ?? "").is_empty() { "$one=${r.value(one) ?? ""}" } else { one.clone() }) } }
+    let paths = r.words.clone()
+    let listed = bgit.cli.paths.given(r)?
+    if listed is .Some(more) {
+        if paths.len() > 0 { fail bad("--pathspec-from-file and names on the command line do not go together") }
+        if r.has("-a") { fail bad("--pathspec-from-file does not go with -a") }
+        paths = more.clone()
     }
+    let a = Ask {
+        messages, file: r.value("-F") ?? "", all: r.has("-a"), also: r.has("-i"), only: r.has("-o"), amend: r.has("--amend"), empty: r.has("--allow-empty"), no_words: r.has("--allow-empty-message"), quiet: r.has("-q"),
+        edit: if r.has("-e") { .Some(true) } else if r.has("--no-edit") { .Some(false) } else { .None }, skip_hooks: r.has("-n"), author: r.value("--author") ?? "", date: r.value("--date") ?? "", fresh: r.has("--reset-author"),
+        sign_off: r.has("-s"), reuse: r.value("-C") ?? "", redo: r.value("-c") ?? "", fixup: r.value("--fixup") ?? "", squash: r.value("--squash") ?? "", template: r.value("-t") ?? "",
+        status: if r.has("--no-status") { .Some(false) } else if r.has("--status") { .Some(true) } else { .None }, cleanup: r.value("--cleanup") ?? "", dry: r.has("--dry-run") || shape.len() > 0, shape,
+        loose: if r.has("-u") { "-u${r.value("-u") ?? ""}" } else { "" }, rewrites: !r.has("--no-post-rewrite"), paths, listed: listed.is_some(),
+    }
+    if a.all && a.paths.len() > 0 { fail bad("paths and -a do not go together") }
+    if (a.also || a.only) && a.paths.len() == 0 && !(a.only && (a.amend || a.empty)) { fail bad("--include and --only need paths") }
+    if a.fresh && !(a.amend || !a.reuse.is_empty() || !a.redo.is_empty()) { fail bad("--reset-author goes only with -C, -c or --amend") }
+    if a.fresh && !a.author.is_empty() { fail bad("--reset-author and --author do not go together") }
+    if a.amend && (!a.fixup.is_empty() || !a.squash.is_empty()) { fail bad("--amend does not go with --fixup or --squash") }
+    if a.fixup.starts_with("amend:") || a.fixup.starts_with("reword:") { fail bad("bgit commit does not know --fixup=${a.fixup} yet; use git for this one") }
+    a
 }
 
 priv fn setting(repo: git.Repo, section: str, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } { bgit.config.get(bgit.config.all(repo), section, key) }
@@ -37,27 +72,32 @@ pub fn plainly(repo: git.Repo) needs { std.sys.Fs, std.sys.Env } fails { bgit.Re
     if bgit.config.yes(t, "commit", "gpgsign", false) || (bgit.config.get(t, "commit", "gpgsign").is_some() && bgit.config.yes(t, "commit", "gpgsign", true)) {
         fail unusable("this repository signs its commits (commit.gpgsign), which bgit does not do; use git for this one")
     }
-    if bgit.config.get(t, "commit", "cleanup") is .Some(how) { if how != "default" { fail unusable("commit.cleanup is set, which bgit does not follow; use git for this one") } }
     if bgit.config.get(t, "i18n", "commitencoding") is .Some(e) {
-        let low = std.text.from_utf8_lossy(std.bytes.of_str(e).map({ c => std.text.ascii_lower(c) }))
+        let low = std.text.lower(e)
         if low != "utf-8" && low != "utf8" { fail unusable("i18n.commitEncoding is set, which bgit does not write; use git for this one") }
     }
 }
 
-priv fn comment_mark(repo: git.Repo) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
-    for key in ["commentchar", "commentstring"] {
-        if setting(repo, "core", key) is .Some(mark) { if mark != "#" { fail unusable("core.commentChar is set, which bgit does not follow; give the message with -m, or use git") } }
-    }
+priv fn comment_mark(set: str) -> str fails { bgit.Refusal } {
+    let mark = "#"
+    for l in bgit.config.entries(set) { if l.section == "core" && (l.key == "commentchar" || l.key == "commentstring") { mark = l.value.clone() } }
+    if mark == "auto" || mark.is_empty() || mark.contains("\n") { fail unusable("core.commentChar is ${if mark.is_empty() { "empty" } else { mark }}, which bgit does not follow; use git for this one") }
+    mark
 }
 
 priv fn carried(raw: [u8]) fails { bgit.Refusal } {
     std.bytes.validate_utf8(raw) catch { std.Malformed { .. } => fail unusable("that commit is not all UTF-8 text, and amending it here would change its bytes; use git commit --amend") }
-    let text = std.text.from_utf8_lossy(raw)
-    for line in text.split("\n") {
+    for line in std.text.from_utf8_lossy(raw).split("\n") {
         if line.is_empty() { break }
         let kept = ["tree ", "parent ", "author ", "committer ", "gpgsig ", "gpgsig-sha256 ", " "].any({ head => line.starts_with(head) })
         if !kept { fail unusable("that commit carries a header bgit would drop (${line[0..(line.find(" ") ?? line.len())]}); use git commit --amend") }
     }
+}
+
+priv fn keyed(set: str, line: str) -> bool {
+    let cut = line.find(":") ?? line.len()
+    let word = std.text.lower(line[0..cut].trim())
+    cut < line.len() && bgit.config.entries(set).any({ l => l.section.starts_with("trailer.") && (std.text.lower(l.section[8..l.section.len()]) == word || (l.key == "key" && std.text.lower(l.value).starts_with(word))) })
 }
 
 priv fn trailer(line: str) -> bool {
@@ -69,7 +109,7 @@ priv fn trailer(line: str) -> bool {
     i < b.len() && b[i] == ':'
 }
 
-pub fn signed(words: str, me: str) -> str {
+pub fn signed(words: str, me: str, set: str) -> str {
     let mine = "Signed-off-by: $me"
     let body = words.trim()
     let lines = body.split("\n")
@@ -80,7 +120,7 @@ pub fn signed(words: str, me: str) -> str {
     let git_made = false
     for i in from..lines.len() {
         let l = lines[i].clone()
-        if l.starts_with("Signed-off-by: ") || l.starts_with("(cherry picked from commit ") {
+        if l.starts_with("Signed-off-by: ") || l.starts_with("(cherry picked from commit ") || keyed(set, l) {
             git_made = true
             known += 1
         } else if trailer(l) {
@@ -94,22 +134,27 @@ pub fn signed(words: str, me: str) -> str {
     "$body\n${if block { "" } else { "\n" }}$mine\n"
 }
 
-priv fn scrub(s: str) -> str { s.replace("<", "").replace(">", "").replace("\n", " ").trim().clone() }
+priv fn signed_above(text: str, me: str, mark: str, set: str) -> str {
+    let line = "$mark $SCISSORS\n"
+    let cut = if text.starts_with(line) { 0 } else if text.contains("\n$line") { (text.find("\n$line") ?? 0) + 1 } else { text.len() }
+    let head: str = text[0..cut].clone()
+    let lines = head.split("\n")
+    let n = lines.len()
+    while n > 0 && (lines[n - 1].trim().is_empty() || lines[n - 1].starts_with(mark)) { n -= 1 }
+    let upper = std.text.join(lines.slice(0, n), "\n")
+    let rest = std.text.join(lines.slice(n, lines.len()), "\n")
+    "${signed(upper, me, set)}${if rest.trim().is_empty() { "" } else { "\n$rest" }}${text[cut..text.len()]}"
+}
 
-pub fn person(repo: git.Repo, role: str) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } { person_or(repo, role, false)? }
+pub fn person(repo: git.Repo, role: str) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } { bgit.ident.strict(bgit.config.all(repo), role)? }
 
 pub fn person_or(repo: git.Repo, role: str, easy: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
-    let who = if role == "AUTHOR" { "author" } else { "committer" }
-    let guessing = easy && !bgit.config.yes(bgit.config.all(repo), "user", "useconfigonly", false)
-    let user = if guessing { std.sys.Env.var("USER") ?? "bgit" } else { "" }
-    let at_host = if guessing { "$user@${std.sys.Env.hostname() ?? "localhost"}" } else { "" }
-    let name = std.sys.Env.var("GIT_${role}_NAME") ?? setting(repo, who, "name") ?? setting(repo, "user", "name") ?? user
-    let mail = std.sys.Env.var("GIT_${role}_EMAIL") ?? setting(repo, who, "email") ?? setting(repo, "user", "email") ?? std.sys.Env.var("EMAIL") ?? at_host
-    if name.trim().is_empty() || mail.trim().is_empty() {
-        fail bgit.Refusal { code: "usage", message: "tell Git who you are first: set user.name and user.email" }
-    }
-    "${scrub(name)} <${scrub(mail)}>"
+    let set = bgit.config.all(repo)
+    if !easy || bgit.config.yes(set, "user", "useconfigonly", false) { return bgit.ident.strict(set, role)? }
+    try { bgit.ident.strict(set, role)? } catch { bgit.Refusal { .. } => bgit.ident.loose(set, role) }
 }
+
+pub fn teller(repo: git.Repo) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bgit.Refusal } { "${bgit.ident.loose(bgit.config.all(repo), "COMMITTER")} ${moment_now("COMMITTER")?}" }
 
 pub fn moment(repo: git.Repo, role: str) -> str needs { std.sys.Env, std.sys.Clock } fails { bgit.Refusal } {
     let _ = repo
@@ -257,11 +302,11 @@ priv fn read_date(text: str) -> Option<str> needs { std.sys.Clock } {
     .Some(written(wall - seconds(z), z))
 }
 
-pub fn tidy(text: str, comments: bool) -> str {
+pub fn tidy(text: str, mark: str) -> str {
     let out: Vec<u8> = []
     let blank = false
     for line in text.split("\n") {
-        if comments && line.starts_with("#") { continue }
+        if !mark.is_empty() && line.starts_with(mark) { continue }
         let d: [u8] = line
         let end = d.len()
         while end > 0 && bgit.blank(d[end - 1]) { end -= 1 }
@@ -277,94 +322,20 @@ pub fn tidy(text: str, comments: bool) -> str {
     bgit.text_of(out) ?? text.clone()
 }
 
-priv fn log_path(repo: git.Repo, name: str) -> str { if name == "HEAD" { "${repo.git_dir}/logs/HEAD" } else { "${repo.common_dir}/logs/$name" } }
-
-priv fn unlogged(repo: git.Repo, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+pub fn entry(repo: git.Repo, names: [str], old: Option<bgit.Id>, new: bgit.Id, who: str, when: str, about: str) -> bgit.refs.Entry needs { std.sys.Fs, std.sys.Env } {
     let set = bgit.config.all(repo)
-    bgit.config.get(set, "core", "logallrefupdates").is_some() && !bgit.config.yes(set, "core", "logallrefupdates", true) && !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true })
+    let files: Vec<str> = []
+    for name in names { if bgit.refs.logs(repo, set, name) { files.push(bgit.refs.log_of(repo, name)) } }
+    bgit.refs.Entry { line: bgit.refs.line(old, .Some(new), "$who $when", about), files }
 }
 
 pub fn log_ready(repo: git.Repo, name: str) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
-    if name != "HEAD" && !bgit.refs.sound(name) { fail bad("'$name' is not a name Git allows") }
-    let path = log_path(repo, name)
-    if unlogged(repo, path) { return }
-    try {
-        std.sys.Fs.make_dir_all(std.path.parent(path) ?? repo.common_dir)?
-        let _ = bgit.refs.clear_empty(path)?
-        let there = std.sys.Fs.exists(path)?
-        std.sys.Fs.close(std.sys.Fs.open(path, if there { std.sys.OpenHow.Append } else { std.sys.OpenHow.CreateNew })?)?
-        if !there { bgit.ledger.undo([bgit.ledger.mark(path, true)?]) }
-    } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "the history of $name cannot be written (${kind.message()}), so nothing was changed" } }
-}
-
-priv fn one_line(about: str) -> str {
-    let out: Vec<u8> = []
-    let gap = false
-    for c in std.bytes.of_str(about) {
-        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-            gap = true
-            continue
-        }
-        if gap && out.len() > 0 { out.push(' ') }
-        gap = false
-        out.push(c)
-    }
-    std.text.from_utf8_lossy(out)
-}
-
-pub fn entry(repo: git.Repo, names: [str], old: Option<bgit.Id>, new: bgit.Id, who: str, when: str, about: str) -> bgit.refs.Entry needs { std.sys.Fs, std.sys.Env } {
-    let line: Vec<u8> = []
-    (old ?? bgit.NONE).push_hex(mut line, 40)
-    line.push(' ')
-    new.push_hex(mut line, 40)
-    line.push_str(" $who $when\t${one_line(about)}\n")
-    let files: Vec<str> = []
-    for name in names {
-        let path = log_path(repo, name)
-        if !unlogged(repo, path) { files.push(path) }
-    }
-    bgit.refs.Entry { line, files }
+    let path = bgit.refs.log_of(repo, name)
+    try { if std.sys.Fs.exists(path)? && !bgit.refs.clear_empty(path)? { std.sys.Fs.close(std.sys.Fs.open(path, .Append)?)? } } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "the history of $name cannot be written (${kind.message()}), so nothing was changed" } }
 }
 
 pub fn log_move(repo: git.Repo, name: str, old: Option<bgit.Id>, new: bgit.Id, who: str, when: str, about: str) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
     bgit.refs.record(entry(repo, [name.clone()], old, new, who, when, about), name)?
-}
-
-pub fn hold_head(repo: git.Repo, held: std.os.Fd, branch: Option<str>, old: Option<bgit.Id>) -> str needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let lock = bgit.refs.lock_file(repo, held, "${repo.git_dir}/HEAD")?
-    errdefer bgit.refs.unlock(held, lock)
-    if git.refs.head_branch(repo)? != branch || bgit.names.read(repo, "HEAD")? != old { fail bgit.Refusal { code: "conflict", message: "another program moved HEAD while bgit was working, so nothing was changed; look at bgit log and try again" } }
-    lock
-}
-
-pub fn point(
-    repo: git.Repo, held: std.os.Fd, lock: str, branch: Option<str>, old: Option<bgit.Id>, new: bgit.Id, who: str, when: str, about: str,
-) needs { std.sys.Fs, std.sys.Env, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let was: Option<git.Oid> = if old is .Some(o) { .Some(o.oid()) } else { .None }
-    log_ready(repo, "HEAD")?
-    if branch is .Some(b) {
-        log_ready(repo, "refs/heads/$b")?
-        let names: Vec<str> = if old == .Some(new) { ["HEAD"] } else { ["refs/heads/$b", "HEAD"] }
-        bgit.refs.put_logged(repo, held, "refs/heads/$b", was, new.oid(), entry(repo, names, old, new, who, when, about))?
-        bgit.refs.unlock(held, lock)
-    } else {
-        log_move(repo, "HEAD", old, new, who, when, about)?
-        bgit.refs.seal(lock, "${repo.git_dir}/HEAD", "${new.hex()}\n")?
-    }
-}
-
-priv struct Mark {
-    inode: u64
-    time: u64
-    size: u64
-    print: str
-}
-
-priv fn mark_of(path: str) -> Mark needs { std.sys.Fs } {
-    try {
-        let st = std.sys.Fs.lstat(path)?
-        Mark { inode: st.inode, time: st.modified.ns.to_u64(), size: st.len, print: bgit.refs.print_of(path) }
-    } catch { std.sys.IoError { .. } => Mark { inode: 0, time: 0, size: 0, print: "" } }
 }
 
 priv fn heads(path: str) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
@@ -378,13 +349,6 @@ priv fn heads(path: str) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Refus
     out
 }
 
-priv fn told_of(path: str, source: str) -> Vec<str> {
-    let out: Vec<str> = [path.clone()]
-    if !source.is_empty() { out.push(source.clone()) }
-    if source == "commit" { out.push("HEAD") }
-    out
-}
-
 priv fn exported(author: str) -> Vec<str> {
     let open = author.find(" <") ?? author.len()
     let shut = author.find("> ") ?? 0
@@ -392,212 +356,354 @@ priv fn exported(author: str) -> Vec<str> {
     ["GIT_AUTHOR_NAME=${author[0..open]}", "GIT_AUTHOR_EMAIL=${author[open + 2..shut]}", "GIT_AUTHOR_DATE=@${author[shut + 2..author.len()]}"]
 }
 
-priv fn edited(repo: git.Repo, start: str, source: str, draft: str, given: [str]) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal, std.sys.IoError } {
-    let path = "${repo.git_dir}/COMMIT_EDITMSG"
-    let note = "\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n"
-    comment_mark(repo)?
-    std.sys.write_text(path, "$start$note")?
-    if !bgit.cli.hook.run_on(repo, "prepare-commit-msg", told_of(bgit.cli.hook.near(repo, path), source), draft, given)? { fail bgit.Refusal { code: "refused", message: "the prepare-commit-msg hook said no; nothing was committed" } }
-    if !std.sys.Stdio.is_tty(0) && std.sys.Env.var("GIT_EDITOR").is_none() { fail bad("there is no message; use -m") }
+priv struct Basis {
+    file: str
+    index: bgit.index.Index
+    cache: bgit.tree.Cache
+    spare: Option<bgit.lock.Lock> = .None
+    held: bool = false
+}
+
+priv fn conflicted(x: bgit.index.Index) fails { bgit.Refusal } { if bgit.turn.calm(x).len() > 0 { fail bgit.Refusal { code: "conflict", message: "some files still have conflicts; fix them, then bgit add them" } } }
+
+priv fn chosen(repo: git.Repo, x: bgit.index.Index, old: Vec<bgit.plant.Leaf>, asked: Vec<str>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let specs = bgit.spec.Specs.new()
+    for w in asked { specs.add(repo.prefix, w)? }
+    bgit.cli.add.folder_only(repo.root, x, specs)?
+    let met: Vec<bool> = std.Vec.filled(specs.items.len(), false)
+    let names: Set<Vec<u8>> = Set.new()
+    let sparse = bgit.state.returning(bgit.config.all(repo))
+    let away: Set<Vec<u8>> = Set.new()
+    for i in 0..x.entries.len() {
+        if !specs.has(x.path(i)) { continue }
+        if bgit.state.away(x.entries[i], "${repo.root}/${std.text.from_utf8_lossy(x.path(i))}", sparse) { let _ = away.insert(x.path(i).to_vec()) } else { let _ = names.insert(x.path(i).to_vec()) }
+    }
+    for one in old { if specs.has(one.path) && !away.contains(one.path) { let _ = names.insert(one.path.clone()) } }
+    let put: Vec<Vec<u8>> = []
+    let cut: Vec<Vec<u8>> = []
+    let seen: Map<Vec<u8>, bool> = Map.new()
+    for path in names.items_view() {
+        for w in 0..met.len() { if specs.items[w].has(path) { met[w] = true } }
+        let full = "${repo.root}/${std.text.from_utf8_lossy(path)}"
+        let link = if x.find(path) is .Some(k) { x.entries[k].mode == bgit.index.LINK } else { false }
+        let here = !bgit.plant.linked(repo.root, path, mut seen) && (try { !(std.sys.Fs.lstat(full)?.kind is .Dir) || link || bgit.state.committed(full) } catch { std.sys.IoError { .. } => false })
+        if here { put.push(path.clone()) } else { cut.push(path.clone()) }
+    }
+    let lost = ""
+    for path in away.items_view() { for w in 0..met.len() { if specs.items[w].has(path) { met[w] = true } } }
+    for w in 0..met.len() { if !met[w] { lost.push("error: pathspec '${asked[w]}' did not match any file(s) known to git\n") } }
+    if !lost.is_empty() { fail bgit.cli.switch.stopped(lost) }
+    (put, cut)
+}
+
+priv fn basis(repo: git.Repo, a: Ask, head: Option<bgit.Id>, hooked: bool, mut d: bgit.cli.add.Desk) -> Basis needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let real = "${repo.git_dir}/index"
+    let shown = if repo.git_dir == "${repo.root}/.git" { ".git/index" } else { real.clone() }
+    if !a.all && a.paths.len() == 0 && !a.only {
+        conflicted(d.index)?
+        return Basis { file: shown, index: d.index.clone(), cache: d.cache.clone() }
+    }
+    if a.all { bgit.cli.add.update(repo, v, mut d)? }
+    if a.all || a.also {
+        if a.also {
+            let (put, cut) = chosen(repo, d.index, [], a.paths)?
+            bgit.cli.add.put(repo, v, mut d, put, cut)?
+        }
+        conflicted(d.index)?
+        bgit.cli.add.fill(repo, mut d)?
+        return Basis { file: "$real.lock", index: d.index.clone(), cache: d.cache.clone(), held: true }
+    }
+    let r = bgit.vault.Reader.new()
+    let top = if head is .Some(id) { bgit.names.peel(v, mut r, id, bgit.vault.TREE)? } else { bgit.NONE }
+    let (old, cache) = bgit.plant.leaves(v, mut r, top)?
+    let (put, cut) = chosen(repo, d.index, old, a.paths)?
+    let edits = bgit.cli.add.edits(repo, v, d.index, put, cut)?
+    let x = bgit.plant.index_of(old, [], mut cache)
+    for i in 0..x.entries.len() { if d.index.find(x.path(i)) is .Some(k) { if d.index.entries[k].id == x.entries[i].id && d.index.entries[k].mode == x.entries[i].mode && d.index.entries[k].stage() == 0 {
+        let one = d.index.entries[k]
+        one.at = x.entries[i].at
+        x.entries[i] = one
+    } } }
+    x = bgit.stage.apply(x, edits.clone(), mut cache)
+    d.index = bgit.stage.apply(d.index, move edits, mut d.cache)
+    bgit.cli.add.fill(repo, mut d)?
+    let b = Basis { file: "", index: x, cache, held: true }
+    if hooked {
+        let own = bgit.lock.take("${repo.git_dir}/next-index-${std.os.current_pid()}")?
+        bgit.stage.fill(repo, own, mut b.index, b.cache)?
+        b.file = own.at.clone()
+        b.spare = .Some(move own)
+    }
+    b
+}
+
+priv struct Words {
+    text: str = ""
+    kind: str = ""
+    from: str = ""
+    template: str = ""
+    author: str = ""
+}
+
+priv fn body(raw: [u8]) -> str fails { bgit.Refusal } {
+    let p = bgit.pretty.parts(raw)?
+    std.text.from_utf8_lossy(raw[p.message..raw.len()])
+}
+
+priv fn authored(raw: [u8]) -> str {
+    for l in std.text.from_utf8_lossy(raw).lines() {
+        if l.is_empty() { break }
+        if l.starts_with("author ") { return l[7..l.len()].clone() }
+    }
+    ""
+}
+
+priv fn heading(raw: [u8]) -> str fails { bgit.Refusal } {
+    let out: Vec<u8> = []
+    bgit.pretty.title(mut out, raw, bgit.pretty.parts(raw)?.message)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn file_text(repo: git.Repo, name: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    if name == "-" { return (std.sys.Stdio.read_all_bytes(16_777_216) catch { std.sys.IoError { .. } => fail bad("the message cannot be read") }).to_str() catch { _ => fail bad("the message is not UTF-8 text") } }
+    let _ = repo
+    std.sys.Fs.read_text(name) catch { _ => fail bad("$name cannot be read, or is not UTF-8 text") }
+}
+
+priv fn worded(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, a: Ask, head_raw: [u8], merging: bool) -> Words needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    let w = Words {}
+    let from = if !a.redo.is_empty() { a.redo.clone() } else { a.reuse.clone() }
+    let source: Vec<u8> = []
+    if !from.is_empty() {
+        let named = bgit.names.parse(repo, v, mut r, from)?
+        let id = bgit.names.peel(v, mut r, named, bgit.vault.COMMIT)?
+        r.expect(v, id, bgit.vault.COMMIT)?
+        source.push_bytes(r.data)
+        std.bytes.validate_utf8(source) catch { std.Malformed { .. } => fail unusable("$from is not all UTF-8 text; use git for this one") }
+        w.author = authored(source)
+    } else if a.amend {
+        source.push_bytes(head_raw)
+        w.author = authored(source)
+    }
+    let lead = ""
+    let same = false
+    if !a.squash.is_empty() || !a.fixup.is_empty() {
+        let word = if a.squash.is_empty() { a.fixup.clone() } else { a.squash.clone() }
+        let named = bgit.names.parse(repo, v, mut r, word)?
+        let id = bgit.names.peel(v, mut r, named, bgit.vault.COMMIT)?
+        same = !from.is_empty() && bgit.names.parse(repo, v, mut r, from)? == named
+        r.expect(v, id, bgit.vault.COMMIT)?
+        std.bytes.validate_utf8(r.data) catch { std.Malformed { .. } => fail unusable("$word is not all UTF-8 text; use git for this one") }
+        lead = "${if a.squash.is_empty() { "fixup!" } else { "squash!" }} ${heading(r.data)?}\n\n"
+        if same { lead = "squash! " }
+    }
+    if a.messages.len() > 0 {
+        w.text = "$lead${std.text.join(a.messages, "\n\n")}"
+        if !w.text.ends_with("\n") { w.text.push("\n") }
+        w.kind = "message"
+        return w
+    }
+    if !a.file.is_empty() {
+        w.text = "$lead${file_text(repo, a.file)?}"
+        w.kind = "message"
+        return w
+    }
+    if !from.is_empty() || (a.amend && a.fixup.is_empty()) {
+        w.text = "$lead${body(source)?}"
+        w.kind = "commit"
+        w.from = if from.is_empty() { "HEAD" } else { from }
+        return w
+    }
+    if !a.fixup.is_empty() {
+        w.text = lead.clone()
+        w.kind = "message"
+        return w
+    }
+    let merged = bgit.disk.text("${repo.git_dir}/MERGE_MSG")?
+    let squashed = bgit.disk.text("${repo.git_dir}/SQUASH_MSG")?
+    if merged.is_some() || squashed.is_some() {
+        w.text = "$lead${squashed ?? ""}${merged ?? ""}"
+        w.kind = if merged is .Some(_) { "merge" } else { "squash" }
+        return w
+    }
+    let named = if a.template.is_empty() { setting(repo, "commit", "template") ?? "" } else { a.template.clone() }
+    if !named.is_empty() {
+        let path = if named.starts_with("~/") { "${std.sys.home_dir() ?? ""}/${named[2..named.len()]}" } else if named.starts_with("/") || !a.template.is_empty() { named.clone() } else { "${repo.root}/$named" }
+        w.template = std.sys.Fs.read_text(path) catch { _ => fail bad("could not read '$named'") }
+        w.text = "$lead${w.template}"
+        w.kind = "template"
+        return w
+    }
+    w.kind = if merging { "merge" } else if lead.is_empty() { "" } else { "message" }
+    w.text = lead
+    w
+}
+
+priv fn commented(mark: str, text: str) -> str {
+    let out = ""
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        if i + 1 == lines.len() && lines[i].is_empty() { break }
+        out.push(if lines[i].is_empty() || lines[i].starts_with("\t") { "$mark${lines[i]}\n" } else { "$mark ${lines[i]}\n" })
+    }
+    out
+}
+
+priv const SCISSORS: str = "------------------------ >8 ------------------------"
+
+priv fn advice(mark: str, how: str, merging: bool, facts: str, bare: bool) -> str {
+    let out = "\n"
+    if merging { out.push(if how == "scissors" { "" } else { commented(mark, "\nIt looks like you may be committing a merge.\nIf this is not correct, please run\n\tgit update-ref -d MERGE_HEAD\nand try again.\n\n") }) }
+    if how == "scissors" { out.push(commented(mark, "$SCISSORS\nDo not modify or remove the line above.\nEverything below it will be ignored.\n")) }
+    else if how == "whitespace" || how == "verbatim" { out.push(commented(mark, "Please enter the commit message for your changes. Lines starting\nwith '$mark' will be kept; you may remove them yourself if you want to.\n${if bare { "" } else { "An empty message aborts the commit.\n" }}")) }
+    else { out.push(commented(mark, "Please enter the commit message for your changes. Lines starting\nwith '$mark' will be ignored${if bare { "" } else { ", and an empty message aborts the commit" }}.\n")) }
+    if !facts.is_empty() { out.push("$mark\n${commented(mark, facts)}") }
+    out.push("$mark\n")
+    out
+}
+
+priv fn edited(repo: git.Repo, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let editor = std.sys.Env.var("GIT_EDITOR") ?? setting(repo, "core", "editor") ?? std.sys.Env.var("VISUAL") ?? std.sys.Env.var("EDITOR") ?? "vi"
-    if !bgit.cli.hook.call("/bin/sh", ["-c", "$editor \"$@\"", editor, path.clone()], repo.root)? { return .None }
-    .Some(tidy(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, true))
+    if editor == ":" { return }
+    bgit.mark.Mark.deafen(true)
+    let ended: Result<bool, bgit.Refusal> = try bgit.cli.hook.call("/bin/sh", ["-c", "$editor \"$@\"", editor.clone(), path.clone()], repo.root)
+    bgit.mark.Mark.deafen(false)
+    if !ended? { fail bgit.cli.switch.stopped("error: there was a problem with the editor '$editor'\nPlease supply the message using either -m or -F option.\n") }
 }
 
-priv fn spare(repo: git.Repo, held: std.os.Fd, seen: Mark, mut d: bgit.cli.add.Desk) needs { std.sys.Fs, bgit.mark.Mark, std.sys.FsSys, std.sys.Env } fails { bgit.Refusal, std.sys.IoError } {
-    let lock = bgit.stage.claim(repo, held) catch { bgit.Refusal { .. } => return, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
-    errdefer bgit.refs.unlock(held, lock)
-    let now = mark_of("${repo.git_dir}/index")
-    if now.inode == seen.inode && now.time == seen.time && now.size == seen.size && now.print == seen.print { bgit.stage.publish(repo, lock, mut d.index, d.cache)? } else { bgit.refs.unlock(held, lock) }
-}
-
-priv fn stopped(watch: std.sys.SignalWatcher, mut hit: Option<std.sys.Signal>, editing: bool) -> bool needs { std.sys.Signals, std.sys.Process } fails { std.sys.IoError } {
-    while std.sys.Signals.try_recv(watch)? is .Some(sig) {
-        if editing && (sig is .Int || sig is .Quit) { continue }
-        if !bgit.cli.stop.ignored(sig) { hit = .Some(sig) }
+priv fn cleaned(text: str, how: str, mark: str) -> str {
+    if how == "verbatim" { return text.clone() }
+    let kept = text.clone()
+    if how == "scissors" {
+        let line = "$mark $SCISSORS\n"
+        let cut = kept.find("\n$line") ?? kept.len()
+        if kept.starts_with(line) { kept = "" } else if cut < kept.len() { kept = kept[0..cut + 1].clone() }
     }
-    hit.is_some()
+    tidy(kept, if how == "strip" { mark } else { "" })
 }
 
-priv fn going(watch: std.sys.SignalWatcher, mut hit: Option<std.sys.Signal>) needs { std.sys.Signals, std.sys.Process } fails { bgit.Refusal, std.sys.IoError } {
-    if stopped(watch, mut hit, false)? { fail bgit.Refusal { code: "refused", message: "interrupted, so nothing was committed" } }
+priv fn asks(repo: git.Repo, a: Ask, name: str) -> bool needs { std.sys.Fs, std.sys.Env } { !a.skip_hooks && bgit.cli.hook.path_of(repo, name).is_some() }
+
+priv fn only_signed(text: str) -> bool { text.split("\n").all({ line => line.starts_with("Signed-off-by: ") || line.trim().is_empty() }) }
+
+priv fn when_shown(author: str) -> str {
+    let out: Vec<u8> = []
+    let raw = "tree ${bgit.NONE.hex()}\nauthor $author\ncommitter $author\n\n"
+    let p: Option<bgit.pretty.Parts> = try bgit.pretty.parts(raw)
+    if p is .Some(one) { bgit.when.push(mut out, one.author.when, .Default, 0) }
+    std.text.from_utf8_lossy(out)
 }
 
-priv fn back(repo: git.Repo, held: std.os.Fd, watch: std.sys.SignalWatcher, mut hit: Option<std.sys.Signal>) needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Process, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    let until = std.sys.Clock.now() + 30_000_000_000
-    while !bgit.refs.try_resume(repo, held)? {
-        going(watch, mut hit)?
-        if std.sys.Clock.now() > until { fail bgit.Refusal { code: "busy", message: "another bgit has been busy here for 30 seconds" } }
-        std.sys.Clock.sleep(std.time.millis(2))
-    }
-}
+priv fn name_of(line: str) -> str { line[0..(line.find("> ") ?? 0) + 1].clone() }
 
-priv fn clear(mut away: str) needs { std.sys.Fs } {
-    if !away.is_empty() { std.sys.Fs.remove(away) ?? () }
-    away = ""
-}
+pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } { run_as(at, args, tty, false)? }
 
-priv fn half(id: bgit.Id, why: str) -> bgit.Refusal {
-    bgit.Refusal { code: "failed", message: "the commit was made as ${id.hex()}, but the disk failed after it ($why), so it may not be safe against a power cut, and post-commit was not run; do not commit it again" }
-}
-
-priv fn pin(lock: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(lock, .Read)?
-    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
-    let _ = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
-    let _ = std.os.into_raw(move fd)
-    match found {
-        .Ok(st) => "${st.inode} ${bgit.refs.print_of(lock)}",
-        .Err(e) => fail e,
-    }
-}
-
-priv fn still(lock: str, pinned: str) -> bool needs { std.sys.Fs } {
-    let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(lock)
-    let .Some(st) = found else { return false }
-    "${st.inode} ${bgit.refs.print_of(lock)}" == pinned
-}
-
-priv fn replaced(lock: str) -> bgit.Refusal { bgit.Refusal { code: "conflict", message: "another program took away $lock, so nothing was committed" } }
-
-pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } { run_as(at, args, tty, false)? }
-
-pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
     if repo.root.is_empty() { fail bad(bgit.cli.front.nowhere(repo)) }
     let a = read(args)?
     plainly(repo)?
-    if std.sys.Fs.exists("${repo.git_dir}/CHERRY_PICK_HEAD")? { fail unusable("a cherry-pick is under way, whose author bgit would not keep; use git commit or git cherry-pick --continue") }
+    let set = bgit.config.all(repo)
+    let mark = comment_mark(set)?
+    let others = heads("${repo.git_dir}/MERGE_HEAD")?
+    let picked = heads("${repo.git_dir}/CHERRY_PICK_HEAD")?
     if std.sys.Fs.exists("${repo.git_dir}/MERGE_AUTOSTASH")? { fail unusable("git merge --autostash put changes aside for this commit to bring back, which bgit does not do; use git commit") }
-    if std.sys.Fs.exists("${repo.git_dir}/sequencer")? && std.sys.Fs.exists("${repo.git_dir}/REVERT_HEAD")? { fail unusable("a revert of several commits is under way, whose list bgit does not tidy; use git commit or git revert --continue") }
+    if std.sys.Fs.exists("${repo.git_dir}/sequencer")? { fail unusable("a cherry-pick or revert of several commits is under way, whose list bgit does not tidy; use git commit") }
     if (bgit.disk.text("${repo.git_dir}/MERGE_RR")? ?? "").len() > 0 { fail unusable("rerere is waiting to record how a conflict was settled, which bgit does not do; use git commit") }
-    let hit: Option<std.sys.Signal> = .None
-    defer if hit is .Some(sig) { bgit.cli.stop.raise(sig) }
-    let held = bgit.refs.hold(repo)?
-    defer std.sys.Fs.close_quiet(move held)
-    let had = bgit.guard.holding(repo.packs_dir())
-    defer bgit.guard.release(repo.packs_dir(), had)
-    let watch = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
-    defer std.sys.SignalWatcher.close(move watch) ?? ()
-    let lock = bgit.stage.claim(repo, held)?
-    let mine = ""
-    let due = ""
-    defer if !lock.is_empty() && still(lock, mine) {
-        if !due.is_empty() && bgit.refs.points_at(repo, repo.git_dir, due) { std.sys.Fs.rename(lock, "${repo.git_dir}/index") ?? () } else { std.sys.Fs.remove(lock) ?? () }
-    }
-    mine = pin(lock)?
-    let away = ""
-    defer if !away.is_empty() { std.sys.Fs.remove(away) ?? () }
-    let draft = ""
-    if a.all {
-        bgit.refs.begin(held)?
-        let before = bgit.vault.open(repo.objects_dir())?
-        defer bgit.vault.close(move before)
-        let d = bgit.cli.add.desk(repo)?
-        bgit.cli.add.update(repo, before, mut d)?
-        bgit.stage.owned(repo.root, mut d.index)
-        let fresh = d.index.write(d.cache.bytes())
-        bgit.refs.filling(lock, fresh)?
-        let fd = std.sys.Fs.open(lock, .ReadWriteNoFollow)?
-        let wrote: Option<std.sys.IoError> = try {
-            std.sys.Fs.write_all(fd, fresh)?
-            std.sys.Fs.truncate(fd, fresh.len())?
-            std.sys.Fs.sync(fd, .Ordered)?
-            .None
-        } catch { e => .Some(e) }
-        std.sys.Fs.close_quiet(move fd)
-        if wrote is .Some(e) {
-            std.sys.Fs.remove(lock) ?? ()
-            lock = ""
-            fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
-        }
-        mine = pin(lock)?
-        bgit.refs.renew(repo, held, lock)?
-        draft = lock.clone()
-    } else {
-        bgit.refs.unlock(held, lock)
-        lock = ""
-        bgit.refs.pause(held)?
-    }
+    if a.amend && others.len() + picked.len() > 0 { fail bad("a merge or a cherry-pick is under way, so there is nothing to amend") }
+    if a.paths.len() > 0 && !a.also && others.len() + picked.len() > 0 { fail bad("only part of a merge or a cherry-pick cannot be committed") }
+    let how = if a.cleanup.is_empty() { bgit.config.get(set, "commit", "cleanup") ?? "default" } else { a.cleanup.clone() }
+    if !["default", "strip", "whitespace", "verbatim", "scissors"].any({ one => one == how }) { fail bad("there is no way of cleaning a message called $how") }
     let ordinary = if repo.git_dir == "${repo.root}/.git" { ".git/index" } else { "${repo.git_dir}/index" }
-    if draft.is_empty() { draft = ordinary.clone() }
+    let head = bgit.names.read(repo, "HEAD")?
+    if a.amend && head.is_none() { fail bad("there is nothing to amend yet") }
+    for name in ["MERGE_MSG", "SQUASH_MSG"] { let _ = bgit.disk.text("${repo.git_dir}/$name")? }
     let who = person_or(repo, "AUTHOR", easy)?
-    let author = "$who ${moment(repo, "AUTHOR")?}"
-    if a.amend && bgit.names.read(repo, "HEAD")? is .Some(id) {
-        let v0 = bgit.vault.open(repo.objects_dir())?
-        defer bgit.vault.close(move v0)
-        let r0 = bgit.vault.Reader.new()
-        r0.expect(v0, id, bgit.vault.COMMIT)?
-        for l in std.text.from_utf8_lossy(r0.data).lines() {
-            if l.is_empty() { break }
-            if l.starts_with("author ") { author = l[7..l.len()].clone() }
-        }
+    let me = person_or(repo, "COMMITTER", easy)?
+    let now_stamp = moment(repo, "COMMITTER")?
+    let hooked = asks(repo, a, "pre-commit") || asks(repo, a, "commit-msg") || bgit.cli.hook.path_of(repo, "prepare-commit-msg").is_some()
+    let d = bgit.cli.add.take(repo)?
+    defer d.leave()
+    let b = basis(repo, a, head, hooked || a.dry, mut d)?
+    defer if b.spare is .Some(l) { l.drop() }
+    let r = bgit.vault.Reader.new()
+    let v0 = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v0)
+    let head_raw: Vec<u8> = []
+    if head is .Some(id) {
+        r.expect(v0, id, bgit.vault.COMMIT)?
+        head_raw.push_bytes(r.data)
+        if a.amend { carried(head_raw)? }
     }
+    let above: Vec<bgit.Id> = []
+    if head.is_some() { let _ = bgit.history.facts(head_raw, mut above)? }
+    let base_tree = if head is .Some(id) { if !a.amend { bgit.names.peel(v0, mut r, id, bgit.vault.TREE)? } else if above.len() > 0 { bgit.names.peel(v0, mut r, above[0], bgit.vault.TREE)? } else { bgit.NONE } } else { bgit.NONE }
+    let base: Option<bgit.Id> = if a.amend { .Some(base_tree) } else { .None }
+    if a.amend && (bgit.config.entries(set).any({ l => l.section == "notes" && l.key == "rewriteref" }) || std.sys.Env.var("GIT_NOTES_REWRITE_REF").is_some()) { fail unusable("notes.rewriteRef asks for the notes of this commit to be copied, which bgit does not do; use git for this one") }
+    if a.dry {
+        let shape = a.shape.clone()
+        if !a.loose.is_empty() { shape.push(a.loose.clone()) }
+        let drawn = bgit.cli.status.text(at, shape, tty, bgit.cli.status.Drawn { index: if b.held { if b.spare is .Some(l) { l.at.clone() } else { "${repo.git_dir}/index.lock" } } else { "${repo.git_dir}/index" }, base })?
+        let items: Vec<bgit.stow.Item> = []
+        let tree = bgit.tree.build(mut b.cache, v0, b.index, mut items)?
+        bgit.out.put(drawn)?
+        return if tree == base_tree && !(head.is_none() && b.index.entries.len() > 0) && others.len() == 0 { 1 } else { 0 }
+    }
+    let items: Vec<bgit.stow.Item> = []
+    if !b.held {
+        let seeing = bgit.state.shared(repo)
+        seeing.habits.spare = bgit.plant.books(v0, d.index, [])?
+        let touched = bgit.stage.redate(repo.root, mut d.index, bgit.stage.seen(d.index, bgit.state.look(repo.root, d.index, .None, seeing)))
+        let was_whole = d.cache.nodes[0].count >= 0 && !touched
+        let _ = bgit.tree.build(mut d.cache, v0, d.index, mut items)?
+        bgit.stow.keep(repo, items)?
+        b.cache = d.cache.clone()
+        b.index = d.index.clone()
+        if was_whole { d.leave() } else { bgit.cli.add.give(repo, mut d, false)? }
+    }
+    let picks: Vec<u8> = []
+    if picked.len() > 0 {
+        r.expect(v0, picked[0], bgit.vault.COMMIT)?
+        picks.push_bytes(r.data)
+    }
+    let words = worded(repo, v0, mut r, a, head_raw, others.len() > 0)?
+    let kept_author = if a.fresh { "" } else if !words.author.is_empty() { words.author.clone() } else { authored(picks) }
+    if !kept_author.is_empty() && a.author.is_empty() {
+        let open = kept_author.find(" <") ?? 0
+        let shut = kept_author.find("> ") ?? 0
+        if open == 0 || shut < open || kept_author.starts_with("<") { fail unusable("the author of that commit is not written the way Git wants it, so it cannot be used again: $kept_author") }
+    }
+    let author = if kept_author.is_empty() { "$who ${moment(repo, "AUTHOR")?}" } else { kept_author.clone() }
     if a.author != "" || a.date != "" {
         let cut = author.find("> ") ?? author.len()
         let name = if a.author != "" { a.author.clone() } else { author[0..cut + 1].clone() }
-        if !name.contains(" <") || !name.ends_with(">") { fail bad("--author needs the form 'Name <email>'") }
+        let open = name.find("<") ?? name.len()
+        if open == name.len() || !name.ends_with(">") { fail unusable("bgit does not look up an author by part of a name; write --author='Name <email>', or use git") }
+        if a.author != "" { name = "${bgit.ident.scrub(name[0..open])} <${bgit.ident.scrub(name[open + 1..name.len() - 1])}>" }
+        if name.starts_with(" <") { fail bad("the name of the author is empty, which Git does not take") }
         let time = if a.date != "" { stamp(a.date)? } else { author[std.num.min(cut + 2, author.len())..author.len()].clone() }
         author = "$name $time"
     }
-    let silent = a.messages.len() > 0 || a.file != "" || a.keep_words
+    let silent = a.edit ?? (a.messages.len() == 0 && a.file.is_empty() && a.reuse.is_empty() && a.fixup.is_empty())
+    let editing = silent
     let given = exported(author)
-    let quiet_given = exported(author)
-    if silent { quiet_given.push("GIT_EDITOR=:") }
-    if !a.skip_hooks && bgit.cli.hook.path_of(repo, "pre-commit") is .Some(_) {
-        if a.all {
-            away = bgit.refs.stand_aside(repo, lock)
-            bgit.refs.pause(held)?
-        }
-        let fine = bgit.cli.hook.run_on(repo, "pre-commit", [], draft, quiet_given)?
-        if a.all {
-            back(repo, held, watch, mut hit)?
-            mine = pin(lock)?
-            bgit.refs.renew(repo, held, lock)?
-            clear(mut away)
-        }
-        going(watch, mut hit)?
-        if !fine { return 1 }
+    if !editing { given.push("GIT_EDITOR=:") }
+    if asks(repo, a, "pre-commit") {
+        if !let_through(repo, "pre-commit", [], b, given)? { return 1 }
+        reread(repo, mut b)?
     }
-    going(watch, mut hit)?
     let v = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move v)
-    let r = bgit.vault.Reader.new()
-    let seen = mark_of("${repo.git_dir}/index")
-    let index = if a.all { bgit.index.read_at(lock)? } else { bgit.index.read(repo.git_dir)? }
-    let cache = if index.entries.len() == 0 { bgit.tree.Cache.new() } else { bgit.tree.Cache.read(index.cache) }
-    let d = bgit.cli.add.Desk { index, cache, lock: "" }
-    let branch = git.refs.head_branch(repo)?
-    for e in d.index.entries { if e.stage() != 0 { fail bgit.Refusal { code: "conflict", message: "some files still have conflicts; fix them, then bgit add them" } } }
-    let head = bgit.names.read(repo, "HEAD")?
-    let others = heads("${repo.git_dir}/MERGE_HEAD")?
-    if a.amend && head.is_none() { fail bad("there is nothing to amend yet") }
-    if a.amend && others.len() > 0 { fail bad("a merge is under way, so there is nothing to amend") }
-    let items: Vec<bgit.stow.Item> = []
-    let was_whole = d.cache.nodes[0].count >= 0
-    let tree = bgit.tree.build(mut d.cache, v, d.index, mut items)?
+    conflicted(b.index)?
+    let tree = bgit.tree.build(mut b.cache, v, b.index, mut items)?
     let parents: Vec<bgit.Id> = []
-    let old_raw: Vec<u8> = []
-    let old_tree = bgit.NONE
-    let base_tree = bgit.NONE
-    if head is .Some(id) {
-        r.expect(v, id, bgit.vault.COMMIT)?
-        old_raw.push_bytes(r.data)
-        if a.amend { carried(old_raw)? }
-        let above: Vec<bgit.Id> = []
-        old_tree = bgit.history.facts(old_raw, mut above)?.tree
-        base_tree = old_tree
-        if a.amend {
-            parents = above.clone()
-            base_tree = if above.len() > 0 { bgit.names.peel(v, mut r, above[0], bgit.vault.TREE)? } else { bgit.NONE }
-        } else {
-            parents.push(id)
-            for o in others { parents.push(o) }
-        }
+    if a.amend { parents = above.clone() } else {
+        if head is .Some(id) { parents.push(id) }
+        for o in others { parents.push(o) }
     }
-    for p in parents {
-        if r.load(v, p)? != bgit.vault.COMMIT { fail unusable("this commit would get a parent that is not a commit, as after merging an annotated tag; use git commit") }
-    }
+    for p in parents { if r.load(v, p)? != bgit.vault.COMMIT { fail unusable("this commit would get a parent that is not a commit, as after merging an annotated tag; use git commit") } }
     if others.len() > 0 && !(bgit.disk.text("${repo.git_dir}/MERGE_MODE")? ?? "").contains("no-ff") {
         let h = bgit.history.History.new()
         h.shallow(v, repo.common_dir)?
@@ -607,201 +713,151 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
             }
         }
     }
-    let nothing = if head.is_none() { d.index.entries.len() == 0 } else { tree == base_tree }
-    if nothing && !a.empty && others.len() == 0 && !a.amend {
+    let nothing = if head.is_none() { b.index.entries.all({ e => e.promised() }) } else { tree == base_tree }
+    let drawn_from = if b.spare is .Some(l) { l.at.clone() } else if b.held && a.paths.len() == 0 || a.also { "${repo.git_dir}/index.lock" } else { "${repo.git_dir}/index" }
+    let double = a.amend && above.len() > 1
+    if nothing && !a.empty && others.len() == 0 && !double {
         if easy { fail bgit.Refusal { code: "conflict", message: "what was to be saved changed while bgit was working, so nothing was saved; run bgit save again" } }
-        let _ = bgit.cli.status.told(at, [], tty, if a.all { lock } else { "${repo.git_dir}/index" })?
+        if a.amend { fail bgit.Refusal { code: "refused", message: "amending would leave the commit empty; add --allow-empty, or drop the commit with git reset HEAD^" } }
+        if b.held && b.spare.is_none() && !a.all && !a.also { fail bgit.Refusal { code: "refused", message: "those paths hold nothing new, so there is nothing to commit" } }
+        let _ = bgit.cli.status.told(at, [], tty, drawn_from)?
         return 1
     }
-    let hollow = parents.len() == 0 && d.index.entries.len() == 0 || parents.len() == 1 && tree == base_tree
-    if a.amend && !a.empty && hollow { fail bgit.Refusal { code: "refused", message: "amending would leave the commit empty; add --allow-empty, or drop the commit with git reset HEAD^" } }
-    let words = ""
-    let template = ""
-    let source = "message"
-    let ready = false
-    if a.messages.len() > 0 {
-        let joined = ""
-        for m in a.messages {
-            if joined != "" { joined.push("\n\n") }
-            joined.push(m)
+    let path = "${repo.git_dir}/COMMIT_EDITMSG"
+    let near = bgit.cli.hook.near(repo, path)
+    let mode = if how == "scissors" && !editing { "whitespace" } else if how == "default" { if editing { "strip" } else { "whitespace" } } else { how.clone() }
+    let start = if how == "verbatim" { words.text.clone() } else { tidy(words.text, "") }
+    if a.sign_off { start = signed_above(start, me, mark, set) }
+    if editing && !std.sys.Stdio.is_tty(0) && std.sys.Env.var("GIT_EDITOR").is_none() { fail bad("there is no message; use -m") }
+    let told = start.clone()
+    if editing && (a.status ?? bgit.config.yes(set, "commit", "status", true)) {
+        let facts = ""
+        if name_of(author) != me { facts.push("Author:    ${name_of(author)}\n") }
+        if a.date != "" || !kept_author.is_empty() { facts.push("Date:      ${when_shown(author)}\n") }
+        let loose: Vec<str> = if a.loose.is_empty() { [] } else { [a.loose.clone()] }
+        if b.held && b.spare.is_none() && !a.all && !a.also {
+            let own = bgit.lock.take("${repo.git_dir}/next-index-${std.os.current_pid()}")?
+            bgit.stage.fill(repo, own, mut b.index, b.cache)?
+            drawn_from = own.at.clone()
+            b.spare = .Some(move own)
         }
-        words = tidy(joined, false)
-    } else if a.file != "" {
-        let text = if a.file == "-" { std.sys.Stdio.read_all_bytes(16_777_216)?.to_str() catch { _ => fail bad("the message is not UTF-8 text") } } else { std.sys.Fs.read_text(if a.file.starts_with("/") { a.file.clone() } else { "${repo.root}/${repo.prefix}${a.file}" }) catch { _ => fail bad("${a.file} cannot be read") } }
-        words = tidy(text, false)
-    } else {
-        let start = ""
-        source = ""
-        if a.amend {
-            let p = bgit.pretty.parts(old_raw)?
-            start = std.text.from_utf8_lossy(old_raw.view_range(p.message, old_raw.len()))
-            source = "commit"
-        } else {
-            let merged = bgit.disk.text("${repo.git_dir}/MERGE_MSG")?
-            let squashed = bgit.disk.text("${repo.git_dir}/SQUASH_MSG")?
-            start = "${squashed ?? ""}${merged ?? ""}"
-            source = if squashed is .Some(_) { "squash" } else if merged is .Some(_) || others.len() > 0 { "merge" } else { "" }
-        }
-        if source.is_empty() && setting(repo, "commit", "template") is .Some(set) {
-            let path = if set.starts_with("~/") { "${std.sys.home_dir() ?? ""}/${set[2..set.len()]}" } else if set.starts_with("/") { set.clone() } else { "${repo.root}/$set" }
-            template = std.sys.Fs.read_text(path) catch { _ => fail bad("could not read '$set'") }
-            start = template.clone()
-            source = "template"
-        }
-        let left = !a.amend && !source.is_empty() && source != "template"
-        if a.keep_words && a.sign_off && start.contains("\n# Conflicts:") { fail unusable("git puts the signed-off line above the list of conflicts in this message, which bgit does not do; use git commit") }
-        words = if a.keep_words || (left && start != "" && !std.sys.Stdio.is_tty(0) && std.sys.Env.var("GIT_EDITOR").is_none()) {
-            if left && !a.keep_words { comment_mark(repo)? }
-            tidy(start, left && !a.keep_words)
-        } else {
-            ready = true
-            if a.all {
-            away = bgit.refs.stand_aside(repo, lock)
-            bgit.refs.pause(held)?
-        }
-            let said = edited(repo, if a.sign_off { signed(start, person_or(repo, "COMMITTER", easy)?) } else { start }, source, draft, given)?
-            if stopped(watch, mut hit, true)? { fail bgit.Refusal { code: "refused", message: "interrupted, so nothing was committed" } }
-            if a.all {
-                back(repo, held, watch, mut hit)?
-                if bgit.cli.hook.path_of(repo, "prepare-commit-msg") is .Some(_) { mine = pin(lock)? } else if !still(lock, mine) { fail replaced(lock) }
-                bgit.refs.renew(repo, held, lock)?
-                clear(mut away)
-            }
-            let .Some(text) = said else { fail bgit.Refusal { code: "failed", message: "the editor did not finish; nothing was committed" } }
-            text
-        }
+        let shown = bgit.cli.status.text(at, loose, false, bgit.cli.status.Drawn { index: drawn_from, base, template: true })?
+        told.push(advice(mark, if how == "default" { "strip" } else { how }, others.len() > 0, facts, a.no_words))
+        told.push(commented(mark, unhinted(std.text.from_utf8_lossy(shown))))
     }
-    let me = person_or(repo, "COMMITTER", easy)?
-    if a.sign_off && !ready && !words.trim().is_empty() { words = signed(words, me) }
-    if source == "template" && !a.no_words {
-        let untouched = tidy(template, !a.keep_words)
-        let after: str = if words.starts_with(untouched) { words[untouched.len()..words.len()].clone() } else { "" }
-        if words.starts_with(untouched) && !untouched.is_empty() && after.split("\n").all({ line => line.starts_with("Signed-off-by: ") || line.trim().is_empty() }) {
+    std.sys.Fs.close(std.sys.Fs.open(path, .Truncate)?)?
+    std.sys.write_text(path, told)?
+    if bgit.cli.hook.path_of(repo, "prepare-commit-msg").is_some() {
+        let said: Vec<str> = [near.clone()]
+        if !words.kind.is_empty() { said.push(words.kind.clone()) }
+        if !words.from.is_empty() { said.push(words.from.clone()) }
+        if !let_through(repo, "prepare-commit-msg", said, b, given)? { return 1 }
+    }
+    if editing { edited(repo, path)? }
+    if asks(repo, a, "commit-msg") {
+        if !let_through(repo, "commit-msg", [near.clone()], b, given)? { return 1 }
+    }
+    let text = cleaned(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, mode, mark)
+    if words.kind == "template" && !a.no_words && editing {
+        let untouched = cleaned(words.template, mode, mark)
+        let after: str = if text.starts_with(untouched) { text[untouched.len()..text.len()].clone() } else { "x" }
+        if only_signed(after) {
             std.sys.Stdio.eprintln("Aborting commit; you did not edit the message.")
             return 1
         }
     }
-    if !ready && bgit.cli.hook.path_of(repo, "prepare-commit-msg") is .Some(_) {
-        let path = "${repo.git_dir}/COMMIT_EDITMSG"
-        std.sys.write_text(path, words)?
-        if a.all {
-            away = bgit.refs.stand_aside(repo, lock)
-            bgit.refs.pause(held)?
-        }
-        let fine = bgit.cli.hook.run_on(repo, "prepare-commit-msg", told_of(bgit.cli.hook.near(repo, path), source), draft, quiet_given)?
-        if a.all {
-            back(repo, held, watch, mut hit)?
-            mine = pin(lock)?
-            bgit.refs.renew(repo, held, lock)?
-            clear(mut away)
-        }
-        going(watch, mut hit)?
-        if !fine { return 1 }
-        words = tidy(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, false)
-    }
-    if !a.skip_hooks && bgit.cli.hook.path_of(repo, "commit-msg") is .Some(_) {
-        let path = "${repo.git_dir}/COMMIT_EDITMSG"
-        std.sys.write_text(path, words)?
-        if a.all {
-            away = bgit.refs.stand_aside(repo, lock)
-            bgit.refs.pause(held)?
-        }
-        let fine = bgit.cli.hook.run_on(repo, "commit-msg", [bgit.cli.hook.near(repo, path)], draft, quiet_given)?
-        if a.all {
-            back(repo, held, watch, mut hit)?
-            mine = pin(lock)?
-            bgit.refs.renew(repo, held, lock)?
-            clear(mut away)
-        }
-        going(watch, mut hit)?
-        if !fine { return 1 }
-        words = tidy(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, false)
-    }
-    if words.split("\n").all({ line => line.starts_with("Signed-off-by: ") || line.trim().is_empty() }) && !a.no_words {
+    if only_signed(text) && !a.no_words {
         std.sys.Stdio.eprintln("Aborting commit due to empty commit message.")
         return 1
     }
-    let now = moment(repo, "COMMITTER")?
-    let text: Vec<u8> = []
-    text.push_str("tree ${tree.hex()}\n")
-    for p in parents { text.push_str("parent ${p.hex()}\n") }
-    text.push_str("author $author\ncommitter $me $now\n\n$words")
-    let id = bgit.Id.hash_of("commit", text)
-    let subject: Vec<u8> = []
-    bgit.pretty.title(mut subject, text, text.len() - words.len())
-    let title = std.text.from_utf8_lossy(subject)
-    items.push(bgit.stow.Item { kind: bgit.vault.COMMIT, id, data: text.clone() })
-    going(watch, mut hit)?
-    if a.all {
-        if !still(lock, mine) { fail replaced(lock) }
-    } else {
-        back(repo, held, watch, mut hit)?
-    }
-    bgit.refs.begin(held)?
-    let top = hold_head(repo, held, branch, head)?
-    errdefer bgit.refs.unlock(held, top)
+    let raw: Vec<u8> = []
+    raw.push_str("tree ${tree.hex()}\n")
+    for p in parents { raw.push_str("parent ${p.hex()}\n") }
+    raw.push_str("author $author\ncommitter $me $now_stamp\n\n$text")
+    let id = bgit.Id.hash_of("commit", raw)
+    items.push(bgit.stow.Item { kind: bgit.vault.COMMIT, id, data: raw.clone() })
     bgit.stow.keep(repo, items)?
     bgit.shelf.settle(repo, v, items, tree, base_tree, parents)?
-    let kind = if a.amend { "commit (amend)" } else if head.is_none() { "commit (initial)" } else if others.len() > 0 { "commit (merge)" } else { "commit" }
-    if a.all {
-        bgit.refs.landing(repo, held, lock, id)?
-        due = id.hex()
-    }
-    try { point(repo, held, top, branch, head, id, me, now, "$kind: ${words[0..(words.find("\n") ?? words.len())]}")? } catch {
-        std.sys.IoError { kind, path } => {
-            if bgit.refs.points_at(repo, repo.git_dir, id.hex()) { fail half(id, "$path: ${kind.message()}") }
-            fail std.sys.IoError { kind, path }
-        },
+    let kind = if a.amend { "commit (amend)" } else if head.is_none() { "commit (initial)" } else if others.len() > 0 { "commit (merge)" } else if picked.len() > 0 { "commit (cherry-pick)" } else { "commit" }
+    let reserved = bgit.refs.reserve(repo, "$me $now_stamp", [bgit.refs.Change { name: "HEAD", old: .Some(head), new: .Some(id), about: "$kind: ${text[0..(text.find("\n") ?? text.len())]}" }])?
+    try { reserved.land()? } catch { bgit.Refusal { code, message } => {
+        if bgit.names.read(repo, "HEAD")? == .Some(id) { std.sys.Stdio.eprintln("the commit was made as ${id.hex()}, so do not make it again${if b.held { "; git restore --staged :/ puts the index right" } else { "" }}") }
+        fail bgit.Refusal { code: code.clone(), message: message.clone() }
+    } }
+    try { if b.held { bgit.cli.add.land(repo, mut d)? } } catch {
+        std.sys.IoError { .. } => fail bgit.cli.switch.fatal("repository has been updated, but unable to write\nnew index file. Check that disk is not full and quota is\nnot exceeded, and then \"git restore --staged :/\" to recover."),
         _ => ?,
     }
-    try {
-        if a.all {
-            std.sys.Fs.rename(lock, "${repo.git_dir}/index")?
-            lock = ""
-            bgit.shelf.sync_dir(repo.git_dir)?
-        } else if !was_whole {
-            spare(repo, held, seen, mut d)?
-        }
-    } catch {
-        std.sys.IoError { kind, path } => fail half(id, "$path: ${kind.message()}"),
-        _ => ?,
-    }
-    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "REVERT_HEAD", "SQUASH_MSG", "AUTO_MERGE", "MERGE_LABELS"] { std.sys.Fs.remove("${repo.git_dir}/$name") ?? () }
-    try { bgit.refs.pause(held)? } catch { std.sys.IoError { kind, path } => fail half(id, "$path: ${kind.message()}") }
+    bgit.cli.switch.over_with(repo)
     errdefer std.sys.Stdio.eprintln("the commit was made as ${id.hex()}, so do not make it again; what follows went wrong after it")
-    if stopped(watch, mut hit, false)? { return 1 }
-    let _ = bgit.cli.hook.run_on(repo, "post-commit", [], ordinary, quiet_given)?
-    if stopped(watch, mut hit, false)? { return 1 }
-    if a.amend { if head is .Some(was) { let _ = bgit.cli.hook.told(repo, "post-rewrite", ["amend"], "${was.hex()} ${id.hex()}\n", given)? } }
-    if stopped(watch, mut hit, false)? { return 1 }
+    let _ = bgit.cli.hook.run_on(repo, "post-commit", [], ordinary, given)?
+    if a.amend && a.rewrites { if head is .Some(was) { let _ = bgit.cli.hook.told(repo, "post-rewrite", ["amend"], "${was.hex()} ${id.hex()}\n", exported(author))? } }
     if a.quiet { return 0 }
-    let after_least = bgit.config.abbrev(bgit.config.all(repo))?
-    let after = bgit.vault.open(repo.objects_dir())?
-    after.asked = after_least
-    defer bgit.vault.close(move after)
+    summary(at, set, Made { id, raw, text, author, me, base_tree, tree, root: head.is_none(), many: parents.len() > 1, dated: a.date != "" || !kept_author.is_empty() })?
+    0
+}
+
+priv fn unhinted(text: str) -> str {
+    let out = ""
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        if lines[i].starts_with("  (") || (i + 1 == lines.len() && lines[i].is_empty()) { continue }
+        out.push(if lines[i].starts_with("Untracked files not listed") { "Untracked files not listed\n" } else { "${lines[i]}\n" })
+    }
+    out
+}
+
+priv fn let_through(repo: git.Repo, name: str, said: [str], b: Basis, given: [str]) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let passed: Result<bool, bgit.Refusal> = try bgit.cli.hook.run_on(repo, name, said, b.file, given)
+    if b.held { bgit.mark.Mark.adopt("${repo.git_dir}/index.lock") }
+    if b.spare is .Some(l) { bgit.mark.Mark.adopt(l.at) }
+    passed?
+}
+
+priv fn reread(repo: git.Repo, mut b: Basis) needs { std.sys.Fs } fails { bgit.Refusal } {
+    b.index = bgit.index.read_at(if b.held { b.file.clone() } else { "${repo.git_dir}/index" })?
+    b.cache = if b.index.entries.len() == 0 { bgit.tree.Cache.new() } else { bgit.tree.Cache.read(b.index.cache) }
+}
+
+priv struct Made {
+    id: bgit.Id
+    raw: Vec<u8>
+    text: str
+    author: str
+    me: str
+    base_tree: bgit.Id
+    tree: bgit.Id
+    root: bool
+    many: bool
+    dated: bool
+}
+
+priv fn summary(at: bgit.cli.look.Where, set: str, m: Made) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+    let repo = at.repo
+    let least = bgit.config.abbrev(set)?
+    let v = bgit.vault.open(repo.objects_dir())?
+    v.asked = least
+    defer bgit.vault.close(move v)
     let out: Vec<u8> = []
-    out.push_str("[${branch ?? "detached HEAD"}${if head.is_none() || parents.len() == 0 { " (root-commit)" } else { "" }} ")
-    id.push_hex(mut out, after.digits(id, after.short()))
-    out.push_str("] $title\n")
-    let whose = author[0..(author.find("> ") ?? 0) + 1].clone()
-    if whose != me { out.push_str(" Author: $whose\n") }
-    if a.amend || a.date != "" {
-        let p = bgit.pretty.parts(text)?
+    out.push_str("[${bgit.names.branch(repo) ?? "detached HEAD"}${if m.root { " (root-commit)" } else { "" }} ")
+    m.id.push_hex(mut out, v.digits(m.id, v.short()))
+    out.push_str("] ")
+    bgit.pretty.title(mut out, m.raw, m.raw.len() - m.text.len())
+    out.push('\n')
+    if name_of(m.author) != m.me { out.push_str(" Author: ${name_of(m.author)}\n") }
+    if m.dated {
         out.push_str(" Date: ")
-        bgit.when.push(mut out, p.author.when, .Default, 0)
+        bgit.when.push(mut out, bgit.pretty.parts(m.raw)?.author.when, .Default, 0)
         out.push('\n')
     }
-    if parents.len() < 2 {
+    if !m.many {
         let show = bgit.patch.Show.new()
-        show.way = bgit.lines.way_of(setting(repo, "diff", "algorithm") ?? "") ?? bgit.lines.MYERS
+        show.way = bgit.lines.way_of(bgit.config.get(set, "diff", "algorithm") ?? "") ?? bgit.lines.MYERS
         show.short_stat = true
         show.summary = true
         show.quote = at.set.quote
         let press = bgit.patch.Press.under([], repo.root, bgit.attrs.habits(repo))
-        let list = press.changes(after, show, base_tree, tree)?
-        press.write(mut out, after, show, list)?
+        press.write(mut out, v, show, press.changes(v, show, m.base_tree, m.tree)?)?
     }
-    let _ = old_tree
-    std.sys.Stdio.write_out(out)?
-    0
+    bgit.out.put(out)?
 }
