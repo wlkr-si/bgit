@@ -1,0 +1,192 @@
+namespace bgit.merge
+
+@derive(Copy, Eq)
+pub enum Moves { Leave, Follow, Ask }
+
+pub struct Rules {
+    pub text: bgit.merge.text.Rules = bgit.merge.text.Rules { way: bgit.lines.HISTOGRAM }
+    pub renames: bool = true
+    pub least: u64 = bgit.renames.LEAST
+    pub limit: u64 = 7000
+    pub moves: Moves = .Ask
+    pub tidy: bool = false
+    pub loud: bool = false
+    pub under: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+priv enum Driver { Text, Binary, Union }
+
+@derive(Copy)
+priv struct Way {
+    driver: Driver
+    marker: u64
+    kind: bgit.attrs.Kind
+}
+
+priv struct Job3 {
+    path: Vec<u8>
+    has: [Version; 3]
+    names: bgit.merge.text.Names
+    way: Way
+}
+
+priv struct Mixed {
+    data: Vec<u8> = []
+    clean: bool = true
+    binary: bool = false
+}
+
+priv fn sort_of(mode: u32) -> u32 { mode >> 12 }
+
+priv fn mode_of(o: Version, a: Version, b: Version) -> (u32, bool) {
+    if a.mode == b.mode || a.mode == o.mode { return (b.mode, true) }
+    (a.mode, b.mode == o.mode)
+}
+
+priv fn easy(o: Version, a: Version, b: Version) -> Option<bgit.Id> {
+    if a.id == b.id || a.id == o.id { return .Some(b.id) }
+    if b.id == o.id { return .Some(a.id) }
+    .None
+}
+
+priv fn driver_of(text: str, usual: str, how: bgit.attrs.Blend, inner: bool) -> Driver fails { bgit.Refusal } {
+    let name = match how {
+        .Text => return .Text,
+        .Binary => return .Binary,
+        .Named { name } => name.clone(),
+        .Usual => usual.clone(),
+    }
+    if name.is_empty() { return .Text }
+    for turn in 0u64..2u64 {
+        let section = "merge.$name"
+        let made = ["name", "driver", "recursive"].any({ key => bgit.config.every(text, section, key).len() > 0 })
+        if !made { return if name == "binary" { .Binary } else if name == "union" { .Union } else { .Text } }
+        let within = bgit.config.get(text, section, "recursive") ?? ""
+        if !inner || turn > 0 || within.is_empty() { break }
+        name = within
+    }
+    fail bgit.Refusal { code: "unsupported", message: "the merge driver $name runs a program, which bgit does not do; use git for this one" }
+}
+
+priv fn whole_number(text: str) -> Option<i64> {
+    let d: [u8] = text
+    let at: u64 = 0
+    while at < d.len() && (bgit.blank(d[at]) || d[at] == 11 || d[at] == 12) { at += 1 }
+    let below = at < d.len() && d[at] == '-'
+    if at < d.len() && (d[at] == '-' || d[at] == '+') { at += 1 }
+    if at == d.len() { return .None }
+    let n: i64 = 0
+    while at < d.len() {
+        if d[at] < '0' || d[at] > '9' { return .None }
+        n = n * 10 + (d[at] - '0').to_i64()
+        if n > 2_147_483_648 || (n == 2_147_483_648 && !below) { return .None }
+        at += 1
+    }
+    .Some(if below { -n } else { n })
+}
+
+priv fn way_for(mut m: Mixer, path: [u8], inner: bool) -> Way needs { std.sys.Fs } fails { bgit.Refusal } {
+    let (how, size) = m.attrs.blend(path)
+    let marker: u64 = 7
+    if size is .Some(text) {
+        if whole_number(text) is .Some(n) { if n > 0 { marker = n.to_u64() } } else { m.warnings.push("warning: invalid marker-size '$text', expecting an integer") }
+    }
+    Way { driver: driver_of(m.config, m.usual, how, inner)?, marker, kind: bgit.attrs.unmarked() }
+}
+
+priv fn kind_for(mut m: Mixer, path: [u8]) -> bgit.attrs.Kind needs { std.sys.Fs } fails { bgit.Refusal } {
+    let kind = bgit.attrs.unmarked()
+    if m.tidy {
+        kind = m.attrs.of(path)
+        if kind.filter || kind.coded { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(path)} has a filter or an encoding of its own, which bgit does not apply while merging; use git for this one" } }
+    }
+    kind
+}
+
+pub struct Mixer {
+    priv attrs: bgit.attrs.Attrs
+    priv config: str
+    priv usual: str
+    priv tidy: bool
+    priv bare: bool
+    pub warnings: Vec<str> = []
+}
+
+pub fn Mixer.open(repo: git.Repo, rules: Rules, book: Option<Vec<u8>> = .None) -> Mixer needs { std.sys.Fs, std.sys.Env } {
+    let habits = bgit.attrs.habits(repo)
+    if book is .Some(text) { habits.books.push((bytes(".gitattributes"), text.clone())) }
+    let config = habits.config.clone()
+    let usual = bgit.config.get(config, "merge", "default") ?? ""
+    Mixer { attrs: bgit.attrs.Attrs.under(if repo.root.is_empty() { "/\u{1}" } else { repo.root.clone() }, habits), config, usual, tidy: rules.tidy, bare: repo.root.is_empty() }
+}
+
+pub fn bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(text)
+    out
+}
+
+priv fn tidied(mut data: Vec<u8>, kind: bgit.attrs.Kind, id: bgit.Id) {
+    bgit.dress.wear(mut data, kind, id)
+    bgit.dress.clean(mut data, kind)
+}
+
+priv fn mix(v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut w: bgit.lines.Work, s: Store, rules: Rules, inner: bool, one: Job3) -> Mixed needs { std.sys.Fs } fails { bgit.Refusal } {
+    let texts: Vec<Vec<u8>> = []
+    for i in 0u64..3u64 {
+        let id = if i == 0 && sort_of(one.has[0].mode) != 8 { bgit.NONE } else { one.has[i].id }
+        s.load(v, mut r, id, bgit.vault.BLOB)?
+        let data = r.data.clone()
+        if rules.tidy { tidied(mut data, one.way.kind, id) }
+        texts.push(move data)
+    }
+    let favor = if one.way.driver is .Union { bgit.merge.text.Favor.Union } else if inner { bgit.merge.text.Favor.Neither } else { rules.text.favor }
+    let out = Mixed {}
+    if one.way.driver is .Binary || texts.any({ t => bgit.renames.binary(t) || t.len() > 1_072_693_248 }) {
+        let take: u64 = if inner { 0 } else if favor is .Theirs { 2 } else { 1 }
+        out.data = std.mem.take(mut texts[take])
+        out.binary = !inner && (favor is .Neither || favor is .Union)
+        out.clean = !out.binary
+        return out
+    }
+    let how = bgit.merge.text.Rules { favor, marker: one.way.marker, ..rules.text }
+    out.clean = bgit.merge.text.merge(mut w, texts[0], texts[1], texts[2], how, one.names, mut out.data) == 0
+    out
+}
+
+priv fn mix_all(v: bgit.vault.Vault, mut r: bgit.vault.Reader, s: Store, rules: Rules, inner: bool, list: [Job3]) -> Vec<Mixed> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let out: Vec<Mixed> = Vec.with_capacity(list.len())
+    if list.len() <= FEW {
+        let w = bgit.lines.Work.new()
+        for one in list { out.push(mix(v, mut r, mut w, s, rules, inner, one)?) }
+        return out
+    }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let parts = std.tasks.run_workers(std.num.clamp(list.len() / 2, 1, std.tasks.Tasks.width())) { _w =>
+        let own = bgit.vault.Reader.new()
+        let w = bgit.lines.Work.new()
+        let got: Vec<(u64, Mixed)> = []
+        let trouble: Option<bgit.Refusal> = .None
+        while trouble.is_none() {
+            let k = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if k >= list.len() { break }
+            let one: Result<Mixed, bgit.Refusal> = try mix(v, mut own, mut w, s, rules, inner, list[k])
+            match move one {
+                .Ok(x) => got.push((k, move x)),
+                .Err(e) => { trouble = .Some(again(e)) },
+            }
+        }
+        (got, trouble)
+    }
+    for _ in 0..list.len() { out.push(Mixed {}) }
+    for part in move parts {
+        let (got, trouble) = move part
+        if trouble is .Some(e) { fail again(e) }
+        for one in move got {
+            let (k, x) = move one
+            out[k] = move x
+        }
+    }
+    out
+}

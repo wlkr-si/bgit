@@ -16,7 +16,7 @@ bgit is a library in `core/`, six reading commands in `view/` and the full comma
 
 **Status visits each folder once.** Folders are shared between workers. Each one lists the folder, checks the files Git tracks there and looks for new ones, and reads ignore files only when it meets a name Git does not know.
 
-**A reading command takes only what a table says.** `view/words` lists every flag of `log`, `show`, `diff`, `blame`, `status` and `rev-list`: the values it takes, whether the value may be the next word, whether it may come twice, and which flags exclude each other. The rest is refused before a repository is opened, and so is an empty value. A flag or a pair goes into the table once it has been compared with Git. A name that is neither a version nor clearly a file is refused too, since it may be a way of naming a version that bgit does not know.
+**A reading command takes only what a table says.** `view/words` lists every flag of `log`, `show`, `diff`, `blame`, `status`, `rev-list` and the three `merge-` commands: the values it takes, whether the value may be the next word, whether it may come twice, and which flags exclude each other. The rest is refused before a repository is opened, and so is an empty value. A flag or a pair goes into the table once it has been compared with Git. A name that is neither a version nor clearly a file is refused too, since it may be a way of naming a version that bgit does not know.
 
 **Settings are checked first, against one table.** `settings` lists every setting of Git 2.56 and every `GIT_` variable in its program, and says for each whether it is followed, has no effect on these commands or is refused, for which output, and what it may hold. A setting of one of Git's own sections that is not listed is refused. Git stops at a value it does not accept, such as `push.default=bad`, and so do these commands and `branch`, before they print anything. A setting that belongs to another program is left alone. The lists were made by running Git with and without each one. Any command can ask with `settings.checked(text, scopes)`: `text` is what `config.all` gives, and `scopes` are the words in the third column that apply to this run, with `always` among them. **"nothing" was proved for the six reading commands only.** A command that writes adds a row for each setting that matters to it, with its own scope, before it relies on the table.
 
@@ -46,6 +46,26 @@ bgit is a library in `core/`, six reading commands in `view/` and the full comma
 `lines` finds what two files share at each end by comparing memory, and looks closely only at the part between. It is Myers' algorithm with the same shortcuts and the same tidying of moved hunks as Git, written from scratch for Blood, because a different but equally valid patch would still be a different patch.
 
 `--minimal` turns one shortcut off. `patience` and `histogram` look over both files whole, pin down the lines that are unique or rarest, and go on either side of them, handing a part with nothing to pin to Myers. With `histogram`, Git 2.54 and later go over a run of changes once more with Myers when tidying has moved it up against lines taken from the other file, so bgit does the same. `log -G` always uses the default way, as Git does.
+
+## Merging
+
+The library in `core/merge*` works out a merge and changes nothing. It takes two versions and gives back the merged folder's id, the files that clash with their three versions, what there is to say about it, and every new piece still in memory. `merge-base`, `merge-file` and `merge-tree` are thin commands on top, and whatever moves a branch or a file later stands on the same answer. `Store.reached` hands over only the pieces the answer needs, so a merge that is thrown away leaves nothing behind.
+
+**Where two branches meet** is `merge_base`. It walks back from both tips, newest first, and stops as soon as nothing one-sided is left. With a commit-graph the walk goes by its generations, which is also what decides the one base Git names when there are several. Without one, reading the commits is what takes the time: once a walk has had to read a thousand of them, all cores read ahead of it, to the walk's own horizon and the same distance again, at least an hour of history. Reading ahead decides nothing. The walk still visits every commit itself, in its own order.
+
+**A folder is opened only if its content can matter.** `merge_walk` lines up the three versions of a folder and copies what is the same in all of them without looking further. A folder only one side changed is taken as it is, unless a file that went missing in it could have been renamed. Such folders wait, and are opened if a rename could end in them. When enough of them were opened and Git would start again with the renames it has learned, bgit starts again too, because the second walk can come to another answer.
+
+**Renames are found the way Git finds them,** in its order, because the order decides which of two equal candidates wins: the same content first, then the same name in the folder most of its neighbours went to, then likeness. Only a missing file that matters is a candidate: one that the other side changed, or whose folder seems to have been renamed while the other side added files to it. Then whole renamed folders are worked out, and files added on the other side follow them.
+
+**Every path is settled on its own,** by one rule for each combination of what the three versions hold, from the last path to the first. The texts are merged ahead of that on all cores and picked up in order. `merge_text` compares the base with each side and joins the two lists of changes. The base's lines are hashed once for both, and lines both texts share at their ends are not hashed again.
+
+**Several bases are merged into one first,** the oldest two, then that with the next, each time as a merge of its own whose clashes stay in the files. That is why everything above takes a depth.
+
+**Attributes have a memory in Git, so they have one here.** `merge`, `conflict-marker-size` and, while renormalizing, the line endings come from the `.gitattributes` that were in force when a merge first needed them, and they stay for the merges of bases that follow.
+
+What Git would lose, bgit refuses. When one side renames a folder into one that neither side changed, Git 2.56 leaves out what that folder held, and it does the same where a folder was replaced by a file on one side and renamed on the other. bgit notices that a folder it has filled would be hidden, and stops with the way around it.
+
+A driver that runs a program is refused, and so is `-X subtree` without a folder, which asks Git to guess.
 
 ## Indexing a pack from many places at once
 
@@ -84,6 +104,7 @@ The guess is then proved. The first section starts at a known place, so its chai
 | --- | --- |
 | `vault` `history` `choose` `same` `names` | Packs, commits, which commits, which paths, what a name means |
 | `compare` `renames` `lines` `patch` `combine` `attrs` `blame` `pretty` | Trees, renamed files, text, patches, merges and what they look like |
+| `merge` `merge_base` `merge_walk` `merge_renames` `merge_mix` `merge_text` `merge_sub` `merge_shift` | Merging: the whole, bases, folders, renames, contents, lines, submodules, subtrees |
 | `index` `state` `spec` `dress` | The index, the working folder, path patterns, line endings |
 | `lock` `mark` `refs` | Git's locks, what this run made, moving branches |
 | `turn` `sparse` `plant` | The plan for a change of the working folder, which files a sparse checkout has, writing them |

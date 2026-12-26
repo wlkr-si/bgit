@@ -69,6 +69,7 @@ tools/install        # builds it and puts it in ~/.local/bin
 | | |
 | --- | --- |
 | Look | `log` `show` `diff` `status` `blame` `rev-list` |
+| Merge | `merge-base` `merge-file` `merge-tree` |
 | Change | `init` `clone` `add` `commit` `restore` `switch` `checkout` `branch` |
 | Share | `fetch` `pull` `push` |
 | Tidy | `gc` |
@@ -76,7 +77,7 @@ tools/install        # builds it and puts it in ~/.local/bin
 For anything else, use `git` in the same folder. The two can take turns on one repository. When bgit meets a command, a flag or a kind of repository it does not know, it says so and changes nothing.
 
 - **`gc` never removes a version.** It packs everything, reachable or not, into one pack, reads the new pack back and only then lets go of the old ones. It also writes the commit-graph file that `git` reads too.
-- **`pull` only brings a branch forward.** bgit does not merge or rebase.
+- **`pull` only brings a branch forward.** bgit does not merge or rebase into a branch. `merge-tree` works out a merge and prints the result and what clashes, and touches neither.
 - **Your hooks run** where Git would run them: around `commit`, `switch`, `pull` and `push`.
 - **`clone`, `fetch` and `push`** use your own `ssh`. Public https addresses go through `curl`. Pushing over https needs a password, which bgit does not handle.
 

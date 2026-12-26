@@ -1,0 +1,467 @@
+namespace bgit.cli.merge
+
+priv fn no(message: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: message.clone() } }
+
+priv fn bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(text)
+    out
+}
+
+priv fn style_set(text: str) -> bgit.merge.text.Style fails { bgit.Refusal } {
+    let .Some(name) = bgit.config.get(text, "merge", "conflictstyle") else { return .Merge }
+    let .Some(style) = bgit.merge.text.style_of(name) else { fail no("merge.conflictStyle is '$name', which Git does not accept") }
+    style
+}
+
+priv fn opened(verb: str, args: [str]) -> git.Repo needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = bgit.house.find(".")?
+    bgit.view.trust(repo)?
+    bgit.view.guard.ready(repo, verb, args)?
+    bgit.view.guard.pointed(repo)?
+    repo
+}
+
+priv fn staged(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, name: str) -> bgit.Id needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    if !name.starts_with(":") || name.starts_with(":/") { return bgit.names.parse(repo, v, mut r, name)? }
+    let d: [u8] = name
+    let numbered = d.len() > 2 && d[1] >= '0' && d[1] <= '3' && d[2] == ':'
+    let want = if numbered { (d[1] - '0').to_u16() } else { 0 }
+    let from: u64 = if numbered { 3 } else { 1 }
+    let tail: str = name[from..name.len()].clone()
+    let path = bgit.view.look.clean(repo.prefix, tail)
+    let x = bgit.index.read(repo.git_dir)?
+    for i in x.floor(path)..x.entries.len() {
+        if !x.path(i).eq(path) { break }
+        if x.entries[i].stage() == want { return x.entries[i].id }
+    }
+    fail bgit.names.unknown(name)
+}
+
+priv fn whole(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+    if bgit.disk.odd(path) { fail no("$path is not an ordinary file") }
+    bgit.disk.bytes(path)?
+}
+
+priv fn near() -> Option<git.Repo> needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } {
+    let found: Option<git.Repo> = try bgit.house.find(".")
+    let .Some(repo) = found else { return .None }
+    let ours: Option<bool> = try { bgit.view.trust(repo)?; true }
+    if ours.is_some() { .Some(repo) } else { .None }
+}
+
+priv fn file(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let said = bgit.view.words.read("merge-file", args)?
+    let stored = said.has("--object-id")
+    let found: Option<git.Repo> = if stored { .Some(opened("merge-file", args)?) } else { near() }
+    let text = if found is .Some(repo) { bgit.config.all(repo) } else { bgit.config.outside() }
+    if found is .None && (std.sys.Env.var("GIT_CONFIG_PARAMETERS").is_some() || std.sys.Env.var("GIT_CONFIG_COUNT").is_some()) && bgit.config.get(text, "merge", "conflictstyle").is_some() { fail no("outside a repository Git does not follow -c, and bgit cannot tell where merge.conflictStyle comes from; use git for this one") }
+    let rules = bgit.merge.text.Rules { style: style_set(text)?, bridge: true }
+    let names: Vec<Vec<u8>> = []
+    for one in said.flags {
+        match one.0 {
+            "--diff3" => { rules.style = .Diff3 },
+            "--zdiff3" => { rules.style = .Zdiff3 },
+            "--ours" => { rules.favor = .Ours },
+            "--theirs" => { rules.favor = .Theirs },
+            "--union" => { rules.favor = .Union },
+            "--diff-algorithm" => { rules.way = bgit.lines.way_of(one.1) ?? bgit.lines.MYERS },
+            "--marker-size" => { rules.marker = bgit.count(one.1, 7) },
+            "-L" => names.push(bytes(one.1)),
+            _ => {},
+        }
+    }
+    while names.len() < 3 { names.push(bytes(said.words[names.len()])) }
+    let sides: Vec<Vec<u8>> = []
+    if stored && found is .Some(repo) {
+        let v = bgit.vault.open(repo.objects_dir())?
+        defer bgit.vault.close(move v)
+        let r = bgit.vault.Reader.new()
+        for name in said.words {
+            let id = staged(repo, v, mut r, name)?
+            if id == bgit.vault.NO_TEXT { r.data.clear() } else { r.expect(v, id, bgit.vault.BLOB)? }
+            sides.push(r.data.clone())
+        }
+    } else {
+        for name in said.words { sides.push(whole(name)?) }
+    }
+    for i in 0..3 { if bgit.renames.binary(sides[i]) || bgit.renames.huge(sides[i]) { fail no("Cannot merge binary files: ${said.words[i]}") } }
+    let out: Vec<u8> = []
+    let w = bgit.lines.Work.new()
+    let clashes = bgit.merge.text.merge(mut w, sides[1], sides[0], sides[2], rules, bgit.merge.text.Names { base: names[1].clone(), ours: names[0].clone(), theirs: names[2].clone() }, mut out)
+    if said.has("-p") {
+        std.sys.Stdio.write_out(out)?
+    } else if stored && found is .Some(repo) {
+        let id = bgit.Id.hash_of("blob", out)
+        bgit.stow.keep(repo, [bgit.stow.Item { kind: bgit.vault.BLOB, id, data: out }])?
+        std.sys.Stdio.write_out("${id.hex()}\n")?
+    } else {
+        std.sys.Fs.write(said.words[0], out)?
+    }
+    std.num.min(clashes, 127).to_u8()
+}
+
+priv fn past(repo: git.Repo, v: bgit.vault.Vault, name: str) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let hits = bgit.names.hits(repo, name)?
+    if hits.len() == 0 { fail bgit.Refusal { code: "not-found", message: "no branch or tag is called '$name'" } }
+    if hits.len() > 1 { fail bgit.Refusal { code: "usage", message: "'$name' could be ${std.text.join(hits, " or ")}; use more of the name" } }
+    let own = if hits[0].starts_with("refs/") { repo.common_dir.clone() } else { repo.git_dir.clone() }
+    let text = try { bgit.disk.bytes("$own/logs/${hits[0]}")? } catch { std.sys.IoError { .. } => [] }
+    let out: Vec<bgit.Id> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        if end - at > 81 {
+            if at == 0 && bgit.Id.from_hex(text.view_range(0, 40)) is .Some(id) { out.push(id) }
+            if bgit.Id.from_hex(text.view_range(at + 41, at + 81)) is .Some(id) { out.push(id) }
+        }
+        at = end + 1
+    }
+    if out.len() == 0 { if bgit.names.read(repo, hits[0])? is .Some(id) { out.push(id) } }
+    out.retain { id => !id.is_none() && v.has(id) }
+    out
+}
+
+priv fn base(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let said = bgit.view.words.read("merge-base", args)?
+    let repo = opened("merge-base", args)?
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let h = bgit.history.History.new()
+    if !bgit.config.yes(bgit.config.all(repo), "core", "commitgraph", true) { h.from_commits() }
+    h.shallow(v, repo.common_dir)?
+    let forked = said.has("--fork-point")
+    let names = said.words.clone()
+    if forked { names = [if names.len() > 1 { names[1].clone() } else { "HEAD" }] }
+    let list: Vec<u32> = []
+    for name in names {
+        let id = bgit.view.look.version(repo, v, mut r, name)?
+        list.push(h.number(v, bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)?))
+    }
+    if said.has("--is-ancestor") { return if bgit.merge.base.reaches(mut h, v, mut r, list[0], list[1])? { 0 } else { 1 } }
+    let found: Vec<u32> = []
+    if forked {
+        let old: Vec<u32> = []
+        for id in past(repo, v, said.words[0])? { old.push(h.number(v, id)) }
+        if bgit.merge.base.fork(mut h, v, mut r, list[0], old)? is .Some(n) { found.push(n) }
+    } else if said.has("--independent") {
+        found = bgit.merge.base.alone(mut h, v, mut r, list)?
+    } else if said.has("--octopus") {
+        found = bgit.merge.base.shared(mut h, v, mut r, list)?
+    } else {
+        found = bgit.merge.base.common(mut h, v, mut r, list[0], list[1..list.len()], !said.has("-a"))?
+    }
+    if found.len() == 0 { return 1 }
+    if !said.has("-a") && !said.has("--independent") { found.truncate(1) }
+    let out: Vec<u8> = []
+    for n in found {
+        h.id(v, n).push_hex(mut out, 40)
+        out.push('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+priv fn grade(text: str) -> Option<u64> {
+    let d: [u8] = text
+    let num: u64 = 0
+    let scale: u64 = 1
+    let dot = false
+    for i in 0..d.len() {
+        if d[i] == '.' && !dot {
+            dot = true
+            scale = 1
+        } else if d[i] == '%' && i + 1 == d.len() {
+            scale = if dot { scale * 100 } else { 100 }
+        } else if d[i] >= '0' && d[i] <= '9' {
+            if scale < 100_000 {
+                scale *= 10
+                num = num * 10 + (d[i] - '0').to_u64()
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(if num >= scale { bgit.renames.FULL } else { bgit.renames.FULL * num / scale })
+}
+
+priv fn asked(mut rules: bgit.merge.Rules, option: str) fails { bgit.Refusal } {
+    let cut = option.find("=") ?? option.len()
+    let name: str = option[0..cut].clone()
+    let value: str = if cut < option.len() { option[cut + 1..option.len()].clone() } else { "" }
+    let bare = cut == option.len()
+    match name {
+        "ours" if bare => { rules.text.favor = .Ours },
+        "theirs" if bare => { rules.text.favor = .Theirs },
+        "patience" if bare => { rules.text.way = bgit.lines.PATIENCE },
+        "histogram" if bare => { rules.text.way = bgit.lines.HISTOGRAM },
+        "diff-algorithm" if !bare && bgit.lines.way_of(value).is_some() => { rules.text.way = bgit.lines.way_of(value) ?? bgit.lines.MYERS },
+        "ignore-space-change" if bare => { rules.text.blanks = wider(rules.text.blanks, .Amount) },
+        "ignore-all-space" if bare => { rules.text.blanks = .All },
+        "ignore-space-at-eol" if bare => { rules.text.blanks = wider(rules.text.blanks, .AtEnd) },
+        "ignore-cr-at-eol" if bare => { rules.text.blanks = wider(rules.text.blanks, .CrAtEnd) },
+        "renormalize" if bare => { rules.tidy = true },
+        "no-renormalize" if bare => { rules.tidy = false },
+        "no-renames" if bare => { rules.renames = false },
+        "find-renames" | "rename-threshold" if !bare || name == "find-renames" => {
+            let .Some(least) = grade(value) else { fail no("-X $option is not a share bgit can read") }
+            rules.renames = true
+            rules.least = if least == 0 { bgit.renames.LEAST } else { least }
+        },
+        "subtree" if !bare && !value.is_empty() => {
+            let path = if value.ends_with("/") { value[0..value.len() - 1].clone() } else { value.clone() }
+            if path.split("/").any({ part => part.is_empty() }) { fail no("-X $option is not a folder bgit can read; use git for this one") }
+            rules.under = bytes(path)
+        },
+        "subtree" => fail no("bgit does not guess where a subtree belongs; name the folder with -X subtree=FOLDER, or use git for this one"),
+        _ => fail no("bgit does not know -X $option; use git for this one"),
+    }
+}
+
+priv fn wider(a: bgit.merge.text.Blanks, b: bgit.merge.text.Blanks) -> bgit.merge.text.Blanks {
+    for one in [bgit.merge.text.Blanks.All, .Amount, .AtEnd, .CrAtEnd] { if a == one || b == one { return one } }
+    .Count
+}
+
+priv fn truth(text: str, section: str, key: str) -> Option<bool> fails { bgit.Refusal } {
+    let .Some(v) = bgit.config.get(text, section, key) else { return .None }
+    let .Some(on) = bgit.config.truth(v) else { fail no("$section.$key is '$v', which is neither true nor false") }
+    .Some(on)
+}
+
+priv fn renaming(text: str, section: str) -> Option<bool> fails { bgit.Refusal } {
+    let .Some(v) = bgit.config.get(text, section, "renames") else { return .None }
+    let word = std.text.ascii_lower_str(v)
+    if word == "copy" || word == "copies" { return .Some(true) }
+    truth(text, section, "renames")?
+}
+
+priv fn number(text: str, section: str, key: str) -> Option<u64> fails { bgit.Refusal } {
+    let .Some(v) = bgit.config.get(text, section, key) else { return .None }
+    let d: [u8] = v
+    if d.len() == 0 || d.len() > 9 || !d.all({ c => c >= '0' && c <= '9' }) { fail no("$section.$key is '$v', which bgit does not read; use git for this one") }
+    .Some(bgit.count(v, 0))
+}
+
+pub fn rules(text: str, person: bool) -> bgit.merge.Rules needs { std.sys.Env } fails { bgit.Refusal } {
+    let out = bgit.merge.Rules {}
+    out.text.style = style_set(text)?
+    if person && bgit.config.get(text, "diff", "algorithm") is .Some(v) {
+        let .Some(way) = bgit.lines.way_of(v) else { fail no("diff.algorithm is '$v', which Git does not accept") }
+        out.text.way = way
+    }
+    out.renames = renaming(text, "merge")? ?? renaming(text, "diff")? ?? true
+    let limit = number(text, "merge", "renamelimit")? ?? number(text, "diff", "renamelimit")? ?? 0
+    if limit > 0 { out.limit = limit }
+    out.tidy = truth(text, "merge", "renormalize")? ?? false
+    if bgit.config.get(text, "merge", "directoryrenames") is .Some(v) {
+        if bgit.config.truth(v) is .Some(on) { out.moves = if on { .Follow } else { .Leave } }
+    }
+    let loud = number(text, "merge", "verbosity")? ?? 2
+    if std.sys.Env.var("GIT_MERGE_VERBOSITY") is .Some(v) {
+        loud = bgit.count(v, std.u64.MAX)
+        if loud == std.u64.MAX { fail no("GIT_MERGE_VERBOSITY is '$v', which bgit does not read; use git for this one") }
+    }
+    out.loud = loud >= 5
+    out
+}
+
+priv struct Telling {
+    zero: bool
+    named: bool
+    notes: Option<bool>
+    status: bool
+    prefix: str
+    quote: bool
+}
+
+priv fn relative(path: [u8], prefix: str) -> Vec<u8> {
+    let base: [u8] = prefix
+    let same: u64 = 0
+    let i: u64 = 0
+    while i < path.len() && i < base.len() && path[i] == base[i] {
+        i += 1
+        if base[i - 1] == '/' { same = i }
+    }
+    let out: Vec<u8> = []
+    for c in base[same..base.len()] { if c == '/' { out.push_str("../") } }
+    out.push_bytes(path[same..path.len()])
+    out
+}
+
+priv fn told(a: bgit.merge.Answer, t: Telling) -> Vec<u8> {
+    let end: u8 = if t.zero { 0 } else { '\n' }
+    let out: Vec<u8> = []
+    if t.status {
+        out.push(if a.clean { '1' } else { '0' })
+        out.push(end)
+    }
+    a.tree.push_hex(mut out, 40)
+    out.push(end)
+    for one in a.clashes {
+        let path = relative(one.path, t.prefix)
+        for stage in 0u64..3u64 {
+            if one.has[stage].mode == 0 { continue }
+            if !t.named {
+                bgit.patch.octal_text(mut out, one.has[stage].mode)
+                out.push(' ')
+                one.has[stage].id.push_hex(mut out, 40)
+                out.push(' ')
+                out.push('1' + stage.to_u8())
+                out.push('\t')
+            }
+            if t.zero { out.push_bytes(path) } else { bgit.patch.push_path(mut out, "", path, t.quote) }
+            out.push(end)
+            if t.named { break }
+        }
+    }
+    if t.notes ?? !a.clean {
+        out.push(end)
+        let notes: Vec<u64> = []
+        for i in 0..a.notes.len() { notes.push(i) }
+        notes.sort_by { x, y => std.bytes.cmp(a.notes[x].paths[0], a.notes[y].paths[0]) }
+        for i in notes {
+            if t.zero {
+                out.push_u64(a.notes[i].paths.len())
+                out.push(0)
+                for path in a.notes[i].paths {
+                    out.push_bytes(path)
+                    out.push(0)
+                }
+                out.push_str(a.notes[i].kind)
+                out.push(0)
+            }
+            out.push_bytes(a.notes[i].text)
+            out.push('\n')
+            if t.zero { out.push(0) }
+        }
+    }
+    if t.status { out.push(end) }
+    out
+}
+
+priv fn hinted(a: bgit.merge.Answer, text: str) needs { std.sys.Stdio, std.sys.Env } {
+    let set = bgit.config.get(text, "advice", "submodulemergeconflict")
+    if a.stuck.len() > 0 && bgit.config.truth(set ?? "true") != .Some(false) && bgit.config.truth(std.sys.Env.var("GIT_ADVICE") ?? "1") != .Some(false) {
+        let lines: Vec<str> = ["Recursive merging with submodules currently only supports trivial cases.", "Please manually handle the merging of each conflicted submodule.", "This can be accomplished with the following steps:"]
+        let names = ""
+        for one in a.stuck {
+            let name = std.text.from_utf8_lossy(one.path)
+            names.push(" $name")
+            if one.short.is_empty() { continue }
+            lines.push(" - go to submodule ($name), and either merge commit ${one.short}")
+            lines.push("   or update to an existing commit which has merged those changes")
+        }
+        for line in [" - come back to superproject and run:", "", "      git add$names", "", "   to record the above merge or update", " - resolve any other conflicts in the superproject", " - commit the resulting index in the superproject"] { lines.push(line.clone()) }
+        if set is .None {
+            lines.push("")
+            lines.push("Disable this message with \"git config set advice.submoduleMergeConflict false\"")
+        }
+        let whole = ""
+        for line in lines {
+            if !whole.is_empty() { whole.push("\n") }
+            whole.push(if line.is_empty() { "hint:" } else { "hint: $line" })
+        }
+        bgit.cli.add.advise(text, whole)
+    }
+    if a.wanted > 0 {
+        std.sys.Stdio.eprintln("warning: exhaustive rename detection was skipped due to too many files.")
+        std.sys.Stdio.eprintln("warning: you may want to set your merge.renamelimit variable to at least ${a.wanted} and retry the command.")
+    }
+}
+
+priv fn commit_of(repo: git.Repo, v: bgit.vault.Vault, mut k: bgit.merge.Kit, name: str, want: u8) -> bgit.Id needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let id = bgit.view.look.version(repo, v, mut k.r, name)?
+    bgit.names.peel(v, mut k.r, id, want)?
+}
+
+priv fn merged(repo: git.Repo, v: bgit.vault.Vault, mut k: bgit.merge.Kit, mut h: bgit.history.History, base: Option<str>, ours: str, theirs: str, apart: bool) -> bgit.merge.Answer needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    k.names = bgit.merge.text.Names { base: [], ours: bytes(ours), theirs: bytes(theirs) }
+    if base is .Some(name) {
+        k.names.base = bytes(name)
+        let from = commit_of(repo, v, mut k, name, bgit.vault.TREE)?
+        let a = commit_of(repo, v, mut k, ours, bgit.vault.TREE)?
+        let b = commit_of(repo, v, mut k, theirs, bgit.vault.TREE)?
+        return bgit.merge.trees(mut k, v, from, a, b)?
+    }
+    let a = h.number(v, commit_of(repo, v, mut k, ours, bgit.vault.COMMIT)?)
+    let b = h.number(v, commit_of(repo, v, mut k, theirs, bgit.vault.COMMIT)?)
+    let bases = bgit.merge.base.common(mut h, v, mut k.r, a, [b])?
+    if bases.len() == 0 && !apart { fail bgit.Refusal { code: "refused", message: "refusing to merge unrelated histories; --allow-unrelated-histories does it anyway" } }
+    bgit.merge.commits(mut k, v, mut h, a, b, bases)?
+}
+
+priv struct Feed {
+    raw: std.bytes.Bytes
+    at: u64
+    over: bool
+}
+
+priv fn Feed.next(mut f: Feed) -> Option<(Option<str>, str, str)> needs { std.sys.Stdio } fails { bgit.Refusal, std.sys.IoError } {
+    let end = std.bytes.find_byte(f.raw, f.at, f.raw.len(), '\n')
+    while end == f.raw.len() && !f.over {
+        if std.sys.Stdio.read_in(mut f.raw)? == 0 { f.over = true }
+        end = std.bytes.find_byte(f.raw, f.at, f.raw.len(), '\n')
+    }
+    if f.at >= f.raw.len() { return .None }
+    let line = std.text.from_utf8_slice(f.raw.view_of()[f.at..end]) catch { std.Malformed { .. } => fail no("standard input is not UTF-8 text; use git for this one") }
+    f.at = std.num.min(end + 1, f.raw.len())
+    let parts = line.split(" ")
+    if parts.len() == 4 && parts[1] == "--" { return .Some((.Some(parts[0].clone()), parts[2].clone(), parts[3].clone())) }
+    if parts.len() == 2 { return .Some((.None, parts[0].clone(), parts[1].clone())) }
+    fail bgit.Refusal { code: "usage", message: "malformed input line: '$line'" }
+}
+
+priv fn tree(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let said = bgit.view.words.read("merge-tree", args)?
+    if said.has("--trivial-merge") || (said.words.len() == 3 && !said.has("--write-tree")) { fail no("bgit does not do the old merge-tree of three trees; use git for this one") }
+    let fed = said.has("--stdin")
+    let repo = opened("merge-tree", args)?
+    let text = bgit.config.all(repo)
+    let how = rules(text, false)?
+    for one in said.flags { if one.0 == "-X" { asked(mut how, one.1)? } }
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let h = bgit.history.History.new()
+    if !bgit.config.yes(text, "core", "commitgraph", true) { h.from_commits() }
+    h.shallow(v, repo.common_dir)?
+    let notes: Option<bool> = if said.has("--no-messages") { .Some(false) } else if said.has("--messages") { .Some(true) } else { .None }
+    let t = Telling { zero: fed || said.has("-z"), named: said.has("--name-only"), notes, status: fed, prefix: repo.prefix.clone(), quote: bgit.config.yes(text, "core", "quotepath", true) }
+    let k = bgit.merge.Kit.open(repo, move how, bgit.merge.text.Names { base: [], ours: [], theirs: [] })
+    let apart = said.has("--allow-unrelated-histories")
+    let had = bgit.guard.holding(repo.packs_dir())
+    defer bgit.guard.release(repo.packs_dir(), had)
+    let feed = Feed { raw: std.bytes.Bytes.new(), at: 0, over: !fed }
+    let clean = true
+    while true {
+        let line: Option<(Option<str>, str, str)> = if fed { feed.next()? } else { .Some((said.value("--merge-base"), said.words[0].clone(), said.words[1].clone())) }
+        let .Some(one) = line else { break }
+        let a = merged(repo, v, mut k, mut h, one.0, one.1, one.2, apart)?
+        clean = a.clean
+        for one in a.warnings { std.sys.Stdio.eprintln(one) }
+        if !said.has("--quiet") {
+            bgit.stow.loose(repo, k.store.reached(v, a, false)?)?
+            std.sys.Stdio.write_out(told(a, t))?
+            if t.notes ?? !a.clean { hinted(a, text) }
+        }
+        if !fed { break }
+    }
+    if clean || fed { 0 } else { 1 }
+}
+
+priv fn stopped(message: str) -> bgit.Refusal { bgit.Refusal { code: "unreadable", message: message.clone() } }
+
+pub fn run(verb: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error } {
+    try {
+        match verb {
+            "merge-base" => base(args)?,
+            "merge-tree" => tree(args)?,
+            _ => file(args)?,
+        }
+    } catch {
+        bgit.Refusal { code, message } => fail if bgit.view.exit_of(code) == 1 { stopped(message) } else { bgit.Refusal { code: code.clone(), message: message.clone() } },
+        std.sys.IoError { kind, path } => fail stopped(bgit.view.trouble(path, kind)),
+        e => fail e,
+    }
+}

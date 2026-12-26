@@ -28,6 +28,8 @@ priv linear struct Layer {
     ids: u64
     rows: u64
     edges: u64
+    dates: u64
+    late: u64
 }
 
 pub linear struct Vault {
@@ -224,7 +226,7 @@ priv fn open_dirs(dirs: Vec<str>) -> Vault needs { std.sys.Fs } fails { bgit.Ref
     for i in 0..packs.len_linear() { if !listed.contains(packs[i].name) { roughly += packs[i].count } }
     let renewed = std.Vec.zeroed_atomic_u32(packs.len_linear())
     let loose_state = std.Vec.zeroed_atomic_u32(256)
-    let out = Vault { packs, layers: open_layers(dirs[0]), dirs: dirs.clone(), roughly, loose: std.sync.Mutex.new(unlisted()), loose_state, renewed, asked: 0 }
+    let out = Vault { packs, layers: open_layers(dirs[charted_in(dirs)]), dirs: dirs.clone(), roughly, loose: std.sync.Mutex.new(unlisted()), loose_state, renewed, asked: 0 }
     if !lost.is_empty() {
         close(move out)
         fail bgit.Refusal { code: "failed", message: "$lost, so nothing was changed" }
@@ -242,6 +244,8 @@ priv fn open_layer(path: str, base: u64) -> Option<Layer> needs { std.sys.Fs } {
     let ids: u64 = 0
     let rows: u64 = 0
     let edges: u64 = 0
+    let dates: u64 = 0
+    let late: u64 = 0
     let count: u64 = 0
     {
         let raw = map.view_of()
@@ -257,16 +261,24 @@ priv fn open_layer(path: str, base: u64) -> Option<Layer> needs { std.sys.Fs } {
                 if name == 0x4F49_444C { ids = from }
                 if name == 0x4344_4154 { rows = from }
                 if name == 0x4544_4745 { edges = from }
+                if name == 0x4744_4132 { dates = from }
+                if name == 0x4744_4F32 { late = from }
             }
             if fan > 0 && fan + 1024 <= raw.len() { count = std.bytes.load_u32_be(raw, fan + 1020).to_u64() }
             if ids == 0 || rows == 0 || ids + count * 20 > raw.len() || rows + count * 36 > raw.len() { count = 0 }
+            if dates + count * 4 > raw.len() { dates = 0 }
         }
     }
     if count == 0 {
         let _ = try std.ReadMap.close(move map)
         return .None
     }
-    .Some(Layer { map, base, count, fan, ids, rows, edges })
+    .Some(Layer { map, base, count, fan, ids, rows, edges, dates, late })
+}
+
+priv fn charted_in(dirs: Vec<str>) -> u64 needs { std.sys.Fs } {
+    for i in 0..dirs.len() { for name in ["commit-graph", "commit-graphs/commit-graph-chain"] { if std.sys.Fs.exists("${dirs[i]}/info/$name") ?? false { return i } } }
+    0
 }
 
 priv fn open_layers(objects: str) -> Vec<Layer> needs { std.sys.Fs } {
@@ -384,6 +396,21 @@ pub fn Vault.known_row(v: Vault, at: u64, mut parents: Vec<u64>) -> (bgit.Id, i6
         }
     }
     (bgit.Id.at(raw, from), time)
+}
+
+pub fn Vault.known_level(v: Vault, at: u64) -> u64 {
+    let k = v.layer(at)
+    let raw = v.layers[k].map.view_of()
+    let from = v.layers[k].rows + (at - v.layers[k].base) * 36
+    let high = std.bytes.load_u32_be(raw, from + 28).to_u64()
+    for i in 0..v.layers.len_linear() { if v.layers[i].dates == 0 { return high >> 2 } }
+    let past = std.bytes.load_u32_be(raw, v.layers[k].dates + (at - v.layers[k].base) * 4).to_u64()
+    if (past & 0x8000_0000) != 0 {
+        let spot = v.layers[k].late + (past & 0x7FFF_FFFF) * 8
+        if v.layers[k].late == 0 || spot + 8 > raw.len() { return high >> 2 }
+        past = std.bytes.load_u64_be(raw, spot)
+    }
+    (((high & 3) << 32) | std.bytes.load_u32_be(raw, from + 32).to_u64()) + past
 }
 
 pub fn Vault.count(v: Vault) -> u64 { v.packs.len_linear() }
@@ -1055,6 +1082,9 @@ priv fn Reader.spare_copy(mut r: Reader, v: Vault, id: bgit.Id, bad: u64) -> Opt
     .None
 }
 
+pub const NO_FILES: bgit.Id = bgit.Id { a: 0x4B82_5DC6_42CB_6EB9, b: 0xA060_E54B_F8D6_9288, c: 0xFBEE_4904 }
+pub const NO_TEXT: bgit.Id = bgit.Id { a: 0xE69D_E29B_B2D1_D643, b: 0x4B8B_29AE_775A_D8C2, c: 0xE48C_5391 }
+
 pub fn Reader.load(mut r: Reader, v: Vault, id: bgit.Id) -> u8 needs { std.sys.Fs } fails { bgit.Refusal } {
     if v.find(id) is .Some(spot) {
         let got: Result<u8, bgit.Refusal> = try r.unpack(v, spot)
@@ -1071,7 +1101,7 @@ pub fn Reader.load(mut r: Reader, v: Vault, id: bgit.Id) -> u8 needs { std.sys.F
         .Ok(kind) => kind,
         .Err(e) => {
             if r.again(v, id)? is .Some(kind) { return kind }
-            if id == bgit.Id.hash_of("tree", []) {
+            if id == NO_FILES {
                 r.data.clear()
                 return TREE
             }
@@ -1258,8 +1288,9 @@ pub fn Vault.held(v: Vault, mut r: Reader, id: bgit.Id) -> u8 needs { std.sys.Fs
     }
 }
 
-pub fn Vault.renew(v: Vault, id: bgit.Id) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+pub fn Vault.renew(v: Vault, id: bgit.Id, sure: bool = true) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     if !v.touch(id) { return false }
+    if !sure { return true }
     let r = Reader.new()
     v.held(mut r, id)? != 0
 }

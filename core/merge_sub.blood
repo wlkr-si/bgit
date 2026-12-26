@@ -1,0 +1,94 @@
+namespace bgit.merge
+
+pub struct Stuck {
+    pub path: Vec<u8>
+    pub short: str
+}
+
+priv struct Joined {
+    id: Option<bgit.Id>
+    kind: str
+    text: str
+    short: str = ""
+}
+
+priv fn inside(repo: git.Repo, path: [u8]) -> Option<git.Repo> needs { std.sys.Fs } {
+    let .Some(name) = bgit.text_of(path) else { return .None }
+    if repo.root.is_empty() { return .None }
+    let at = "${repo.root}/$name"
+    if std.sys.Fs.exists("$at/.git") ?? false {
+        let found: Option<git.Repo> = try bgit.house.exact(at)
+        if found.is_some() { return found }
+    }
+    for l in bgit.config.entries(bgit.disk.maybe("${repo.root}/.gitmodules") ?? "") {
+        if l.key != "path" || l.value != name || !l.section.starts_with("submodule.") { continue }
+        let kept = "${repo.git_dir}/modules/${l.section[10..l.section.len()]}"
+        if !(std.sys.Fs.exists("$kept/HEAD") ?? false) { return .None }
+        let found: Option<git.Repo> = try git.open_bare(kept)
+        return found
+    }
+    .None
+}
+
+priv fn holding(mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, sub: git.Repo, a: u32, b: u32) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let tips: Vec<bgit.Id> = []
+    for one in bgit.names.all(sub, "refs/")? {
+        let id = bgit.names.peel(v, mut r, one.id, bgit.vault.COMMIT) catch { bgit.Refusal { .. } => continue }
+        tips.push(id)
+    }
+    if bgit.names.read(sub, "HEAD")? is .Some(id) { tips.push(id) }
+    let same = bgit.same.Same.new([], false)
+    let hide: Vec<bgit.Id> = [h.id(v, a)]
+    let found: Vec<u32> = []
+    for n in bgit.choose.between(mut h, v, mut r, tips, hide, false, .None, mut same)? {
+        if h.parents(n) < 2 { continue }
+        if bgit.merge.base.reaches(mut h, v, mut r, a, n)? && bgit.merge.base.reaches(mut h, v, mut r, b, n)? { found.push(n) }
+    }
+    let out: Vec<u32> = []
+    for n in found {
+        let over = false
+        for m in found { if m != n && !over && bgit.merge.base.reaches(mut h, v, mut r, m, n)? { over = true } }
+        if !over { out.push(n) }
+    }
+    out
+}
+
+priv fn named(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    r.expect(v, id, bgit.vault.COMMIT)?
+    let line: Vec<u8> = []
+    line.push_str("    ")
+    id.push_hex(mut line, v.digits(id, v.short()))
+    line.push(' ')
+    bgit.pretty.title(mut line, r.data, bgit.pretty.parts(r.data)?.message)
+    line.push('\n')
+    std.text.from_utf8_lossy(line)
+}
+
+priv fn joined(repo: git.Repo, path: [u8], o: bgit.Id, a: bgit.Id, b: bgit.Id, inner: bool) -> Joined needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let name = std.text.from_utf8_lossy(path)
+    let failed = "Failed to merge submodule $name"
+    let .Some(sub) = inside(repo, path) else { return Joined { id: .None, kind: "CONFLICT (submodule not initialized)", text: "$failed (not checked out)" } }
+    let v = bgit.vault.open(sub.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let short = if v.has(b) { b.hex()[0..v.digits(b, v.short())].clone() } else { b.hex()[0..v.short()].clone() }
+    if o.is_none() { return Joined { id: .None, kind: "CONFLICT (submodule lacks merge base)", text: "$failed (no merge base)", short } }
+    for id in [o, a, b] {
+        let kind = r.load(v, id) catch { bgit.Refusal { .. } => 0 }
+        if kind != bgit.vault.COMMIT { return Joined { id: .None, kind: "CONFLICT (submodule history not available)", text: "$failed (commits not present)", short } }
+    }
+    let h = bgit.history.History.new()
+    h.shallow(v, sub.common_dir)?
+    let from = h.number(v, o)
+    let x = h.number(v, a)
+    let y = h.number(v, b)
+    if !bgit.merge.base.reaches(mut h, v, mut r, from, x)? || !bgit.merge.base.reaches(mut h, v, mut r, from, y)? { return Joined { id: .None, kind: "CONFLICT (submodule may have rewinds)", text: "$failed (commits don't follow merge-base)", short } }
+    let ahead = if bgit.merge.base.reaches(mut h, v, mut r, x, y)? { b } else if bgit.merge.base.reaches(mut h, v, mut r, y, x)? { a } else { bgit.NONE }
+    if !ahead.is_none() { return Joined { id: .Some(ahead), kind: "Fast forwarding submodule", text: "Note: Fast-forwarding submodule $name to ${ahead.hex()}" } }
+    if inner { return Joined { id: .None, kind: "", text: "" } }
+    let found = holding(mut h, v, mut r, sub, x, y)?
+    if found.len() == 0 { return Joined { id: .None, kind: "CONFLICT (submodule)", text: failed, short } }
+    let list = ""
+    for n in found { list.push(named(v, mut r, h.id(v, n))?) }
+    Joined { id: .None, kind: "CONFLICT (submodule with possible resolution)", text: if found.len() == 1 { "$failed, but a possible merge resolution exists: $list" } else { "$failed, but multiple possible merges exist:\n$list" }, short }
+}

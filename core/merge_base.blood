@@ -1,0 +1,209 @@
+namespace bgit.merge.base
+
+priv const OURS: u8 = 1
+priv const THEIRS: u8 = 2
+priv const BELOW: u8 = 4
+priv const FOUND: u8 = 8
+priv const QUEUED: u8 = 16
+
+priv const EARLY: u64 = 1024
+priv const HOUR: i64 = 3600
+
+@derive(Copy)
+priv struct Due {
+    level: u64
+    time: i64
+    turn: u64
+    n: u32
+}
+
+@derive(Copy)
+priv struct Aim {
+    one: bool = false
+    reach: bool = false
+    floor: u64 = 0
+}
+
+priv struct Paint {
+    line: Vec<Due>
+    turn: u64
+    flags: Vec<u8>
+    met: Vec<u32>
+    waiting: [u64; 8]
+    missed: u64 = 0
+    first: i64 = 0
+}
+
+priv fn Paint.new(mut h: bgit.history.History) -> Paint { Paint { line: [], turn: 0, flags: std.mem.take(mut h.marks), met: [], waiting: [0; 8] } }
+
+priv fn Paint.wash(mut p: Paint, mut h: bgit.history.History) {
+    for n in p.met { p.flags[n.to_u64()] = 0 }
+    h.marks = std.mem.take(mut p.flags)
+}
+
+priv fn sooner(x: Due, y: Due) -> bool {
+    if x.level != y.level { return x.level > y.level }
+    if x.time != y.time { return x.time > y.time }
+    x.turn < y.turn
+}
+
+priv fn Paint.rise(mut p: Paint, due: Due) {
+    let i = p.line.len()
+    p.line.push(due)
+    while i > 0 {
+        let up = (i - 1) / 2
+        if !sooner(due, p.line[up]) { break }
+        p.line[i] = p.line[up]
+        i = up
+    }
+    p.line[i] = due
+}
+
+priv fn Paint.pop(mut p: Paint) -> Option<Due> {
+    let .Some(last) = p.line.try_pop() else { return .None }
+    let size = p.line.len()
+    if size == 0 { return .Some(last) }
+    let top = p.line[0]
+    let i: u64 = 0
+    while true {
+        let kid = i * 2 + 1
+        if kid >= size { break }
+        if kid + 1 < size && sooner(p.line[kid + 1], p.line[kid]) { kid += 1 }
+        if !sooner(p.line[kid], last) { break }
+        p.line[i] = p.line[kid]
+        i = kid
+    }
+    p.line[i] = last
+    .Some(top)
+}
+
+priv fn Paint.get(p: Paint, n: u32) -> u8 { if n.to_u64() < p.flags.len() { p.flags[n.to_u64()] } else { 0 } }
+
+priv fn Paint.put(mut p: Paint, h: bgit.history.History, v: bgit.vault.Vault, n: u32, bits: u8) {
+    let i = n.to_u64()
+    if i >= p.flags.len() {
+        let room = std.num.max(i + 1, p.flags.len() * 2)
+        p.flags.resize_u8(room, 0)
+    }
+    let had = p.flags[i]
+    if had == 0 { p.met.push(n) }
+    p.flags[i] = had | bits | QUEUED
+    p.waiting[((had | bits) & 7).to_u64()] += 1
+    if (had & QUEUED) != 0 {
+        p.waiting[(had & 7).to_u64()] -= 1
+        return
+    }
+    p.rise(Due { level: h.level(v, n), time: h.time(n), turn: p.turn, n })
+    p.turn += 1
+}
+
+priv fn Paint.over(p: Paint, sure: bool) -> bool {
+    let ours = p.waiting[OURS.to_u64()]
+    let theirs = p.waiting[THEIRS.to_u64()]
+    let both = p.waiting[(OURS | THEIRS).to_u64()]
+    both == 0 && if sure { ours == 0 || theirs == 0 } else { ours == 0 && theirs == 0 }
+}
+
+priv fn Paint.fetch(mut p: Paint, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, q: u32, now: i64) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if h.loaded(q) { return }
+    p.missed += 1
+    if p.missed == 1 { p.first = now }
+    if p.missed > EARLY {
+        let seeds: Vec<u32> = [q]
+        for due in p.line { for k in 0..h.parents(due.n) { seeds.push(h.parent(due.n, k)) } }
+        h.flood(v, seeds, now - std.num.max(p.first - now, HOUR))
+    }
+    h.load(v, mut r, q)?
+}
+
+priv fn Paint.run(mut p: Paint, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, one: u32, others: [u32], aim: Aim) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    h.load(v, mut r, one)?
+    for n in others { h.load(v, mut r, n)? }
+    p.put(h, v, one, OURS)
+    for n in others { p.put(h, v, n, THEIRS) }
+    let found: Vec<u32> = []
+    let ordered = false
+    while !p.over(ordered && !aim.reach && aim.floor == 0) {
+        let .Some(due) = p.pop() else { break }
+        ordered = due.level != std.u64.MAX
+        if due.level < aim.floor { break }
+        let i = due.n.to_u64()
+        let f = p.flags[i] & (OURS | THEIRS | BELOW)
+        p.flags[i] = p.flags[i] & (OURS | THEIRS | BELOW | FOUND)
+        p.waiting[f.to_u64()] -= 1
+        if f == (OURS | THEIRS) {
+            if (p.flags[i] & FOUND) == 0 {
+                p.flags[i] = p.flags[i] | FOUND
+                found.push(due.n)
+                if aim.one && ordered { break }
+            }
+            f = f | BELOW
+        }
+        for k in 0..h.parents(due.n) {
+            let q = h.parent(due.n, k)
+            if (p.get(q) & f) == f { continue }
+            p.fetch(mut h, v, mut r, q, due.time)?
+            p.put(h, v, q, f)
+            if aim.reach && q == one && (f & THEIRS) != 0 { return found }
+        }
+    }
+    found.retain { n => (p.get(n) & BELOW) == 0 }
+    found.sort_by { a, b => h.time(b).cmp(h.time(a)) }
+    found
+}
+
+pub fn alone(mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, list: [u32]) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let left: Vec<u32> = []
+    for n in list { if !left.contains(n) { left.push(n) } }
+    let i: u64 = 0
+    while i < left.len() && left.len() > 1 {
+        let one = left[i]
+        let others: Vec<u32> = []
+        for n in left { if n != one { others.push(n) } }
+        let floor = h.level(v, one)
+        for n in others { floor = std.num.min(floor, h.level(v, n)) }
+        let p = Paint.new(mut h)
+        let _ = p.run(mut h, v, mut r, one, others, Aim { floor })?
+        let under = (p.get(one) & THEIRS) != 0
+        let before: u64 = 0
+        for k in 0..i { if (p.get(left[k]) & OURS) == 0 { before += 1 } }
+        left.retain { n => if n == one { !under } else { (p.get(n) & OURS) == 0 } }
+        p.wash(mut h)
+        i = if under { before } else { before + 1 }
+    }
+    left
+}
+
+pub fn common(mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, one: u32, others: [u32], single: bool = false) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    for n in others { if n == one { return [one] } }
+    let p = Paint.new(mut h)
+    let found = p.run(mut h, v, mut r, one, others, Aim { one: single })?
+    p.wash(mut h)
+    if found.len() < 2 { return found }
+    alone(mut h, v, mut r, found)?
+}
+
+pub fn shared(mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, all: [u32]) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let left: Vec<u32> = [all[0]]
+    for i in 1..all.len() {
+        let next: Vec<u32> = []
+        for n in left { for m in common(mut h, v, mut r, all[i], [n])? { next.push(m) } }
+        left = move next
+    }
+    alone(mut h, v, mut r, left)?
+}
+
+pub fn reaches(mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, old: u32, new: u32) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if old == new { return true }
+    let p = Paint.new(mut h)
+    h.load(v, mut r, old)?
+    let _ = p.run(mut h, v, mut r, old, [new], Aim { reach: true, floor: if h.level(v, old) == std.u64.MAX { 0 } else { h.level(v, old) } })?
+    let found = (p.get(old) & THEIRS) != 0
+    p.wash(mut h)
+    found
+}
+
+pub fn fork(mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, one: u32, past: [u32]) -> Option<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let found = common(mut h, v, mut r, one, past)?
+    if found.len() == 1 && past.any({ n => n == found[0] }) { .Some(found[0]) } else { .None }
+}
