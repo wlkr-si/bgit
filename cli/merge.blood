@@ -385,6 +385,27 @@ priv fn merged(repo: git.Repo, v: bgit.vault.Vault, mut k: bgit.merge.Kit, mut h
     bgit.merge.commits(mut k, v, mut h, a, b, bases)?
 }
 
+priv struct Feed {
+    raw: std.bytes.Bytes
+    at: u64
+    over: bool
+}
+
+priv fn Feed.next(mut f: Feed) -> Option<(Option<str>, str, str)> needs { std.sys.Stdio } fails { bgit.Refusal, std.sys.IoError } {
+    let end = std.bytes.find_byte(f.raw, f.at, f.raw.len(), '\n')
+    while end == f.raw.len() && !f.over {
+        if std.sys.Stdio.read_in(mut f.raw)? == 0 { f.over = true }
+        end = std.bytes.find_byte(f.raw, f.at, f.raw.len(), '\n')
+    }
+    if f.at >= f.raw.len() { return .None }
+    let line = std.text.from_utf8_slice(f.raw.view_of()[f.at..end]) catch { std.Malformed { .. } => fail no("standard input is not UTF-8 text; use git for this one") }
+    f.at = std.num.min(end + 1, f.raw.len())
+    let parts = line.split(" ")
+    if parts.len() == 4 && parts[1] == "--" { return .Some((.Some(parts[0].clone()), parts[2].clone(), parts[3].clone())) }
+    if parts.len() == 2 { return .Some((.None, parts[0].clone(), parts[1].clone())) }
+    fail bgit.Refusal { code: "usage", message: "malformed input line: '$line'" }
+}
+
 priv fn tree(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let said = bgit.cli.words.read("merge-tree", args)?
     if said.has("--trivial-merge") || (said.words.len() == 3 && !said.has("--write-tree")) { fail no("bgit does not do the old merge-tree of three trees; use git for this one") }
@@ -404,27 +425,20 @@ priv fn tree(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
     let apart = said.has("--allow-unrelated-histories")
     let had = bgit.guard.holding(repo.packs_dir())
     defer bgit.guard.release(repo.packs_dir(), had)
-    let lines: Vec<(Option<str>, str, str)> = []
-    if fed {
-        let raw = std.bytes.Bytes.new()
-        while std.sys.Stdio.read_in(mut raw)? > 0 {}
-        let whole = raw.to_str() catch { std.Malformed { .. } => fail no("standard input is not UTF-8 text; use git for this one") }
-        for line in whole.lines() {
-            let parts = line.split(" ")
-            if parts.len() == 4 && parts[1] == "--" { lines.push((.Some(parts[0].clone()), parts[2].clone(), parts[3].clone())) } else if parts.len() == 2 { lines.push((.None, parts[0].clone(), parts[1].clone())) } else { fail bgit.Refusal { code: "usage", message: "malformed input line: '$line'" } }
-        }
-    } else {
-        lines.push((said.value("--merge-base"), said.words[0].clone(), said.words[1].clone()))
-    }
+    let feed = Feed { raw: std.bytes.Bytes.new(), at: 0, over: !fed }
     let clean = true
-    for line in lines {
-        let a = merged(repo, v, mut k, mut h, line.0, line.1, line.2, apart)?
+    while true {
+        let line: Option<(Option<str>, str, str)> = if fed { feed.next()? } else { .Some((said.value("--merge-base"), said.words[0].clone(), said.words[1].clone())) }
+        let .Some(one) = line else { break }
+        let a = merged(repo, v, mut k, mut h, one.0, one.1, one.2, apart)?
         clean = a.clean
         for one in a.warnings { std.sys.Stdio.eprintln(one) }
-        if said.has("--quiet") { continue }
-        bgit.stow.loose(repo, k.store.reached(v, a)?)?
-        std.sys.Stdio.write_out(told(a, t))?
-        if t.notes ?? !a.clean { hinted(a, text) }
+        if !said.has("--quiet") {
+            bgit.stow.loose(repo, k.store.reached(v, a, false)?)?
+            std.sys.Stdio.write_out(told(a, t))?
+            if t.notes ?? !a.clean { hinted(a, text) }
+        }
+        if !fed { break }
     }
     if clean || fed { 0 } else { 1 }
 }

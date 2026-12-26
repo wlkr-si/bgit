@@ -34,6 +34,9 @@ pub struct Work {
     priv patience: u64
     pub way: u8
     pub leave: bool
+    pub same: bool = false
+    priv slots: Vec<u64> = []
+    priv firsts: u64 = 0
     priv head: Vec<u32>
     priv link: Vec<u32>
     priv tallies: Vec<u32>
@@ -170,6 +173,42 @@ priv fn Work.sort_lines(mut w: Work, a: [u8], b: [u8], pre: u64, many_a: u64, ma
             }
         }
     }
+}
+
+priv fn Work.grow(mut w: Work, many: u64) {
+    let size: u64 = 64
+    while size < many * 2 { size *= 2 }
+    if w.table.len() < size { w.table = std.Vec.filled(size, FREE) } else { for i in 0..size { w.table[i] = FREE } }
+    w.mask = size - 1
+    w.slots.clear()
+    for k in 0..w.hashes.len() {
+        let at = w.hashes[k] & w.mask
+        while w.table[at] != FREE { at = (at + 1) & w.mask }
+        w.table[at] = k.to_u32()
+    }
+}
+
+priv fn Work.kind(mut w: Work, a: [u8], b: [u8], second: bool, from: u64, to: u64) -> u32 {
+    let data = if second { b } else { a }
+    let h = digest(data, from, to)
+    let at = h & w.mask
+    while true {
+        let k = w.table[at]
+        if k == FREE { break }
+        if w.hashes[k.to_u64()] == h {
+            let s = w.sample[k.to_u64()]
+            let old = if (s >> 63) == 0 { a } else { b }
+            let f = s & 0xFFFF_FFFF
+            if f + to - from <= old.len() && old[f..f + to - from].eq(data[from..to]) { return k }
+        }
+        at = (at + 1) & w.mask
+    }
+    let k = w.sample.len().to_u32()
+    w.table[at] = k
+    if second { w.slots.push(at) }
+    w.sample.push(from | (if second { 1u64 << 63 } else { 0 }))
+    w.hashes.push(h)
+    k
 }
 
 priv fn Work.count_shared(mut w: Work, a: [u8], b: [u8], from: u64, to: u64) {
@@ -709,15 +748,17 @@ pub fn without_tail(a: [u8], b: [u8]) -> (u64, u64) {
 }
 
 priv fn Work.run(mut w: Work, a: [u8], b: [u8], brief: bool) {
+    let same = w.same && w.way >= PATIENCE
+    w.same = false
     w.edits.clear()
-    w.a.clear()
+    if !same { w.a.clear() }
     w.b.clear()
     w.added = 0
     w.gone = 0
     let p = std.bytes.common_prefix_len(a, b)
     if p == a.len() && p == b.len() { return }
     if w.way >= PATIENCE {
-        w.apart(a, b)
+        w.apart(a, b, p, same)
         return
     }
     while p > 0 && a[p - 1] != '\n' { p -= 1 }
@@ -987,18 +1028,53 @@ priv fn Work.unique(mut w: Work, r: Region, mut line: Vec<Region>) {
     line.push(Region { a0, a1: r.a1, b0, b1: r.b1 })
 }
 
-priv fn Work.apart(mut w: Work, a: [u8], b: [u8]) {
-    mark_lines(a, 0, a.len(), mut w.a)
-    mark_lines(b, 0, b.len(), mut w.b)
-    let many_a = w.a.len()
-    let many_b = w.b.len()
-    w.a.push(a.len().to_u32())
-    w.b.push(b.len().to_u32())
+priv fn Work.apart(mut w: Work, a: [u8], b: [u8], alike: u64, same: bool) {
+    if same {
+        while w.slots.try_pop() is .Some(at) { w.table[at] = FREE }
+        w.sample.truncate(w.firsts)
+        w.hashes.truncate(w.firsts)
+    } else {
+        w.sample.clear()
+        w.hashes.clear()
+        w.kind_a.clear()
+        mark_lines(a, 0, a.len(), mut w.a)
+        w.a.push(a.len().to_u32())
+        w.grow(w.a.len() + w.a.len() / 4)
+        for i in 0..w.a.len() - 1 { w.kind_a.push(w.kind(a, b, false, w.a[i].to_u64(), w.a[i + 1].to_u64())) }
+        w.firsts = w.sample.len()
+    }
+    let many_a = w.a.len() - 1
+    let low: u64 = 0
+    let high = many_a
+    while low < high {
+        let mid = (low + high + 1) / 2
+        if w.a[mid].to_u64() <= alike { low = mid } else { high = mid - 1 }
+    }
+    if low == many_a && low > 0 && a[a.len() - 1] != '\n' { low -= 1 }
+    let from = w.a[low].to_u64()
+    let x = a.len() - common_tail(a, b, std.num.min(a.len(), b.len()) - from)
+    let m = low
+    high = many_a
+    while m < high {
+        let mid = (m + high) / 2
+        if w.a[mid].to_u64() > x { high = mid } else { m = mid + 1 }
+    }
+    w.kind_b.clear()
+    w.b.append_copy(w.a.slice(0, low))
+    w.kind_b.append_copy(w.kind_a.slice(0, low))
+    let y = w.a[m].to_u64() + b.len() - a.len()
+    mark_lines(b, from, y, mut w.b)
+    let middle = w.b.len()
+    w.b.push(y.to_u32())
+    if (w.firsts + middle - low) * 2 > w.mask { w.grow(w.firsts + middle - low) }
+    for i in low..middle { w.kind_b.push(w.kind(a, b, true, w.b[i].to_u64(), w.b[i + 1].to_u64())) }
+    for i in m + 1..many_a + 1 { w.b.push((w.a[i].to_u64() - w.a[m].to_u64() + y).to_u32()) }
+    w.kind_b.append_copy(w.kind_a.slice(m, many_a))
+    let many_b = w.b.len() - 1
     w.left.clear()
     w.left.resize_u8(w.a.len(), 0)
     w.right.clear()
     w.right.resize_u8(w.b.len(), 0)
-    w.sort_lines(a, b, 0, many_a, many_b)
     let kinds = w.sample.len()
     w.head = std.Vec.filled(kinds, FREE)
     w.tallies = std.Vec.filled(kinds, 0)
