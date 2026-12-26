@@ -1,0 +1,84 @@
+namespace bgit.lock
+
+pub struct Lock {
+    pub path: str
+    pub at: str
+}
+
+priv const STEP_MS: i64 = 10
+
+pub fn standing(at: str) -> bgit.Refusal {
+    bgit.Refusal { code: "busy", message: "$at is there, so another program is using this repository, or was stopped before it could take it away; if nothing else is running, remove that file and try again" }
+}
+
+pub fn followed(path: str) -> str needs { std.sys.Fs } {
+    let at = path.clone()
+    for _ in 0..8 {
+        let link = try { std.sys.Fs.lstat(at)?.kind is .Symlink } catch { std.sys.IoError { .. } => false }
+        if !link { break }
+        let to = std.sys.Fs.read_link(at) ?? ""
+        if to.is_empty() { break }
+        at = if to.starts_with("/") { to } else { "${std.path.parent(at) ?? "."}/$to" }
+    }
+    at
+}
+
+priv fn made(at: str, mode: u32) -> bool needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.close(bgit.mark.Mark.make(at, mode)?)?
+        true
+    } catch { std.sys.IoError { kind, path } => {
+        if !(kind is .Exists) { fail std.sys.IoError { kind, path: if path.is_empty() { at.clone() } else { path.clone() } } }
+        false
+    } }
+}
+
+pub fn exact(path: str, wait_ms: i64) -> Lock needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let at = "$path.lock"
+    let until = std.sys.Clock.now().to_i64() + wait_ms * 1_000_000
+    while !made(at, 0o666)? {
+        if wait_ms >= 0 && std.sys.Clock.now().to_i64() >= until { fail standing(at) }
+        std.sys.Clock.sleep(std.time.millis(STEP_MS))
+    }
+    Lock { path: path.clone(), at }
+}
+
+pub fn take(path: str) -> Lock needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let real = followed(path)
+    let at = "$real.lock"
+    if !made(at, 0o666)? { fail standing(at) }
+    Lock { path: real, at }
+}
+
+pub fn Lock.fill(l: Lock, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(l.at, .WriteOnlyNoFollow)?
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.truncate(fd, 0)?
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd)?
+    if wrote is .Err(e) { fail std.sys.IoError { kind: e.kind, path: if e.path.is_empty() { l.at.clone() } else { e.path.clone() } } }
+}
+
+pub fn Lock.land(l: Lock) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    bgit.mark.Mark.settle(l.at, l.path)?
+    bgit.shelf.durable(std.path.parent(l.path) ?? "/")?
+}
+
+pub fn Lock.drop(l: Lock) needs { bgit.mark.Mark } { bgit.mark.Mark.drop(l.at) }
+
+pub fn Lock.copy_mode(l: Lock) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    let was = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(l.path)) catch { std.sys.IoError { .. } => return }
+    let mode = was.mode.to_u32() & 0o777
+    if (std.sys.Fs.lstat(l.at)?.mode.to_u32() & 0o777) == mode { return }
+    let _ = std.sys.Fs.copy_file(l.path, l.at)?
+    bgit.mark.Mark.adopt(l.at)
+}
+
+pub fn replace(path: str, bytes: [u8]) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let l = take(path)?
+    errdefer l.drop()
+    l.fill(bytes)?
+    l.land()?
+}

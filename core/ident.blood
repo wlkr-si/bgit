@@ -1,0 +1,71 @@
+namespace bgit.ident
+
+priv fn crud(c: u8) -> bool { c <= 32 || c == '"' || c == '\'' || c == ',' || c == ':' || c == ';' || c == '<' || c == '>' || c == '\\' }
+
+pub fn scrub(raw: str) -> str {
+    let d: [u8] = raw
+    let from: u64 = 0
+    let to = d.len()
+    while from < to && crud(d[from]) { from += 1 }
+    while to > from && crud(d[to - 1]) { to -= 1 }
+    let out: Vec<u8> = []
+    for c in d[from..to] { if c != '<' && c != '>' && c != '\n' { out.push(c) } }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn setting(set: str, who: str, key: str) -> Option<str> {
+    let own = bgit.config.get(set, who, key)
+    if own is .Some(one) && !one.is_empty() { return .Some(one) }
+    let shared = bgit.config.get(set, "user", key)
+    if shared is .Some(one) && !one.is_empty() { .Some(one) } else { .None }
+}
+
+priv fn known() -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+    let me = "${std.os.current_euid() ?? 0}"
+    for line in (bgit.disk.maybe("/etc/passwd") ?? "").lines() {
+        let part = line.split(":")
+        if part.len() < 5 || part[2] != me { continue }
+        let full = part[4].split(",")[0].replace("&", part[0])
+        return (part[0].clone(), if full.is_empty() { part[0].clone() } else { full })
+    }
+    let user = std.sys.Env.var("USER") ?? std.sys.Env.var("LOGNAME") ?? "unknown"
+    (user.clone(), user)
+}
+
+priv fn host() -> str needs { std.sys.Fs, std.sys.Env } {
+    let name = std.sys.Env.hostname() ?? "localhost"
+    if name.contains(".") { return name }
+    for line in (bgit.disk.maybe("/etc/hosts") ?? "").lines() {
+        let words = line.replace("\t", " ").split("#")[0].split(" ").filter { w => !w.is_empty() }
+        if words.len() > 1 && words[1].contains(".") && words.slice(1, words.len()).any({ w => w == name }) { return words[1].clone() }
+    }
+    "$name.(none)"
+}
+
+pub fn mail_guess() -> str needs { std.sys.Fs, std.sys.Env } { "${known().0}@${host()}" }
+
+priv fn unknown(why: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: "tell Git who you are first: set user.name and user.email ($why)" } }
+
+priv fn first(all: [Option<str>]) -> Option<str> {
+    for one in all { if one.is_some() { return one.clone() } }
+    .None
+}
+
+pub fn strict(set: str, role: str) -> str needs { std.sys.Env } fails { bgit.Refusal } {
+    let who = if role == "AUTHOR" { "author" } else { "committer" }
+    let given = [std.sys.Env.var("GIT_${role}_NAME"), setting(set, who, "name")]
+    let mails = [std.sys.Env.var("GIT_${role}_EMAIL"), setting(set, who, "email"), std.sys.Env.var_non_empty("EMAIL")]
+    let .Some(at) = first(mails) else { fail unknown("there is no email") }
+    let .Some(name) = first(given) else { fail unknown("there is no name") }
+    let clean = scrub(name)
+    if clean.is_empty() { fail bgit.Refusal { code: "usage", message: if name.is_empty() { "the name of the $who is empty, which Git does not take" } else { "the name of the $who holds only characters Git takes away: $name" } } }
+    "$clean <${scrub(at)}>"
+}
+
+pub fn loose(set: str, role: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let who = if role == "AUTHOR" { "author" } else { "committer" }
+    let name = std.sys.Env.var("GIT_${role}_NAME") ?? setting(set, who, "name") ?? known().1
+    let mail = std.sys.Env.var("GIT_${role}_EMAIL") ?? setting(set, who, "email") ?? std.sys.Env.var("EMAIL") ?? mail_guess()
+    if name.is_empty() { name = known().0 }
+    "${scrub(name)} <${scrub(mail)}>"
+}

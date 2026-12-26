@@ -735,6 +735,8 @@ pub enum Edit {
     Renew { head: str, sub: str, key: str, value: str }
     Drop { head: str, sub: str }
     Move { head: str, sub: str, to: str }
+    Copy { head: str, sub: str, to: str }
+    Unset { head: str, sub: str, key: str }
 }
 
 priv fn pair(mut out: Vec<u8>, key: str, value: str) {
@@ -864,7 +866,7 @@ priv fn has_section(data: [u8], head: str, sub: str) -> bool {
     scan(data, true).items.any({ item => item.header && item.named && lossy(item.head) == head && lossy(item.sub) == sub })
 }
 
-priv fn moved(data: [u8], head: str, sub: str, to: Option<str>) -> Vec<u8> fails { bgit.Refusal } {
+priv fn moved(data: [u8], head: str, sub: str, to: Option<str>, copy: bool) -> Vec<u8> fails { bgit.Refusal } {
     if scan(data, true).bad > 0 { fail strange() }
     if sub.contains("]") {
         let same: Vec<u8> = []
@@ -874,6 +876,7 @@ priv fn moved(data: [u8], head: str, sub: str, to: Option<str>) -> Vec<u8> fails
     let out: Vec<u8> = Vec.with_capacity(data.len() + 64)
     let at: u64 = 0
     let gone = false
+    let second: Vec<u8> = []
     while at < data.len() {
         let end = std.num.min(std.bytes.find_byte(data, at, data.len(), '\n') + 1, data.len())
         let i = at
@@ -882,6 +885,8 @@ priv fn moved(data: [u8], head: str, sub: str, to: Option<str>) -> Vec<u8> fails
         let past: u64 = 0
         if i < end && data[i] == '[' {
             gone = false
+            out.push_bytes(second)
+            second.clear()
             let item = blank()
             let j = i + 1
             if header(data, mut j, mut item) {
@@ -892,7 +897,11 @@ priv fn moved(data: [u8], head: str, sub: str, to: Option<str>) -> Vec<u8> fails
                 past = j
             }
         }
-        if ours {
+        if ours && copy {
+            out.push_bytes(data[at..end])
+            title(mut second, head, to ?? sub)
+            second.push_bytes(data[past..end])
+        } else if ours {
             if to is .Some(new) {
                 title(mut out, head, new)
                 out.push('\n')
@@ -907,18 +916,53 @@ priv fn moved(data: [u8], head: str, sub: str, to: Option<str>) -> Vec<u8> fails
             }
         } else if !gone {
             out.push_bytes(data[at..end])
+            if second.len() > 0 { second.push_bytes(data[at..end]) }
         }
         at = end
     }
+    if second.len() > 0 && data.len() > 0 && data[data.len() - 1] != '\n' { out.push('\n') }
+    out.push_bytes(second)
     out
+}
+
+priv fn unset(data: [u8], head: str, sub: str, key: str) -> Vec<u8> fails { bgit.Refusal } {
+    let out = without(data, head, sub, key)?
+    let inside = false
+    let bare = false
+    let filled = false
+    for item in scan(out, true).items {
+        if item.header {
+            inside = item.named && lossy(item.head) == head && lossy(item.sub) == sub
+            if inside { bare = true }
+        } else if inside { filled = true }
+    }
+    if !bare || filled { return out }
+    let kept: Vec<u8> = []
+    let at: u64 = 0
+    let ours = false
+    while at < out.len() {
+        let end = std.num.min(std.bytes.find_byte(out, at, out.len(), '\n') + 1, out.len())
+        let i = at
+        while i < end && space(out[i]) { i += 1 }
+        if i < end && out[i] == '[' {
+            let item = blank()
+            let j = i + 1
+            ours = header(out, mut j, mut item) && item.named && lossy(item.head) == head && lossy(item.sub) == sub
+        } else if ours && i < end && (out[i] == '#' || out[i] == ';') { return out }
+        if !ours { kept.push_bytes(out.view_of()[at..end]) }
+        at = end
+    }
+    kept
 }
 
 pub fn edited(data: [u8], edit: Edit) -> Vec<u8> fails { bgit.Refusal } {
     match edit {
         .Put { head, sub, key, value } | .Fill { head, sub, key, value } => put(data, head, sub, key, value)?,
         .Renew { head, sub, key, value } => put(without(data, head, sub, key)?, head, sub, key, value)?,
-        .Drop { head, sub } => moved(data, head, sub, .None)?,
-        .Move { head, sub, to } => moved(data, head, sub, .Some(to.clone()))?,
+        .Drop { head, sub } => moved(data, head, sub, .None, false)?,
+        .Move { head, sub, to } => moved(data, head, sub, .Some(to.clone()), false)?,
+        .Copy { head, sub, to } => moved(data, head, sub, .Some(to.clone()), true)?,
+        .Unset { head, sub, key } => unset(data, head, sub, key)?,
     }
 }
 
@@ -936,42 +980,9 @@ priv fn whole(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } 
     out
 }
 
-pub struct Claimed {
-    priv real: str
-    priv lock: str
-    priv inside: bool
-    priv own: Option<bgit.ledger.Mark>
-    priv desk: bgit.ledger.Desk
-}
+pub fn claim(repo: git.Repo) -> bgit.lock.Lock needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { bgit.lock.take("${repo.common_dir}/config")? }
 
-pub fn claim(repo: git.Repo, held: std.os.Fd, path: str) -> Claimed needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    let real = path.clone()
-    let linked = try { std.sys.Fs.lstat(path)?.kind is .Symlink } catch { std.sys.IoError { kind, .. } => if kind is .NotFound { false } else { fail unread(path, "cannot be read (${kind.message()})") } }
-    if linked { real = std.path.resolve(path) catch { std.sys.IoError { .. } => fail unread(path, "is a link to nothing") } }
-    let home = if linked { std.path.resolve(repo.common_dir)? } else { repo.common_dir.clone() }
-    let inside = real.starts_with("$home/")
-    let lock = "$real.lock"
-    let own: Option<bgit.ledger.Mark> = .None
-    let desk = bgit.ledger.desk(repo, held)?
-    errdefer desk.close(false)
-    if inside {
-        lock = bgit.refs.lock_file(repo, held, bgit.join(repo.common_dir, real[home.len() + 1..real.len()]))?
-    } else {
-        try { std.sys.Fs.close(std.sys.Fs.open(lock, .CreateNew)?)? } catch {
-            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => fail bgit.Refusal { code: "busy", message: "another program is writing the settings; if none is, remove $lock" },
-            _ => ?,
-        }
-        own = .Some(bgit.ledger.mark(lock, false)?)
-    }
-    Claimed { real, lock, inside, own, desk }
-}
-
-pub fn free(held: std.os.Fd, c: Claimed) needs { std.sys.Fs, bgit.mark.Mark } {
-    c.desk.close(false)
-    if c.own is .Some(m) { if bgit.ledger.same(m) { std.sys.Fs.remove(c.lock) ?? () } } else { bgit.refs.unlock(held, c.lock) }
-}
-
-pub fn drafted(c: Claimed, edits: Vec<Edit>) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } { redone(whole(c.real)?, edits)? }
+pub fn drafted(l: bgit.lock.Lock, edits: Vec<Edit>) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } { redone(whole(l.path)?, edits)? }
 
 pub fn tried(path: str, edits: Vec<Edit>) needs { std.sys.Fs } fails { bgit.Refusal } { let _ = redone(whole(path)?, edits)? }
 
@@ -985,33 +996,21 @@ priv fn redone(old: [u8], edits: Vec<Edit>) -> Vec<u8> fails { bgit.Refusal } {
     new
 }
 
-pub fn land(c: Claimed, new: [u8]) -> bool needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
-    let there = std.sys.Fs.exists(c.real)?
-    if whole(c.real)?.view_of().eq(new) { return false }
-    let name = c.desk.dir.split("/")
-    let draft = if c.inside { "${c.desk.dir}/0" } else { "${c.real}.${name[name.len() - 1]}" }
-    let mode: u32 = if there { std.sys.Fs.lstat(c.real)?.mode.to_u32() & 0o777 } else { 0o666 }
-    std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(draft), .CreateNew, mode)?)?
-    c.desk.list.note([bgit.ledger.mark(draft, false)?])?
-    if there && std.sys.Fs.lstat(draft)?.mode.to_u32() & 0o777 != mode {
-        let _ = std.sys.Fs.copy_file(c.real, draft)?
-        c.desk.list.note([bgit.ledger.mark(draft, false)?])?
+pub fn land(l: bgit.lock.Lock, new: [u8]) -> bool needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    if whole(l.path)?.view_of().eq(new) {
+        l.drop()
+        return false
     }
-    let fd = std.sys.Fs.open(draft, .Truncate)?
-    let wrote: Option<std.sys.IoError> = try {
-        std.sys.Fs.write_all(fd, new)?
-        std.sys.Fs.sync(fd, .Stable)?
-        .None
-    } catch { e => .Some(e) }
-    std.sys.Fs.close_quiet(move fd)
-    if wrote is .Some(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
-    std.sys.Fs.rename(draft, c.real)?
-    bgit.shelf.sync_dir(std.path.parent(c.real) ?? "/")?
+    l.copy_mode()?
+    l.fill(new)?
+    l.land()?
     true
 }
 
 pub fn save(repo: git.Repo, held: std.os.Fd, path: str, edits: Vec<Edit>) -> bool needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    let c = claim(repo, held, path)?
-    defer free(held, c)
-    land(c, drafted(c, edits)?)?
+    let _ = std.sys.Fs.size(held)?
+    let _ = repo
+    let l = bgit.lock.take(path)?
+    defer l.drop()
+    land(l, drafted(l, edits)?)?
 }

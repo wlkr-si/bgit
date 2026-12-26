@@ -2,362 +2,144 @@ namespace bgit.cli.switch
 
 priv fn bad(message: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: message.clone() } }
 
-priv fn visible(name: str) -> str {
-    let data: [u8] = name
-    let out: Vec<u8> = []
-    let i: u64 = 0
-    while i < data.len() {
-        let n: u64 = if data[i] == 0xC2 && i + 1 < data.len() && data[i + 1] >= 0x80 && data[i + 1] <= 0x9F { 2 } else { 1 }
-        if n == 2 || data[i] < 32 || data[i] == 127 { bgit.patch.push_escaped(mut out, data[i..i + n], n == 2) } else { out.push(data[i]) }
-        i += n
-    }
-    std.text.from_utf8_lossy(out)
-}
-
-priv fn few(names: Vec<str>) -> str {
-    let out = ""
-    for i in 0..names.len() {
-        if i == 10 {
-            out.push("\n\tand ${names.len() - 10} more")
-            break
-        }
-        out.push("\n\t${visible(names[i])}")
-    }
-    out
-}
+pub fn stopped(message: str) -> bgit.Refusal { bgit.Refusal { code: "stopped", message: message.clone() } }
 
 priv fn there(path: str) -> bool needs { std.sys.Fs } { try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { kind, .. } => !(kind is .NotFound) } }
 
-priv fn absent(path: str, again: bool) -> bool needs { std.sys.Fs } {
-    try { let _ = std.sys.Fs.lstat(path)?; false } catch { std.sys.IoError { kind, .. } => kind is .NotFound || (again && kind is .NotDir) }
+priv fn key(path: [u8]) -> Vec<u8> { path.to_vec() }
+
+priv const PASSING: [str; 7] = ["AUTO_MERGE", "SQUASH_MSG", "MERGE_HEAD", "MERGE_RR", "MERGE_MSG", "MERGE_MODE", "CHERRY_PICK_HEAD"]
+
+pub fn underway(repo: git.Repo) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    if bgit.disk.there("${repo.git_dir}/MERGE_HEAD")? { return "a merge" }
+    if bgit.disk.there("${repo.git_dir}/rebase-apply")? { return "a rebase or git am" }
+    if bgit.disk.there("${repo.git_dir}/rebase-merge")? { return "a rebase" }
+    if bgit.disk.there("${repo.git_dir}/CHERRY_PICK_HEAD")? { return "a cherry-pick" }
+    if bgit.disk.there("${repo.git_dir}/REVERT_HEAD")? { return "a revert" }
+    ""
 }
 
-priv fn folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }
-
-priv fn already(root: str, path: [u8], mode: u32, id: bgit.Id, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut attrs: bgit.attrs.Attrs) -> bool needs { std.sys.Fs } {
-    let full = "$root/${std.text.from_utf8_lossy(path)}"
-    let kind = mode >> 12
-    if kind != 8 && kind != 10 { return false }
-    let data: Vec<u8> = []
-    try {
-        let st = std.sys.Fs.lstat(full)?
-        if (kind == 8 && !(st.kind is .File)) || (kind == 10 && !(st.kind is .Symlink) && !(st.kind is .File)) { return false }
-        bgit.disk.read(mut data, full, st.kind is .Symlink)?
-    } catch {
-        std.sys.IoError { .. } => return false,
-        bgit.Refusal { .. } => return false,
-    }
-    if bgit.Id.hash_of("blob", data) == id { return true }
-    if kind != 8 { return false }
-    let worn = attrs.of(path)
-    if !worn.ident && !worn.returns { return false }
-    try { r.expect(v, id, bgit.vault.BLOB)? } catch { bgit.Refusal { .. } => return false }
-    let as_written: Vec<u8> = []
-    as_written.push_bytes(r.data)
-    bgit.dress.wear(mut as_written, worn, id)
-    as_written.view_of().eq(data)
+pub fn over_with(repo: git.Repo) needs { std.sys.Fs } {
+    for name in PASSING { std.sys.Fs.remove("${repo.git_dir}/$name") ?? () }
+    std.sys.Fs.remove("${repo.git_dir}/REVERT_HEAD") ?? ()
 }
 
-priv fn halfway(root: str, under: str, coming: Map<Vec<u8>, (u32, bgit.Id)>, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut attrs: bgit.attrs.Attrs, depth: u64) -> bool needs { std.sys.Fs } {
-    if depth > 200 { return false }
-    let list = try { std.sys.Fs.list_lossless("$root/$under")? } catch { std.sys.IoError { .. } => return false }
-    if list.invalid.len() > 0 { return false }
-    let std.os.DirListing { entries, invalid: _ } = move list
-    for e in entries {
-        let name = "$under/${e.name}"
-        if e.kind is .Dir {
-            if !halfway(root, name, coming, v, mut r, mut attrs, depth + 1) { return false }
-            continue
-        }
-        let key: Vec<u8> = []
-        key.push_str(name)
-        let .Some(want) = coming.get_cloned(key) else { return false }
-        if !already(root, key, want.0, want.1, v, mut r, mut attrs) { return false }
-    }
-    true
+pub fn sparse(repo: git.Repo) -> bool needs { std.sys.Fs, std.sys.Env } { bgit.sparse.asked(bgit.config.all(repo)) }
+
+pub fn settings_free(repo: git.Repo) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } { if std.sys.Fs.exists("${repo.common_dir}/config.lock")? { fail bgit.lock.standing("${repo.common_dir}/config.lock") } }
+
+pub struct Birth {
+    pub had: Option<bgit.Id>
+    pub about: str
+    pub logged: bool = false
 }
 
-pub fn sparse(repo: git.Repo) -> bool needs { std.sys.Fs, std.sys.Env } {
-    bgit.config.yes(bgit.config.all(repo), "core", "sparsecheckout", false)
+pub struct Trip {
+    pub commit: bgit.Id
+    pub branch: str = ""
+    pub shown: str
+    pub verb: str = "checkout"
+    pub force: bool = false
+    pub keep: bool = false
+    pub orphan: bool = false
+    pub bare: bool = false
+    pub anywhere: bool = false
+    pub birth: Option<Birth> = .None
+    pub about: str = ""
 }
 
-priv fn key(path: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
-    out.push_bytes(path)
-    out
+priv fn free_to_go(repo: git.Repo, t: Trip) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+    if t.branch.is_empty() { return }
+    let whole = "refs/heads/${t.branch}"
+    if t.branch.starts_with("-") || t.branch == "HEAD" || !bgit.refs.sound(whole) { fail bad("'${t.branch}' is not a name a branch can have") }
+    if (!t.anywhere || t.birth.is_some()) && bgit.names.elsewhere(repo, t.branch)? { fail bgit.Refusal { code: "refused", message: "${t.branch} is in use in another worktree; two folders cannot be on one branch" } }
+    if t.birth.is_none() && !t.orphan && !bgit.refs.spelled(repo, whole)? { fail bgit.Refusal { code: "not-found", message: "there is no branch spelled exactly ${t.branch}, and this disk would take it for another one" } }
 }
 
-priv fn crossed(staged: [u8], incoming: [u8]) -> bgit.Refusal {
-    bgit.Refusal { code: "conflict", message: "${std.text.from_utf8_lossy(staged)} is staged, and that version puts something else where it sits (${std.text.from_utf8_lossy(incoming)}), so nothing was touched; commit or unstage it first" }
-}
-
-priv fn clashing(x: bgit.index.Index, writes: Vec<bgit.plant.Leaf>, gone: Vec<Vec<u8>>) fails { bgit.Refusal } {
-    let leaving: Set<Vec<u8>> = Set.new()
-    for g in gone { let _ = leaving.insert(g.clone()) }
-    for w in writes {
-        let under = w.path.clone()
-        under.push('/')
-        let j = x.floor(under)
-        while j < x.entries.len() && x.path(j).starts_with(under.view_of()) {
-            if !leaving.contains(key(x.path(j))) { fail crossed(x.path(j), w.path) }
-            j += 1
-        }
-        let path = w.path.view_of()
-        for i in 0..path.len() {
-            if path[i] != '/' { continue }
-            let above = path[0..i]
-            if x.find(above).is_none() || leaving.contains(key(above)) { continue }
-            fail crossed(above, path)
-        }
-    }
-}
-
-priv fn replaced(root: str, x: bgit.index.Index, since: Vec<bgit.compare.Change>, coming: Map<Vec<u8>, (u32, bgit.Id)>, again: bool) needs { std.sys.Fs } fails { bgit.Refusal } {
-    let seen: Map<Vec<u8>, bool> = Map.new()
-    for c in since {
-        if c.old_mode == 0 || x.find(c.path).is_some() || (again && coming.lookup(c.path).is_none()) { continue }
-        if coming.lookup(c.path) is .Some(next) {
-            if next.0 == c.old_mode && next.1 == c.old { continue }
-        } else if (there("${root}/${std.text.from_utf8_lossy(c.path)}") && !bgit.plant.hollow("${root}/${std.text.from_utf8_lossy(c.path)}", 0)) || bgit.plant.linked(root, c.path, mut seen) {
-            fail bgit.Refusal { code: "conflict", message: "${std.text.from_utf8_lossy(c.path)} is staged as removed, something is there again, and that version removes it too, so nothing was touched; commit or unstage it first" }
-        }
-        let path = c.path.view_of()
-        for i in 0..path.len() {
-            if path[i] == '/' && x.find(path[0..i]).is_some() { fail crossed(path[0..i], path) }
-        }
-        let under = c.path.clone()
-        under.push('/')
-        let j = x.floor(under)
-        if j < x.entries.len() && x.path(j).starts_with(under.view_of()) { fail crossed(x.path(j), path) }
-    }
-}
-
-priv fn calm(repo: git.Repo, x: bgit.index.Index) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
-    if x.entries.any({ e => e.stage() != 0 }) { fail bgit.Refusal { code: "conflict", message: "some files still have conflicts; settle them first" } }
-    for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
-        if std.sys.Fs.exists("${repo.git_dir}/$name")? { fail bgit.Refusal { code: "refused", message: "a merge, rebase, pick or revert is under way, so nothing was touched; finish it with git first" } }
-    }
-}
-
-priv fn behind(root: str, path: [u8], going: Set<Vec<u8>>) -> bool needs { std.sys.Fs } {
-    for i in 0..path.len() {
-        if path[i] != '/' { continue }
-        let above = key(path[0..i])
-        if !going.contains(above) { continue }
-        let link = try { std.sys.Fs.lstat("$root/${std.text.from_utf8_lossy(above)}")?.kind is .Symlink } catch { std.sys.IoError { .. } => false }
-        if link { return true }
-    }
-    false
-}
-
-pub fn lay(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, to: bgit.Id, force: bool) -> Set<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let d = bgit.cli.add.take(repo, held)?
-    defer bgit.cli.add.leave(held, d)
-    calm(repo, d.index)?
-    if sparse(repo) { fail bgit.Refusal { code: "unsupported", message: "this is a sparse checkout, which bgit does not keep; nothing was touched, use git for this one" } }
-    let changes = bgit.state.staged(v, d.index, to)?
-    let shared = bgit.state.shared(repo)
-    shared.habits.spare = bgit.plant.books(v, d.index, [])?
-    let edited: Set<Vec<u8>> = Set.new()
-    let found = bgit.state.look(repo.root, d.index, .None, shared)
-    found.sound()?
-    for l in found.local {
-        let path: Vec<u8> = []
-        path.push_bytes(d.index.path(l.entry.to_u64()))
-        let _ = edited.insert(path)
-    }
-    let marked: Set<Vec<u8>> = Set.new()
-    for i in 0..d.index.entries.len() {
-        if !d.index.entries[i].assumed() && !d.index.entries[i].skipped() { continue }
-        let path: Vec<u8> = []
-        path.push_bytes(d.index.path(i))
-        let _ = marked.insert(path)
-    }
-    let fold = bgit.plant.folds(repo.root)
-    let leaving: Set<str> = Set.new()
-    if fold { for c in changes { if c.old_mode == 0 && !edited.contains(c.path) { let _ = leaving.insert(std.text.ascii_lower_str(std.text.from_utf8_lossy(c.path))) } } }
-    let head = bgit.NONE
-    if bgit.names.read(repo, "HEAD")? is .Some(id) {
-        let r = bgit.vault.Reader.new()
-        head = bgit.names.peel(v, mut r, id, bgit.vault.TREE)?
-    }
-    let tried = bgit.vault.Reader.new()
-    for i in 0..d.index.entries.len() {
-        if !d.index.entries[i].promised() { continue }
-        let name = std.text.from_utf8_lossy(d.index.path(i))
-        if force || bgit.names.inside(v, mut tried, to, name)?.is_some() || (!head.is_none() && bgit.names.inside(v, mut tried, head, name)?.is_some()) { fail bgit.Refusal { code: "unsupported", message: "$name is only marked to be added, and this would lose track of it; nothing was touched, add or unstage it first" } }
-    }
-    let staged: Map<Vec<u8>, (u32, bgit.Id)> = Map.new()
-    let since: Vec<bgit.compare.Change> = []
-    if !force { since = bgit.state.staged(v, d.index, head)? }
-    for c in since { staged.insert(c.path.clone(), (c.old_mode, c.old)) }
-    let coming: Map<Vec<u8>, (u32, bgit.Id)> = Map.new()
-    let going: Set<Vec<u8>> = Set.new()
-    for c in changes { if c.old_mode != 0 { coming.insert(c.path.clone(), (c.old_mode, c.old)) } else { let _ = going.insert(c.path.clone()) } }
-    let attrs = bgit.attrs.Attrs.under(repo.root, shared.habits)
-    let read = bgit.vault.Reader.new()
-    let mark = "${repo.git_dir}/bgit-switching"
-    if bgit.ledger.there(mark) && !halfway_note(mark) { fail bgit.Refusal { code: "refused", message: "$mark is where bgit notes a switch it has begun, and holds something else, so nothing was touched; move it away" } }
-    let again = (bgit.disk.text(mark)? ?? "").trim() == "${head.hex()} ${to.hex()}"
-    if !force { replaced(repo.root, d.index, since, coming, again)? }
-    let blocked: Vec<str> = []
-    let loose: Vec<str> = []
-    let gone: Vec<Vec<u8>> = []
-    let writes: Vec<bgit.plant.Leaf> = []
-    let kept: Set<Vec<u8>> = Set.new()
-    for c in changes {
-        let name = std.text.from_utf8_lossy(c.path)
-        if marked.contains(c.path) { fail bgit.Refusal { code: "unsupported", message: "$name is marked assume-unchanged or skip-worktree, so bgit cannot tell whether it holds your edits; nothing was touched, use git for this one" } }
-        if !force {
-            if staged.lookup(c.path) is .Some(was) {
-                if was.0 == c.old_mode && was.1 == c.old {
-                    let _ = kept.insert(c.path.clone())
-                    continue
-                }
-                blocked.push(name)
-                continue
-            }
-            if edited.contains(c.path) {
-                if again && already(repo.root, c.path, c.old_mode, c.old, v, mut read, mut attrs) {
-                    writes.push(bgit.plant.Leaf { path: c.path.clone(), mode: c.old_mode, id: c.old })
-                    continue
-                }
-                if again && c.old_mode == 0 && folder("${repo.root}/$name") && halfway(repo.root, name, coming, v, mut read, mut attrs, 0) {
-                    gone.push(c.path.clone())
-                    continue
-                }
-                if absent("${repo.root}/$name", again) {
-                    if c.old_mode == 0 { gone.push(c.path.clone()) } else { writes.push(bgit.plant.Leaf { path: c.path.clone(), mode: c.old_mode, id: c.old }) }
-                    continue
-                }
-                blocked.push(name)
-                continue
-            }
-            if c.new_mode == 0 && c.old_mode != 0 && !behind(repo.root, c.path, going) && (std.sys.Fs.exists("${repo.root}/$name")? || (try std.sys.Fs.lstat("${repo.root}/$name")).is_ok()) {
-                let st = std.sys.Fs.lstat("${repo.root}/$name")?
-                if !(st.kind is .Dir) {
-                    if !(again && already(repo.root, c.path, c.old_mode, c.old, v, mut read, mut attrs)) && !(fold && leaving.contains(std.text.ascii_lower_str(name))) {
-                        loose.push(name)
-                        continue
-                    }
-                }
-            }
-        }
-        if c.old_mode == 0 { gone.push(c.path.clone()) } else { writes.push(bgit.plant.Leaf { path: c.path.clone(), mode: c.old_mode, id: c.old }) }
-    }
-    if blocked.len() > 0 { fail bgit.Refusal { code: "conflict", message: "your changes to these files would be lost, so nothing was touched; commit them first:${few(blocked)}" } }
-    if loose.len() > 0 { fail bgit.Refusal { code: "conflict", message: "these files are not saved in Git and would be replaced, so nothing was touched; move them first:${few(loose)}" } }
-    if force {
-        let settled: Set<Vec<u8>> = Set.new()
-        for w in writes { let _ = settled.insert(w.path.clone()) }
-        for g in gone { let _ = settled.insert(g.clone()) }
-        for l in found.local {
-            let i = l.entry.to_u64()
-            let path: Vec<u8> = []
-            path.push_bytes(d.index.path(i))
-            if settled.contains(path) { continue }
-            writes.push(bgit.plant.Leaf { path, mode: d.index.entries[i].mode, id: d.index.entries[i].id })
-        }
-    }
-    for w in writes {
-        if w.mode != bgit.index.LINK && repo.prefix == "${std.text.from_utf8_lossy(w.path)}/" { fail bgit.Refusal { code: "refused", message: "the folder you are in has to make way for a file, so nothing was touched; run this from the top folder" } }
-    }
-    let checked = bgit.vault.Reader.new()
-    let (list, cache) = bgit.plant.leaves(v, mut checked, to)?
-    if !force { clashing(d.index, writes, gone)? }
-    let desk: Option<bgit.ledger.Desk> = if writes.len() > 0 { .Some(bgit.ledger.desk(repo, held)?) } else { .None }
-    let tidy = false
-    defer if desk is .Some(d) { d.close(tidy) }
-    bgit.plant.fit(repo.root, desk, writes, gone)?
-    let ruled = shared.habits.clone()
-    ruled.books = bgit.plant.books(v, d.index, gone)?
-    bgit.plant.plain(repo.root, v, writes, ruled)?
+pub fn go(repo: git.Repo, v: bgit.vault.Vault, t: Trip, route: Route) -> Set<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    free_to_go(repo, t)?
     let wrote: Set<Vec<u8>> = Set.new()
-    for w in writes { if w.mode != bgit.index.LINK { let _ = wrote.insert(w.path.clone()) } }
-    std.sys.Fs.write(mark, std.bytes.of_str("${head.hex()} ${to.hex()}\n"))?
-    bgit.plant.clear(repo.root, gone, repo.prefix, d.index)?
-    let crop = bgit.plant.grow(repo.root, v, writes, desk, ruled)?
-    tidy = true
-    let edits: Vec<bgit.stage.Edit> = []
-    for path in gone { edits.push(.Cut { path: path.clone() }) }
-    for f in move crop.fresh { edits.push(.Put { fresh: f }) }
-    d.index = bgit.stage.apply(d.index, move edits, mut d.cache)
-    d.index.undo = []
-    d.cache = bgit.plant.believed(d.index, list, move cache)
-    bgit.cli.add.give(repo, held, mut d)?
+    let r = bgit.vault.Reader.new()
+    let old = bgit.names.read(repo, "HEAD")?
+    let current = bgit.names.branch(repo)
+    let was = current.clone() ?? (if old is .Some(o) { o.hex() } else { "" })
+    let d = bgit.cli.add.take(repo)?
+    defer d.leave()
+    let messy = bgit.turn.calm(d.index)
+    if messy.len() > 0 && !t.force && !t.keep { fail bgit.Refusal { code: "conflict", message: "${messy[0]} still has a conflict; settle it first" } }
+    let plan = bgit.turn.nothing()
+    if !t.keep {
+        let from = if old is .Some(o) { bgit.names.peel(v, mut r, o, bgit.vault.TREE)? } else { bgit.NONE }
+        let to = if t.orphan && t.bare { bgit.NONE } else { bgit.names.peel(v, mut r, t.commit, bgit.vault.TREE)? }
+        plan = bgit.turn.between(repo, v, d.index, from, to, t.force)?
+        if plan.blocked.any() { fail stopped(plan.blocked.told(t.verb)) }
+        plan.ready(repo, v)?
+    }
+    let who = bgit.cli.commit.teller(repo)?
+    let changes: Vec<bgit.refs.Change> = []
+    let whole = "refs/heads/${t.branch}"
+    let onto = !t.branch.is_empty() && current == .Some(t.branch.clone())
+    if t.birth is .Some(b) { changes.push(bgit.refs.Change { name: whole.clone(), old: .Some(b.had), new: .Some(t.commit), about: b.about.clone(), logged: b.logged }) }
+    let about = if t.about.is_empty() { "checkout: moving from $was to ${t.shown}" } else { t.about.clone() }
+    let head = bgit.refs.Change { name: "HEAD", itself: true, aim: if t.branch.is_empty() { "" } else { whole }, new: if t.orphan { .None } else { .Some(t.commit) }, about }
+    let twice = onto && t.birth.is_some()
+    if !twice { changes.push(head.clone()) }
+    let reserved = bgit.refs.reserve(repo, who, changes)?
+    errdefer reserved.drop()
+    if !t.keep {
+        for w in plan.writes { if w.mode != bgit.index.LINK { let _ = wrote.insert(w.path.clone()) } }
+        let fresh = plan.carry(repo, v, d.index)?
+        d.index = plan.entered(d.index, move fresh, mut d.cache)
+        bgit.cli.add.give(repo, mut d, true)?
+    } else { d.leave() }
+    reserved.land()?
+    route.land()?
+    if twice { bgit.refs.move_all(repo, who, [head])? }
+    over_with(repo)
+    for name in plan.left { std.sys.Stdio.eprintln("warning: $name is outside the sparse checkout and holds changes, so it was left") }
     wrote
 }
 
-priv fn halfway_note(path: str) -> bool needs { std.sys.Fs } {
-    let text = bgit.disk.maybe(path) ?? ""
-    text.len() == 82 && text.ends_with("\n") && bgit.Id.from_hex(text[0..40]).is_some() && text.byte(40) == ' ' && bgit.Id.from_hex(text[41..81]).is_some()
+pub fn before_this(repo: git.Repo, id: bgit.Id) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    bgit.refs.move_all(repo, bgit.cli.commit.teller(repo)?, [bgit.refs.Change { name: "ORIG_HEAD", new: .Some(id), about: "updating ORIG_HEAD" }])?
 }
 
-pub fn arrived(repo: git.Repo) needs { std.sys.Fs } {
-    let path = "${repo.git_dir}/bgit-switching"
-    if halfway_note(path) { std.sys.Fs.remove(path) ?? () }
+pub fn forward(repo: git.Repo, v: bgit.vault.Vault, old: Option<bgit.Id>, to: bgit.Id, about: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if old is .Some(o) { before_this(repo, o)? }
+    let r = bgit.vault.Reader.new()
+    let d = bgit.cli.add.take(repo)?
+    defer d.leave()
+    let messy = bgit.turn.calm(d.index)
+    if messy.len() > 0 { fail bgit.Refusal { code: "conflict", message: "${messy[0]} still has a conflict; settle it first" } }
+    let from = if old is .Some(o) { bgit.names.peel(v, mut r, o, bgit.vault.TREE)? } else { bgit.NONE }
+    let plan = bgit.turn.between(repo, v, d.index, from, bgit.names.peel(v, mut r, to, bgit.vault.TREE)?, false)?
+    if plan.blocked.any() { fail stopped(plan.blocked.told("merge")) }
+    plan.ready(repo, v)?
+    let reserved = bgit.refs.reserve(repo, bgit.cli.commit.teller(repo)?, [bgit.refs.Change { name: "HEAD", old: .Some(old), new: .Some(to), about: about.clone() }])?
+    errdefer reserved.drop()
+    let fresh = plan.carry(repo, v, d.index)?
+    d.index = plan.entered(d.index, move fresh, mut d.cache)
+    bgit.cli.add.give(repo, mut d, true)?
+    reserved.land()?
+    over_with(repo)
 }
 
-priv fn made(repo: git.Repo, held: std.os.Fd, name: str, id: bgit.Id, old: Option<bgit.Id>, about: str, on: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let whole = "refs/heads/$name"
-    if name.is_empty() || name.starts_with("-") || name == "HEAD" || !git.refs.is_safe_ref_name(whole) { fail bad("'$name' is not a name a branch can have") }
-    if old.is_some() && bgit.names.elsewhere(repo, name)? { fail bgit.Refusal { code: "refused", message: "$name is in use in another worktree, so it was left alone" } }
-    bgit.cli.commit.log_ready(repo, whole)?
-    let was: Option<git.Oid> = if old is .Some(o) { .Some(o.oid()) } else { .None }
-    let who = bgit.cli.commit.person(repo, "COMMITTER") catch { bgit.Refusal { .. } => "bgit <bgit>" }
-    if old == .Some(id) {
-        bgit.refs.put(repo, held, whole, was, .Some(id.oid()))?
+priv struct Words {
+    before: Vec<u8> = []
+    note: str = ""
+    after: Vec<u8> = []
+}
+
+priv fn Words.say(w: Words) needs { std.sys.Stdio } fails { bgit.Refusal } {
+    if std.sys.Stdio.is_tty(1) {
+        bgit.out.put(w.before)?
+        if !w.note.is_empty() { std.sys.Stdio.eprintln(w.note) }
+        bgit.out.put(w.after)?
         return
     }
-    let names: Vec<str> = if on { [whole.clone(), "HEAD"] } else { [whole.clone()] }
-    bgit.refs.put_logged(repo, held, whole, was, id.oid(), bgit.cli.commit.entry(repo, names, old, id, who, bgit.cli.commit.moment(repo, "COMMITTER")?, about))?
-}
-
-pub fn settings_free(repo: git.Repo) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
-    if std.sys.Fs.exists("${repo.common_dir}/config.lock")? { fail bgit.Refusal { code: "busy", message: "another program is writing the settings, where a new branch may have to be written too; if none is, remove ${repo.common_dir}/config.lock" } }
-}
-
-priv fn ready(repo: git.Repo, name: str, old: Option<bgit.Id>) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let whole = "refs/heads/$name"
-    if name.is_empty() || name.starts_with("-") || name == "HEAD" || !git.refs.is_safe_ref_name(whole) { fail bad("'$name' is not a name a branch can have") }
-    if old.is_some() && bgit.names.elsewhere(repo, name)? { fail bgit.Refusal { code: "refused", message: "$name is in use in another worktree, so it was left alone" } }
-    if old.is_some() { bgit.cli.commit.log_ready(repo, whole)? }
-    if std.sys.Fs.exists("${repo.common_dir}/$whole.lock")? { fail bgit.Refusal { code: "busy", message: "another program is moving $name; if none is, remove ${repo.common_dir}/$whole.lock" } }
-    if old.is_some() { return }
-    for one in git.refs.list_refs(repo, "")? { if bgit.refs.over(whole, one.name) || bgit.refs.over(one.name, whole) { fail bgit.Refusal { code: "conflict", message: "$whole cannot sit beside ${one.name}" } } }
-}
-
-pub fn go(repo: git.Repo, held: std.os.Fd, v: bgit.vault.Vault, id: bgit.Id, branch: Option<str>, shown: str, force: bool, moving: Option<(Option<bgit.Id>, str)>, keeping: bool) -> Set<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    if branch is .Some(b) { if bgit.names.elsewhere(repo, b)? { fail bgit.Refusal { code: "refused", message: "$b is in use in another worktree; two folders cannot be on one branch" } } }
-    if branch is .Some(b) { if !bgit.refs.spelled(repo, "refs/heads/$b")? { fail bgit.Refusal { code: "not-found", message: "there is no branch spelled exactly $b, and this disk would take it for another one" } } }
-    let r = bgit.vault.Reader.new()
-    let path = "${repo.git_dir}/HEAD"
-    let lock = bgit.refs.lock_file(repo, held, path)?
-    errdefer bgit.refs.unlock(held, lock)
-    let old = bgit.names.read(repo, "HEAD")?
-    let tree = bgit.names.peel(v, mut r, id, bgit.vault.TREE)?
-    let was = git.refs.head_branch(repo)? ?? (if old is .Some(o) { o.hex() } else { "" })
-    bgit.cli.commit.log_ready(repo, "HEAD")?
-    if moving is .Some(m) { ready(repo, branch ?? "", m.0)? }
-    let wrote: Set<Vec<u8>> = Set.new()
-    if keeping { calm(repo, bgit.index.read(repo.git_dir)?)? } else { wrote = lay(repo, held, v, tree, force)? }
-    if moving is .Some(m) {
-        let on = git.refs.head_branch(repo)? == branch
-        made(repo, held, branch ?? "", id, m.0, m.1, on)?
-        if on {
-            if m.0 == .Some(id) { bgit.cli.commit.log_move(repo, "HEAD", old, id, bgit.cli.commit.person(repo, "COMMITTER") catch { bgit.Refusal { .. } => "bgit <bgit>" }, bgit.cli.commit.moment(repo, "COMMITTER")?, m.1)? }
-            old = .Some(id)
-        }
-    }
-    let text = if branch is .Some(b) { "ref: refs/heads/$b\n" } else { "${id.hex()}\n" }
-    let unmoved = branch.is_none() && git.refs.head_branch(repo)?.is_none() && old == .Some(id)
-    if !unmoved {
-        let who = bgit.cli.commit.person(repo, "COMMITTER") catch { bgit.Refusal { .. } => "bgit <bgit>" }
-        bgit.cli.commit.log_move(repo, "HEAD", old, id, who, bgit.cli.commit.moment(repo, "COMMITTER")?, "checkout: moving from $was to $shown")?
-    }
-    bgit.refs.seal(lock, path, text)?
-    arrived(repo)
-    wrote
+    if !w.note.is_empty() { std.sys.Stdio.eprintln(w.note) }
+    bgit.out.put(w.before)?
+    bgit.out.put(w.after)?
 }
 
 priv fn carried(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id, wrote: Set<Vec<u8>>) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
@@ -390,13 +172,6 @@ priv fn carried(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id, wrote: Set<Vec
         out.push('\n')
     }
     out
-}
-
-priv fn carry(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id, early: bool, wrote: Set<Vec<u8>>) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
-    let out = carried(repo, v, id, wrote)?
-    if !early { return out }
-    std.sys.Stdio.write_out(out)?
-    []
 }
 
 priv fn advised(repo: git.Repo, key: str) -> bool needs { std.sys.Fs, std.sys.Env } { bgit.config.yes(bgit.config.all(repo), "advice", key, true) }
@@ -455,223 +230,265 @@ priv fn detaching(name: str) -> str {
     "Note: switching to '$name'.\n\nYou are in 'detached HEAD' state. You can look around, make experimental\nchanges and commit them, and you can discard any commits you make in this\nstate without impacting any branches by switching back to a branch.\n\nIf you want to create a new branch to retain commits you create, you may\ndo so (now or later) by using -c with the switch command. Example:\n\n  git switch -c <new-branch-name>\n\nOr undo this operation with:\n\n  git switch -\n\nTurn off this advice by setting config variable advice.detachedHead to false\n"
 }
 
-priv fn told(repo: git.Repo, v: bgit.vault.Vault) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
-    let text = bgit.cli.status.follows(repo, v)?
-    if !text.is_empty() { std.sys.Stdio.write_out(std.bytes.of_str(text))? }
+priv struct Ask {
+    old_style: bool
+    create: str
+    reset: bool
+    orphan: bool
+    detach: bool
+    force: bool
+    quiet: bool
+    track: str
+    guess: Option<bool>
+    logged: bool
+    anywhere: bool
+    alone: bool
 }
 
 pub fn run(at: bgit.cli.look.Where, args: [str], old_style: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let old = bgit.names.read(at.repo, "HEAD")? ?? bgit.NONE
-    let files = false
-    let done = false
-    let code = move_to(at, args, old_style, mut files, mut done) catch {
-        bgit.Refusal { code, message } => fail bgit.Refusal { code, message: if done { "the switch is done, but ${message.replace(", so nothing was changed", "")}" } else { message } },
-        _ => ?,
-    }
-    if code != 0 { return code }
-    let new = bgit.names.read(at.repo, "HEAD")? ?? bgit.NONE
-    if bgit.cli.hook.run(at.repo, "post-checkout", [old.hex(), new.hex(), if files { "0" } else { "1" }])? { 0 } else { 1 }
-}
-
-priv fn move_to(at: bgit.cli.look.Where, args: [str], old_style: bool, mut files_only: bool, mut done: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
     if repo.root.is_empty() { fail bad(bgit.cli.front.nowhere(repo)) }
-    let asked = bgit.cli.words.read(if old_style { "checkout" } else { "switch" }, args)?
-    let named = asked.first(["-c", "-C", "-b", "-B"])
-    let create = named.is_some()
-    let reset = asked.has("-C") || asked.has("-B")
-    let detach = asked.has("-d")
-    let force = asked.has("-f")
-    let quiet = asked.has("-q")
-    let dashes = asked.dashed
-    let words = asked.words.clone()
-    if words.len() > 0 { if words[0] == "-" { words[0] = "@{-1}" } else if words[0] == "@" { words[0] = "HEAD" } }
-    if asked.files.len() > 0 {
-        files_only = true
-        let held = bgit.refs.hold(repo)?
-        defer std.sys.Fs.close_quiet(move held)
-        return restore_held(at, held, if words.len() > 0 { taking(words[0], asked.files) } else { Taking { names: asked.files.clone() } }, false)?
+    let old = bgit.names.read(repo, "HEAD")? ?? bgit.NONE
+    let words = Words {}
+    let files = move_to(at, args, old_style, mut words)?
+    let new = bgit.names.read(repo, "HEAD")? ?? bgit.NONE
+    let fine = bgit.cli.hook.run(repo, "post-checkout", [old.hex(), new.hex(), if files { "0" } else { "1" }])?
+    words.say()?
+    if fine { 0 } else { 1 }
+}
+
+priv fn earlier(repo: git.Repo, back: u64) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    let seen: Vec<str> = []
+    for line in (bgit.disk.text("${repo.git_dir}/logs/HEAD")? ?? "").lines() {
+        let cut = line.find("checkout: moving from ") ?? line.len()
+        if cut == line.len() { continue }
+        let tail: str = line[cut + 22..line.len()].clone()
+        seen.push(tail[0..(tail.find(" to ") ?? tail.len())].clone())
     }
-    let held = bgit.refs.hold(repo)?
-    defer std.sys.Fs.close_quiet(move held)
-    bgit.refs.begin(held)?
+    if back == 0 || back > seen.len() { fail bad("there is no earlier branch to go back to") }
+    seen[seen.len() - back].clone()
+}
+
+priv fn spelt_back(repo: git.Repo, word: str) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    if word == "-" { return earlier(repo, 1)? }
+    if word == "@" { return "HEAD" }
+    if word.starts_with("@{-") && word.ends_with("}") { return earlier(repo, bgit.count(word[3..word.len() - 1], 0))? }
+    word.clone()
+}
+
+priv fn asked_of(said: bgit.cli.words.Read, args: [str], old_style: bool) -> Ask {
+    let orphan = said.value("--orphan")
+    let create = orphan ?? (said.first(["-c", "-C", "-b", "-B"]) ?? "")
+    Ask {
+        old_style, create, orphan: said.has("--orphan"), reset: said.has("-C") || said.has("-B"), detach: said.has("-d"), force: said.has("-f"), quiet: said.has("-q"),
+        track: if said.has("--no-track") { "no" } else if said.has("-t") { if said.value("-t") == .Some("inherit") { "inherit" } else { "direct" } } else { "" },
+        guess: if said.has("--no-guess") { .Some(false) } else if said.has("--guess") { .Some(true) } else { .None }, logged: said.has("-l"), anywhere: said.has("--ignore-other-worktrees"),
+        alone: !old_style || (args.len() == 2 && args[0] == "-b"),
+    }
+}
+
+priv fn far_name(start: str) -> str fails { bgit.Refusal } {
+    let rest = start.clone()
+    if rest.starts_with("refs/") { rest = rest[5..rest.len()].clone() }
+    if rest.starts_with("remotes/") { rest = rest[8..rest.len()].clone() }
+    let cut = rest.find("/") ?? rest.len()
+    if cut + 1 >= rest.len() { fail bad("there is no name for the new branch in $start; give one") }
+    rest[cut + 1..rest.len()].clone()
+}
+
+priv fn move_to(at: bgit.cli.look.Where, args: [str], old_style: bool, mut out: Words) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    let said = bgit.cli.words.read(if old_style { "checkout" } else { "switch" }, args)?
+    let a = asked_of(said, args, old_style)
+    let words = said.words.clone()
+    let files = said.files.clone()
+    let listed = bgit.cli.paths.given(said)?
+    if listed is .Some(list) {
+        if files.len() > 0 { fail bad("--pathspec-from-file and names on the command line do not go together") }
+        files = list.clone()
+    }
+    let picking = said.has("--ours") || said.has("--theirs")
+    let how = Taking { names: [], overlay: !said.has("--no-overlay"), stage: if said.has("--ours") { 2 } else if said.has("--theirs") { 3 } else { 0 }, force: a.force, hidden: said.has("--ignore-skip-worktree-bits") }
+    if files.len() > 0 || (listed.is_some() && words.len() < 2) {
+        if words.len() > 1 { fail bad("only one version can come before the file names") }
+        how.names = files
+        if words.len() > 0 {
+            how.source = .Some(spelt_back(repo, words[0])?)
+            how.staged = true
+        }
+        restore_some(at, how, false, mut out)?
+        return true
+    }
     let v_least = bgit.config.abbrev(bgit.config.all(repo))?
     let v = bgit.vault.open(repo.objects_dir())?
     v.asked = v_least
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
-    let current = git.refs.head_branch(repo)?
+    if words.len() > 0 { words[0] = spelt_back(repo, words[0])? }
+    let busy = underway(repo)?
+    if !busy.is_empty() && !old_style { fail bgit.Refusal { code: "refused", message: "$busy is under way, so nothing was touched; finish it first" } }
+    if a.create.is_empty() && !a.track.is_empty() && a.track != "no" && words.len() == 1 { a.create = far_name(bgit.names.full(repo, words[0])? ?? words[0].clone())? }
+    if !a.create.is_empty() || a.orphan {
+        begun(repo, v, mut r, a, if words.len() > 0 { words[0].clone() } else { "" }, mut out)?
+        return false
+    }
     let before = bgit.names.read(repo, "HEAD")?
-    let early = std.sys.Stdio.is_tty(1)
-    let late: Vec<u8> = []
-    if create {
-        let name = named ?? ""
-        let from = if words.len() == 1 { words[0].clone() } else { "HEAD" }
-        let had = bgit.names.read(repo, "refs/heads/$name")?
-        if had.is_some() && !reset { fail bgit.Refusal { code: "refused", message: "there is already a branch called $name" } }
-        let upstream = ""
-        let news = ""
-        let route = Route { follow: .None, settings: .None, text: [] }
-        defer route.done(held)
-        let keeping = words.len() == 0 && (!old_style || (args.len() == 2 && args[0] == "-b"))
-        if before.is_none() && words.len() == 0 {
-            if had.is_some() { fail bgit.Refusal { code: "refused", message: "there is no commit here yet to move $name to; switch to it, or name a version" } }
-            settings_free(repo)?
-            ready(repo, name, .None)?
-            if bgit.names.elsewhere(repo, name)? { fail bgit.Refusal { code: "refused", message: "$name is in use in another worktree; two folders cannot be on one branch" } }
-            let path = "${repo.git_dir}/HEAD"
-            bgit.refs.seal(bgit.refs.lock_file(repo, held, path)?, path, "ref: refs/heads/$name\n")?
-        } else {
-            one_meaning(repo, from)?
-            let which = bgit.names.parse(repo, v, mut r, from)?
-            let start = bgit.names.full(repo, from)?
-            let id = bgit.names.peel(v, mut r, which, bgit.vault.COMMIT)?
-            if !git.refs.is_safe_ref_name("refs/heads/$name") || name.starts_with("-") { fail bad("'$name' is not a name a branch can have") }
-            upstream = if from != "HEAD" { real_name(repo, start ?? "")? } else if current is .Some(b) { "refs/heads/$b" } else { "" }
-            route = routed(repo, held, name, upstream)?
-            if !quiet { tellable(repo, name)? }
-            let parting = leaving(repo, v, before, id, quiet)?
-            let wrote = go(repo, held, v, id, .Some(name.clone()), name, force, .Some((had, "branch: ${if had.is_some() { "Reset to" } else { "Created from" }} $from")), keeping)?
-            if !quiet && !force && !keeping { late = carry(repo, v, id, early, wrote)? }
-            if !parting.is_empty() { std.sys.Stdio.eprintln(parting) }
-            done = true
-            if !quiet { news = bgit.cli.status.follows(repo, v)? }
-        }
-        let warns = upstream.starts_with("refs/remotes/") && std.text.lower(bgit.config.get(bgit.config.all(repo), "branch", "autosetupmerge") ?? "") == "inherit" || route.warns()
-        if warns { let _ = track(route, name, quiet)? }
-        if !quiet {
-            std.sys.Stdio.eprintln(if had.is_none() { "Switched to a new branch '$name'" } else if current == .Some(name.clone()) { "Reset branch '$name'" } else { "Switched to and reset branch '$name'" })
-            std.sys.Stdio.write_out(late)?
-        }
-        if !upstream.is_empty() && !warns { let _ = track(route, name, quiet)? }
-        if !news.is_empty() { std.sys.Stdio.write_out(news)? }
-        bgit.refs.finish(held)?
-        return 0
-    }
-    if old_style && !detach && (words.len() == 0 || (words.len() == 1 && words[0] == "HEAD")) {
+    let current = bgit.names.branch(repo)
+    if old_style && !a.detach && (words.len() == 0 || (words.len() == 1 && words[0] == "HEAD" && !picking)) {
         let .Some(id) = before else { fail bgit.Refusal { code: "not-found", message: "there is no commit yet, so there is nothing to check out" } }
-        calm(repo, bgit.index.read(repo.git_dir)?)?
-        if !quiet && current is .Some(b) { tellable(repo, b)? }
-        let index = if force { "" } else { bgit.stage.claim(repo, held)? }
-        defer if !index.is_empty() { bgit.refs.unlock(held, index) }
-        if force {
-            let _ = lay(repo, held, v, bgit.names.peel(v, mut r, id, bgit.vault.TREE)?, true)?
-            arrived(repo)
-        }
-        if !quiet {
-            if !force { let _ = carry(repo, v, id, true, Set.new())? }
-            if current.is_some() { told(repo, v)? }
-        }
-        bgit.refs.finish(held)?
-        return 0
+        stay(repo, v, id, a, mut out)?
+        return false
     }
-    if old_style && !detach && !dashes && words.len() > 1 {
-        let known: Option<bgit.Id> = try bgit.names.parse(repo, v, mut r, words[0])
-        if known.is_some() && there("${repo.root}/${bgit.cli.look.clean(repo.prefix, words[0])}") { fail bgit.Refusal { code: "usage", message: "${words[0]} is both a version and a file; put -- before the file names" } }
-        std.sys.Fs.sync(held, .Ordered) ?? ()
-        files_only = true
-        return restore_held(at, held, if known.is_some() { taking(words[0], words.slice(1, words.len())) } else { Taking { names: words } }, !quiet)?
+    if old_style && !a.detach && !said.dashed && (words.len() > 1 || picking) {
+        let known: Option<bgit.Id> = if words.len() > 1 { try bgit.names.parse(repo, v, mut r, words[0]) } else { .None }
+        if known.is_some() && there("${repo.root}/${bgit.cli.look.clean(repo.prefix, words[0])}") { fail bad("${words[0]} is both a version and a file; put -- before the file names") }
+        if known.is_some() {
+            how.source = .Some(words[0].clone())
+            how.staged = true
+            how.names = words.slice(1, words.len())
+        } else { how.names = words }
+        restore_some(at, how, !a.quiet, mut out)?
+        return true
     }
-    let bare = detach && !old_style && words.len() == 0
-    if detach && words.len() == 0 { words.push("HEAD") }
+    let bare = a.detach && !old_style && words.len() == 0
+    if a.detach && words.len() == 0 { words.push("HEAD") }
     let name = words[0].clone()
-    if name == "@{-1}" {
-        let text = bgit.disk.text("${repo.git_dir}/logs/HEAD")? ?? ""
-        for line in text.lines() {
-            let cut = line.find("checkout: moving from ") ?? line.len()
-            if cut < line.len() {
-                let tail: str = line[cut + 22..line.len()].clone()
-                name = tail[0..(tail.find(" to ") ?? tail.len())].clone()
-            }
-        }
-        if name == "@{-1}" { fail bad("there is no earlier branch to go back to") }
-    }
-    if !detach && bgit.names.read(repo, "refs/heads/$name")? is .Some(id) {
-        let same = current == .Some(name.clone())
-        if !quiet { tellable(repo, name)? }
+    if !a.detach && bgit.names.read(repo, "refs/heads/$name")? is .Some(id) {
+        if !a.quiet { tellable(repo, name)? }
         if readings(repo, name)?.len() > 1 && bgit.config.yes(bgit.config.all(repo), "core", "warnambiguousrefs", true) { std.sys.Stdio.eprintln("warning: refname '$name' is ambiguous.") }
-        let wrote: Set<Vec<u8>> = Set.new()
-        let parting = leaving(repo, v, before, id, quiet)?
-        if same && !force {
-            calm(repo, bgit.index.read(repo.git_dir)?)?
-            let still = bgit.refs.lock_file(repo, held, "${repo.git_dir}/HEAD")?
-            defer bgit.refs.unlock(held, still)
-            let index = bgit.stage.claim(repo, held)?
-            defer bgit.refs.unlock(held, index)
-            bgit.cli.commit.log_ready(repo, "HEAD")?
-            bgit.cli.commit.log_move(repo, "HEAD", before, id, bgit.cli.commit.person(repo, "COMMITTER") catch { bgit.Refusal { .. } => "bgit <bgit>" }, bgit.cli.commit.moment(repo, "COMMITTER")?, "checkout: moving from $name to $name")?
-        } else {
-            wrote = go(repo, held, v, id, .Some(name.clone()), name, force, .None, false)?
+        let parting = leaving(repo, v, before, id, a.quiet)?
+        let same = current == .Some(name.clone())
+        let wrote = go(repo, v, Trip { commit: id, branch: name.clone(), shown: name.clone(), force: a.force, anywhere: a.anywhere || same }, Route.none())?
+        if !a.quiet {
+            if !a.force { out.before = carried(repo, v, id, wrote)? }
+            out.note = "${if parting.is_empty() { "" } else { "$parting\n" }}${if same { "Already on '$name'" } else { "Switched to branch '$name'" }}"
+            out.after = std.bytes.of_str(bgit.cli.status.follows(repo, v)?)
         }
-        done = true
-        if !quiet {
-            if !force { late = carry(repo, v, id, early, wrote)? }
-            if !parting.is_empty() { std.sys.Stdio.eprintln(parting) }
-            std.sys.Stdio.eprintln(if same { "Already on '$name'" } else { "Switched to branch '$name'" })
-            std.sys.Stdio.write_out(late)?
-            told(repo, v)?
-        }
-        bgit.refs.finish(held)?
-        return 0
+        return false
     }
     one_meaning(repo, name)?
     let known: Option<bgit.Id> = try { .Some(bgit.names.parse(repo, v, mut r, name)?) } catch { bgit.Refusal { .. } => .None }
-    if known.is_none() && !detach {
-        let hits: Vec<str> = []
-        let all = bgit.config.all(repo)
-        let guesses = bgit.config.yes(all, "checkout", "guess", true)
-        for f in bgit.names.all(repo, "refs/remotes/")? {
-            if !guesses { break }
-            for one in bgit.names.sources(all, f.name)? { if one.1 == "refs/heads/$name" { hits.push(f.name.clone()) } }
+    if known.is_none() && !a.detach {
+        let path = bgit.cli.look.clean(repo.prefix, name)
+        let file = old_style && !said.dashed && ((try std.sys.Fs.lstat("${repo.root}/$path")).is_ok() || bgit.index.read(repo.git_dir)?.find(path).is_some())
+        let hits = remote_ones(repo, name, a.guess)?
+        if hits.len() > 1 { fail bgit.Refusal { code: "refused", message: "${hits.len()} remotes have a branch called $name, so nothing was changed; say which, as in ${hits[0][13..hits[0].len()]}" } }
+        if hits.len() == 1 && file { fail bad("$name is both a file here and a branch of a remote, so nothing was changed; put -- before a file name") }
+        if hits.len() == 1 {
+            a.create = name.clone()
+            a.alone = false
+            begun(repo, v, mut r, a, hits[0], mut out)?
+            return false
         }
-        if hits.len() == 1 && bgit.names.read(repo, hits[0])? is .Some(id) {
-            let route = routed(repo, held, name, hits[0])?
-            defer route.done(held)
-            if !quiet { tellable(repo, name)? }
-            let parting = leaving(repo, v, before, id, quiet)?
-            let wrote = go(repo, held, v, id, .Some(name.clone()), name, force, .Some((.None, "branch: Created from ${hits[0]}")), false)?
-            done = true
-            let news = if quiet { "" } else { bgit.cli.status.follows(repo, v)? }
-            let early = std.text.lower(bgit.config.get(bgit.config.all(repo), "branch", "autosetupmerge") ?? "") == "inherit"
-            if !quiet {
-                if !force { late = carry(repo, v, id, early, wrote)? }
-                if !parting.is_empty() { std.sys.Stdio.eprintln(parting) }
-            }
-            if early { let _ = track(route, name, quiet)? }
-            if !quiet {
-                std.sys.Stdio.eprintln("Switched to a new branch '$name'")
-                std.sys.Stdio.write_out(late)?
-            }
-            if !early { let _ = track(route, name, quiet)? }
-            if !news.is_empty() { std.sys.Stdio.write_out(news)? }
-            bgit.refs.finish(held)?
-            return 0
+        if file {
+            how.names = [name]
+            restore_some(at, how, !a.quiet, mut out)?
+            return true
         }
-        if old_style && !dashes && ((try std.sys.Fs.lstat("${repo.root}/${bgit.cli.look.clean(repo.prefix, name)}")).is_ok() || bgit.index.read(repo.git_dir)?.find(bgit.cli.look.clean(repo.prefix, name)).is_some()) {
-            std.sys.Fs.sync(held, .Ordered) ?? ()
-            files_only = true
-            return restore_held(at, held, Taking { names: [name] }, !quiet)?
-        }
-        bgit.refs.finish(held)?
         fail bgit.Refusal { code: "not-found", message: "there is no branch called $name" }
     }
     let id = bgit.names.peel(v, mut r, known ?? bgit.NONE, bgit.vault.COMMIT)?
-    if !detach && !old_style { fail bad("$name is not a branch; add --detach to look at it anyway") }
-    let parting = leaving(repo, v, before, id, quiet)?
-    let wrote = go(repo, held, v, id, .None, name, force, .None, bare)?
-    done = true
-    if !quiet {
-        if !force && !bare { late = carry(repo, v, id, early, wrote)? }
+    if !a.detach && !old_style { fail bad("$name is not a branch; add --detach to look at it anyway") }
+    let parting = leaving(repo, v, before, id, a.quiet)?
+    let wrote = go(repo, v, Trip { commit: id, shown: name.clone(), force: a.force, keep: bare }, Route.none())?
+    if !a.quiet {
+        if !a.force && !bare { out.before = carried(repo, v, id, wrote)? }
+        let lines: Vec<str> = []
         if current.is_none() {
-            if !parting.is_empty() { std.sys.Stdio.eprintln(parting) }
-        } else if !detach && advised(repo, "detachedhead") {
-            std.sys.Stdio.eprintln(detaching(name))
+            if !parting.is_empty() { lines.push(parting) }
+        } else if !a.detach && advised(repo, "detachedhead") {
+            lines.push(detaching(name))
         }
-        std.sys.Stdio.eprintln("HEAD is now at ${subject(v, mut r, id)?}")
-        std.sys.Stdio.write_out(late)?
+        lines.push("HEAD is now at ${subject(v, mut r, id)?}")
+        out.note = std.text.join(lines, "\n")
     }
-    bgit.refs.finish(held)?
-    0
+    false
+}
+
+priv fn remote_ones(repo: git.Repo, name: str, asked: Option<bool>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let hits: Vec<str> = []
+    let all = bgit.config.all(repo)
+    if !(asked ?? bgit.config.yes(all, "checkout", "guess", true)) { return hits }
+    let usual = bgit.config.get(all, "checkout", "defaultremote") ?? ""
+    for f in bgit.names.all(repo, "refs/remotes/")? {
+        for one in bgit.names.sources(all, f.name)? {
+            if one.1 != "refs/heads/$name" { continue }
+            if !usual.is_empty() && one.0 == usual { return [f.name.clone()] }
+            hits.push(f.name.clone())
+        }
+    }
+    hits
+}
+
+priv fn stay(repo: git.Repo, v: bgit.vault.Vault, id: bgit.Id, a: Ask, mut out: Words) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let current = bgit.names.branch(repo)
+    if !a.quiet && current is .Some(b) { tellable(repo, b)? }
+    let d = bgit.cli.add.take(repo)?
+    defer d.leave()
+    let r = bgit.vault.Reader.new()
+    let tree = bgit.names.peel(v, mut r, id, bgit.vault.TREE)?
+    let messy = bgit.turn.calm(d.index)
+    if messy.len() > 0 && !a.force { fail bgit.Refusal { code: "conflict", message: "${messy[0]} still has a conflict; settle it first" } }
+    let plan = bgit.turn.between(repo, v, d.index, tree, tree, a.force)?
+    if plan.blocked.any() { fail stopped(plan.blocked.told("checkout")) }
+    plan.ready(repo, v)?
+    let fresh = plan.carry(repo, v, d.index)?
+    if a.force || plan.writes.len() + plan.gone.len() + plan.edits.len() > 0 {
+        d.index = plan.entered(d.index, move fresh, mut d.cache)
+        bgit.cli.add.give(repo, mut d, true)?
+    } else { d.leave() }
+    if a.force { over_with(repo) }
+    if a.quiet { return }
+    if !a.force { out.before = carried(repo, v, id, Set.new())? }
+    if current.is_some() { out.after = std.bytes.of_str(bgit.cli.status.follows(repo, v)?) }
+}
+
+priv fn begun(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, a: Ask, word: str, mut out: Words) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let name = a.create.clone()
+    let whole = "refs/heads/$name"
+    let before = bgit.names.read(repo, "HEAD")?
+    let current = bgit.names.branch(repo)
+    let had = bgit.names.read(repo, whole)?
+    if name.is_empty() || name.starts_with("-") || name == "HEAD" || !bgit.refs.sound(whole) { fail bad("'$name' is not a name a branch can have") }
+    if had.is_some() && !a.reset { fail bgit.Refusal { code: "refused", message: "there is already a branch called $name" } }
+    if before.is_none() && word.is_empty() {
+        if had.is_some() { fail bgit.Refusal { code: "refused", message: "there is no commit here yet to move $name to; switch to it, or name a version" } }
+        if bgit.names.elsewhere(repo, name)? { fail bgit.Refusal { code: "refused", message: "$name is in use in another worktree; two folders cannot be on one branch" } }
+        bgit.refs.move_all(repo, "", [bgit.refs.Change { name: "HEAD", itself: true, aim: whole }])?
+        if !a.quiet { out.note = "Switched to a new branch '$name'" }
+        return
+    }
+    let from = if word.is_empty() { "HEAD" } else { word.clone() }
+    one_meaning(repo, from)?
+    let which = bgit.names.parse(repo, v, mut r, from)?
+    let start = bgit.names.full(repo, from)?
+    let id = bgit.names.peel(v, mut r, which, bgit.vault.COMMIT)?
+    if a.orphan {
+        if !a.old_style && !word.is_empty() { fail bad("bgit switch --orphan takes no starting point") }
+        if !a.track.is_empty() { fail bad("a branch with no commit cannot follow another one") }
+        let wrote = go(repo, v, Trip { commit: id, branch: name.clone(), shown: name.clone(), force: a.force, orphan: true, bare: !a.old_style }, Route.none())?
+        if !a.quiet {
+            if a.old_style && !a.force { out.before = carried(repo, v, id, wrote)? }
+            out.note = "Switched to a new branch '$name'"
+        }
+        return
+    }
+    let upstream = if from != "HEAD" { real_name(repo, start ?? "")? } else if current is .Some(b) { "refs/heads/$b" } else { "" }
+    let route = routed(repo, name, upstream, a.track)?
+    defer route.drop()
+    if !a.quiet { tellable(repo, name)? }
+    let parting = leaving(repo, v, before, id, a.quiet)?
+    let keep = word.is_empty() && a.alone && !a.force && std.sys.Fs.exists(repo.index_path())?
+    let shown = if from.starts_with("refs/remotes/") && !word.starts_with("refs/") { word.clone() } else { from.clone() }
+    let wrote = go(repo, v, Trip {
+        commit: id, branch: name.clone(), shown: name.clone(), force: a.force, keep, birth: .Some(Birth { had, about: "branch: ${if had.is_some() { "Reset to" } else { "Created from" }} $shown", logged: a.logged }),
+    }, route)?
+    if !route.warning().is_empty() { std.sys.Stdio.eprintln(route.warning()) }
+    if a.quiet { return }
+    if !a.force && !keep { out.before = carried(repo, v, id, wrote)? }
+    out.before.push_str(route.words(name))
+    out.note = "${if parting.is_empty() { "" } else { "$parting\n" }}${if had.is_none() { "Switched to a new branch '$name'" } else if current == .Some(name.clone()) { "Reset branch '$name'" } else { "Switched to and reset branch '$name'" }}"
+    if had.is_some() || route.words(name).is_empty() { out.after = std.bytes.of_str(bgit.cli.status.follows(repo, v)?) }
 }
 
 pub fn rebasing(settings: str, remote: str) -> bool fails { bgit.Refusal } {
@@ -725,13 +542,22 @@ priv struct Follow {
 
 pub struct Route {
     priv follow: Option<Follow>
-    priv settings: Option<bgit.config.Claimed>
+    priv lock: Option<bgit.lock.Lock>
     priv text: Vec<u8>
 }
 
-priv fn upstream(repo: git.Repo, settings: str, name: str, start: str) -> Option<Follow> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
-    let mode = std.text.lower(bgit.config.get(settings, "branch", "autosetupmerge") ?? "true")
-    if !bgit.config.yes(settings, "branch", "autosetupmerge", true) { return .None }
+priv fn upstream(settings: str, name: str, start: str, asked: str) -> Option<Follow> fails { bgit.Refusal } {
+    if asked == "no" { return .None }
+    let mode = if asked == "inherit" { "inherit" } else if !asked.is_empty() { "direct" } else { std.text.lower(bgit.config.get(settings, "branch", "autosetupmerge") ?? "true") }
+    if asked.is_empty() && !bgit.config.yes(settings, "branch", "autosetupmerge", true) { return .None }
+    if mode == "direct" {
+        if !start.starts_with("refs/") || start.starts_with("refs/tags/") { fail bgit.Refusal { code: "refused", message: "what $name would follow is not a branch, so nothing was changed" } }
+        if start.starts_with("refs/heads/") && bgit.names.sources(settings, start)?.len() == 0 {
+            if start == "refs/heads/$name" { return .Some(Follow { remote: "", merge: "", rebase: false, warning: "warning: not setting branch '$name' as its own upstream" }) }
+            return .Some(Follow { remote: ".", merge: start.clone(), rebase: rebasing(settings, ".")?, warning: "", here: true })
+        }
+        if bgit.names.sources(settings, start)?.len() == 0 { fail bgit.Refusal { code: "refused", message: "$start is not a branch bgit can follow, so nothing was changed" } }
+    }
     if !start.starts_with("refs/heads/") && bgit.names.sources(settings, start)?.len() == 0 { return .None }
     if mode == "inherit" {
         let lacking = "remote"
@@ -753,46 +579,42 @@ priv fn upstream(repo: git.Repo, settings: str, name: str, start: str) -> Option
     .Some(Follow { remote: found[0].0.clone(), merge: found[0].1.clone(), rebase: rebasing(settings, found[0].0)?, warning: "" })
 }
 
-pub fn routed(repo: git.Repo, held: std.os.Fd, name: str, from: str) -> Route needs { std.sys.Fs, std.sys.Env, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    settings_free(repo)?
-    let _ = bgit.names.sources(bgit.config.all(repo), "refs/heads/$name")?
+pub fn Route.none() -> Route { Route { follow: .None, lock: .None, text: [] } }
+
+pub fn routed(repo: git.Repo, name: str, from: str, asked: str) -> Route needs { std.sys.Fs, std.sys.Env, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let all = bgit.config.all(repo)
+    let _ = bgit.names.sources(all, "refs/heads/$name")?
     let start = from.clone()
     if from == "HEAD" { if bgit.names.branch(repo) is .Some(b) { start = "refs/heads/$b" } }
-    if start.is_empty() || start == "HEAD" { return Route { follow: .None, settings: .None, text: [] } }
-    let .Some(f) = upstream(repo, bgit.config.all(repo), name, start)? else { return Route { follow: .None, settings: .None, text: [] } }
-    if f.remote.is_empty() { return Route { follow: .Some(move f), settings: .None, text: [] } }
+    if (start.is_empty() || start == "HEAD") && (asked.is_empty() || asked == "no") { return Route.none() }
+    let .Some(f) = upstream(all, name, start, asked)? else { return Route.none() }
+    if f.remote.is_empty() { return Route { follow: .Some(move f), lock: .None, text: [] } }
     let edits: Vec<bgit.config.Edit> = [
         .Put { head: "branch", sub: name.clone(), key: "remote", value: f.remote.clone() },
         .Renew { head: "branch", sub: name.clone(), key: "merge", value: f.merge.clone() },
     ]
     if f.rebase { edits.push(.Put { head: "branch", sub: name.clone(), key: "rebase", value: "true" }) }
-    let c = bgit.config.claim(repo, held, "${repo.common_dir}/config")?
-    errdefer bgit.config.free(held, c)
-    let text = bgit.config.drafted(c, edits)?
-    Route { follow: .Some(move f), settings: .Some(move c), text }
+    let l = bgit.config.claim(repo)?
+    errdefer l.drop()
+    let text = bgit.config.drafted(l, edits)?
+    Route { follow: .Some(move f), lock: .Some(move l), text }
 }
 
-pub fn Route.done(r: Route, held: std.os.Fd) needs { std.sys.Fs, bgit.mark.Mark } { if r.settings is .Some(c) { bgit.config.free(held, c) } }
+pub fn Route.drop(r: Route) needs { bgit.mark.Mark } { if r.lock is .Some(l) { l.drop() } }
 
-priv fn Route.warns(r: Route) -> bool { if r.follow is .Some(f) { !f.warning.is_empty() } else { false } }
+pub fn Route.land(r: Route) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { if r.lock is .Some(l) { let _ = bgit.config.land(l, r.text)? } }
 
-pub fn track(r: Route, name: str, quiet: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal, std.sys.IoError } {
-    let .Some(f) = r.follow else { return false }
-    if !f.warning.is_empty() { std.sys.Stdio.eprintln(f.warning) }
-    let .Some(c) = r.settings else { return false }
-    let _ = bgit.config.land(c, r.text)?
+pub fn Route.warning(r: Route) -> str { if r.follow is .Some(f) { f.warning.clone() } else { "" } }
+
+pub fn Route.words(r: Route, name: str) -> str {
+    let .Some(f) = r.follow else { return "" }
+    if r.lock.is_none() { return "" }
     let short: str = if f.merge.starts_with("refs/heads/") { f.merge[11..f.merge.len()].clone() } else { f.merge.clone() }
-    if !quiet { std.sys.Stdio.write_out("branch '$name' set up to track '${if f.here { short } else { "${f.remote}/$short" }}'${if f.rebase { " by rebasing" } else { "" }}.\n") ?? () }
-    true
+    "branch '$name' set up to track '${if f.here || f.remote == "." { short } else { "${f.remote}/$short" }}'${if f.rebase { " by rebasing" } else { "" }}.\n"
 }
 
 priv fn untouched(e: bgit.index.Entry, one: bgit.plant.Leaf, changed: Set<Vec<u8>>) -> bool {
     e.stage() == 0 && !e.promised() && !e.assumed() && !e.skipped() && e.id == one.id && e.mode == one.mode && !changed.contains(one.path)
-}
-
-priv fn unmarked(x: bgit.index.Index, path: [u8]) fails { bgit.Refusal } {
-    let .Some(k) = x.find(path) else { return }
-    if x.entries[k].assumed() || x.entries[k].skipped() { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(path)} is marked assume-unchanged or skip-worktree; nothing was touched, use git for this one" } }
 }
 
 priv struct Taking {
@@ -800,48 +622,54 @@ priv struct Taking {
     staged: bool = false
     files: bool = true
     overlay: bool = false
+    stage: u16 = 0
+    force: bool = false
+    hidden: bool = false
     names: Vec<str>
 }
 
-priv fn taking(source: str, names: Vec<str>) -> Taking { Taking { source: .Some(source.clone()), staged: true, overlay: true, names: names.clone() } }
-
 pub fn restore(at: bgit.cli.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if at.repo.root.is_empty() { fail bad(bgit.cli.front.nowhere(at.repo)) }
     let asked = bgit.cli.words.read("restore", args)?
-    let staged = asked.has("-S")
-    let code = {
-        let held = bgit.refs.hold(at.repo)?
-        defer std.sys.Fs.close_quiet(move held)
-        restore_held(at, held, Taking { source: asked.value("-s"), staged, files: !staged || asked.has("-W"), overlay: asked.has("--overlay"), names: asked.words.clone() }, false)?
+    let names = asked.words.clone()
+    let listed = bgit.cli.paths.given(asked)?
+    if listed is .Some(list) {
+        if names.len() > 0 { fail bad("--pathspec-from-file and names on the command line do not go together") }
+        names = list.clone()
     }
-    if code != 0 { return code }
+    if names.len() == 0 && listed.is_none() { fail bad("say which files to restore, or . for all of them") }
+    let staged = asked.has("-S")
+    let stage: u16 = if asked.has("--ours") { 2 } else if asked.has("--theirs") { 3 } else { 0 }
+    if stage != 0 && (staged || asked.has("-s")) { fail bad("--ours and --theirs take the files from the list of conflicts, so they do not go with --source or --staged") }
+    let out = Words {}
+    restore_some(at, Taking {
+        source: asked.value("-s"), staged, files: !staged || asked.has("-W"), overlay: asked.has("--overlay"), stage, force: asked.has("--ignore-unmerged"), hidden: asked.has("--ignore-skip-worktree-bits"), names,
+    }, false, mut out)?
     let head = (bgit.names.read(at.repo, "HEAD")? ?? bgit.NONE).hex()
     if bgit.cli.hook.run(at.repo, "post-checkout", [head.clone(), head.clone(), "0"])? { 0 } else { 1 }
 }
 
-priv fn restore_held(at: bgit.cli.look.Where, held: std.os.Fd, t: Taking, counting: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn restore_some(at: bgit.cli.look.Where, t: Taking, counting: bool, mut out: Words) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
-    if repo.root.is_empty() { fail bad(bgit.cli.front.nowhere(repo)) }
-    let Taking { staged, files, overlay, .. } = t
+    let Taking { staged, files, overlay, stage, force, hidden, .. } = t
     let source = t.source ?? ""
     let specs = bgit.spec.Specs.new()
     for w in t.names { specs.add(repo.prefix, w)? }
     let read_from = ""
-    bgit.refs.begin(held)?
     let v_least = bgit.config.abbrev(bgit.config.all(repo))?
     let v = bgit.vault.open(repo.objects_dir())?
     v.asked = v_least
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
-    let d = bgit.cli.add.take(repo, held)?
-    defer bgit.cli.add.leave(held, d)
+    let d = bgit.cli.add.take(repo)?
+    defer d.leave()
     let from: Option<bgit.Id> = .None
     if source != "" {
         one_meaning(repo, source)?
-        let which = bgit.names.parse(repo, v, mut r, source)?
-        from = .Some(bgit.names.peel(v, mut r, which, bgit.vault.TREE)?)
+        let named = bgit.names.parse(repo, v, mut r, source)?
+        from = .Some(bgit.names.peel(v, mut r, named, bgit.vault.TREE)?)
     } else if staged {
-        let .Some(id) = bgit.names.read(repo, "HEAD")? else { fail bgit.Refusal { code: "not-found", message: "there is no commit yet to restore from, so nothing was touched" } }
-        from = .Some(bgit.names.peel(v, mut r, id, bgit.vault.TREE)?)
+        from = .Some(if bgit.names.read(repo, "HEAD")? is .Some(id) { bgit.names.peel(v, mut r, id, bgit.vault.TREE)? } else { bgit.NONE })
     }
     let each: view Vec<bgit.spec.Spec> = specs.items
     bgit.cli.add.folder_only(repo.root, d.index, specs)?
@@ -850,97 +678,106 @@ priv fn restore_held(at: bgit.cli.look.Where, held: std.os.Fd, t: Taking, counti
     let gone: Vec<Vec<u8>> = []
     let edits: Vec<bgit.stage.Edit> = []
     let empty = std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+    let changed: Set<Vec<u8>> = Set.new()
+    if files {
+        let seeing = bgit.state.shared(repo)
+        seeing.habits.spare = bgit.plant.books(v, d.index, [])?
+        let found = bgit.state.look(repo.root, d.index, .None, seeing)
+        found.sound()?
+        for l in found.local { let _ = changed.insert(key(d.index.path(l.entry.to_u64()))) }
+    }
     if from is .Some(tree) {
         let short: Vec<u8> = []
         tree.push_hex(mut short, v.digits(tree, v.short()))
         read_from = std.text.from_utf8_lossy(short)
-        let changed: Set<Vec<u8>> = Set.new()
-        if files {
-            let seeing = bgit.state.shared(repo)
-            seeing.habits.spare = bgit.plant.books(v, d.index, [])?
-            let found = bgit.state.look(repo.root, d.index, .None, seeing)
-            found.sound()?
-            for l in found.local {
-                let path: Vec<u8> = []
-                path.push_bytes(d.index.path(l.entry.to_u64()))
-                let _ = changed.insert(path)
-            }
-        }
         let (list, _) = bgit.plant.leaves(v, mut r, tree)?
         let there: Set<Vec<u8>> = Set.new()
         for one in list {
             if !specs.has(one.path) { continue }
             for w in 0..each.len() { if !met[w] && each[w].has(one.path) { met[w] = true } }
             let _ = there.insert(one.path.clone())
+            if d.index.find(one.path) is .Some(k) && d.index.entries[k].skipped() && !hidden {
+                if d.index.entries[k].id != one.id || d.index.entries[k].mode != one.mode { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(one.path)} is marked skip-worktree; nothing was touched, use git for this one" } }
+                continue
+            }
             if files && !(d.index.find(one.path) is .Some(k) && untouched(d.index.entries[k], one, changed)) { writes.push(bgit.plant.Leaf { path: one.path.clone(), mode: one.mode, id: one.id }) }
             if staged && !files {
-                let same = if d.index.find(one.path) is .Some(k) { d.index.entries[k].stage() == 0 && d.index.entries[k].id == one.id && d.index.entries[k].mode == one.mode } else { false }
+                let same = if d.index.find(one.path) is .Some(k) { d.index.entries[k].stage() == 0 && d.index.entries[k].id == one.id && d.index.entries[k].mode == one.mode && !d.index.entries[k].promised() } else { false }
                 if !same { edits.push(.Put { fresh: bgit.stage.Fresh { path: one.path.clone(), id: one.id, mode: one.mode, st: empty } }) }
             }
         }
+        let last: Vec<u8> = []
         for k in 0..d.index.entries.len() {
-            let path: Vec<u8> = []
-            path.push_bytes(d.index.path(k))
-            if overlay || !specs.has(path) || there.contains(path) { continue }
-            if d.index.entries[k].stage() != 0 { fail bgit.Refusal { code: "conflict", message: "${std.text.from_utf8_lossy(path)} has a conflict that is not settled, and that version does not have it, so nothing was touched; settle it, or use git" } }
+            let path = key(d.index.path(k))
+            if !specs.has(path) || path.view_of().eq(last) { continue }
+            last = path.clone()
             for w in 0..each.len() { if !met[w] && each[w].has(path) { met[w] = true } }
+            if overlay || there.contains(path) { continue }
+            if d.index.entries[k].stage() != 0 && !staged { fail bgit.Refusal { code: "conflict", message: "${std.text.from_utf8_lossy(path)} has a conflict that is not settled, and that version does not have it, so nothing was touched; settle it first" } }
             if files { gone.push(path.clone()) }
             if staged { edits.push(.Cut { path }) }
         }
     } else {
-        let seeing = bgit.state.shared(repo)
-            seeing.habits.spare = bgit.plant.books(v, d.index, [])?
-            let found = bgit.state.look(repo.root, d.index, .None, seeing)
-        found.sound()?
+        let torn: Vec<str> = []
+        let last: Vec<u8> = []
         for k in 0..d.index.entries.len() {
-            if !specs.has(d.index.path(k)) { continue }
-            if d.index.entries[k].stage() != 0 { fail bgit.Refusal { code: "conflict", message: "${std.text.from_utf8_lossy(d.index.path(k))} has a conflict that is not settled, so nothing was touched; settle it, or use git" } }
-            for w in 0..each.len() { if !met[w] && each[w].has(d.index.path(k)) { met[w] = true } }
+            let e = d.index.entries[k]
+            let path = key(d.index.path(k))
+            if !specs.has(path) || (e.skipped() && !hidden) { continue }
+            for w in 0..each.len() { if !met[w] && each[w].has(path) { met[w] = true } }
+            let name = std.text.from_utf8_lossy(path)
+            if e.stage() != 0 {
+                if path.view_of().eq(last) { continue }
+                last = path.clone()
+                if stage == 0 {
+                    if force { std.sys.Stdio.eprintln("warning: path '$name' is unmerged") } else { torn.push("error: path '$name' is unmerged\n") }
+                    continue
+                }
+                let found = false
+                let j = k
+                while j < d.index.entries.len() && d.index.path(j).eq(path) {
+                    if d.index.entries[j].stage() == stage {
+                        found = true
+                        writes.push(bgit.plant.Leaf { path: path.clone(), mode: d.index.entries[j].mode, id: d.index.entries[j].id })
+                    }
+                    j += 1
+                }
+                if !found { torn.push("error: path '$name' does not have ${if stage == 2 { "our" } else { "their" }} version\n") }
+                continue
+            }
+            if changed.contains(path) || e.skipped() { writes.push(bgit.plant.Leaf { path, mode: e.mode, id: e.id }) }
         }
-        for l in found.local {
-            let k = l.entry.to_u64()
-            let path: Vec<u8> = []
-            path.push_bytes(d.index.path(k))
-            if !specs.has(path) { continue }
-            writes.push(bgit.plant.Leaf { path, mode: d.index.entries[k].mode, id: d.index.entries[k].id })
-        }
+        if torn.len() > 0 { fail stopped(std.text.join(torn, "")) }
     }
-    for w in 0..each.len() { if !met[w] { fail bgit.Refusal { code: "not-found", message: "nothing known to Git matches '${each[w].text}', so nothing was changed" } } }
-    for one in writes { unmarked(d.index, one.path)? }
-    for path in gone { unmarked(d.index, path)? }
-    for e in edits { unmarked(d.index, bgit.stage.path_of(e))? }
+    let lost = ""
+    for w in 0..each.len() { if !met[w] { lost.push("error: pathspec '${t.names[w]}' did not match any file(s) known to git\n") } }
+    if !lost.is_empty() { fail stopped(lost) }
+    let leaving: Set<Vec<u8>> = Set.new()
+    for path in gone { let _ = leaving.insert(path.clone()) }
+    for e in edits { if e is .Cut { path } { let _ = leaving.insert(path.clone()) } }
     if staged {
-        let coming = writes.clone()
-        let leaving = gone.clone()
-        for e in edits { if e is .Put { fresh } { coming.push(bgit.plant.Leaf { path: fresh.path.clone(), mode: fresh.mode, id: fresh.id }) } else { leaving.push(bgit.stage.path_of(e)) } }
-        clashing(d.index, coming, leaving)?
+        for w in writes { bgit.turn.crosses(d.index, w.path, leaving, false)? }
+        for e in edits { if e is .Put { fresh } { bgit.turn.crosses(d.index, fresh.path, leaving, false)? } }
     }
+    let habits = bgit.attrs.habits(repo)
     if files {
-        let desk: Option<bgit.ledger.Desk> = if writes.len() > 0 { .Some(bgit.ledger.desk(repo, held)?) } else { .None }
-        let tidy = false
-        defer if desk is .Some(d) { d.close(tidy) }
-        bgit.plant.fit(repo.root, desk, writes, gone)?
-        let habits = bgit.attrs.habits(repo)
         habits.books = bgit.plant.books(v, d.index, gone)?
-        habits.books.retain { one => gone.any({ g => g.view_of().eq(one.0) }) || !there("${repo.root}/${std.text.from_utf8_lossy(one.0)}") }
+        habits.books.retain { one => leaving.contains(one.0) || !there("${repo.root}/${std.text.from_utf8_lossy(one.0)}") }
         if from.is_some() && !staged { bgit.plant.stand(repo.root, writes, mut habits) }
-        bgit.plant.plain(repo.root, v, writes, habits)?
-        bgit.plant.clear(repo.root, gone, repo.prefix, d.index)?
-        let crop = bgit.plant.grow(repo.root, v, writes, desk, habits)?
-        tidy = true
-        for f in move crop.fresh {
-            let known = if d.index.find(f.path) is .Some(k) { d.index.entries[k].id == f.id && d.index.entries[k].mode == f.mode && !d.index.entries[k].promised() } else { false }
+        let plan = bgit.turn.chosen(repo, d.index, writes, gone, habits)?
+        if plan.blocked.any() { fail stopped(plan.blocked.told("checkout")) }
+        plan.ready(repo, v)?
+        for f in move plan.carry(repo, v, d.index)? {
+            let known = if d.index.find(f.path) is .Some(k) { d.index.entries[k].id == f.id && d.index.entries[k].mode == f.mode && !d.index.entries[k].promised() && d.index.entries[k].stage() == 0 } else { false }
             if staged || (known && from.is_none()) { edits.push(.Put { fresh: f }) }
         }
     }
     if edits.len() > 0 {
         d.index = bgit.stage.apply(d.index, move edits, mut d.cache)
-        bgit.cli.add.give(repo, held, mut d)?
+        bgit.cli.add.give(repo, mut d, files)?
     }
-    bgit.refs.finish(held)?
     if counting {
         let n = writes.len()
-        std.sys.Stdio.eprintln("Updated $n ${if n == 1 { "path" } else { "paths" }} from ${if read_from.is_empty() { "the index" } else { read_from }}")
+        out.note = "Updated $n ${if n == 1 { "path" } else { "paths" }} from ${if read_from.is_empty() { "the index" } else { read_from }}"
     }
-    0
 }
