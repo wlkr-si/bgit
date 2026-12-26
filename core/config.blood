@@ -442,6 +442,7 @@ priv fn yes_word(v: str) -> Option<bool> {
         if c < '0' || c > '9' { return .None }
         if c != '0' { nothing = false }
     }
+    if digits.len() > 9 { return .None }
     .Some(!nothing)
 }
 
@@ -703,8 +704,12 @@ pub fn abbrev(text: str) -> u64 fails { bgit.Refusal } {
     std.num.min(n, 40)
 }
 
+priv const SWITCHES: [str; 24] = ["core.filemode", "core.quotepath", "core.ignorecase", "core.bare", "core.logallrefupdates", "core.symlinks", "core.precomposeunicode", "core.sparsecheckout", "push.followtags", "push.autosetupremote", "push.useforceifincludes", "fetch.all", "fetch.prune", "fetch.prunetags", "fetch.fsckobjects", "transfer.fsckobjects", "merge.verifysignatures", "merge.autostash", "commit.gpgsign", "user.useconfigonly", "remote.prune", "remote.prunetags", "remote.promisor", "remote.mirror"]
+priv const CHOICES: [str; 4] = ["pull.ff only", "merge.ff only", "branch.autosetupmerge always inherit simple", "branch.autosetuprebase never local remote always"]
+
 pub fn trouble(text: str, writing: bool) fails { bgit.Refusal } {
     let _ = abbrev(text)?
+    if get(text, "push", "default") is .Some(how) { if !["nothing", "matching", "simple", "upstream", "tracking", "current"].any({ w => w == how }) { fail bgit.Refusal { code: "unsupported", message: "push.default is set to something Git does not accept: $how" } } }
     let why = get(text, "bgit", "broken") ?? ""
     if why.is_empty() && writing { why = get(text, "bgit", "unsure") ?? "" }
     if !why.is_empty() { fail bgit.Refusal { code: "unsupported", message: "the settings cannot be read the way Git would read them, so nothing was done: $why" } }
@@ -714,6 +719,10 @@ pub fn trouble(text: str, writing: bool) fails { bgit.Refusal } {
         fail bgit.Refusal { code: "unsupported", message: "core.sharedRepository is set, which bgit does not follow; use git for this one" }
     }
     for l in entries(text) {
+        let name = if l.section.starts_with("remote.") { "remote.${l.key}" } else { "${l.section}.${l.key}" }
+        if SWITCHES.any({ one => one == name }) && yes_word(l.value).is_none() { fail bgit.Refusal { code: "unsupported", message: "${l.section}.${l.key} is neither true nor false, which Git does not accept: ${l.value}" } }
+        if name == "remote.followremotehead" && !["create", "always", "never"].any({ w => w == l.value }) { fail bgit.Refusal { code: "unsupported", message: "${l.section}.followRemoteHEAD is ${l.value}, which bgit does not follow; use git for this one" } }
+        for one in CHOICES { if one.starts_with("$name ") && yes_word(l.value).is_none() && !one.split(" ").any({ w => w == l.value }) { fail bgit.Refusal { code: "unsupported", message: "${l.section}.${l.key} is set to something bgit does not follow: ${l.value}" } } }
         if l.section.starts_with("hook.") && l.key == "event" { fail bgit.Refusal { code: "unsupported", message: "the settings name hooks (${l.section}.event), which bgit does not run; use git for this one" } }
     }
 }
@@ -721,6 +730,7 @@ pub fn trouble(text: str, writing: bool) fails { bgit.Refusal } {
 pub enum Edit {
     Put { head: str, sub: str, key: str, value: str }
     Fill { head: str, sub: str, key: str, value: str }
+    Renew { head: str, sub: str, key: str, value: str }
     Drop { head: str, sub: str }
     Move { head: str, sub: str, to: str }
 }
@@ -774,6 +784,23 @@ priv fn start_of(data: [u8], at: u64) -> u64 {
     let i = at
     while i > 0 && data[i - 1] != '\n' { i -= 1 }
     i
+}
+
+priv fn without(data: [u8], head: str, sub: str, key: str) -> Vec<u8> fails { bgit.Refusal } {
+    let exact = false
+    let found: Vec<(u64, u64)> = []
+    for item in scan(data, true).items {
+        if item.header { exact = item.named && lossy(item.head) == head && lossy(item.sub) == sub } else if exact && lossy(item.key) == key { found.push((item.from, item.to)) }
+    }
+    if found.len() > 1 { fail bgit.Refusal { code: "unsupported", message: "$head.$sub.$key has more than one value in the settings; use git for this one" } }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    if found.len() == 0 || start_of(data, found[0].0) + 1 > found[0].1 || data[start_of(data, found[0].0)] == '[' {
+        out.push_bytes(data)
+        return out
+    }
+    out.push_bytes(data[0..start_of(data, found[0].0)])
+    out.push_bytes(data[found[0].1..data.len()])
+    out
 }
 
 priv fn put(data: [u8], head: str, sub: str, key: str, value: str) -> Vec<u8> fails { bgit.Refusal } {
@@ -887,6 +914,7 @@ priv fn moved(data: [u8], head: str, sub: str, to: Option<str>) -> Vec<u8> fails
 pub fn edited(data: [u8], edit: Edit) -> Vec<u8> fails { bgit.Refusal } {
     match edit {
         .Put { head, sub, key, value } | .Fill { head, sub, key, value } => put(data, head, sub, key, value)?,
+        .Renew { head, sub, key, value } => put(without(data, head, sub, key)?, head, sub, key, value)?,
         .Drop { head, sub } => moved(data, head, sub, .None)?,
         .Move { head, sub, to } => moved(data, head, sub, .Some(to.clone()))?,
     }
@@ -932,8 +960,11 @@ pub fn claim(repo: git.Repo, held: std.os.Fd, path: str) -> Claimed needs { std.
 
 pub fn free(held: std.os.Fd, c: Claimed) needs { std.sys.Fs, bgit.mark.Mark } { if c.inside { bgit.refs.unlock(held, c.lock) } else { std.sys.Fs.remove(c.lock) ?? () } }
 
-pub fn drafted(c: Claimed, edits: Vec<Edit>) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
-    let old = whole(c.real)?
+pub fn drafted(c: Claimed, edits: Vec<Edit>) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } { redone(whole(c.real)?, edits)? }
+
+pub fn tried(path: str, edits: Vec<Edit>) needs { std.sys.Fs } fails { bgit.Refusal } { let _ = redone(whole(path)?, edits)? }
+
+priv fn redone(old: [u8], edits: Vec<Edit>) -> Vec<u8> fails { bgit.Refusal } {
     let new: Vec<u8> = []
     new.push_bytes(old)
     for edit in edits {
