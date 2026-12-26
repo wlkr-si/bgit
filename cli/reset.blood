@@ -1,0 +1,212 @@
+namespace bgit.cli.reset
+
+priv fn fatal(message: str) -> bgit.Refusal { bgit.cli.switch.fatal(message) }
+
+pub fn vague(name: str) -> bgit.Refusal { fatal("ambiguous argument '$name': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'") }
+
+pub fn twofold(name: str) -> bgit.Refusal { fatal("ambiguous argument '$name': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'") }
+
+pub fn commit_of(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, name: str) -> bgit.Id needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let id = bgit.view.look.version(repo, v, mut r, name)?
+    let at = bgit.names.peel(v, mut r, id, 0)?
+    let kind = r.load(v, at)?
+    if kind != bgit.vault.COMMIT { fail bgit.Refusal { code: "fatal", message: "error: object ${at.hex()} is a ${bgit.stow.name_of(kind)}, not a commit\nfatal: Could not parse object '$name'." } }
+    at
+}
+
+pub fn told(repo: git.Repo, usual: str, what: str) -> str needs { std.sys.Env } {
+    let _ = repo
+    let .Some(by) = std.sys.Env.var("GIT_REFLOG_ACTION") else { return usual.clone() }
+    "$by: $what"
+}
+
+priv fn unstaged(root: str, x: bgit.index.Index, found: bgit.state.Found) -> str needs { std.sys.Fs } {
+    let rows: Vec<(Vec<u8>, u8)> = []
+    for one in found.local {
+        let path = x.path(one.entry.to_u64()).to_vec()
+        let what = one.what
+        if what == 'D' {
+            what = try { if std.sys.Fs.lstat("$root/${std.text.from_utf8_lossy(path)}")?.kind is .Dir { 'T' } else { 'D' } } catch { std.sys.IoError { kind, .. } => if kind is .NotDir { 'M' } else { 'D' } }
+        }
+        rows.push((path, if x.entries[one.entry.to_u64()].promised() { 'A' } else { what }))
+    }
+    let last: Vec<u8> = []
+    for i in 0..x.entries.len() {
+        if x.entries[i].stage() == 0 || x.path(i).eq(last) { continue }
+        last = x.path(i).to_vec()
+        rows.push((last.clone(), 'U'))
+    }
+    if rows.len() == 0 { return "" }
+    rows.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    let out: Vec<u8> = []
+    out.push_str("Unstaged changes after reset:\n")
+    for one in rows {
+        out.push(one.1)
+        out.push('\t')
+        out.push_bytes(one.0)
+        out.push('\n')
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn refreshed(repo: git.Repo, v: bgit.vault.Vault, mut x: bgit.index.Index) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal } {
+    let seeing = bgit.state.shared(repo)
+    seeing.habits.spare = bgit.plant.books(v, x, [])?
+    let found = bgit.state.look(repo.root, x, .None, seeing)
+    found.sound()?
+    let _ = bgit.stage.redate(repo.root, mut x, bgit.stage.seen(x, found))
+    unstaged(repo.root, x, found)
+}
+
+pub fn heading(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } { "HEAD is now at ${bgit.cli.switch.subject(v, mut r, id)?}\n" }
+
+@derive(Copy, Eq)
+priv enum Mode { Soft, Mixed, Hard, Merge, Keep }
+
+priv fn mode_of(said: bgit.view.words.Read) -> Option<Mode> {
+    let .Some(last) = said.last(["--soft", "--mixed", "--hard", "--merge", "--keep"]) else { return .None }
+    .Some(match last.0 {
+        "--soft" => .Soft,
+        "--hard" => .Hard,
+        "--merge" => .Merge,
+        "--keep" => .Keep,
+        _ => .Mixed,
+    })
+}
+
+priv fn spelt(m: Mode) -> str {
+    match m {
+        .Soft => "soft",
+        .Mixed => "mixed",
+        .Hard => "hard",
+        .Merge => "merge",
+        .Keep => "keep",
+    }
+}
+
+priv struct Aim {
+    rev: str = "HEAD"
+    named: bool = false
+    paths: Vec<str> = []
+    some: bool = false
+}
+
+priv fn aimed(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, said: bgit.view.words.Read) -> Aim needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let a = Aim {}
+    let words = said.words.clone()
+    if said.dashed {
+        if words.len() > 1 { fail bgit.Refusal { code: "usage", message: "only one version can come before the file names" } }
+        if words.len() == 1 {
+            a.rev = words[0].clone()
+            a.named = true
+        }
+        a.paths = said.files.clone()
+    } else if words.len() > 0 {
+        if bgit.view.look.known(repo, v, mut r, words[0])? {
+            if bgit.view.look.onhand(repo, words[0]) { fail twofold(words[0]) }
+            a.rev = words[0].clone()
+            a.named = true
+            a.paths = words.slice(1, words.len())
+        } else {
+            if !bgit.view.look.onhand(repo, words[0]) && !bgit.compare.widens(words[0]) { fail vague(words[0]) }
+            a.paths = words
+        }
+    }
+    a.some = a.paths.len() > 0
+    if bgit.cli.paths.given(said)? is .Some(more) {
+        if a.some { fail fatal("'--pathspec-from-file' and pathspec arguments cannot be used together") }
+        a.paths = more.clone()
+        a.some = more.len() > 0
+    }
+    a
+}
+
+pub fn run(at: bgit.view.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    let said = bgit.view.words.read("reset", args)?
+    let quiet = said.has("-q")
+    let asked = mode_of(said)
+    let v_least = bgit.config.abbrev(bgit.config.all(repo))?
+    let v = bgit.vault.open(repo.objects_dir())?
+    v.asked = v_least
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let a = aimed(repo, v, mut r, said)?
+    let head = bgit.names.read(repo, "HEAD")?
+    let unborn = a.rev == "HEAD" && head.is_none()
+    if unborn && a.named { fail vague(a.rev) }
+    let to: Option<bgit.Id> = if unborn { .None } else if a.some {
+        let id = bgit.view.look.version(repo, v, mut r, a.rev) catch { bgit.Refusal { code, message } => fail if code == "not-found" { if said.dashed { fatal("Failed to resolve '${a.rev}' as a valid tree.") } else { vague(a.rev) } } else { bgit.Refusal { code, message } } }
+        .Some(bgit.names.peel(v, mut r, id, bgit.vault.TREE)?)
+    } else {
+        .Some(commit_of(repo, v, mut r, a.rev) catch { bgit.Refusal { code, message } => fail if code == "not-found" { if said.dashed { fatal("Failed to resolve '${a.rev}' as a valid revision.") } else { vague(a.rev) } } else { bgit.Refusal { code, message } } })
+    }
+    if said.has("-N") && (asked ?? .Mixed) != .Mixed { fail fatal("the option '-N' requires '--mixed'") }
+    let mode = asked ?? .Mixed
+    if a.some {
+        if mode != .Mixed { fail fatal("Cannot do ${spelt(mode)} reset with paths.") }
+        if asked.is_some() { std.sys.Stdio.eprintln("warning: --mixed with paths is deprecated; use 'git reset -- <paths>' instead.") }
+    }
+    let inner = repo.root.is_empty() && !bgit.config.yes(bgit.config.all(repo), "core", "bare", !repo.git_dir.ends_with("/.git"))
+    if repo.root.is_empty() && !inner && mode == .Mixed { fail fatal("mixed reset is not allowed in a bare repository") }
+    if repo.root.is_empty() && mode != .Soft && mode != .Mixed { fail fatal("this operation must be run in a work tree") }
+    if mode == .Hard || mode == .Merge || mode == .Keep { bgit.cli.switch.unnested(repo)? }
+    let tree = if to is .Some(id) { bgit.names.peel(v, mut r, id, bgit.vault.TREE)? } else { bgit.NONE }
+    if said.has("-N") { bgit.stow.loose(repo, [bgit.stow.Item { kind: bgit.vault.BLOB, id: bgit.vault.NO_TEXT, data: [] }])? }
+    if a.some {
+        let specs = bgit.spec.Specs.new()
+        for w in a.paths { specs.add(repo.prefix, w)? }
+        let d = bgit.cli.add.take(repo)?
+        defer d.leave()
+        d.index = bgit.outcome.matched(repo, v, d.index, mut d.cache, tree, .Some(specs), said.has("-N"))?
+        let words = if (said.has("--no-refresh") || inner) { "" } else { refreshed(repo, v, mut d.index)? }
+        bgit.cli.add.give_as(repo, mut d, false, true)?
+        if !quiet { bgit.out.put(words)? }
+        return 0
+    }
+    if mode == .Soft || mode == .Keep {
+        let clash = bgit.disk.there("${repo.git_dir}/MERGE_HEAD")? || bgit.turn.calm(bgit.index.read(repo.git_dir)?).len() > 0
+        if clash { fail fatal("Cannot do a ${spelt(mode)} reset in the middle of a merge.") }
+    }
+    let lost = "\nfatal: Could not reset index file to revision '${a.rev}'."
+    if mode == .Keep && head.is_none() { fail bgit.Refusal { code: "fatal", message: "error: You do not have a valid HEAD.$lost" } }
+    let changes: Vec<bgit.refs.Change> = []
+    if to is .Some(id) {
+        if head is .Some(was) { changes.push(bgit.refs.Change { name: "ORIG_HEAD", new: .Some(was), about: told(repo, "reset: updating ORIG_HEAD", "updating ORIG_HEAD") }) }
+        changes.push(bgit.refs.Change { name: "HEAD", new: .Some(id), about: told(repo, "reset: moving to ${a.rev}", "updating HEAD") })
+    }
+    let who = bgit.cli.commit.teller(repo)?
+    if mode == .Soft {
+        bgit.refs.move_all(repo, who, changes)?
+        bgit.cli.switch.over_with(repo)
+        return 0
+    }
+    let d = bgit.cli.add.take(repo)?
+    defer d.leave()
+    let words = ""
+    if mode == .Mixed {
+        d.index = bgit.outcome.matched(repo, v, d.index, mut d.cache, tree, .None, said.has("-N"))?
+        if !(said.has("--no-refresh") || inner) { words = refreshed(repo, v, mut d.index)? }
+        let reserved = bgit.refs.reserve(repo, who, changes)?
+        errdefer reserved.drop()
+        bgit.cli.add.give_as(repo, mut d, false, true)?
+        reserved.land()?
+    } else {
+        let from = if head is .Some(was) { bgit.names.peel(v, mut r, was, bgit.vault.TREE)? } else { bgit.NONE }
+        let plan = if mode == .Merge { bgit.turn.keeping(repo, v, d.index, tree)? } else { bgit.turn.between(repo, v, d.index, from, tree, mode == .Hard)? }
+        if plan.blocked.any() { fail bgit.Refusal { code: "fatal", message: "${plan.once()}$lost" } }
+        plan.ready(repo, v)?
+        if to is .Some(id) && mode == .Hard { words = heading(v, mut r, id)? }
+        let reserved = bgit.refs.reserve(repo, who, changes)?
+        errdefer reserved.drop()
+        let fresh = plan.carry(repo, v, d.index)?
+        d.index = plan.entered(repo.root, d.index, move fresh, mut d.cache)
+        if mode == .Keep { d.index = bgit.outcome.matched(repo, v, d.index, mut d.cache, tree, .None, false)? }
+        bgit.cli.add.give(repo, mut d, true)?
+        reserved.land()?
+        if !plan.unlike().is_empty() { std.sys.Stdio.eprintln(plan.unlike()) }
+    }
+    bgit.cli.switch.over_with(repo)
+    if !quiet { bgit.out.put(words)? }
+    0
+}
