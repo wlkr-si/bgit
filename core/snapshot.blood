@@ -18,6 +18,7 @@ pub struct Taken {
     pub passed: Vec<str>
     pub odd: Vec<str>
     pub gone: Vec<str>
+    pub checked: u64
 }
 
 priv struct Thing {
@@ -52,6 +53,7 @@ priv struct Earlier {
 priv struct Sure {
     sums: Map<str, str>
     packs: Set<str>
+    whole: Set<str>
 }
 
 priv fn no(message: str) -> bgit.Refusal { bgit.Refusal { code: "refused", message: message.clone() } }
@@ -271,12 +273,17 @@ priv fn named(repo: git.Repo) -> Names needs { std.sys.Fs } fails { bgit.Refusal
     let out = Names { packed: "# pack-refs with: sorted \n", symbolic: [], passed: [], odd: [] }
     let seen: Set<str> = Set.new()
     let lines: Map<str, str> = Map.new()
-    for r in git.refs.list_refs(repo, "")? {
-        match r.target {
-            .Direct(oid) => lines.insert(r.name.clone(), oid.to_hex()),
-            .Symbolic(to) => out.symbolic.push((r.name.clone(), to.clone())),
-        }
+    let found = bgit.names.gathered(repo, "refs/")?
+    if found.broken.len() > 0 { fail harm("${found.broken[0]} is broken") }
+    if found.twisted { out.odd.push("packed-refs says that it is sorted and is not") }
+    for r in found.refs {
+        if found.links.contains(r.name) { continue }
+        lines.insert(r.name.clone(), r.id.hex())
         let _ = seen.insert(r.name.clone())
+    }
+    for name in found.links.keys_view() {
+        out.symbolic.push((name.clone(), found.links.lookup(name) ?? ""))
+        let _ = seen.insert(name.clone())
     }
     loose(bgit.join(repo.common_dir, "refs"), "refs", seen, mut lines, mut out)?
     let names: Vec<str> = []
@@ -564,7 +571,9 @@ priv fn pointed(repo: git.Repo) -> str needs { std.sys.Fs } fails { bgit.Refusal
 }
 
 priv fn roots(repo: git.Repo) -> Vec<bgit.names.Ref> needs { std.sys.Fs } fails { bgit.Refusal } {
-    let out = bgit.names.all(repo, "refs/")?
+    let found = bgit.names.gathered(repo, "refs/")?
+    if found.broken.len() > 0 { fail harm("${found.broken[0]} is broken") }
+    let out = found.refs.clone()
     let at = pointed(repo)?
     if !at.is_empty() && !git.refs.is_safe_ref_name(at) { return out }
     if bgit.names.read(repo, "HEAD")? is .Some(id) { out.push(bgit.names.Ref { name: "HEAD", id }) }
@@ -638,14 +647,40 @@ priv fn deep(dir: str, mut sure: Sure, new: bool) -> Vec<str> needs { std.sys.Fs
 
 priv fn checked(dir: str, repos: Vec<str>, mut sure: Sure, new: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let _ = intact(dir, mut sure)?
+    let prints = printed(listing(dir)?)
     let out: Vec<str> = []
     for name in repos {
-        try { for line in deep(bgit.join(dir, name), mut sure, new)? { out.push("$name: $line") } } catch {
+        let print = prints.lookup(name) ?? ""
+        if !new && !print.is_empty() && sure.whole.contains(print) { continue }
+        try {
+            for line in deep(bgit.join(dir, name), mut sure, new)? { out.push("$name: $line") }
+            if !print.is_empty() { let _ = sure.whole.insert(print.clone()) }
+        } catch {
             bgit.Refusal { code, message } => fail bgit.Refusal { code, message: "$name: $message" },
             std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
             e => fail harm("$name: ${bgit.wrong(e).message}"),
         }
     }
+    out
+}
+
+priv fn printed(list: List) -> Map<str, str> {
+    let names: Vec<str> = []
+    for f in list.files.keys_view() { names.push(f.clone()) }
+    names.sort()
+    let sums: Map<str, std.crypto.Sha1> = Map.new()
+    for f in names {
+        let cut = f.find("/") ?? f.len()
+        let repo: str = f[0..cut].clone()
+        let sum = sums.lookup(repo) ?? std.crypto.Sha1.new()
+        sum.update("${list.files.lookup(f) ?? ""} ${f[cut..f.len()]}\n")
+        sums.insert(repo, sum)
+    }
+    let out: Map<str, str> = Map.new()
+    for repo in sums.keys_view() { if sums.lookup(repo) is .Some(sum) {
+        let own = sum
+        out.insert(repo.clone(), std.enc.hex_str(own.finish()))
+    } }
     out
 }
 
@@ -914,7 +949,7 @@ pub fn take(root: str, to: str, keep: u64, stop: std.sync.Atomic<bool>) -> Taken
         std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => fail bgit.Refusal { code: "busy", message: "another bgit snapshot is at work in $target" },
         _ => ?,
     }
-    let t = Taken { path: "", count: 0, copies: 0, removed: [], lost: [], harmed: [], left: [], passed: [], odd: [], gone: [] }
+    let t = Taken { path: "", count: 0, copies: 0, removed: [], lost: [], harmed: [], left: [], passed: [], odd: [], gone: [], checked: 0 }
     let before = beside(target, mut t.left, mut t.harmed)?
     let last = ""
     let newest = ""
@@ -928,7 +963,7 @@ pub fn take(root: str, to: str, keep: u64, stop: std.sync.Atomic<bool>) -> Taken
     let was: Option<List> = if last.is_empty() { .None } else { try listing(last) }
     if was is .Some(l) { known = l.files.clone() }
     let d = Draft { dir: "$target/.new-$pid-$nonce", last: last.clone(), known, made: [], sums: Map.new(), passed: [], odd: [], dirs: [], own: owned(home, repos, last)? }
-    let sure = Sure { sums: Map.new(), packs: Set.new() }
+    let sure = Sure { sums: Map.new(), packs: Set.new(), whole: Set.new() }
     errdefer undo(d.made)
     draft(home, target, repos, mut d, stop) catch {
         bgit.Refusal { code, message } => fail bgit.Refusal { code, message },
@@ -979,6 +1014,17 @@ pub fn take(root: str, to: str, keep: u64, stop: std.sync.Atomic<bool>) -> Taken
     t.path = final.clone()
     t.count = repos.len()
     t.copies = 1
+    for one in before {
+        if !one.ours { continue }
+        t.copies += 1
+        if stop.load(std.sync.Ordering.Relaxed) { continue }
+        t.checked += 1
+        let why = why_not(one.path, held(one.path) ?? [], mut sure)
+        if why.is_empty() { continue }
+        t.harmed.retain { line => !line.starts_with("${one.path}: ") }
+        t.harmed.push("${one.path}: $why")
+    }
+    if stop.load(std.sync.Ordering.Relaxed) { return t }
     if t.lost.len() == 0 && t.harmed.len() == 0 {
         let only = keep == 1 && past.gone.keys_view().any({ what => (past.gone.get_cloned(what) ?? []).contains(last) })
         rotated(target, final, repos, before, keep, if only { last.clone() } else { "" }, stop, mut sure, mut t)?
@@ -989,27 +1035,23 @@ pub fn take(root: str, to: str, keep: u64, stop: std.sync.Atomic<bool>) -> Taken
 }
 
 priv fn rotated(target: str, final: str, repos: Vec<str>, before: Vec<Earlier>, keep: u64, spare: str, stop: std.sync.Atomic<bool>, mut sure: Sure, mut t: Taken) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
-    let good: u64 = 1
+    let places: u64 = 1
     let opened = false
     let i = before.len()
     while i > 0 {
         i -= 1
-        if !before[i].ours { continue }
-        if stop.load(std.sync.Ordering.Relaxed) { break }
-        t.copies += 1
-        if before[i].path == spare { continue }
-        if before.len() < keep { continue }
-        if good < keep {
-            let why = why_not(before[i].path, held(before[i].path) ?? [], mut sure)
-            if why.is_empty() { good += 1 } else { t.harmed.push("${before[i].path}: $why") }
+        if !before[i].ours || before[i].path == spare { continue }
+        if places < keep {
+            places += 1
             continue
         }
-        if t.harmed.len() > 0 { continue }
+        if t.harmed.len() > 0 || stop.load(std.sync.Ordering.Relaxed) { break }
         if !opened {
+            sure.whole = Set.new()
             let why = why_not(final, repos, mut sure)
             if !why.is_empty() {
                 t.harmed.push("$final: $why")
-                continue
+                break
             }
             opened = true
         }

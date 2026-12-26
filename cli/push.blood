@@ -634,18 +634,22 @@ priv fn advise(repo: git.Repo, settings: str, aims: Vec<Aim>) needs { std.sys.Fs
     }
 }
 
-pub fn follow(repo: git.Repo, remote: str, pairs: Vec<(str, str)>, quiet: bool, fetching: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+pub fn follow(repo: git.Repo, remote: str, pairs: Vec<(str, str)>, quiet: bool, fetching: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let settings = bgit.config.all(repo)
+    if pairs.len() == 0 { return }
     let rebase = bgit.cli.switch.rebasing(settings, remote)?
-    let edits: Vec<bgit.config.Edit> = []
-    for one in pairs {
-        edits.push(.Put { head: "branch", sub: one.0.clone(), key: "remote", value: remote.clone() })
-        edits.push(.Renew { head: "branch", sub: one.0.clone(), key: "merge", value: one.1.clone() })
-        if rebase { edits.push(.Put { head: "branch", sub: one.0.clone(), key: "rebase", value: "true" }) }
-    }
-    if edits.len() == 0 { return }
     let l = bgit.config.claim(repo)?
     defer l.drop()
+    let edits: Vec<bgit.config.Edit> = []
+    for one in pairs {
+        let now = std.text.from_utf8_lossy(bgit.config.drafted(l, edits.clone())?)
+        for (key, value) in [("remote", remote.clone()), ("merge", one.1.clone()), ("rebase", "true")] {
+            if key == "rebase" && !rebase { continue }
+            let many = bgit.config.every(now, "branch.${one.0}", key).len() > 1
+            if many { std.sys.Stdio.eprintln("warning: branch.${one.0}.$key has multiple values") }
+            if key == "merge" { edits.push(if many { .Add { head: "branch", sub: one.0.clone(), key: key.clone(), value: value.clone() } } else { .Renew { head: "branch", sub: one.0.clone(), key: key.clone(), value: value.clone() } }) } else if !many { edits.push(.Put { head: "branch", sub: one.0.clone(), key: key.clone(), value: value.clone() }) }
+        }
+    }
     let _ = bgit.config.land(l, bgit.config.drafted(l, edits)?)?
     if quiet || fetching { return }
     for one in pairs { bgit.out.put("branch '${one.0}' set up to track '$remote/${bgit.refspec.brief(one.1)}'${if rebase { " by rebasing" } else { "" }}.\n")? }
@@ -683,7 +687,7 @@ priv fn noted(repo: git.Repo, m: bgit.remote.Remote, url: str, settings: str, p:
             if p.verbose { std.sys.Stdio.eprintln("updating local tracking ref '$to'") }
             let old = bgit.names.read(repo, to)?
             let new: Option<bgit.Id> = if row.1.is_none() { .None } else { .Some(row.1) }
-            let step = bgit.cli.settle.Step { name: to, old, new, about: "update by push" }
+            let step = bgit.cli.settle.Step { name: to, old, new, about: if new.is_none() { "" } else { "update by push" } }
             steps.push(bgit.cli.settle.Step { later: old == new, ..step })
         }
     }
@@ -1050,7 +1054,6 @@ pub fn ready(repo: git.Repo, settings: str, m: bgit.remote.Remote, words: Vec<st
     if p.mirror { p.force = true }
     if p.every && words.len() > 0 { fail fatal("--all can't be combined with refspecs") }
     if p.mirror && words.len() > 0 { fail fatal("--mirror can't be combined with refspecs") }
-    if p.track { for l in bgit.config.entries(settings) { if l.section.starts_with("branch.") && l.key == "merge" && bgit.config.every(settings, l.section, "merge").len() > 1 { fail no("${l.section}.merge has more than one value, which bgit push -u does not replace; use git for this one") } } }
     let list = spelled(repo, settings, m, words, gone)?
     if tags { list.push("refs/tags/*") }
     if list.len() == 0 && !p.every {
@@ -1089,20 +1092,29 @@ pub fn pushed(repo: git.Repo, said: bgit.view.words.Read, move p: Plan) -> Table
     if names.len() > 1 && p.atomic { fail fatal("--atomic can only be used when pushing to one remote") }
     let rest: Vec<str> = if words.len() > 1 { words.slice(1, words.len()) } else { [] }
     let out = Table { code: 0, turns: [] }
-    let jobs: Vec<(bgit.remote.Remote, Plan)> = []
+    let jobs: Vec<(bgit.remote.Remote, Plan, str)> = []
     for name in names {
         let m = far(repo, settings, name)?
         let own = p.clone()
-        ready(repo, settings, m, rest, gone, tags, mut own)?
+        let said_no = ""
+        ready(repo, settings, m, rest, gone, tags, mut own) catch { bgit.Refusal { code, message } => {
+            if names.len() == 1 || code != "fatal" { fail bgit.Refusal { code, message } }
+            said_no = message
+        } }
         for url in m.pushes {
             let way = bgit.cli.pipe.way(url)?
             bgit.cli.pipe.allowed(settings, way)?
             if way is .Web { bgit.cli.pipe.settled(settings, url)? }
         }
-        jobs.push((m, own))
+        jobs.push((m, own, said_no))
     }
     for job in jobs {
         if jobs.len() > 1 && !p.quiet { bgit.out.put("Pushing to ${job.0.name}\n")? }
+        if !job.2.is_empty() {
+            std.sys.Stdio.eprintln("fatal: ${job.2}\nerror: could not push to ${job.0.name}")
+            out.code = 1
+            continue
+        }
         for url in job.0.pushes {
             if jobs.len() == 1 {
                 let sent = to_one(repo, job.0, url, job.1)?

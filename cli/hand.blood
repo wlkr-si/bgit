@@ -1,0 +1,303 @@
+namespace bgit.cli
+
+priv const LOGGED: str = "\u{2}"
+
+priv fn noted(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes("$LOGGED$line\n") ?? () }
+
+priv const HOOK_MS: u64 = 600_000
+priv const HOOK_SAYS: u64 = 1_048_576
+
+priv layer Runner: bgit.receive.Hooks needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    fn run(repo: git.Repo, rules: bgit.rules.Rules, name: str, args: Vec<str>, input: str, extra: Vec<str>) -> bgit.receive.Ran { hooked(repo, rules, name, args, input, extra) }
+}
+
+priv fn configured(text: str, name: str) -> Vec<str> {
+    let order: Vec<str> = []
+    let off: Set<str> = Set.new()
+    let commands: Map<str, str> = Map.new()
+    for l in bgit.config.entries(text) {
+        if !l.section.starts_with("hook.") { continue }
+        let who: str = l.section[5..l.section.len()].clone()
+        if l.key == "enabled" { let _ = if bgit.config.truth(l.value) == .Some(false) { off.insert(who.clone()) } else { off.remove(who) } }
+        if l.key == "command" && !l.bare { commands.insert(who.clone(), l.value.clone()) }
+        if l.key == "event" {
+            if l.value.is_empty() || l.bare { order.retain { one => one != who } } else if l.value == name && !order.contains(who) { order.push(who.clone()) }
+        }
+    }
+    let out: Vec<str> = []
+    if off.contains(name) { return ["off"] }
+    out.push("")
+    for who in order { if !off.contains(who) { if commands.get_cloned(who) is .Some(c) { out.push(c) } } }
+    out
+}
+
+priv fn unstarted(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 512, mut head) ?? 0
+    if head.len() < 3 || !head.view_range(0, 2).eq("#!") { return false }
+    let line = std.text.from_utf8_lossy(head.view_range(2, std.bytes.find_byte(head, 0, head.len(), '\n'))).trim().clone()
+    let program: str = line[0..line.find(" ") ?? line.len()].clone()
+    program.starts_with("/") && !(std.sys.Fs.exists(program) ?? true)
+}
+
+pub fn hooked(repo: git.Repo, rules: bgit.rules.Rules, name: str, args: Vec<str>, input: str, extra: Vec<str>) -> bgit.receive.Ran needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let ran = bgit.receive.Ran { present: false, good: true, said: [] }
+    let own = configured(rules.text, name)
+    if own[0] == "off" { return ran }
+    let set = bgit.config.get(rules.text, "core", "hookspath") ?? "hooks"
+    let dir = if set.starts_with("~/") { bgit.join(rules.world.home, set[2..set.len()]) } else { set }
+    let path = "$dir/$name"
+    let real = if path.starts_with("/") { path.clone() } else { "${repo.common_dir}/$path" }
+    let live = if rules.live != bgit.receive.ASIDE && (name == "reference-transaction" || name == "push-to-checkout") { bgit.receive.STRAIGHT } else { rules.live }
+    for i in 1..own.len() { launch(repo, live, own[i], ["/bin/sh", "-c", "${own[i]} \"$@\"", own[i].clone()], args, input, extra, mut ran) }
+    if bgit.view.guard.runnable(real) {
+        if unstarted(real) {
+            ran.present = true
+            ran.good = false
+            let why = "${if live == bgit.receive.ASIDE { "fatal" } else { "error" }}: cannot ${if live == bgit.receive.ASIDE { "exec" } else { "run" }} '$path': No such file or directory\n"
+            if live == bgit.receive.ASIDE { ran.said.push_str(why) } else { bgit.receive.spoken(bgit.receive.STRAIGHT, why) }
+        } else if name == "proc-receive" { launch(repo, live, path, ["/bin/sh", "-c", "exec \"$0\" >\"$1\"", path.clone()], args, input, extra, mut ran) } else { launch(repo, live, path, if path.contains("=") { ["/bin/sh", "-c", "exec \"$0\" \"$@\"", path.clone()] } else { [path.clone()] }, args, input, extra, mut ran) }
+    }
+    ran
+}
+
+priv fn launch(repo: git.Repo, live: u8, title: str, lead: Vec<str>, args: Vec<str>, input: str, extra: Vec<str>, mut ran: bgit.receive.Ran) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    ran.present = true
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args.push("GIT_DIR=.")
+    for one in extra { cmd.args.push(one.clone()) }
+    for one in lead { cmd.args.push(one.clone()) }
+    for one in args { cmd.args.push(one.clone()) }
+    cmd.cwd = repo.common_dir.clone()
+    let aside = live == bgit.receive.ASIDE
+    let ended: Option<std.sys.Exit> = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: aside, reset_sigpipe: true })?
+        child.write_all(std.bytes.of_str(input)) ?? ()
+        child.close_stdin()
+        let until = if aside { std.sys.Clock.now() + HOOK_MS * 1_000_000 } else { std.u64.MAX }
+        let some = std.bytes.Bytes.new()
+        let late = false
+        while true {
+            some.clear()
+            if !aside {
+                let n: Option<u64> = try child.read_stdout_some(mut some)
+                if (n ?? 0) == 0 { break }
+                bgit.receive.spoken(live, some.view_of())
+                continue
+            }
+            let now = std.sys.Clock.now()
+            if now >= until {
+                late = true
+                break
+            }
+            let got: Option<u64> = try child.read_stdout_within(mut some, until - now)
+            if (got ?? 0) == 0 {
+                late = std.sys.Clock.now() >= until
+                break
+            }
+            if ran.said.len() < HOOK_SAYS { ran.said.push_bytes(some.view_of()) }
+        }
+        if late {
+            std.sys.IoChild.abort(move child)
+            .None
+        } else { .Some(std.sys.IoChild.close_exit(move child)?) }
+    } catch { std.sys.IoError { kind, .. } => {
+        ran.good = false
+        ran.said.push_str("error: cannot run $title: ${kind.message()}\n")
+        return
+    } }
+    match ended {
+        .Some(.Code { code }) => if code != 0 { ran.good = false },
+        .Some(.Signal { number }) => {
+            ran.good = false
+            ran.said.push_str("error: $title died of signal $number\n")
+        },
+        .None => {
+            ran.good = false
+            ran.said.push_str("error: $title was still running after ${HOOK_MS / 60_000} minutes and was stopped\n")
+        },
+        _ => ran.good = false,
+    }
+}
+
+priv fn answered(status: u64, kind: str, bytes: [u8]) needs { std.sys.Stdio } fails { bgit.Refusal } {
+    bgit.out.put("$status $kind\n")?
+    if bytes.len() > 0 { bgit.out.put(bytes)? }
+}
+
+priv fn turned_down(status: u64, code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    let said: Option<()> = try answered(status, "text/plain; charset=utf-8", "$code: $message\n")
+    if said is .None { 1 } else { 0 }
+}
+
+priv fn unpacked(mut ear: bgit.wire.Ear) -> bgit.wire.Ear needs { std.sys.Stdio } fails { bgit.Refusal } {
+    let out: Vec<u8> = []
+    let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 67_108_864 })
+    try {
+        loop {
+            if ear.at < ear.buf.len() {
+                let _ = d.push_bounded(ear.buf.view_range(ear.at, ear.buf.len()), 0, mut out)?
+                ear.at = ear.buf.len()
+            }
+            if !ear.more()? { break }
+        }
+        let _ = d.finish(mut out)?
+    } catch { _ => fail bgit.Refusal { code: "bad-request", message: "the message cannot be unpacked" } }
+    bgit.wire.heard(out)
+}
+
+priv fn sorry(root: str, name: str, why: str) -> str needs { std.sys.Stdio } {
+    let said = bgit.view.harmless(why.replace("${bgit.house.path(root, name)}/", ""))
+    noted("not served ${bgit.house.stem(name)}: $said")
+    "ERR this repository is not served: $said"
+}
+
+priv fn shut_out(root: str, name: str, service: str, why: str) -> Vec<u8> needs { std.sys.Stdio } {
+    let out: Vec<u8> = []
+    bgit.wire.push(mut out, "# service=$service\n")
+    bgit.wire.flush(mut out)
+    bgit.wire.push(mut out, sorry(root, name, why))
+    out
+}
+
+priv fn shown(root: str, name: str, version: u64, service: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal } {
+    try {
+        let repo = bgit.house.open(root, name)?
+        let rules = bgit.rules.read(repo, bgit.rules.around())?
+        if !(if service == bgit.upload.FETCH { rules.fetches } else { rules.pushes }) { fail bgit.Refusal { code: "forbidden", message: "service not enabled: '$service'" } }
+        if service == bgit.upload.PUSH && !rules.closed.is_empty() { fail bgit.Refusal { code: "unsupported", message: rules.closed.clone() } }
+        bgit.upload.advertise(repo, rules, service, bgit.upload.Greeting { version, session: bgit.mark.run().replace("+", "-"), web: true, once: true })?
+    } catch {
+        git.Error.NotARepo => {
+            if service == bgit.upload.FETCH { fail bgit.Refusal { code: "not-found", message: "there is no $name here yet; send to it first" } }
+            bgit.upload.advertise_none(bgit.rules.usual(), version)
+        },
+        bgit.Refusal { code, message } => {
+            if ["not-found", "usage", "forbidden"].any({ w => w == code }) { fail bgit.Refusal { code, message } }
+            shut_out(root, name, service, message)
+        },
+        std.sys.IoError { kind, .. } => shut_out(root, name, service, "the disk refused: ${kind.message()}"),
+        e => shut_out(root, name, service, bgit.wrong(e).message),
+    }
+}
+
+priv fn gave(root: str, name: str, version: u64, mut ear: bgit.wire.Ear, began: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = bgit.house.open(root, name)?
+    let rules = bgit.rules.read(repo, bgit.rules.around())?
+    if !rules.fetches { fail bgit.Refusal { code: "forbidden", message: "service not enabled: 'git-upload-pack'" } }
+    while ear.more()? {}
+    let start = ear.at
+    let first: Option<bgit.upload.Ready> = try bgit.upload.ready(repo, rules, version, mut ear)
+    let r = match move first {
+        .Some(made) => made,
+        .None => {
+            ear.at = start
+            bgit.upload.ready(bgit.house.open(root, name)?, rules, version, mut ear) catch {
+                bgit.Refusal { code, message } => {
+                    if code != "damaged" && code != "unsupported" && code != "failed" { fail bgit.Refusal { code: code.clone(), message: message.clone() } }
+                    let out: Vec<u8> = []
+                    bgit.wire.push(mut out, sorry(root, name, message))
+                    return answered(200, "application/x-git-upload-pack-result", out)?
+                },
+                _ => ?,
+            }
+        },
+    }
+    let bgit.upload.Ready { head, order } = move r
+    answered(200, "application/x-git-upload-pack-result", head)?
+    let .Some(o) = move order else { return }
+    let side = o.band > 0
+    let count = o.list.len()
+    bgit.cli.pour.out(repo, move o) catch { bgit.Refusal { code, message } => {
+        if code == "pipe" { return }
+        noted("failed ${bgit.house.stem(name)}: ${bgit.view.harmless(message)}")
+        if !side { fail bgit.Refusal { code: "broken", message } }
+        let last: Vec<u8> = []
+        bgit.wire.band(mut last, 3, "fatal: ${bgit.view.harmless(message)}\n")
+        bgit.out.put(last)?
+        return
+    } }
+    noted("sent ${bgit.house.stem(name)} $count pieces ${(std.sys.Clock.now() - began) / 1_000_000} ms")
+}
+
+priv fn took(root: str, name: str, mut ear: bgit.wire.Ear, began: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let done = provide { Runner } { bgit.receive.answer(root, name, bgit.rules.around(), mut ear)? }
+    let who = bgit.house.stem(name)
+    if !done.refused.is_empty() { noted("not served $who: ${bgit.view.harmless(done.refused)}") }
+    let refused: u64 = 0
+    let kept: u64 = 0
+    for o in done.outcomes {
+        if o.problem is .Some(_) { refused += 1 }
+        if o.kept is .Some(_) { kept += 1 }
+    }
+    if done.outcomes.len() > 0 { noted("received $who ${done.outcomes.len()} changes, $refused refused, $kept kept ${(std.sys.Clock.now() - began) / 1_000_000} ms") }
+    answered(200, "application/x-git-receive-pack-result", done.reply)?
+}
+
+priv fn looked_over(root: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let around = bgit.rules.around()
+    let n: u64 = 0
+    for e in std.sys.Fs.list(root)? {
+        if !(e.kind is .Dir) || !e.name.ends_with(".git") { continue }
+        let why = try {
+            let _ = bgit.rules.read(git.open_bare(bgit.join(root, e.name))?, around)?
+            ""
+        } catch {
+            bgit.Refusal { code: _, message } => message,
+            std.sys.IoError { kind, .. } => kind.message(),
+            e => bgit.wrong(e).message,
+        }
+        if why.is_empty() { n += 1 } else { noted("not served ${bgit.house.stem(e.name)}: ${bgit.view.harmless(why)}") }
+    }
+    n
+}
+
+priv fn order_of(mut ear: bgit.wire.Ear) -> Vec<str> needs { std.sys.Stdio } fails { bgit.Refusal } {
+    loop {
+        let end = std.bytes.find_byte(ear.buf.view_of(), 0, ear.buf.len(), '\n')
+        if end < ear.buf.len() {
+            let line = std.text.from_utf8_lossy(ear.buf.view_range(0, end))
+            ear.at = end + 1
+            return line.split(" ")
+        }
+        if !ear.more()? { return [] }
+    }
+}
+
+pub fn lend_a_hand(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
+    let calm: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Int, .Term, .Hup])
+    defer if move calm is .Some(w) { std.sys.SignalWatcher.close(move w) ?? () }
+    let ear = bgit.wire.listening()
+    let words = order_of(mut ear) catch { bgit.Refusal { .. } => return 1 }
+    if words.len() < 4 { return 0 }
+    let began = std.sys.Clock.now()
+    let version = bgit.count(words[1], 0)
+    let name = words[3].clone()
+    provide { bgit.mark.Mark.At(bgit.mark.told(std.sys.Env.hostname() ?? "unknown", "${std.sys.Fs.temp_seed(root).1}"), move bgit.mark.none(true), move std.sync.Atomic.new(false)) } {
+        try {
+            if words[0] == "look" {
+                answered(200, "text/plain", "${looked_over(root)?}")?
+                return 0
+            }
+            if words[0] == bgit.upload.FETCH || words[0] == bgit.upload.PUSH {
+                answered(200, "application/x-${words[0]}-advertisement", shown(root, name, version, words[0])?)?
+                return 0
+            }
+            if words[2] == "gzip" { ear = unpacked(mut ear)? }
+            if words[0] == "fetch" { gave(root, name, version, mut ear, began)? } else { took(root, name, mut ear, began)? }
+            0
+        } catch {
+            bgit.Refusal { code, message } => if code == "pipe" || code == "unwritten" || code == "broken" { 1 } else { turned_down(if code == "not-found" { 404 } else if code == "forbidden" { 403 } else { 400 }, code, message) },
+            std.sys.IoError { kind, .. } => {
+                noted("failed: ${kind.message()}")
+                turned_down(500, "failed", "the disk refused: ${kind.message()}")
+            },
+            e => {
+                let r = bgit.wrong(e)
+                turned_down(if r.code == "not-found" { 404 } else { 500 }, r.code, r.message)
+            },
+        }
+    }
+}

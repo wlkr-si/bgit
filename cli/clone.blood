@@ -44,8 +44,7 @@ priv fn folder(path: str) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.I
     if std.sys.Fs.exists(path)? { return }
     let up = std.path.parent(path) ?? ""
     if !up.is_empty() && !std.sys.Fs.exists(up)? { folder(up)? }
-    std.sys.Fs.create_dir(path)?
-    bgit.mark.Mark.adopt(path)
+    bgit.mark.Mark.folder(path, 0o777, .Itself)?
 }
 
 priv fn put(path: str, text: [u8]) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
@@ -67,7 +66,6 @@ priv fn link(from: str, to: str, links: bool) needs { std.sys.Fs, std.sys.FsSys,
     if std.sys.Fs.exists(to)? { return }
     let linked = links && bgit.view.own(from) && try { std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?; true } catch { std.sys.IoError { .. } => false }
     if linked {
-        bgit.mark.Mark.adopt(to)
         if !(std.sys.Fs.lstat(to)?.kind is .File) { fail planted(from) }
         return
     }
@@ -115,13 +113,13 @@ priv fn borrowed(objects: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Ref
 priv fn near(there: git.Repo) -> bgit.fetch.Offer needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     if bgit.cli.fetch.partial(there, bgit.config.local(there), "")? { fail no("that repository is a partial copy, which bgit does not clone; use git for this one") }
     if !(there.object_format()? is .Sha1) { fail no("that repository uses names bgit does not read; use git for this one") }
-    let sick = bgit.names.survey(there, "refs/")?.broken
-    if sick.len() > 0 { fail no("${sick[0]} is broken there, and Git clones nothing while it is") }
+    let all = bgit.names.census(there)?
+    if all.broken.len() > 0 { fail no("${all.broken[0]} is broken there, and Git clones nothing while it is") }
     let o = bgit.fetch.Offer { head_id: bgit.names.read(there, "HEAD")?, ..bgit.fetch.Offer.new() }
     let v = bgit.vault.open(there.objects_dir())?
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
-    for one in bgit.names.all(there, "refs/")? {
+    for one in all.refs {
         o.refs.push((one.name.clone(), one.id))
         if !one.name.starts_with("refs/tags/") { continue }
         let real: Option<bgit.Id> = try bgit.names.peel(v, mut r, one.id, 0)
@@ -183,22 +181,6 @@ priv fn configured(text: str, edits: Vec<bgit.config.Edit>) -> Vec<u8> fails { b
     out
 }
 
-priv fn renewed(path: str, text: [u8]) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    bgit.lock.replace(path, text)?
-    bgit.mark.Mark.adopt(path)
-}
-
-priv fn ours(dir: str) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
-    bgit.mark.Mark.adopt(dir)
-    if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { return }
-    for e in std.sys.Fs.list(dir)? { ours("$dir/${e.name}")? }
-}
-
-priv fn moved(p: Plan, repo: git.Repo, who: str, move change: bgit.refs.Change) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    bgit.refs.move_all(repo, who, [change])?
-    for name in ["HEAD", "refs", "logs"] { if std.sys.Fs.exists("${p.git_dir}/$name")? { ours("${p.git_dir}/$name")? } }
-}
-
 priv fn spoken(url: str) -> str {
     let s = url.clone()
     let scheme = s.find("://") ?? s.len()
@@ -240,8 +222,6 @@ priv struct Take {
     id: bgit.Id
     to: str
 }
-
-priv fn by_tag(p: Plan, o: bgit.fetch.Offer) -> bool { !p.branch.is_empty() && o.find("refs/heads/${p.branch}").is_none() && o.find("refs/tags/${p.branch}").is_some() }
 
 priv fn guessed(o: bgit.fetch.Offer, usual: str) -> str {
     if !o.head.is_empty() { return o.head.clone() }
@@ -292,14 +272,16 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
     let born = bgit.ledger.absent(p.dir)
     for one in bgit.ledger.absent(p.git_dir) { if !born.contains(one) { born.push(one.clone()) } }
     if !std.sys.Fs.exists(p.dir)? { folder(p.dir)? }
-    if !std.sys.Fs.exists(p.git_dir)? { folder(p.git_dir)? }
+    let up = std.path.parent(p.git_dir) ?? "/"
+    if !std.sys.Fs.exists(up)? { folder(up)? }
+    bgit.mark.Mark.folder(p.git_dir, 0o777, if std.sys.Fs.exists(p.git_dir)? { .Inside } else { .Whole })?
     if !p.quiet { std.sys.Stdio.eprintln("Cloning into${if p.bare { " bare repository" } else { "" }} '${std.text.from_utf8_lossy(bgit.wire.clean(p.named))}'...") }
-    let _ = bgit.house.build(p.git_dir, bgit.house.Plot { bare: p.bare, branch: p.start[11..p.start.len()].clone(), template: p.template.clone(), hold: true })?
+    let _ = bgit.house.build(p.git_dir, bgit.house.Plot { bare: p.bare, branch: p.start[11..p.start.len()].clone(), template: p.template.clone() })?
     if !p.apart.is_empty() { put("${p.dir}/.git", "gitdir: ${p.git_dir}\n")? }
     let config = "${p.git_dir}/config"
     let early = settings_given(p.set)?
     for one in p.nested { early.push(.Add { head: "submodule", sub: "", key: "active", value: one.clone() }) }
-    if early.len() > 0 { renewed(config, configured(bgit.disk.text(config)? ?? "", early)?)? }
+    if early.len() > 0 { bgit.lock.replace(config, configured(bgit.disk.text(config)? ?? "", early)?)? }
     let repo = if p.bare { git.open_bare(p.git_dir)? } else { git.open(p.dir)? }
     let settings = bgit.config.all(repo)
     bgit.config.trouble(settings, true)?
@@ -363,7 +345,6 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
             }
             let w = bgit.fetch.Want { ids, names, depth: p.depth, since: p.since.clone(), apart: p.without.clone(), quiet: !p.loud, tags: p.tags && p.single && p.revision.is_empty(), options }
             let (path, fd) = bgit.fetch.draft(repo)?
-            bgit.mark.Mark.adopt(path)
             defer std.sys.Fs.close_quiet(move fd)
             defer std.sys.Fs.remove(path) ?? ()
             let got = bgit.cli.deal.bring(mut road, o, w, v, repo.common_dir, base, fd, 0) catch { bgit.Refusal { code, message } => {
@@ -374,8 +355,6 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
             if got.bytes == 0 { fail bgit.Refusal { code: "failed", message: "the server sent nothing" } }
             let landed = bgit.cli.deal.landed(repo, path, fd, v, std.sys.Env.hostname() ?? "unknown", 0, p.loud)?
             keep = landed.keep.clone()
-            let stem = if keep.is_empty() { "" } else { keep[0..keep.len() - 5].clone() }
-            for tail in ["pack", "rev", "idx", "keep"] { if !stem.is_empty() { bgit.mark.Mark.adopt("$stem.$tail") } }
             if !road.finished() { fail bgit.Refusal { code: "failed", message: "the other side ended with an error, so nothing was cloned; what it said is above" } }
             for one in got.named { o.settle(one.0, one.1) }
             for id in got.shut { cuts.push(id) }
@@ -414,10 +393,7 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
     if p.revision.is_empty() { mapped(o, all, if p.single { if picked.is_empty() { "-" } else { picked.clone() } } else { "" }, mut takes) }
     if p.revision.is_empty() && p.single && picked.starts_with("refs/tags/") && !p.mirror { takes.push(Take { from: picked.clone(), id: o.find(picked) ?? bgit.NONE, to: picked.clone() }) }
     let cold = takes.len() == 0 && start.is_none()
-    if by_tag(p, o) && p.mirror {
-        for x in o.refs { if x.0.starts_with("refs/tags/") { fail fatal("multiple updates for ref '${x.0}' not allowed") } }
-    }
-    if (p.tags || (by_tag(p, o) && !p.single)) && p.revision.is_empty() && !p.mirror {
+    if (p.tags || (!p.branch.is_empty() && !p.single)) && p.revision.is_empty() && !p.mirror {
         for x in o.refs {
             if !x.0.starts_with("refs/tags/") || (p.single && (!v.has(x.1) || x.0 == picked)) { continue }
             takes.push(Take { from: x.0.clone(), id: x.1, to: x.0.clone() })
@@ -434,11 +410,11 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
             fail fatal("remote did not send all necessary objects")
         }
     }
-    if cuts.len() > 0 {
-        bgit.cli.settle.shallow(repo, cuts)?
-        bgit.mark.Mark.adopt("${p.git_dir}/shallow")
-    }
+    if cuts.len() > 0 { bgit.cli.settle.shallow(repo, cuts)? }
     if p.local.is_some() && !p.quiet && !cold { std.sys.Stdio.eprintln("done.") }
+    if !p.branch.is_empty() && p.mirror {
+        for x in o.refs { if x.0.starts_with("refs/tags/") && (!p.single || x.0 == picked) { fail fatal("multiple updates for ref '${x.0}' not allowed") } }
+    }
     let plain: Vec<Take> = []
     for t in takes {
         if t.to.starts_with("refs/heads/") && bgit.names.tip(v, mut r, t.id, t.from)?.is_none() { fail fatal("cannot update ref '${t.to}': trying to write non-commit object ${t.id.hex()} to branch '${t.to}'") }
@@ -460,7 +436,7 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
         lines.push(.Put { head: "branch", sub: branch.clone(), key: "merge", value: "refs/heads/$branch" })
         if bgit.cli.switch.rebasing(settings, p.origin)? { lines.push(.Put { head: "branch", sub: branch.clone(), key: "rebase", value: "true" }) }
     }
-    renewed(config, configured(bgit.disk.text(config)? ?? "", lines)?)?
+    bgit.lock.replace(config, configured(bgit.disk.text(config)? ?? "", lines)?)?
     let who = bgit.cli.commit.teller(repo)?
     let about = "clone: from ${bgit.remote.plain_url(p.url)}"
     if cold && (!p.quiet || o.refs.len() > 0) { std.sys.Stdio.eprintln("warning: You appear to have cloned an empty repository.") }
@@ -468,7 +444,7 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
     let to = if theirs.starts_with("refs/heads/") && !p.bare { "refs/remotes/${p.origin}/${theirs[11..theirs.len()]}" } else { "" }
     let unasked = p.single && !p.branch.is_empty() && bgit.cli.pipe.version(settings)? == 2
     if !to.is_empty() && !unasked && takes.any({ t => t.to == to }) {
-        moved(p, repo, who, move bgit.refs.Change { name: "refs/remotes/${p.origin}/HEAD", aim: to, new: o.find(theirs), itself: true, about: about.clone() })?
+        bgit.refs.move_all(repo, who, [bgit.refs.Change { name: "refs/remotes/${p.origin}/HEAD", aim: to, new: o.find(theirs), itself: true, about: about.clone() }])?
     }
     let tree: Option<bgit.Id> = .None
     if start is .Some(id) {
@@ -476,13 +452,13 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
         if commit != id { std.sys.Stdio.eprintln("warning: ${if !p.revision.is_empty() { p.revision.clone() } else { picked.clone() }} ${id.hex()} is not a commit!") }
         tree = .Some(commit)
         if branch.is_empty() {
-            moved(p, repo, who, move bgit.refs.Change { name: "HEAD", new: .Some(commit), itself: true, about: about.clone(), quiet: p.bare })?
+            bgit.refs.move_all(repo, who, [bgit.refs.Change { name: "HEAD", new: .Some(commit), itself: true, about: about.clone(), quiet: p.bare }])?
         } else {
-            moved(p, repo, who, move bgit.refs.Change { name: "HEAD", aim: "refs/heads/$branch", itself: true, quiet: true })?
-            if !p.bare { moved(p, repo, who, move bgit.refs.Change { name: "refs/heads/$branch", old: .Some(.None), new: .Some(commit), about })? }
+            bgit.refs.move_all(repo, who, [bgit.refs.Change { name: "HEAD", aim: "refs/heads/$branch", itself: true, quiet: true }])?
+            if !p.bare { bgit.refs.move_all(repo, who, [bgit.refs.Change { name: "refs/heads/$branch", old: .Some(.None), new: .Some(commit), about }])? }
         }
     } else {
-        moved(p, repo, who, move bgit.refs.Change { name: "HEAD", aim: "refs/heads/$branch", itself: true, quiet: true })?
+        bgit.refs.move_all(repo, who, [bgit.refs.Change { name: "HEAD", aim: "refs/heads/$branch", itself: true, quiet: true }])?
         if !cold && p.files { std.sys.Stdio.eprintln("warning: remote HEAD refers to nonexistent ref, unable to checkout") }
     }
     bgit.shelf.durable(p.git_dir)?
@@ -536,7 +512,7 @@ priv fn wants(p: Plan, o: bgit.fetch.Offer, all: Vec<bgit.refspec.Rule>, usual: 
     }
     mapped(o, all, only, mut out)
     if p.single && only.starts_with("refs/tags/") { if o.find(only) is .Some(id) { out.push(Take { from: only.clone(), id, to: only.clone() }) } }
-    if (p.tags || by_tag(p, o)) && !p.single { for x in o.refs { if x.0.starts_with("refs/tags/") { out.push(Take { from: x.0.clone(), id: x.1, to: x.0.clone() }) } } }
+    if (p.tags || !p.branch.is_empty()) && !p.single { for x in o.refs { if x.0.starts_with("refs/tags/") { out.push(Take { from: x.0.clone(), id: x.1, to: x.0.clone() }) } } }
     if p.branch.is_empty() && o.head_id is .Some(id) { out.push(Take { from: "HEAD", id, to: "" }) }
     out
 }
