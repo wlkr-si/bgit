@@ -66,6 +66,9 @@ Git 2.56 on Linux and Apple's Git 2.54 on a Mac worked beside bgit, on made-up r
 | A power cut on Linux, by replaying only what each command had flushed, 48 commands | After the repairs, everything said to be done was there, except the last reflog line |
 | The server for an hour with mixed programs, 10 restarts and 6 kills | All 3,943 confirmed versions there |
 | Files, addresses and branches made to do harm | 221 checks safe, none unsafe |
+| 10,000 repositories with one file under `.git` damaged, 29 reading commands on each | 290,000 answers: 1 differed from Git's without a word, and nothing crashed. The version before that work gave 3,212 such answers, 274 of them crashes |
+| The same with one of 31 writing commands on each of 9,903 repositories | In 72 bgit went on where Git stops or warns, or stopped after it had begun; each kind is a file the command does not need, a commit that was made and said so, or an index that was only refreshed |
+| `gc` in 4,653 such repositories | It packed 2,947 and refused 1,706. Every piece that could be read before could be read after, with the same content |
 | 7,500 damaged or odd packs | What Git took, bgit took with the same content or refused. Two that Git refuses were taken, and are now refused |
 
 **Is the output the same?**
@@ -119,19 +122,17 @@ The 250,000 are three rounds of that review, on three earlier builds, of `log`, 
 
 ## Known differences
 
-Refusals are bgit's own words and exit codes. A few have the wrong words: `restore` and `blame` say there is no such file when you give its full path, and `diff` with the id of Git's empty tree says that a saved piece is missing. What it refuses is in the [README](../README.md#what-it-leaves-out). Here is where it goes on and does something else than Git 2.56.
+Refusals are bgit's own words and exit codes. What it refuses is in the [README](../README.md#what-it-leaves-out). Here is where it goes on and does something else than Git 2.56.
 
 **What is printed**
 
 - Language: bgit speaks English, as Git does in the C locale. On Linux Git translates its words, relative dates and the names of months and days, and bgit does not, so `%a`, `%A`, `%b`, `%B`, `%h`, `%p` and `%r` in a date can differ too. Apple's Git is always English.
 - `show A...B`, for two versions with no history in common, prints every commit of both. Git prints only the two.
 - With a path, an excluded version and commit dates that run backwards, `log` and `rev-list` can list a commit more or fewer: 4 of 12,800 random ranges.
-- A damaged commit, with a date before 1970 or a broken author line, can be printed with other dates.
 - A file that `.gitattributes` marks `-diff` or `binary` can be shown as renamed where Git does not, when only its line ends changed from CRLF to LF.
 - C# hunk headings can differ on rare characters, such as superscript digits.
 - Color can differ in three rare places: a blank line added at the end of a file can be marked as a mistake, and a hunk heading that starts with a no-break space, or ends in a carriage return and a vertical tab, can be colored a little differently.
 - `gc` says what it packed.
-- `status -z --long` answers, where Git refuses the pair. Git also stops at a color it does not know in your settings, or at `-c .a=1`, where bgit goes on if the command does not need it.
 - What a push says while it packs: which deltas are chosen differs, so `Compressing objects`, the sizes and `Total` can have other numbers. `Updating files` is not drawn during a `clone`.
 - When a server will not answer, or the network fails, `curl`'s own words come before bgit's, and they are not always the ones Git's library gives.
 - `GIT_TRACE_CURL`, `GIT_CURL_VERBOSE` and the `trace2` traces print nothing. `GIT_TRACE_PACKET` and `GIT_TRACE_PACKFILE` work.
@@ -157,7 +158,9 @@ Refusals are bgit's own words and exit codes. A few have the wrong words: `resto
 - `gc` never removes anything, and packs what nothing points to as well.
 - When an ignore or attributes list is there but cannot be read, commands that would store or write by it refuse. Git often warns and goes on. `log` and `show` go on and say nothing.
 - Where `/bin/sh` is dash, as on Debian and Ubuntu, Ctrl-C while an editor that ignores it is open makes `commit` stop and say that nothing was committed. Git goes on when the editor closes. In `vim` Ctrl-C works as it does with Git.
-- A hook that is not executable is skipped, as in Git, but without Git's hint.
+- The list of untracked files and the table of offsets that Git can keep in the index only save time. bgit leaves them out when it writes the index, and Git makes them again.
+- `core.compression` and `core.fsync` change nothing: bgit compresses in one way and always waits for the disk.
+- Git warns about line endings also for a file written in the same second as the index. bgit does so only when the file is newer.
 - On a Mac, `restore` keeps the folder's spelling of a name, `Foo` for a saved `foo`. Git also changes the spelling.
 - Where a link stands in a submodule's place, `status` answers and Git stops.
 - With a failing disk or an unreadable `HEAD`, a command can say that nothing was changed after its work was done. Nothing was broken in 7,056 such runs, and none said it had worked when it had not.

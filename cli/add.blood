@@ -18,6 +18,7 @@ pub fn take(repo: git.Repo) -> Desk needs { std.sys.Fs, std.sys.Env, bgit.mark.M
     let lock = bgit.lock.take("${repo.git_dir}/index")?
     errdefer lock.drop()
     let d = desk(repo)?
+    bgit.attrs.judged(repo.root, d.index, bgit.attrs.habits(repo))?
     let sparse = bgit.state.returning(bgit.config.all(repo))
     for i in 0..d.index.entries.len() { if sparse && d.index.entries[i].skipped() && !bgit.state.away(d.index.entries[i], "${repo.root}/${std.text.from_utf8_lossy(d.index.path(i))}", true) { d.index.entries[i].extra = d.index.entries[i].extra & 0xBFFF } }
     d.lock = .Some(move lock)
@@ -87,8 +88,9 @@ pub fn update(repo: git.Repo, v: bgit.vault.Vault, mut d: Desk) needs { std.sys.
         last.push_bytes(d.index.path(i))
         if standing(repo.root, last)? { paths.push(last.clone()) } else { gone.push(last.clone()) }
     }
-    let _ = bgit.stage.redate(repo.root, mut d.index, bgit.stage.seen(d.index, found))
-    if paths.len() > 0 || gone.len() > 0 { put(repo, v, mut d, paths, gone)? }
+    let dated = bgit.stage.seen(d.index, found)
+    let _ = bgit.stage.redate(repo.root, mut d.index, dated)
+    if paths.len() + gone.len() + dated.len() > 0 { put(repo, v, mut d, paths, gone, dated)? }
 }
 
 priv fn bytes(s: str) -> Vec<u8> {
@@ -97,19 +99,19 @@ priv fn bytes(s: str) -> Vec<u8> {
     out
 }
 
-pub fn edits(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, paths: Vec<Vec<u8>>, gone: Vec<Vec<u8>>) -> Vec<bgit.stage.Edit> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+pub fn edits(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, paths: Vec<Vec<u8>>, gone: Vec<Vec<u8>>, dated: Vec<bgit.stage.Seen>) -> Vec<bgit.stage.Edit> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let out: Vec<bgit.stage.Edit> = []
     for path in gone { out.push(.Cut { path: path.clone() }) }
     let modes = bgit.config.yes(bgit.config.all(repo), "core", "filemode", true)
-    for fresh in move bgit.stage.gather(repo, v, x, paths, gone)? {
+    for fresh in move bgit.stage.gather(repo, v, x, paths, gone, dated)? {
         if !modes && (fresh.mode >> 12) == 8 { fresh.mode = if x.ours(fresh.path) is .Some(e) && (e.mode >> 12) == 8 { e.mode } else { 0o100644 } }
         out.push(.Put { fresh })
     }
     out
 }
 
-pub fn put(repo: git.Repo, v: bgit.vault.Vault, mut d: Desk, paths: Vec<Vec<u8>>, gone: Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    d.index = bgit.stage.apply(d.index, move edits(repo, v, d.index, paths, gone)?, mut d.cache)
+pub fn put(repo: git.Repo, v: bgit.vault.Vault, mut d: Desk, paths: Vec<Vec<u8>>, gone: Vec<Vec<u8>>, dated: Vec<bgit.stage.Seen>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    d.index = bgit.stage.apply(d.index, move edits(repo, v, d.index, paths, gone, dated)?, mut d.cache)
 }
 
 priv fn folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.lstat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }
@@ -197,7 +199,18 @@ priv fn forced(root: str, x: bgit.index.Index, specs: bgit.spec.Specs) -> Vec<Ve
 
 pub fn shut(repo: git.Repo) -> str { "error: insufficient permission for adding an object to repository database ${if repo.objects_dir() == "${repo.root}/.git/objects" { ".git/objects" } else { repo.objects_dir() }}" }
 
-pub fn advise(set: str, text: str) needs { std.sys.Env, std.sys.Stdio } {
+priv fn worn(set: str, text: str) -> str {
+    let lead = "hint: Disable this message with \"git config set advice."
+    let from = text.find(lead) ?? text.len()
+    if from == text.len() { return text.clone() }
+    let rest: str = text[from + lead.len()..text.len()].clone()
+    if bgit.config.get(set, "advice", std.text.ascii_lower_str(rest.split(" ")[0])).is_none() { return text.clone() }
+    let kept: str = text[0..from].trim().clone()
+    if kept.ends_with("\nhint:") { kept[0..kept.len() - 6].clone() } else { kept }
+}
+
+pub fn advise(set: str, asked: str) needs { std.sys.Env, std.sys.Stdio } {
+    let text = worn(set, asked)
     let want = std.text.ascii_lower_str(bgit.config.get(set, "color", "advice") ?? bgit.config.get(set, "color", "ui") ?? "auto")
     let off = want == "never" || want == "false" || want == "no" || want == "off" || want == "0"
     let on = want == "always" || (!off && std.sys.Stdio.is_tty(2) && (std.sys.Env.var("TERM") ?? "dumb") != "dumb")
@@ -439,6 +452,10 @@ pub fn run(at: bgit.view.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.
     }
     if !only_known { unopened(repo.root, specs) }
     let Swept { dated, paths, gone, had, inner, nested, odd } = sweep(repo, d.index, shared, only_known, specs)?
+    if force && !only_known {
+        for one in forced(repo.root, d.index, specs)? { if had.insert(one.clone()) { paths.push(one.clone()) } }
+        paths.sort_by { a, b => std.bytes.cmp(a, b) }
+    }
     let far = if broad { Kept { loose: [], known: [] } } else { within_reach(repo, d.index, mut paths, mut gone)? }
     let rules = bgit.sparse.read(repo)?
     let sparse = bgit.state.returning(bgit.config.all(repo))
@@ -449,7 +466,6 @@ pub fn run(at: bgit.view.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.
         gone = []
     }
     if intent { paths.retain { p => d.index.find(p).is_none() } }
-    if force && !only_known { for one in forced(repo.root, d.index, specs)? { if had.insert(one.clone()) { paths.push(one.clone()) } } }
     if shared.compose && paths.any({ p => bgit.state.apart(p) && d.index.find(p).is_none() }) { fail bgit.Refusal { code: "unsupported", message: "a new file name is spelled with separate accent marks, which Git joins into one letter; nothing was staged, use git for this one" } }
     let ignored: Vec<str> = []
     let unknown: Vec<str> = []
@@ -466,6 +482,7 @@ pub fn run(at: bgit.view.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.
                     break
                 }
             }
+            if far.loose.any({ name => one.has(name) }) { continue }
             if beyond_it && !near {
                 passed.push(words[n].clone())
                 continue
@@ -542,8 +559,8 @@ pub fn run(at: bgit.view.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.
         let touched = bgit.stage.redate(repo.root, mut d.index, dated)
         let only_dates = asked.has("--refresh")
         if intent { bgit.stow.loose(repo, [bgit.stow.Item { kind: bgit.vault.BLOB, id: bgit.Id.hash_of("blob", []), data: [] }])? }
-        if intent { d.index = bgit.stage.apply(d.index, move promised(repo, paths, gone)?, mut d.cache) } else if !only_dates && (paths.len() > 0 || gone.len() > 0) {
-            put(repo, v, mut d, paths, gone) catch { std.sys.IoError { kind, path } => {
+        if intent { d.index = bgit.stage.apply(d.index, move promised(repo, paths, gone)?, mut d.cache) } else if !only_dates && paths.len() + gone.len() + dated.len() > 0 {
+            put(repo, v, mut d, paths, gone, dated) catch { std.sys.IoError { kind, path } => {
                 if !(kind is .Denied) || paths.len() != 1 || !path.starts_with(repo.objects_dir()) { fail std.sys.IoError { kind, path: path.clone() } }
                 let name = std.text.from_utf8_lossy(paths[0])
                 fail bgit.Refusal { code: "fatal", message: "${shut(repo)}\nerror: $name: failed to insert into database\nerror: unable to index file '$name'\nfatal: ${if d.index.find(paths[0]).is_some() { "updating" } else { "adding" }} files failed" }

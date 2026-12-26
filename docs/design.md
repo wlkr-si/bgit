@@ -18,13 +18,22 @@ bgit is a library in `core/`, six reading commands in `view/` and the full comma
 
 **A reading command takes only what a table says.** `view/words` lists every flag of `log`, `show`, `diff`, `blame`, `status` and `rev-list`: the values it takes, whether the value may be the next word, whether it may come twice, and which flags exclude each other. The rest is refused before a repository is opened, and so is an empty value. A flag or a pair goes into the table once it has been compared with Git. A name that is neither a version nor clearly a file is refused too, since it may be a way of naming a version that bgit does not know.
 
-**Settings are checked first, against one table.** `settings` lists every setting of Git 2.56 and every `GIT_` variable in its program, and says for each whether it is followed, has no effect on these commands or is refused, for which output, and what it may hold. A setting of one of Git's own sections that is not listed is refused. Git stops at a value it does not accept, such as `push.default=bad`, and so do these commands and `branch`, before they print anything. A setting that belongs to another program is left alone. The lists were made by running Git with and without each one. Any command can ask with `settings.checked(text, scopes)`: `text` is what `config.all` gives, and `scopes` are the words in the third column that apply to this run, with `always` among them. **"nothing" was proved for the six reading commands only.** A command that writes adds a row for each setting that matters to it, with its own scope, before it relies on the table.
+**Settings are checked first, against one table.** `settings` lists every setting of Git 2.56 and every `GIT_` variable in its program, and says for each whether it is followed, has no effect on these commands or is refused, for which output, and what it may hold. A setting of one of Git's own sections that is not listed is refused. Git stops at a value it does not accept, such as `push.default=bad`, and so do these commands and `branch`, before they print anything. A setting that belongs to another program is left alone. The lists were made by running Git with and without each one. A command asks with `settings.checked(text, scopes)`: `text` is what `config.all` gives, and `scopes` are the words in the third column that apply to this run, with `always` among them.
+
+**A command that writes has rows of its own.** What a setting does to the six reading commands says little about `commit`. `WRITING` holds the rows for commands that write, and `settings.writing(verb)` says which scopes a command has. `view/guard.ready` asks for all of them before anything is read or changed, and an option can bring in one more scope, as `--amend` does. These rows were made the same way: every setting and variable with about twelve values each, through both programs, comparing the files, the index, the names, the reflogs, the rest of `.git`, the output and the exit code. A new command that writes gets its rows before it relies on the table.
 
 **A warning is output too.** Where Git warns, bgit prints the same words or refuses. Lines in `.gitattributes` that Git complains about are looked for before anything is printed, which means reading the index and every folder's attributes for commands that show changes. Where Git would write in another language, bgit refuses what is translated.
 
 **Every byte leaves one way.** `out` writes to standard output and turns the first failure into an ending: 128 and a message for a full disk (255 for a single file from `show`, as in Git), and the same signal as Git for a closed pipe. The commands that write ignore a closed pipe, so it never stops one between two changes. In a reading command a failure is never 1, because 1 means that `diff` found a difference.
 
-**Helper files are looked at first.** `shape` checks a commit-graph and a multi-pack-index before a reading command uses the pack. Git complains about a damaged one, so bgit refuses it. A piece that a partial clone does not hold is a refusal too, since Git would fetch it.
+**Everything under `.git` is checked as it is read.** Any of it may be cut short, overwritten or written by something else. A reader looks at a length before it takes the bytes, and has one way to fail: `damaged`, with the name of the file. It never fills in a value of its own, so a name that cannot be read is not the same as no name, and a command says which. A trap on a damaged file is a fault in bgit.
+
+- What an answer rests on is checked before the answer is given: that a list of ids is in order where it was searched, that a pack is the one its index was made for, that the root folder of the last commit is there, that a tag leads to the kind of piece it promises.
+- Where Git stops, bgit stops. Where Git warns and goes on, bgit says the same words or refuses. Where Git goes on with something no Git writes, such as a folder that lists a name twice, bgit refuses. A commit with no author, two authors or a zero byte in it comes out as Git prints it.
+- A check that costs a few instructions is always made. One that would mean reading everything is not: the checksum over the whole index, an unpacked piece against its own name, and the ids inside a commit-graph are left to `git fsck`, as Git leaves them. A loose piece and what a branch or tag names are held against their names.
+- If one copy of a piece is damaged and another is whole, bgit says so and refuses. Git uses the other.
+
+**Helper files are looked at first.** `vault.open` has `shape` check a commit-graph and a multi-pack-index for every command. Git complains about a damaged one, so bgit refuses it. A piece that a partial clone does not hold is a refusal too, since Git would fetch it.
 
 **The pager is started directly.** `pager` waits until there is something to show, then starts the program Git would start, with a shell only when its command needs one, and hands it standard output. An interrupt closes the pipe and waits for the pager before bgit ends. A pager that only the settings of a repository name is refused.
 
@@ -68,6 +77,8 @@ The guess is then proved. The first section starts at a known place, so its chai
 - Of what is stored, bgit removes only what it has just read through in another place. `gc` unpacks every pack whole, checks it against its list and finds each of its pieces in the new pack before the old one goes. `snapshot` removes its oldest copy only if that copy still holds exactly what its list says, enough newer ones have passed the whole check again in the same run, and the newest has been opened again under its own name.
 - Every setting a command needs is read, and what a new branch will follow is worked out, before the first change. "Nothing was changed" is said only when that is so.
 - A piece found on the disk counts as saved only once it has been unpacked and agrees with its name. That is checked before a branch moves to it.
+- **An index keeps its form.** `index` writes version 2, 3 or 4, whichever it found, and a new one as `index.version`, `GIT_INDEX_VERSION` and `feature.manyFiles` ask. The blocks Git may add to save time, such as its list of untracked files, are left out.
+- A file whose date no longer fits its entry is compared, and its new date goes into the index. Where Git writes such a file anew, as in `restore` and `checkout -f`, bgit does too.
 - More than 100 new files go into one pack instead of 100 small files.
 - Every incoming file is unpacked and compared with its name before the first old one goes.
 - A rename takes the locks of both names, `HEAD`, `packed-refs` and the settings before it writes any of them, and puts everything back if the disk fails partway.
@@ -130,6 +141,7 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `cli/host` `cli/pour` `cli/nested` | `upload-pack` and `receive-pack`, sending a pack, submodules |
 | `settings` `config` `tongue` | What the settings say, which values Git accepts, and whether Git would speak another language |
 | `ident` | Whose name goes on a commit |
-| `shape` | Whether the commit-graph and the multi-pack-index are whole |
+| `shape` | What a commit-graph and a multi-pack-index hold, and whether they are whole |
+| `base` `disk` | Ids, refusals and what a damaged file is called, and reading a file that may not be there |
 | `out` `crew` | Standard output, and many workers writing to it in order |
 | `view/pager` `view/words` `view/guard` | The pager, the options, and what kind of repository this is |

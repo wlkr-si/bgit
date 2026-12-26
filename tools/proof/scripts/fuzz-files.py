@@ -106,7 +106,7 @@ for seed in range(seeds):
         _, err = p.communicate()
         code = "timeout"
     counts[pattern] = counts.get(pattern, 0) + 1
-    if code == "timeout" or code < 0 or code > 8 or b"out of memory" in err or b"trap" in err or b"panic" in err:
+    if code == "timeout" or code < 0 or (code > 8 and code != 128) or b"out of memory" in err or b"trap" in err or b"panic" in err:
         lines = err.decode("utf-8", "replace").strip().split("\n")
         bad.append((seed, os.path.relpath(path, repo), " ".join(words), code, lines[0][:200]))
     shutil.rmtree(repo)

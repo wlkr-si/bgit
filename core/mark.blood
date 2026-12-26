@@ -4,6 +4,15 @@ pub struct Made {
     path: str
     dev: u64
     inode: u64
+    extent: Extent = .Itself
+}
+
+@derive(Copy)
+pub enum Extent {
+    Nothing
+    Itself
+    Whole
+    Inside
 }
 
 pub struct Kept {
@@ -14,6 +23,7 @@ pub struct Kept {
 pub shareable service Mark {
     fn run() -> str;
     fn make(path: str, mode: u32) -> std.os.Fd fails { std.sys.IoError };
+    fn folder(path: str, mode: u32, extent: Extent) fails { std.sys.IoError };
     fn settle(from: str, to: str) fails { std.sys.IoError };
     fn shift(from: str, to: str) fails { std.sys.IoError };
     fn adopt(path: str);
@@ -22,6 +32,7 @@ pub shareable service Mark {
     fn rest();
     fn drop(path: str);
     fn halt();
+    fn pass();
     fn deafen(on: bool);
     fn deaf() -> bool;
 }
@@ -36,9 +47,30 @@ priv fn seen(path: str) -> Made needs { std.sys.Fs } {
 priv fn undone(one: Made) -> bool needs { std.sys.Fs } {
     let now = seen(one.path)
     if now.inode == 0 || now.inode != one.inode || now.dev != one.dev { return true }
-    let leaf = one.path[(std.path.parent(one.path) ?? "").len()..one.path.len()]
-    let gone: Option<()> = if leaf.starts_with("/tmp_objdir-") { try std.sys.Fs.remove_tree(one.path) } else { try std.sys.Fs.remove(one.path) }
+    let gone: Option<()> = match one.extent {
+        .Nothing => .None,
+        .Itself => try std.sys.Fs.remove(one.path),
+        .Whole => try std.sys.Fs.remove_tree(one.path),
+        .Inside => try emptied(one.path),
+    }
     gone.is_some()
+}
+
+priv fn emptied(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? }
+    }
+}
+
+priv fn grown(mut k: Kept, path: str, mode: u32, extent: Extent) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if k.over { return false }
+    if !(extent is .Inside) { std.sys.Fs.create_dir_mode(path, mode)? }
+    if extent is .Nothing { return true }
+    let one = seen(path)
+    one.extent = extent
+    k.list.push(one)
+    true
 }
 
 priv fn opened(mut k: Kept, path: str, mode: u32) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -69,6 +101,7 @@ pub layer Mark.At(word: str, move made: std.sync.Mutex<Kept>, move shut: std.syn
             }
         }
     }
+    fn folder(path: str, mode: u32, extent: Extent) fails { std.sys.IoError } { if !made.with({ mut k => grown(mut k, path, mode, extent)? }) { never() } }
     fn settle(from: str, to: str) fails { std.sys.IoError } {
         if !made.with({ mut k => moved(mut k, from, to, false)? }) { never() }
     }
@@ -90,12 +123,27 @@ pub layer Mark.At(word: str, move made: std.sync.Mutex<Kept>, move shut: std.syn
     }
     fn halt() {
         made.with { mut k =>
-            while k.list.try_pop() is .Some(one) { let _ = undone(one) }
+            while k.list.try_pop() is .Some(one) {
+                for _ in 0u64..100u64 {
+                    if undone(one) || one.extent is .Itself { break }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
+            }
             k.over = true
         }
     }
+    fn pass() { if made.with({ mut k => k.over }) { never() } }
     fn deafen(on: bool) { shut.store(on, std.sync.Ordering.Release) }
     fn deaf() -> bool { shut.load(std.sync.Ordering.Acquire) }
+}
+
+pub fn raise(dir: str) needs { std.sys.Fs, Mark } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    let up = std.path.parent(dir) ?? ""
+    if !up.is_empty() { raise(up)? }
+    Mark.folder(dir, 0o777, .Nothing) catch { std.sys.IoError { kind, path } => if !(kind is .Exists) { fail std.sys.IoError { kind, path: path.clone() } } }
+    let above = if up.is_empty() { "." } else { up }
+    if bgit.shelf.flush_dir(above) is .Some(e) && !(e.kind is .Denied) { fail std.sys.IoError { kind: e.kind, path: above.clone() } }
 }
 
 pub fn none() -> std.sync.Mutex<Kept> { std.sync.Mutex.new(Kept { list: [], over: false }) }
