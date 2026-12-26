@@ -174,8 +174,7 @@ priv fn Hunt.find(h: Hunt, mut c: Chase, data: [u8], from: u64, edge: bool, mut 
                 if c.next[i] < at || at == 0 { c.next[i] = h.leaves[c.seeds[i]].scan(data, at) }
                 near = std.num.min(near, c.next[i])
             }
-            if near > data.len() { return .None }
-            if near == data.len() && data[near - 1] == '\n' { return if edge && h.line("", mut col) { .Some((near, near)) } else { .None } }
+            if near > data.len() || (near == data.len() && data[near - 1] == '\n') { break }
         }
         let bol = near
         while bol > at && data[bol - 1] != '\n' { bol -= 1 }
@@ -183,6 +182,7 @@ priv fn Hunt.find(h: Hunt, mut c: Chase, data: [u8], from: u64, edge: bool, mut 
         if h.line(data[bol..eol], mut col) { return .Some((bol, eol)) }
         at = eol + 1
     }
+    if edge && from < data.len() && data[data.len() - 1] == '\n' && h.line("", mut col) { return .Some((data.len(), data.len())) }
     .None
 }
 
@@ -364,16 +364,17 @@ priv fn Hunt.every(h: Hunt, data: [u8]) -> bool {
 
 priv fn Hunt.file(h: Hunt, mut out: Vec<u8>, mut p: Page, data: [u8], path: [u8]) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     p.shown = 0
-    if h.joins is .Some(m) && !hidden(data) && bgit.view.pattern.uneasy(m, data) { fail bgit.view.home.no("${std.text.from_utf8_lossy(path)} holds signs that join letters, which bgit may judge differently at the edge of a word") }
+    if h.joins is .Some(m) && !hidden(data) && (bgit.view.pattern.cracked(data) || bgit.view.pattern.uneasy(m, data)) && h.leaves.any({ one => one.edged && one.doubtful(m, data) }) { fail bgit.view.home.no("${std.text.from_utf8_lossy(path)} has a line with signs that are not text, or that join letters, where bgit may judge the edge of a word differently") }
     if h.cracks && !hidden(data) && bgit.view.pattern.cracked(data) { fail bgit.view.home.no("${std.text.from_utf8_lossy(path)} is not all UTF-8 text, which Git passes over in its own way here") }
     let c = h.chase()
     let col: u64 = 0
-    let flat = h.plain && !h.invert
+    let flat = h.plain && !h.invert && !h.leaves.any({ one => one.perlish() })
     let edge = flat && (h.count || h.listing != 0 || h.quiet || (h.after == 0 && !h.body))
     let hit = h.find(mut c, data, 0, edge, mut col)
     if hit is .Some(_) && h.all && !h.every(data) { hit = .None }
     if hit is .None {
-        if h.listing != 'L' || h.quiet || h.all { return false }
+        if h.listing != 'L' || h.all { return false }
+        if h.quiet { return true }
         if h.binary == 2 && h.binary_file(data, path, mut p)? { return false }
         dye(mut out, h.shades.on, h.shades.name, p.name)
         out.push(if h.nul { 0 } else { '\n' })
@@ -429,7 +430,7 @@ priv fn Hunt.file(h: Hunt, mut out: Vec<u8>, mut p: Page, data: [u8], path: [u8]
                 if open {
                     let peek = at
                     while peek < data.len() && hollow(data[peek..tail(data, peek)]) { peek = tail(data, peek) + 1 }
-                    if peek < data.len() && p.titled(data[peek..tail(data, peek)]) { open = false }
+                    if peek > at && peek >= data.len() { open = false } else if peek < data.len() && p.titled(data[peek..tail(data, peek)]) { open = false }
                 }
                 if open || number <= last + h.after {
                     let spot: u64 = 0
@@ -481,7 +482,7 @@ priv fn Hunt.binary_file(h: Hunt, data: [u8], path: [u8], mut p: Page) -> bool n
     hidden(data)
 }
 
-priv fn trees(v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut l: List, id: bgit.Id, mut path: Vec<u8>, which: bgit.view.paths.Paths, base: u64, tree: u32, depth: Depth) needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn trees(v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut l: List, id: bgit.Id, mut path: Vec<u8>, which: bgit.view.paths.Paths, base: u64, tree: u32, depth: Depth, deeper: bool) needs { std.sys.Fs } fails { bgit.Refusal } {
     r.expect(v, id, bgit.vault.TREE)?
     let raw = std.mem.take(mut r.data)
     let at: u64 = 0
@@ -495,8 +496,10 @@ priv fn trees(v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut l: List, id: bg
         if bgit.compare.is_tree(row.mode) {
             if which.may(path.view_range(base, path.len())) || which.has(path.view_range(base, path.len())) {
                 path.push('/')
-                trees(v, mut r, mut l, to, mut path, which, base, tree, depth)?
+                trees(v, mut r, mut l, to, mut path, which, base, tree, depth, deeper)?
             }
+        } else if (row.mode >> 12) == 14 && deeper && which.has(path.view_range(base, path.len())) {
+            fail bgit.view.home.no("submodule.recurse is set and there is a submodule here, which bgit grep does not look into")
         } else if (row.mode >> 12) == 8 {
             if which.has(path.view_range(base, path.len())) && depth.fits(which, path.view_range(base, path.len())) { l.add(path.view_range(base, path.len()), to, tree) }
         }
@@ -645,7 +648,8 @@ pub fn run(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sy
     let cached = g.has("--cached")
     let loose = g.has("--untracked")
     let bare = alone || g.flags.any({ f => f.name == "--index" && f.off })
-    if g.has("--textconv") || g.has("--exclude-standard") || (loose && bare) { fail bgit.Refusal { code: "usage", message: "bgit grep does not know --textconv, --exclude-standard or --untracked with --no-index yet; use git for this one" } }
+    if g.has("--textconv") || g.has("--exclude-standard") { fail bgit.Refusal { code: "usage", message: "bgit grep does not know --textconv, --exclude-standard or --untracked with --no-index yet; use git for this one" } }
+    if bare && loose { fail die("options '--no-index' and '--untracked' cannot be used together") }
     if loose && cached { fail die("options '--untracked' and '--cached' cannot be used together") }
     if bare && cached { fail die("options '--no-index' and '--cached' cannot be used together") }
     let how: bgit.view.pattern.Manner = .Basic
@@ -663,6 +667,7 @@ pub fn run(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sy
         if l.key == "match" || l.key == "matchcontext" { h.shades.match_near = bgit.tint.named(l.section, l.key, l.value, l.bare)? }
         if l.key == "match" || l.key == "matchselected" { h.shades.match_line = bgit.tint.named(l.section, l.key, l.value, l.bare)? }
     }
+    if h.all && h.invert { fail bgit.view.opts.clash("grep", "--all-match", "-v") }
     if h.title && h.body { fail bgit.view.opts.clash("grep", "-p", "-W") }
     let full = bgit.config.yes(cfg, "grep", "fullname", false)
     let deep: Option<u64> = .None
@@ -705,6 +710,10 @@ pub fn run(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sy
                 while at <= body.len() {
                     let end = std.bytes.find_byte(body, at, body.len(), '\n')
                     let one = body.view_range(at, end).to_vec()
+                    if f.name == "-f" && one.len() == 0 {
+                        at = end + 1
+                        continue
+                    }
                     if f.name == "-f" && one.len() > 0 && one[one.len() - 1] == '\r' { fail bgit.view.home.no("a pattern file with Windows line ends is something bgit does not read") }
                     terms.push(bgit.view.opts.Flag { name: "-e", value: "${texts.len()}", given: true, off: false })
                     texts.push(move one)
@@ -745,7 +754,7 @@ pub fn run(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sy
     for t in texts { h.leaves.push(bgit.view.pattern.Pattern.make(t, how, fold, tongue)?) }
     let b = Build { words: move terms, at: 0 }
     if h.leaves.any({ one => one.edged }) { h.joins = .Some(bgit.view.pattern.joiners()?) }
-    h.cracks = h.leaves.any({ one => one.greedy || one.edged })
+    h.cracks = h.leaves.any({ one => one.greedy })
     let late: Option<bgit.Refusal> = .None
     try { h.settle(mut b)? } catch { bgit.Refusal { code, message } => { late = .Some(bgit.Refusal { code, message }) } }
     if h.invert { h.only = false }
@@ -756,6 +765,7 @@ pub fn run(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sy
     let words: Vec<str> = []
     if bare {
         let k = i
+        if g.dash.is_some() && dash > i { fail die("--no-index or --untracked cannot be used with revs") }
         while k < g.words.len() {
             words.push(g.words[k].clone())
             if g.dash.is_none() || k < dash { if g.words[k].starts_with("-") || (!bgit.view.parse.wild(g.words[k]) && !bgit.view.parse.on_disk(d.home, g.words[k])) { fail bgit.view.home.stop(128, "fatal: ${g.words[k]}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.\n") } }
@@ -768,7 +778,7 @@ pub fn run(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sy
         found.sort_by({ a, b => std.bytes.cmp(a, b) })
         let depth = Depth { most: deep }
         for one in found { if depth.fits(which, one) { list.add(one, bgit.NONE, 0) } }
-        return search(h, d, list, .None, full, threads, mut out)?
+        return search(h, d, list, .None, full, threads, [], mut out)?
     }
     let light = i < g.words.len() && dash > i
     if !light {
@@ -811,9 +821,9 @@ pub fn run(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sy
         }
         list.trees.push("${rev.0}:")
         let path: Vec<u8> = []
-        trees(v, mut d.find.r, mut list, rev.1, mut path, which, 0, n, Depth { most: deep })?
+        trees(v, mut d.find.r, mut list, rev.1, mut path, which, 0, n, Depth { most: deep }, bgit.config.yes(d.home.text, "submodule", "recurse", false))?
     }
-    search(h, d, list, .Some(v), full, threads, mut out)?
+    search(h, d, list, .Some(v), full, threads, [], mut out)?
 }
 
 priv fn folder(h: Hunt, mut d: bgit.view.ask.Desk, mut list: List, which: bgit.view.paths.Paths, cached: bool, loose: bool, deep: Option<u64>, full: bool, threads: Option<u64>, mut out: Vec<u8>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
@@ -821,6 +831,8 @@ priv fn folder(h: Hunt, mut d: bgit.view.ask.Desk, mut list: List, which: bgit.v
     let x = bgit.index.read_at(d.home.index)?
     let depth = Depth { most: deep }
     let stored = cached
+    let deeper = bgit.config.yes(d.home.text, "submodule", "recurse", false)
+    let back = bgit.state.returning(d.home.text)
     let lead = which.lead()
     let i = if lead.len() == 0 { 0 } else { x.floor(lead) }
     while i < x.entries.len() {
@@ -828,11 +840,12 @@ priv fn folder(h: Hunt, mut d: bgit.view.ask.Desk, mut list: List, which: bgit.v
         let path = x.path(i)
         i += 1
         if lead.len() > 0 && !path.starts_with(lead) { break }
-        if (e.mode >> 12) != 8 || e.skipped() { continue }
-        if cached && e.promised() { continue }
+        if (e.mode >> 12) == 14 && deeper && which.has(path) { fail bgit.view.home.no("submodule.recurse is set and there is a submodule here, which bgit grep does not look into") }
+        if (e.mode >> 12) != 8 || (!cached && e.skipped() && !back) { continue }
+        if e.promised() && (cached || e.assumed()) { continue }
         if i > 1 && e.stage() > 0 && x.path(i - 2).eq(path) && x.entries[i - 2].stage() > 0 { if !cached { continue } }
         if !which.has(path) || !depth.fits(which, path) { continue }
-        let blob = cached || (e.assumed() && !e.promised())
+        let blob = cached || e.assumed()
         if blob { stored = true }
         list.add(path, if blob { e.id } else { bgit.NONE }, 0)
     }
@@ -845,10 +858,11 @@ priv fn folder(h: Hunt, mut d: bgit.view.ask.Desk, mut list: List, which: bgit.v
         list.items.sort_by({ a, b => std.bytes.cmp(text.view_range(a.from, a.to), text.view_range(b.from, b.to)) })
         list.paths = move text
     }
-    if !stored { return search(h, d, list, .None, full, threads, mut out)? }
+    if !stored && !x.entries.any({ e => e.skipped() }) { return search(h, d, list, .None, full, threads, [], mut out)? }
     let v = d.vault()?
     defer bgit.vault.close(move v)
-    search(h, d, list, .Some(v), full, threads, mut out)?
+    let spare = d.spare(v, x)?
+    search(h, d, list, .Some(v), full, threads, spare, mut out)?
 }
 
 priv fn load(mut to: std.bytes.Bytes, path: [u8]) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -868,11 +882,12 @@ priv fn load(mut to: std.bytes.Bytes, path: [u8]) -> bool needs { std.sys.Fs } f
     } }
 }
 
-priv fn search(h: Hunt, d: bgit.view.ask.Desk, l: List, v: Option<view bgit.vault.Vault>, full: bool, threads: Option<u64>, mut out: Vec<u8>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+priv fn search(h: Hunt, d: bgit.view.ask.Desk, l: List, v: Option<view bgit.vault.Vault>, full: bool, threads: Option<u64>, spare: Vec<(Vec<u8>, Vec<u8>)>, mut out: Vec<u8>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     bgit.view.ask.spill(mut out)?
     let quote = bgit.config.yes(d.home.text, "core", "quotepath", true)
     let habits = if d.home.repo.git_dir.is_empty() { bgit.attrs.Habits {} } else { bgit.attrs.habits(d.home.repo) }
     habits.careful = true
+    habits.spare = spare.clone()
     let prefix = if full { "" } else { d.home.repo.prefix.clone() }
     let root = d.home.repo.root.clone()
     let width = std.tasks.Tasks.width()

@@ -14,6 +14,7 @@ pub struct Pattern {
     pub empty: bool
     pub edged: bool = false
     pub greedy: bool = false
+    pub relaxed: Option<regex.Matcher> = .None
 }
 
 @derive(Copy)
@@ -46,7 +47,7 @@ priv struct Spell {
     sorted: bool
     field: bool
     whole: bool
-    edged: bool = false
+    loose: bool = false
 }
 
 priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
@@ -260,7 +261,7 @@ priv fn Spell.told(s: Spell, d: [u8], wide: bool) -> str fails { bgit.Refusal } 
             } else if n == 's' || n == 'S' {
                 out.push_str("[${if n == 'S' { "^" } else { "" }}${s.gaps(n == 'S')}]")
             } else if n == 'b' || n == 'B' || n == '<' || n == '>' || n == '`' || n == '\'' {
-                if n == '<' && firm(d, i + 2, wide) { out.push_str("\\b(?!\\W)") } else if n == '>' { out.push_str("\\b(?!\\w)") } else if n == 'b' { out.push_str("\\b") } else { fail no("\\${std.text.from_utf8_lossy([n])}") }
+                if s.loose && (n == '<' || n == '>' || n == 'b') { } else if n == '<' && firm(d, i + 2, wide) { out.push_str("\\b(?!\\W)") } else if n == '>' { out.push_str("\\b(?!\\w)") } else if n == 'b' { out.push_str("\\b") } else { fail no("\\${std.text.from_utf8_lossy([n])}") }
                 fresh = false
                 again = false
                 i += 2
@@ -303,13 +304,13 @@ priv fn Spell.told(s: Spell, d: [u8], wide: bool) -> str fails { bgit.Refusal } 
         } else if mark == '^' {
             if wide && !fresh { fail no("a ^ that is not at the start") }
             if wide && i < d.len() && (d[i] == '^' || d[i] == '*' || d[i] == '+' || d[i] == '?' || d[i] == '{') { fail no("a repeat of ^") }
-            out.push_str(if s.field { "(?m:^)" } else { "^" })
+            out.push_str(if s.field { "(?:\\A|\\n)" } else { "^" })
             again = false
             fresh = false
             begun = true
         } else if mark == '$' {
             if wide && i < d.len() && d[i] != ')' && d[i] != '|' { fail no("a $$ that is not at the end") }
-            out.push_str(if s.field { "(?m:$)" } else { "$" })
+            out.push_str(if s.field { "(?:\\n|\\z)" } else { "$" })
             again = false
             fresh = false
         } else if mark == '(' {
@@ -398,18 +399,35 @@ pub fn Pattern.make(text: [u8], how: Manner, fold: bool, t: Tongue) -> Pattern f
     if how is .Perl {
         perlish(text)?
         let made = regex.compile_pcre_with(if t.narrow { "(?-u)$said" } else { said }, regex.PcreOptions { case_insensitive: fold, multi_line: true }) catch { regex.Refused { why, .. } => fail no("'$said' ($why)") }
-        return Pattern { perl: .Some(made), anchored: true, greedy: !t.narrow && said.contains(".*"), ..none }
+        let plain = !said.contains("(?") && !said.contains("?") && !said.contains("^") && !said.contains("$")
+        let guess: Option<regex.Matcher> = if plain { try compiled(if fold { "(?i)$said" } else { said }, t.narrow) } else { .None }
+        return Pattern { field: guess, perl: .Some(made), anchored: said.contains("^"), greedy: !t.narrow && said.contains(".*"), ..none }
     }
     let s = Spell { fold, narrow: t.narrow, sorted: t.sorted, field: false, whole: false }
     let wide = how is .Extended
     let line = compiled(s.told(text, wide)?, t.narrow)?
-    let field: Option<regex.Matcher> = try compiled(Spell { field: true, ..s }.told(text, wide)?, t.narrow)
-    Pattern { line: .Some(line), field, anchored: std.bytes.find_byte(text, 0, text.len(), '^') < text.len(), edged: !t.narrow && ["\\b", "\\<", "\\>"].any({ one => std.bytes.find(text, 0, text.len(), one) < text.len() }), ..none }
+    let edged = !t.narrow && ["\\b", "\\<", "\\>"].any({ one => std.bytes.find(text, 0, text.len(), one) < text.len() })
+    let relaxed: Option<regex.Matcher> = if edged { try compiled(Spell { loose: true, ..s }.told(text, wide)?, t.narrow) } else { .None }
+    let field: Option<regex.Matcher> = try compiled(Spell { field: true, loose: edged, ..s }.told(text, wide)?, t.narrow)
+    Pattern { line: .Some(line), field, anchored: std.bytes.find_byte(text, 0, text.len(), '^') < text.len(), edged, relaxed, ..none }
 }
 
 pub fn joiners() -> regex.Matcher fails { bgit.Refusal } { compiled("[[\\p{M}--\\p{Alphabetic}]\\x{200c}\\x{200d}\\x{203f}\\x{2040}\\x{2054}\\x{fe33}\\x{fe34}\\x{fe4d}-\\x{fe4f}\\x{ff3f}]", false)? }
 
 pub fn uneasy(m: regex.Matcher, data: [u8]) -> bool { data.any({ c => c >= 0xcc }) && m.is_match_bytes_at(data, 0) }
+
+pub fn Pattern.doubtful(p: Pattern, m: regex.Matcher, data: [u8]) -> bool {
+    let .Some(easy) = p.relaxed else { return true }
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        let line = data[at..end]
+        at = end + 1
+        if !line.any({ c => c >= 128 }) || !(cracked(line) || uneasy(m, line)) { continue }
+        if easy.is_match_bytes_at(line, 0) { return true }
+    }
+    false
+}
 
 pub fn cracked(data: [u8]) -> bool { !(try { std.bytes.validate_utf8(data)?; true } catch { std.Malformed { .. } => false }) }
 
@@ -421,8 +439,9 @@ pub fn Pattern.next(p: Pattern, line: [u8], from: u64) -> Option<(u64, u64)> {
     }
     if p.old is .Some(o) { return o.next(line, from) }
     if p.perl is .Some(m) {
-        let .Some(s) = m.find_at(line, from) else { return .None }
-        return .Some((s.lo, s.hi))
+        let skip = if p.anchored { 0 } else { from }
+        let .Some(s) = m.find_at(line[skip..line.len()], from - skip) else { return .None }
+        return .Some((skip + s.lo, skip + s.hi))
     }
     let .Some(m) = p.line else { return .None }
     if from == 0 || p.anchored {
@@ -432,6 +451,8 @@ pub fn Pattern.next(p: Pattern, line: [u8], from: u64) -> Option<(u64, u64)> {
     let .Some(s) = m.find_bytes_at(line[from..line.len()], 0) else { return .None }
     .Some((from + s.lo, from + s.hi))
 }
+
+pub fn Pattern.perlish(p: Pattern) -> bool { p.perl.is_some() }
 
 pub fn Pattern.hits(p: Pattern, line: [u8]) -> bool {
     if p.exact { return p.plain.len() == 0 || std.bytes.find(line, 0, line.len(), p.plain) < line.len() }
@@ -450,8 +471,9 @@ priv fn Pattern.look(p: Pattern, data: [u8], from: u64) -> Option<u64> {
         return if at < data.len() { .Some(at) } else { .None }
     }
     if p.field is .Some(m) {
-        let .Some(s) = m.find_bytes_at(data, from) else { return .None }
-        return .Some(s.lo)
+        let back: u64 = if p.anchored && from > 0 { 1 } else { 0 }
+        let .Some(s) = m.find_bytes_at(data, from - back) else { return .None }
+        return .Some(std.num.max(s.lo, from))
     }
     .Some(from)
 }
