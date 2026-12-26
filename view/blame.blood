@@ -90,27 +90,17 @@ priv fn credit(h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.R
     let p = bgit.pretty.parts(raw)?
     if bgit.pretty.unreadable(p, raw) { fail bgit.Refusal { code: "unsupported", message: "${h.id(v, n).hex()} is written in an encoding bgit does not read; use git for this one" } }
     if p.author.late || p.committer.late { fail bgit.Refusal { code: "unsupported", message: "${h.id(v, n).hex()} has a date too large to hold, where git blame stops or shows another; use git for this one" } }
-    if bgit.when.impossible(p.author.when, .Iso) { fail bgit.Refusal { code: "unsupported", message: "${h.id(v, n).hex()} has a date from before 1970 in its own time zone, where git stops" } }
+    if bgit.when.impossible(p.author.when, .Iso) { fail bgit.Refusal { code: "unsupported", message: "${h.id(v, n).hex()} has a date from before 1970 in its own time zone, where git stops, or a time zone no clock has" } }
     if p.latin != 0 {
         raw = bgit.pretty.from_latin(raw, p.latin)
         p = bgit.pretty.parts(raw)?
     }
-    let name = kept(raw.view_range(p.author.name.a, p.author.name.b))
-    let mail = kept(raw.view_range(p.author.mail.a, p.author.mail.b))
-    let who = kept(raw.view_range(p.committer.name.a, p.committer.name.b))
-    let where_to = kept(raw.view_range(p.committer.mail.a, p.committer.mail.b))
-    if people.find(name.view_of(), mail.view_of()) is .Some(to) {
-        if !to.0.is_empty() { name = kept(to.0) }
-        if !to.1.is_empty() { mail = kept(to.1) }
-    }
-    if people.find(who.view_of(), where_to.view_of()) is .Some(to) {
-        if !to.0.is_empty() { who = kept(to.0) }
-        if !to.1.is_empty() { where_to = kept(to.1) }
-    }
+    let author = first(raw.view_range(0, p.end), people, "\nauthor ")
+    let committer = first(raw.view_range(0, p.end), people, "\ncommitter ")
     let line: Vec<u8> = []
     let at = p.message
-    while at < raw.len() {
-        let end = std.bytes.find_byte(raw.view_of(), at, raw.len(), '\n')
+    while at < p.end {
+        let end = std.bytes.find_byte(raw.view_of(), at, p.end, '\n')
         let blank = !raw.view_range(at, end).any({ c => !bgit.blank(c) })
         if !blank {
             line.push_bytes(raw.view_range(at, end))
@@ -121,9 +111,36 @@ priv fn credit(h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.R
     let id = h.id(v, n)
     if line.len() == 0 { line.push_str("(${id.hex()})") }
     Credit {
-        id, name, mail, when: p.author.when, committer: who, committer_mail: where_to, committed: p.committer.when, subject: line,
-        edge: !root && h.parents(n) == 0, before: .None, far: zone_of(raw, p.author), far_too: zone_of(raw, p.committer),
+        id, name: author.name, mail: author.mail, when: author.when, committer: committer.name, committer_mail: committer.mail, committed: committer.when, subject: line,
+        edge: !root && h.parents(n) == 0, before: .None, far: author.far, far_too: committer.far,
     }
+}
+
+priv struct Known {
+    name: Vec<u8>
+    mail: Vec<u8>
+    when: bgit.when.Moment
+    far: Vec<u8>
+}
+
+priv fn first(raw: [u8], people: bgit.mailmap.Mailmap, word: str) -> Known {
+    let at = std.num.min(std.bytes.find(raw, 0, raw.len(), word) + word.len(), raw.len())
+    let who = bgit.pretty.person(raw, at, std.bytes.find_byte(raw, at, raw.len(), '\n'))
+    if !who.known { return Known { name: kept("(unknown)"), mail: kept("(unknown)"), when: bgit.when.Moment { time: 0, zone: 0 }, far: kept("(unknown)") } }
+    let name = kept(raw[who.name.a..who.name.b])
+    let mail = kept(raw[who.mail.a..who.mail.b])
+    if people.find(name.view_of(), mail.view_of()) is .Some(to) {
+        if !to.0.is_empty() { name = kept(to.0) }
+        if !to.1.is_empty() { mail = kept(to.1) }
+    }
+    Known { name, mail: angled(mail), when: who.when, far: zone_of(raw, who) }
+}
+
+priv fn angled(mail: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = ['<']
+    out.push_bytes(mail)
+    out.push('>')
+    out
 }
 
 priv fn kept(bytes: [u8]) -> Vec<u8> {
@@ -194,7 +211,6 @@ priv fn placed(repo: git.Repo, file: str) -> str needs { std.sys.Fs } fails { bg
 
 pub fn run(at: bgit.view.look.Where, said: bgit.view.words.Read) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let a = read(said, at.set.text)?
-    bgit.shape.sound(at.repo.objects_dir(), at.set.text)?
     let v = bgit.vault.open(at.repo.objects_dir())?
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
@@ -292,8 +308,8 @@ pub fn run(at: bgit.view.look.Where, said: bgit.view.words.Read) -> u8 needs { s
     let long_name: u64 = 0
     let moved = a.names
     let none = Credit {
-        id: bgit.NONE, name: kept("Not Committed Yet"), mail: kept("not.committed.yet"), when: bgit.when.Moment { time: bgit.view.look.now(), zone: bgit.view.look.zone() }, committer: kept("Not Committed Yet"),
-        committer_mail: kept("not.committed.yet"), committed: bgit.when.Moment { time: bgit.view.look.now(), zone: bgit.view.look.zone() }, subject: kept("Version of $file from $file"), edge: false, before: .None,
+        id: bgit.NONE, name: kept("Not Committed Yet"), mail: kept("<not.committed.yet>"), when: bgit.when.Moment { time: bgit.view.look.now(), zone: bgit.view.look.zone() }, committer: kept("Not Committed Yet"),
+        committer_mail: kept("<not.committed.yet>"), committed: bgit.when.Moment { time: bgit.view.look.now(), zone: bgit.view.look.zone() }, subject: kept("Version of $file from $file"), edge: false, before: .None,
     }
     for g in given {
         if g.path != path { moved = true }
@@ -302,7 +318,7 @@ pub fn run(at: bgit.view.look.Where, said: bgit.view.words.Read) -> u8 needs { s
             if !credits.contains(c) {
                 let one = credit(h, v, mut r, people, c, a.root)?
                 digits = std.num.max(digits, v.digits(one.id, digits))
-                longest = std.num.max(longest, wide(if a.email { one.mail } else { one.name }) + (if a.email { 2 } else { 0 }))
+                longest = std.num.max(longest, wide(if a.email { one.mail } else { one.name }))
                 credits.insert(c, move one)
             }
         } else {
@@ -333,15 +349,15 @@ pub fn run(at: bgit.view.look.Where, said: bgit.view.words.Read) -> u8 needs { s
                 if told.insert(key) || a.each {
                     out.push_str("author ")
                     out.push_bytes(c.name)
-                    out.push_str("\nauthor-mail <")
+                    out.push_str("\nauthor-mail ")
                     out.push_bytes(c.mail)
-                    out.push_str(">\nauthor-time ${c.when.time}\nauthor-tz ")
+                    out.push_str("\nauthor-time ${c.when.time}\nauthor-tz ")
                     if c.far.len() > 0 { out.push_bytes(c.far) } else { bgit.when.zone_text(mut out, c.when.zone) }
                     out.push_str("\ncommitter ")
                     out.push_bytes(c.committer)
-                    out.push_str("\ncommitter-mail <")
+                    out.push_str("\ncommitter-mail ")
                     out.push_bytes(c.committer_mail)
-                    out.push_str(">\ncommitter-time ${c.committed.time}\ncommitter-tz ")
+                    out.push_str("\ncommitter-time ${c.committed.time}\ncommitter-tz ")
                     if c.far_too.len() > 0 { out.push_bytes(c.far_too) } else { bgit.when.zone_text(mut out, c.committed.zone) }
                     out.push_str("\nsummary ")
                     out.push_bytes(c.subject)
@@ -377,14 +393,7 @@ pub fn run(at: bgit.view.look.Where, said: bgit.view.words.Read) -> u8 needs { s
                 spaces(mut out, long_name - g.path.len)
             }
             if !a.bare {
-                let who: Vec<u8> = []
-                if a.email {
-                    who.push('<')
-                    who.push_bytes(c.mail)
-                    who.push('>')
-                } else {
-                    who.push_bytes(c.name)
-                }
+                let who = if a.email { c.mail.clone() } else { c.name.clone() }
                 out.push_str(" (")
                 out.push_bytes(who)
                 spaces(mut out, longest - wide(who))
