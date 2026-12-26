@@ -55,6 +55,7 @@ pub struct Plan {
     pub porcelain: bool = false
     pub mute: bool = false
     pub loud: bool = false
+    pub thin: bool = true
     pub hook: bool = true
     pub family: str = ""
     pub program: str = ""
@@ -113,7 +114,7 @@ priv struct Yard {
     names: Vec<str>
 }
 
-priv fn explicit(y: Yard, v: bgit.vault.Vault, mut r: bgit.vault.Reader, spec: bgit.refspec.Rule, shown: str, mut aims: Vec<Aim>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+priv fn explicit(y: Yard, v: bgit.vault.Vault, mut r: bgit.vault.Reader, spec: bgit.refspec.Rule, mut aims: Vec<Aim>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
     let src = ""
     let id = bgit.NONE
     if !spec.from.is_empty() {
@@ -172,7 +173,6 @@ priv fn explicit(y: Yard, v: bgit.vault.Vault, mut r: bgit.vault.Reader, spec: b
     aims[k].new = id
     aims[k].from = if id.is_none() { "(delete)" } else { src }
     aims[k].forced = spec.forced
-    let _ = shown
     true
 }
 
@@ -215,7 +215,6 @@ priv fn spread(y: Yard, p: Plan, mut aims: Vec<Aim>) {
     for i in 0..aims.len() { at.insert(aims[i].name.clone(), i) }
     for one in y.mine {
         let .Some(f) = fit(p.specs, one.name, p.mirror, false) else { continue }
-        if bgit.refspec.barred(p.specs, one.name) { continue }
         let k: u64 = 0
         if at.lookup(f.name) is .Some(i) {
             if aims[i].set { continue }
@@ -237,7 +236,7 @@ priv fn pruned(y: Yard, p: Plan, mut aims: Vec<Aim>) {
     for i in 0..aims.len() {
         if aims[i].set { continue }
         let gone = p.mirror
-        if p.prune { if fit(p.specs, aims[i].name, p.mirror, true) is .Some(f) { if !y.names.contains(f.name) && !bgit.refspec.barred(p.specs, f.name) && !bgit.refspec.barred(p.specs, aims[i].name) { gone = true } } }
+        if p.prune { if fit(p.specs, aims[i].name, p.mirror, true) is .Some(f) { if !y.names.contains(f.name) { gone = true } } }
         if !gone { continue }
         aims[i].set = true
         aims[i].from = "(delete)"
@@ -269,22 +268,19 @@ priv fn with_tags(y: Yard, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut ai
 
 priv fn leased(y: Yard, p: Plan, m: bgit.remote.Remote, v: bgit.vault.Vault, mut r: bgit.vault.Reader, a: Aim) -> Option<(bgit.Id, bool)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     let track = p.lease_rest
-    let hit = false
     for l in p.leases {
         if bgit.refspec.rank(l.name, a.name) == 0 { continue }
         if l.want is .Some(id) { return .Some((id, true)) }
         track = true
-        hit = true
         break
     }
-    let _ = hit
     if !track { return .None }
     let to = bgit.refspec.placed(m.fetch, a.name) ?? ""
     if to.is_empty() { return .Some((bgit.NONE, true)) }
     let seen = bgit.names.read(y.repo, bgit.refspec.local(to))? ?? bgit.NONE
     if !p.includes || seen.is_none() { return .Some((seen, true)) }
     let past: Set<bgit.Id> = Set.new()
-    if bgit.names.read(y.repo, a.name)?.is_none() { return .Some((seen, true)) }
+    if bgit.names.read(y.repo, a.name)?.is_none() { return .Some((seen, false)) }
     bgit.names.recorded(y.repo, a.name, mut past)
     let h = bgit.history.History.new()
     h.shallow(v, y.repo.common_dir)?
@@ -334,7 +330,7 @@ priv fn commands(o: bgit.fetch.Offer, p: Plan, aims: Vec<Aim>, cuts: Vec<bgit.Id
             line.push(0)
             line.push_str(if o.has("report-status-v2") { " report-status-v2" } else { " report-status" })
             if o.has("side-band-64k") { line.push_str(" side-band-64k") }
-            if o.has("quiet") && (p.quiet || !p.loud) { line.push_str(" quiet") }
+            if o.has("quiet") && !p.loud { line.push_str(" quiet") }
             if p.atomic { line.push_str(" atomic") }
             if p.options.len() > 0 { line.push_str(" push-options") }
             if o.value("object-format").is_some() { line.push_str(" object-format=sha1") }
@@ -351,26 +347,70 @@ priv fn commands(o: bgit.fetch.Offer, p: Plan, aims: Vec<Aim>, cuts: Vec<bgit.Id
     out
 }
 
-priv fn load(y: Yard, v: bgit.vault.Vault, mut r: bgit.vault.Reader, o: bgit.fetch.Offer, aims: Vec<Aim>) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+priv fn load(y: Yard, v: bgit.vault.Vault, mut r: bgit.vault.Reader, o: bgit.fetch.Offer, aims: Vec<Aim>, thin: bool, show: bool) -> bgit.bundle.Press needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let tips: Vec<bgit.Id> = []
     for a in aims { if a.set && a.state == WAITING && !a.new.is_none() { tips.push(a.new) } }
-    if tips.len() == 0 { return [] }
+    if tips.len() == 0 { return bgit.bundle.press(v, [], thin) }
     let there: Vec<bgit.Id> = []
     for x in o.refs { there.push(x.1) }
     for id in o.also { there.push(id) }
     let h = bgit.history.History.new()
     h.shallow(v, y.repo.common_dir)?
-    let list: Result<Vec<(bgit.Id, u8)>, bgit.Refusal> = try bgit.bundle.lacking(mut h, v, mut r, tips, there)
-    if list is .Ok(all) { return bgit.bundle.pack(v, all)? }
+    if o.cut.len() > 0 { h.cut(v, o.cut) }
+    let list: Result<Vec<bgit.bundle.Row>, bgit.Refusal> = try bgit.bundle.lacking(mut h, v, mut r, tips, there)
+    if list is .Ok(all) { return pressed(v, all.clone(), thin, show) }
     let ours: Set<bgit.Id> = Set.new()
     for one in y.mine { let _ = ours.insert(one.id) }
     let sure = there.filter { id => ours.contains(id) }
     let again = bgit.history.History.new()
     again.shallow(v, y.repo.common_dir)?
-    bgit.bundle.pack(v, bgit.bundle.lacking(mut again, v, mut r, tips, sure)?)?
+    if o.cut.len() > 0 { again.cut(v, o.cut) }
+    pressed(v, bgit.bundle.lacking(mut again, v, mut r, tips, sure)?, thin, show)
 }
 
-priv fn report(mut road: bgit.cli.pipe.Road, banded: bool, mute: bool, mut words: Vec<u8>) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { bgit.Refusal } {
+priv fn pressed(v: bgit.vault.Vault, move list: Vec<bgit.bundle.Row>, thin: bool, show: bool) -> bgit.bundle.Press needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if show && list.len() > 0 {
+        std.sys.Stdio.eprintln("Enumerating objects: ${list.len()}, done.")
+        whole("Counting objects", list.len())
+    }
+    let p = bgit.bundle.press(v, move list, thin)
+    if show && p.fresh() > 0 {
+        if std.tasks.Tasks.width() > 1 { std.sys.Stdio.eprintln("Delta compression using up to ${std.tasks.Tasks.width()} threads") }
+        whole("Compressing objects", p.fresh())
+    }
+    p
+}
+
+priv fn whole(title: str, n: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let m = bgit.cli.meter.start(title, n)
+    m.run(0)
+    m.end("done")
+}
+
+priv fn written(mut road: bgit.cli.pipe.Road, v: bgit.vault.Vault, mut p: bgit.bundle.Press, show: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let m = bgit.cli.meter.start("Writing objects", p.count)
+    let sent: u64 = 0
+    while p.next(v)? is .Some(some) {
+        let from: u64 = 0
+        let was = m.done
+        while from < some.len() {
+            let to = std.num.min(from + 262_144, some.len())
+            road.send(some.view_of()[from..to])
+            sent += to - from
+            let now = was + (p.done - was) * to / some.len()
+            from = to
+            if show && p.count > 0 { for n in m.done + 1..now + 1 { m.show(n, sent) } }
+        }
+    }
+    if !show { return }
+    if p.count > 0 {
+        m.weighed = true
+        m.end("done")
+    }
+    std.sys.Stdio.eprintln("Total ${p.count} (delta ${p.deltas}), reused ${p.copied} (delta ${p.again}), pack-reused 0 (from 0)")
+}
+
+priv fn report(mut road: bgit.cli.pipe.Road, banded: bool, mute: bool, mut words: Vec<u8>) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
     let held: Vec<u8> = []
     let plain: Vec<u8> = []
     let voice = road.voice()?
@@ -662,7 +702,7 @@ pub fn to_one(repo: git.Repo, m: bgit.remote.Remote, url: str, p: Plan) -> Sent 
     let o = road.greet()?
     for x in o.refs { out.aims.push(aim(x.0, x.1)) }
     let good = true
-    for s in p.specs { if !s.glob && !s.matching && !s.barred { if !explicit(y, v, mut r, s, "", mut out.aims)? { good = false } } }
+    for s in p.specs { if !s.glob && !s.matching && !s.barred { if !explicit(y, v, mut r, s, mut out.aims)? { good = false } } }
     if !good {
         bgit.cli.deal.leave(mut road, o)
         left = true
@@ -673,8 +713,11 @@ pub fn to_one(repo: git.Repo, m: bgit.remote.Remote, url: str, p: Plan) -> Sent 
     spread(y, p, mut out.aims)
     if p.prune || p.mirror { pruned(y, p, mut out.aims) }
     if p.follow { with_tags(y, v, mut r, mut out.aims)? }
+    out.aims = out.aims.filter { a => !bgit.refspec.barred(p.specs, a.name) }
     if out.aims.len() == 0 {
         std.sys.Stdio.eprintln("No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.")
+        road.hush()
+        let _ = road.finished()
         failed(settings, url)
         out.code = 1
         return out
@@ -709,9 +752,9 @@ pub fn to_one(repo: git.Repo, m: bgit.remote.Remote, url: str, p: Plan) -> Sent 
     let sound = true
     if sending && p.dry { for a in mut out.aims { if a.set && a.state == WAITING { a.state = GOOD } } } else if sending {
         let cuts = bgit.history.cuts(repo.common_dir)?
-        let pack = load(y, v, mut r, o, out.aims)?
+        let pack = load(y, v, mut r, o, out.aims, p.thin && !o.has("no-thin"), p.loud)?
         road.say(commands(o, p, out.aims, cuts))
-        if pack.len() > 0 { road.send(pack) }
+        if out.aims.any({ a => a.set && a.state == WAITING && !a.new.is_none() }) { written(mut road, v, mut pack, p.loud)? }
         road.hush()
         let lines = report(mut road, o.has("side-band-64k"), p.mute, mut out.words)?
         unpacked = read_report(lines, mut out.aims)
@@ -739,9 +782,8 @@ priv fn number(state: u8) -> u64 {
         BEHIND => 2,
         TAKEN => 3,
         NODELETE => 4,
-        UNSEEN => 6,
-        FORCE => 7,
-        STALE => 8,
+        FORCE => 6,
+        STALE => 7,
         RENEWED => 9,
         _ => 5,
     }
@@ -906,7 +948,7 @@ pub fn plan(repo: git.Repo, settings: str, said: bgit.cli.words.Read, loud: bool
         every: bgit.cli.fetch.switched(said, "--all", "--no-all") ?? false, mirror: bgit.cli.fetch.switched(said, "--mirror", "--no-mirror") ?? false, prune: bgit.cli.fetch.switched(said, "--prune", "--no-prune") ?? false,
         force: bgit.cli.fetch.switched(said, "-f", "--no-force") ?? false, follow: bgit.cli.fetch.switched(said, "--follow-tags", "--no-follow-tags") ?? bgit.config.yes(settings, "push", "followtags", false),
         track: said.has("-u"), atomic: bgit.cli.fetch.switched(said, "--atomic", "--no-atomic") ?? false, dry: said.has("-n"), quiet: bgit.cli.fetch.level(said) < 0, verbose: bgit.cli.fetch.level(said) > 0, very: bgit.cli.fetch.level(said) > 1, porcelain: said.has("--porcelain"),
-        loud: bgit.cli.fetch.switched(said, "--progress", "--no-progress") ?? loud, hook: bgit.cli.fetch.switched(said, "--verify", "--no-verify") ?? true,
+        thin: bgit.cli.fetch.switched(said, "--thin", "--no-thin") ?? true, loud: bgit.cli.fetch.switched(said, "--progress", "--no-progress") ?? (loud && !said.has("-q")), hook: bgit.cli.fetch.switched(said, "--verify", "--no-verify") ?? true,
         family: if said.has("-4") { "-4" } else if said.has("-6") { "-6" } else { "" }, program: bgit.cli.fetch.latest(said, "--receive-pack", "") ?? "",
         options: bgit.cli.fetch.every(said, "-o", ""), includes: bgit.cli.fetch.switched(said, "--force-if-includes", "--no-force-if-includes") ?? bgit.config.yes(settings, "push", "useforceifincludes", false),
     }

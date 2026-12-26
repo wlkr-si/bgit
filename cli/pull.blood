@@ -16,7 +16,7 @@ priv fn replays(mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.va
     false
 }
 
-priv fn clean_enough(repo: git.Repo) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn clean_enough(repo: git.Repo, gentle: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let index = bgit.index.read(repo.git_dir)?
     let found = bgit.state.look(repo.root, index, .None, bgit.state.shared(repo))
     found.sound()?
@@ -29,7 +29,13 @@ priv fn clean_enough(repo: git.Repo) needs { std.sys.Fs, std.sys.Env, std.sys.St
         let items: Vec<bgit.stow.Item> = []
         staged = index.entries.any({ e => e.stage() != 0 }) || bgit.tree.build(mut cache, v, index, mut items)? != bgit.names.peel(v, mut r, head, bgit.vault.TREE)?
     }
-    if staged || found.local.len() > 0 { fail refused("there are changes not committed yet, which git pull would refuse, or put aside and bring back; commit them, or use git") }
+    let loose = found.local.len() > 0
+    if !staged && !loose { return }
+    if gentle { fail refused("there are changes not committed yet, which git pull would look at more closely or put aside and bring back; commit them, or use git") }
+    std.sys.Stdio.eprintln("error: cannot pull with rebase: ${if loose { "You have unstaged changes." } else { "Your index contains uncommitted changes." }}")
+    if loose && staged { std.sys.Stdio.eprintln("error: additionally, your index contains uncommitted changes.") }
+    std.sys.Stdio.eprintln("error: Please commit or stash them.")
+    fail bgit.Refusal { code: "told", message: "there are changes not committed yet" }
 }
 
 priv fn short(v: bgit.vault.Vault, id: bgit.Id) -> str needs { std.sys.Fs } { bgit.cli.fetch.short(v, id) }
@@ -72,7 +78,6 @@ pub fn way(settings: str, branch: str, said: bgit.cli.words.Read) -> Way fails {
     }
     Way { forward, rebase, open }
 }
-
 
 priv const CHOOSE: str = "You have divergent branches and need to specify how to reconcile them.\nYou can do so by running one of the following commands sometime before\nyour next pull:\n\n  git config pull.rebase false  # merge\n  git config pull.rebase true   # rebase\n  git config pull.ff only       # fast-forward only\n\nYou can replace \"git config\" with \"git config --global\" to set a default\npreference for all repositories. You can also pass --rebase, --no-rebase,\nor --ff-only on the command line to override the configured default per\ninvocation."
 
@@ -132,11 +137,11 @@ pub fn brought(at: bgit.cli.look.Where, said: bgit.cli.words.Read, move q: bgit.
     for name in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] { if std.sys.Fs.exists("${repo.git_dir}/$name")? { fail refused("a rebase, pick or revert is under way, so nothing was touched; finish it with git first") } }
     if bgit.config.get(settings, "diff", "algorithm") is .Some(w) && bgit.lines.way_of(w) is .None { fail bgit.Refusal { code: "unsupported", message: "diff.algorithm is set to something Git does not accept; use git for this one" } }
     if said.has("--squash") || said.has("-X") || said.has("-s") || (bgit.cli.fetch.switched(said, "--verify-signatures", "--no-verify-signatures") ?? bgit.config.yes(settings, "merge", "verifysignatures", false)) { fail refused("bgit pull only brings a branch forward, so it takes no way of merging and checks no signatures; use git pull") }
-    let aside = bgit.cli.fetch.switched(said, "--autostash", "--no-autostash") ?? bgit.config.yes(settings, if rebase { "rebase" } else { "merge" }, "autostash", false)
-    if rebase || aside { clean_enough(repo)? }
+    let aside = bgit.cli.fetch.switched(said, "--autostash", "--no-autostash") ?? bgit.config.yes(settings, "pull", "autostash", bgit.config.yes(settings, if rebase { "rebase" } else { "merge" }, "autostash", false))
+    q.nested = bgit.cli.fetch.alone(repo, settings, said)?
+    if rebase || aside { clean_enough(repo, aside || bgit.cli.fetch.has_modules(repo)?)? }
     let old = bgit.names.read(repo, "HEAD")?
     if old.is_none() && bgit.index.read(repo.git_dir)?.entries.len() > 0 { fail refused("there is no commit here yet and files are staged, which git pull merges and bgit does not; use git") }
-    q.nested = bgit.cli.fetch.alone(repo, settings, said)?
     if bgit.config.yes(settings, "submodule", "recurse", false) && bgit.cli.fetch.has_modules(repo)? { fail refused("submodule.recurse is set and there are submodules here, which git pull would move too; use git pull") }
     let words = said.words.clone()
     if words.len() == 1 && bgit.remote.group(settings, words[0]).is_some() { fail refused("${words[0]} is a group of remotes; use git pull") }
@@ -173,7 +178,14 @@ pub fn brought(at: bgit.cli.look.Where, said: bgit.cli.words.Read, move q: bgit.
     if d.later is .Some(moved) {
         if old is .Some(was) {
             std.sys.Stdio.eprintln("warning: fetch updated the current branch head.\nfast-forwarding your working tree from\ncommit ${was.hex()}.")
-            forward(at, v, mut r, old, moved, asked, true, said)?
+            try { forward(at, v, mut r, old, moved, asked, true, said)? } catch {
+                bgit.Refusal { code, message } => {
+                    if code != "stopped" { fail bgit.Refusal { code, message } }
+                    std.sys.Stdio.eprintln(message.trim())
+                    fail refused("git would move $branch all the same and leave your files behind; nothing here was moved, so commit or put aside your changes first")
+                },
+                _ => ?,
+            }
             old = .Some(moved)
         } else if tips[0] != moved { fail refused("the branch you are on would be moved to something else than what is pulled; use git pull") }
     }

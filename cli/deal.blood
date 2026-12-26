@@ -170,7 +170,7 @@ pub fn wipes() -> bool needs { std.sys.Env, std.sys.Stdio } {
 }
 
 
-pub fn offered(mut road: bgit.cli.pipe.Road, prefixes: Vec<str>, options: Vec<str>, listing: bool) -> bgit.fetch.Offer needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { bgit.Refusal } {
+pub fn offered(mut road: bgit.cli.pipe.Road, prefixes: Vec<str>, options: Vec<str>, listing: bool) -> bgit.fetch.Offer needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
     let o = road.greet()?
     if o.version != 2 {
         if options.len() > 0 { hint(road.settings(), "see protocol.version in 'git help config' for more details") }
@@ -202,6 +202,10 @@ priv struct Reel {
     bytes: u64
     voice: Voice
     copy: str
+    tally: bgit.unpack.Tally
+    meter: bgit.cli.meter.Meter
+    show: bool
+    least: u64
 }
 
 priv fn Reel.speak(mut x: Reel, words: [u8], last: bool) needs { std.sys.Stdio } {
@@ -209,16 +213,42 @@ priv fn Reel.speak(mut x: Reel, words: [u8], last: bool) needs { std.sys.Stdio }
     if said.len() > 0 { std.sys.Stdio.write_err_bytes(said) ?? () }
 }
 
-priv fn Reel.keep(mut x: Reel, fd: std.os.Fd, last: bool) needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+priv fn Reel.keep(mut x: Reel, fd: std.os.Fd, last: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { bgit.Refusal } {
     if x.pack.len() == 0 || (!last && x.pack.len() < 1_048_576) { return }
     std.sys.Fs.write_all(fd, x.pack) catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "what arrives cannot be written: ${kind.message()}" } }
     if !x.copy.is_empty() { bgit.cli.trace.added(x.copy, x.pack) }
     x.bytes += x.pack.len()
+    x.count()
     x.pack.clear()
 }
 
-priv fn filled(mut road: bgit.cli.pipe.Road, banded: bool, move voice: Voice, fd: std.os.Fd) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { bgit.Refusal } {
-    let x = Reel { held: [], pack: [], bytes: 0, voice, copy: bgit.cli.trace.aimed("GIT_TRACE_PACKFILE") }
+priv fn Reel.count(mut x: Reel) needs { std.sys.Stdio, std.sys.Clock } {
+    if !x.show { return }
+    let from: u64 = 0
+    while from < x.pack.len() {
+        let to = std.num.min(from + 65_536, x.pack.len())
+        let was = x.tally.seen
+        x.tally.feed(x.pack.view_of()[from..to])
+        from = to
+        if x.tally.count == 0 || x.tally.count < x.least { continue }
+        x.meter.total = x.tally.count
+        for n in was + 1..x.tally.seen + 1 { x.meter.show(n, x.bytes - x.pack.len() + to) }
+    }
+}
+
+priv fn Reel.done(mut x: Reel) needs { std.sys.Stdio, std.sys.Clock } {
+    if !x.show { return }
+    let was = x.tally.seen
+    x.tally.finish()
+    if x.tally.count >= x.least { for n in was + 1..x.tally.seen + 1 { x.meter.show(n, x.bytes) } }
+    if x.tally.count > 0 && x.tally.count >= x.least && x.tally.seen == x.tally.count {
+        x.meter.weighed = x.bytes > 65_515
+        x.meter.end("done")
+    }
+}
+
+priv fn filled(mut road: bgit.cli.pipe.Road, banded: bool, move voice: Voice, fd: std.os.Fd, show: bool, least: u64) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
+    let x = Reel { held: [], pack: [], bytes: 0, voice, copy: bgit.cli.trace.aimed("GIT_TRACE_PACKFILE"), tally: bgit.unpack.tally(), meter: bgit.cli.meter.start("Receiving objects", 0), show, least }
     if banded { road.aside() }
     if !banded {
         while true {
@@ -228,6 +258,7 @@ priv fn filled(mut road: bgit.cli.pipe.Road, banded: bool, move voice: Voice, fd
             if !road.more()? { break }
         }
         x.keep(fd, true)?
+        x.done()
         return x.bytes
     }
     while true {
@@ -257,6 +288,7 @@ priv fn filled(mut road: bgit.cli.pipe.Road, banded: bool, move voice: Voice, fd
     }
     x.speak([], true)
     x.keep(fd, true)?
+    x.done()
     x.bytes
 }
 
@@ -315,7 +347,7 @@ priv fn Turn.heard(mut t: Turn, line: [u8], mut g: bgit.haggle.Haggle, v: bgit.v
     g.shared(v, mut r, id)
 }
 
-priv fn older(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer, w: bgit.fetch.Want, v: bgit.vault.Vault, mut g: bgit.haggle.Haggle, mut got: Got) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, http.Client } fails { bgit.Refusal } {
+priv fn older(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer, w: bgit.fetch.Want, v: bgit.vault.Vault, mut g: bgit.haggle.Haggle, mut got: Got) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
     let r = bgit.vault.Reader.new()
     let head = bgit.fetch.wanting(o, w)
     let t = Turn { known: w.always.clone(), batch: [], size: FIRST, vain: 0, met: false, last: false, ready: false }
@@ -385,7 +417,7 @@ priv fn older(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer, w: bgit.fetch.W
     }
 }
 
-priv fn answered(mut road: bgit.cli.pipe.Road) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { bgit.Refusal } {
+priv fn answered(mut road: bgit.cli.pipe.Road) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
     while true {
         while road.buf.len() - road.at < 4 { if !road.more()? { fail bgit.cli.pipe.fatal("the remote end hung up unexpectedly") } }
         if road.buf.view_range(road.at, road.at + 4).eq("PACK") { return false }
@@ -406,7 +438,7 @@ priv fn answered(mut road: bgit.cli.pipe.Road) -> bool needs { std.sys.Process, 
     true
 }
 
-priv fn newer(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer, w: bgit.fetch.Want, v: bgit.vault.Vault, mut g: bgit.haggle.Haggle, mut got: Got) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, http.Client } fails { bgit.Refusal } {
+priv fn newer(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer, w: bgit.fetch.Want, v: bgit.vault.Vault, mut g: bgit.haggle.Haggle, mut got: Got) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
     let r = bgit.vault.Reader.new()
     let t = Turn { known: w.always.clone(), batch: [], size: FIRST, vain: 0, met: false, last: false, ready: false }
     while true {
@@ -453,7 +485,7 @@ priv fn newer(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer, w: bgit.fetch.W
     }
 }
 
-pub fn bring(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer, w: bgit.fetch.Want, v: bgit.vault.Vault, common_dir: str, mine: Vec<bgit.Id>, fd: std.os.Fd) -> Got needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, http.Client } fails { bgit.Refusal } {
+pub fn bring(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer, w: bgit.fetch.Want, v: bgit.vault.Vault, common_dir: str, mine: Vec<bgit.Id>, fd: std.os.Fd, least: u64) -> Got needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
     bgit.fetch.able(o, w)?
     let r = bgit.vault.Reader.new()
     let theirs: Vec<bgit.Id> = []
@@ -466,8 +498,44 @@ pub fn bring(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer, w: bgit.fetch.Wa
         older(mut road, o, w, v, mut g, mut got)?
         banded = answered(mut road)? && o.has("side-band-64k")
     }
-    got.bytes = filled(mut road, banded, move road.voice()?, fd)?
+    got.bytes = filled(mut road, banded, move road.voice()?, fd, !w.quiet, least)?
     got
+}
+
+priv fn watched(gauge: bgit.unpack.Gauge) -> bgit.cli.meter.Meter needs { std.sys.Clock, std.sys.Stdio } {
+    let m = bgit.cli.meter.start("Resolving deltas", 0)
+    while !gauge.ended.load(std.sync.Ordering.Acquire) {
+        std.sys.Clock.sleep(std.time.millis(2))
+        m.total = gauge.total.load(std.sync.Ordering.Relaxed)
+        let done = gauge.done.load(std.sync.Ordering.Relaxed)
+        if m.total > 0 && done < m.total { m.show(done, 0) }
+    }
+    m
+}
+
+pub fn landed(repo: git.Repo, path: str, fd: std.os.Fd, v: bgit.vault.Vault, host: str, limit: u64, show: bool) -> bgit.fetch.Landed needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let gauge = bgit.unpack.gauge(limit)
+    if !show { return bgit.fetch.land(repo, path, fd, v, host, limit, gauge)? }
+    let ended: Option<Result<bgit.fetch.Landed, bgit.Refusal>> = .None
+    let m = bgit.cli.meter.start("Resolving deltas", 0)
+    scope {
+        let job = fork { watched(gauge) }
+        ended = .Some(try { .Ok(bgit.fetch.land(repo, path, fd, v, host, limit, gauge)?) } catch {
+            bgit.Refusal { code, message } => .Err(bgit.Refusal { code, message }),
+            std.sys.IoError { kind, path: at } => .Err(bgit.Refusal { code: "failed", message: "$at: ${kind.message()}" }),
+        })
+        gauge.ended.store(true, std.sync.Ordering.Release)
+        m = job.join_ok()
+    }
+    let .Some(all) = ended else { fail strange() }
+    let out = all?
+    m.total = gauge.total.load(std.sync.Ordering.Relaxed)
+    if m.total > 0 {
+        if m.done == 0 { m.show(0, 0) }
+        m.run(0)
+        m.end(if out.lent == 0 { "done" } else { "completed with ${out.lent} local object${if out.lent == 1 { "" } else { "s" }}" })
+    }
+    out
 }
 
 pub fn leave(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {

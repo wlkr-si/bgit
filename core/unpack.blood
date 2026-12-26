@@ -304,7 +304,7 @@ priv fn passed(map: std.ReadMap, done: std.sync.Atomic<u64>, n: u64) {
 pub fn read(body: [u8]) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal } {
     let none = std.ReadMap.empty()
     defer std.ReadMap.close(move none) ?? ()
-    (move scan(body, none)?).settled(body, none)?
+    (move scan(body, none)?).settled(body, none, gauge(0), 0)?
 }
 
 pub fn Scan.outside(s: Scan) -> Vec<bgit.Id> {
@@ -325,9 +325,61 @@ pub fn Scan.add(mut s: Scan, offset: u64, crc: u32, id: bgit.Id, kind: u8) {
     s.backs.push(0)
 }
 
-pub fn Scan.settled(move s: Scan, body: [u8], map: std.ReadMap) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal } {
+pub struct Gauge {
+    pub total: std.sync.Atomic<u64>
+    pub done: std.sync.Atomic<u64>
+    pub ended: std.sync.Atomic<bool>
+    pub least: u64
+}
+
+pub fn gauge(least: u64) -> Gauge { Gauge { total: std.sync.Atomic.new(0), done: std.sync.Atomic.new(0), ended: std.sync.Atomic.new(false), least } }
+
+pub struct Tally {
+    pub count: u64
+    pub seen: u64
+    held: Vec<u8>
+    need: u64
+    k: Kit
+}
+
+pub fn tally() -> Tally { Tally { count: 0, seen: 0, held: [], need: 32, k: kit() } }
+
+pub fn Tally.feed(mut t: Tally, bytes: [u8]) {
+    if t.need == 0 { return }
+    t.held.push_bytes(bytes)
+    if t.held.len() < t.need { return }
+    let at: u64 = 0
+    if t.count == 0 {
+        t.count = check_head(t.held) catch { bgit.Refusal { .. } => std.bytes.load_u32_be(t.held, 8).to_u64() }
+        at = 12
+    }
+    t.need = 0
+    while t.seen < t.count {
+        let end = one_end(t.held, at, mut t.k) catch { bgit.Refusal { .. } => {
+            t.need = std.num.max((t.held.len() - at) * 2, 32)
+            break
+        } }
+        at = end
+        t.seen += 1
+    }
+    t.held.consume(at)
+}
+
+pub fn Tally.finish(mut t: Tally) {
+    if t.need == 0 { return }
+    t.need = 1
+    t.feed([])
+}
+
+priv fn one_end(body: [u8], at: u64, mut k: Kit) -> u64 fails { bgit.Refusal } {
+    if at + 32 > body.len() { fail bad("the pack is cut short") }
+    let h = bgit.vault.head(body, at)?
+    h.body + open_up(body, h.body, h.size, mut k)?
+}
+
+pub fn Scan.settled(move s: Scan, body: [u8], map: std.ReadMap, gauge: Gauge, lent: u64) -> Table needs { std.tasks.Tasks } fails { bgit.Refusal } {
     let Scan { t, codes, backs, names, large } = move s
-    settle(body, mut t, codes, backs, move names, large, std.sync.Semaphore.new(bgit.ROOM), map)?
+    settle(body, mut t, codes, backs, move names, large, std.sync.Semaphore.new(bgit.ROOM), map, gauge, lent)?
     t
 }
 
@@ -428,7 +480,7 @@ priv fn heavy(up: Vec<u32>, codes: Vec<u8>, large: Vec<(u64, u64)>) -> Heavy {
     h
 }
 
-priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move names: Vec<(u64, bgit.Id)>, large: Vec<(u64, u64)>, gate: std.sync.Semaphore, map: std.ReadMap) needs { std.tasks.Tasks } fails { bgit.Refusal } {
+priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move names: Vec<(u64, bgit.Id)>, large: Vec<(u64, u64)>, gate: std.sync.Semaphore, map: std.ReadMap, gauge: Gauge, lent: u64) needs { std.tasks.Tasks } fails { bgit.Refusal } {
     let n = t.offsets.len()
     let up: Vec<u32> = std.Vec.filled(n, NOBODY)
     let wrong: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -466,6 +518,9 @@ priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move n
     }
     let roots: Vec<u32> = []
     for i in 0..n { if codes[i] < 5 && (starts[i] < starts[i + 1] || wait.lists.contains(t.ids[i])) { roots.push(i.to_u32()) } }
+    let deltas: u64 = 0
+    if n - lent >= gauge.least { for c in codes { if c >= 5 { deltas += 1 } } }
+    gauge.total.store(deltas, std.sync.Ordering.Relaxed)
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let width = std.num.clamp(roots.len() / 4 + 1, 1, std.num.min(std.tasks.Tasks.width(), HANDS))
     let most = std.num.max(274_877_906_944, body.len() * 2000)
@@ -484,6 +539,8 @@ priv fn settle(body: [u8], mut t: Table, codes: Vec<u8>, backs: Vec<u64>, move n
             if c >= roots.len() { break }
             passed(map, done, k.read)
             k.read = 0
+            let before = out.len()
+            defer { let _ = gauge.done.fetch_add(out.len() - before, std.sync.Ordering.Relaxed) }
             for i in c..std.num.min(c + 16, roots.len()) {
                 let most_here = std.num.max(weighed.roots.lookup(roots[i].to_u64()) ?? 0, weighed.any)
                 let weight = std.num.min(most_here * 2, bgit.ROOM)

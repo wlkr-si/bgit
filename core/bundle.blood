@@ -1,10 +1,24 @@
 namespace bgit.bundle
 
+@derive(Copy)
+pub struct Row {
+    pub id: bgit.Id
+    pub kind: u8
+    pub base: bgit.Id
+}
+
 priv struct Tour {
     r: bgit.vault.Reader
-    out: Vec<(bgit.Id, u8)>
+    out: Vec<Row>
     seen: Set<bgit.Id>
+    whole: Set<bgit.Id>
 }
+
+priv fn Tour.new() -> Tour { Tour { r: bgit.vault.Reader.new(), out: [], seen: Set.new(), whole: Set.new() } }
+
+priv fn Tour.push(mut t: Tour, one: Row) { if t.seen.insert(one.id) { t.out.push(one) } }
+
+priv fn row(id: bgit.Id, kind: u8, base: bgit.Id) -> Row { Row { id, kind, base } }
 
 priv const EMPTY: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
@@ -13,8 +27,8 @@ pub fn hollow(id: bgit.Id) -> bool { id.hex() == EMPTY }
 priv fn everything(v: bgit.vault.Vault, mut t: Tour, tree: bgit.Id) needs { std.sys.Fs } fails { bgit.Refusal } {
     let line: Vec<bgit.Id> = [tree]
     while line.try_pop() is .Some(id) {
-        if !t.seen.insert(id) { continue }
-        t.out.push((id, bgit.vault.TREE))
+        if !t.whole.insert(id) { continue }
+        t.push(row(id, bgit.vault.TREE, bgit.NONE))
         if !v.has(id) && hollow(id) { continue }
         t.r.expect(v, id, bgit.vault.TREE)?
         let at: u64 = 0
@@ -22,19 +36,22 @@ priv fn everything(v: bgit.vault.Vault, mut t: Tour, tree: bgit.Id) needs { std.
             let e = bgit.compare.row(t.r.data, mut at)
             if e.mode == 0 || (e.mode >> 12) == 14 { continue }
             let kid = bgit.Id.at(t.r.data, e.end + 1)
-            if bgit.compare.is_tree(e.mode) { line.push(kid) } else if t.seen.insert(kid) { t.out.push((kid, bgit.vault.BLOB)) }
+            if bgit.compare.is_tree(e.mode) { line.push(kid) } else { t.push(row(kid, bgit.vault.BLOB, bgit.NONE)) }
         }
     }
 }
 
-priv fn fresh_in(v: bgit.vault.Vault, mut t: Tour, tree: bgit.Id, olds: Vec<bgit.Id>, depth: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn fresh_in(v: bgit.vault.Vault, mut t: Tour, tree: bgit.Id, olds: Vec<bgit.Id>, depth: u64) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     if depth > 2048 { fail bgit.compare.too_deep() }
-    for o in olds { if o == tree { return } }
-    if t.seen.contains(tree) { return }
-    if olds.len() == 0 { return everything(v, mut t, tree)? }
-    let _ = t.seen.insert(tree)
-    t.out.push((tree, bgit.vault.TREE))
-    if !v.has(tree) && hollow(tree) { return }
+    for o in olds { if o == tree { return false } }
+    if t.whole.contains(tree) { return true }
+    if olds.len() == 0 {
+        everything(v, mut t, tree)?
+        return true
+    }
+    t.push(row(tree, bgit.vault.TREE, olds[0]))
+    if !v.has(tree) && hollow(tree) { return true }
+    let all = true
     t.r.expect(v, tree, bgit.vault.TREE)?
     let mine: Vec<u8> = []
     mine.push_bytes(t.r.data)
@@ -46,27 +63,43 @@ priv fn fresh_in(v: bgit.vault.Vault, mut t: Tour, tree: bgit.Id, olds: Vec<bgit
         one.push_bytes(t.r.data)
         theirs.push(move one)
     }
+    let reached: Vec<u64> = std.Vec.filled(theirs.len(), 0)
     let at: u64 = 0
     while at < mine.len() {
         let e = bgit.compare.row(mine, mut at)
         if e.mode == 0 || (e.mode >> 12) == 14 { continue }
         let kid = bgit.Id.at(mine, e.end + 1)
-        if t.seen.contains(kid) { continue }
         let known = false
+        let last = bgit.NONE
         let under: Vec<bgit.Id> = []
-        for one in theirs {
-            let .Some(f) = bgit.names.entry(one, mine.view_range(e.name, e.end)) else { continue }
-            if f.1 == kid { known = true } else if bgit.compare.is_tree(f.0) { under.push(f.1) }
+        for i in 0..theirs.len() {
+            while reached[i] < theirs[i].len() {
+                let next = reached[i]
+                let f = bgit.compare.row(theirs[i], mut next)
+                if f.end + 21 > theirs[i].len() { break }
+                let side = bgit.compare.order(theirs[i], f, mine, e)
+                if side is .Greater { break }
+                reached[i] = next
+                if side is .Less { continue }
+                let was = bgit.Id.at(theirs[i], f.end + 1)
+                if was == kid { known = true } else if bgit.compare.is_tree(f.mode) { under.push(was) } else if (f.mode >> 12) != 14 { last = was }
+                break
+            }
         }
-        if known { continue }
-        if bgit.compare.is_tree(e.mode) { fresh_in(v, mut t, kid, under, depth + 1)? } else if t.seen.insert(kid) { t.out.push((kid, bgit.vault.BLOB)) }
+        if known {
+            all = false
+            continue
+        }
+        if bgit.compare.is_tree(e.mode) { if !fresh_in(v, mut t, kid, under, depth + 1)? { all = false } } else { t.push(row(kid, bgit.vault.BLOB, last)) }
     }
+    if all { let _ = t.whole.insert(tree) }
+    all
 }
 
 pub fn lacking(
     mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, tips: [bgit.Id], haves: [bgit.Id],
-) -> Vec<(bgit.Id, u8)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
-    let out: Vec<(bgit.Id, u8)> = []
+) -> Vec<Row> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let out: Vec<Row> = []
     let seen: Set<bgit.Id> = Set.new()
     let commits: Vec<bgit.Id> = []
     for tip in tips {
@@ -76,13 +109,13 @@ pub fn lacking(
             let kind = r.load(v, at)?
             if kind != bgit.vault.TAG {
                 if kind == bgit.vault.COMMIT { commits.push(at) } else if kind == bgit.vault.TREE {
-                    let t = Tour { r: bgit.vault.Reader.new(), out: [], seen: Set.new() }
+                    let t = Tour.new()
                     everything(v, mut t, at)?
-                    for row in t.out { if seen.insert(row.0) { out.push(row) } }
-                } else if seen.insert(at) { out.push((at, kind)) }
+                    for one in t.out { if seen.insert(one.id) { out.push(one) } }
+                } else if seen.insert(at) { out.push(row(at, kind, bgit.NONE)) }
                 break
             }
-            if seen.insert(at) { out.push((at, bgit.vault.TAG)) }
+            if seen.insert(at) { out.push(row(at, bgit.vault.TAG, bgit.NONE)) }
             let .Some(to) = bgit.names.target(r.data) else { break }
             at = to.0
         }
@@ -101,7 +134,7 @@ pub fn lacking(
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     for n in list { for k in 0..h.parents(n) { h.load(v, mut r, h.parent(n, k))? } }
     let hauls = std.tasks.run_workers(std.num.clamp(chunks, 1, std.tasks.Tasks.width())) { _w =>
-        let t = Tour { r: bgit.vault.Reader.new(), out: [], seen: Set.new() }
+        let t = Tour.new()
         let trouble: Option<bgit.Refusal> = .None
         while trouble.is_none() {
             let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
@@ -109,7 +142,7 @@ pub fn lacking(
             for i in c * chunk..std.num.min(c * chunk + chunk, list.len()) {
                 let olds: Vec<bgit.Id> = []
                 for k in 0..h.parents(list[i]) { olds.push(h.tree(h.parent(list[i], k))) }
-                try { fresh_in(v, mut t, h.tree(list[i]), olds, 0)? } catch {
+                try { let _ = fresh_in(v, mut t, h.tree(list[i]), olds, 0)? } catch {
                     bgit.Refusal { code, message } => {
                         trouble = .Some(bgit.Refusal { code, message })
                         break
@@ -121,91 +154,238 @@ pub fn lacking(
     }
     for n in list {
         let id = h.id(v, n)
-        if seen.insert(id) { out.push((id, bgit.vault.COMMIT)) }
+        if seen.insert(id) { out.push(row(id, bgit.vault.COMMIT, bgit.NONE)) }
     }
     for haul in move hauls {
         let (rows, trouble) = move haul
         if trouble is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } }
-        for row in rows { if seen.insert(row.0) { out.push(row) } }
+        for one in rows { if seen.insert(one.id) { out.push(one) } }
     }
     out
 }
 
-priv fn one_entry(
-    v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id, inside: Set<bgit.Id>, mut s: std.compress.deflate.CompressScratch, mut out: Vec<u8>,
-) needs { std.sys.Fs } fails { bgit.Refusal } {
-    if v.place(id) is .Some(p) {
-        let pack = v.pack(p.0)
-        let offset = pack.offset(p.1)
-        let h = bgit.vault.head(pack.bytes(), offset)?
-        if h.code < 5 {
-            let size = v.span(p.0, offset)
-            if size > 0 && offset + size >= h.body && v.sound(p.0, offset) {
-                bgit.stow.head(mut out, h.code, h.size)
-                out.push_bytes(pack.bytes()[h.body..offset + size])
+priv const DEEP: u32 = 50
+priv const LONG: u32 = 4000
+
+priv const WHOLE: u8 = 0
+priv const AGAIN: u8 = 1
+priv const FRESH: u8 = 2
+
+@derive(Copy)
+priv struct Link {
+    how: u8
+    depth: u32
+    state: u8
+    kept: bool
+    base: bgit.Id
+}
+
+priv fn stored(v: bgit.vault.Vault, id: bgit.Id) -> Option<bgit.Id> fails { bgit.Refusal } {
+    let .Some(p) = v.place(id) else { return .None }
+    let offset = v.pack(p.0).offset(p.1)
+    let h = bgit.vault.head(v.pack(p.0).bytes(), offset)?
+    if h.code < 5 || !whole_at(v, p.0, offset, h.body) { return .None }
+    if h.code == 7 { .Some(h.base) } else { v.named(p.0, offset - h.back) }
+}
+
+priv fn whole_at(v: bgit.vault.Vault, pack: u64, offset: u64, body: u64) -> bool {
+    let size = v.span(pack, offset)
+    size > 0 && offset + size >= body && v.sound(pack, offset)
+}
+
+priv fn together(v: bgit.vault.Vault, a: bgit.Id, b: bgit.Id) -> bool {
+    let .Some(x) = v.place(a) else { return false }
+    let .Some(y) = v.place(b) else { return false }
+    x.0 == y.0
+}
+
+priv fn linked(v: bgit.vault.Vault, list: Vec<Row>, thin: bool) -> Vec<Link> needs { std.sys.Fs, std.tasks.Tasks } {
+    let inside: Map<bgit.Id, u64> = Map.new()
+    for i in 0..list.len() { inside.insert(list[i].id, i) }
+    let links: Vec<Link> = std.Vec.filled(list.len(), Link { how: WHOLE, depth: 0, state: 0, kept: false, base: bgit.NONE })
+    std.tasks.par_for_chunks_mut(mut links.slice_mut(0, list.len()), 512) { c, mut some =>
+        for k in 0..some.len() {
+            let one = list[c * 512 + k]
+            let was: Option<Option<bgit.Id>> = try stored(v, one.id)
+            if (was ?? .None) is .Some(base) && inside.contains(base) {
+                some[k].how = AGAIN
+                some[k].kept = true
+                some[k].base = base
+            } else if !one.base.is_none() && one.base != one.id && !together(v, one.id, one.base) && (inside.contains(one.base) || (thin && v.has(one.base))) {
+                some[k].how = FRESH
+                some[k].base = one.base
+            } else { some[k].kept = v.place(one.id).is_some() }
+        }
+    }
+    for i in 0..list.len() {
+        let line: Vec<u64> = []
+        let at = i
+        while links[at].state == 0 {
+            links[at].state = 1
+            line.push(at)
+            if links[at].how == WHOLE { break }
+            let .Some(next) = inside.lookup(links[at].base) else { break }
+            if links[next].state == 1 {
+                links[at].how = WHOLE
+                break
+            }
+            at = next
+        }
+        while line.try_pop() is .Some(k) {
+            links[k].state = 2
+            if links[k].how == WHOLE { continue }
+            let under = if inside.lookup(links[k].base) is .Some(b) { links[b].depth } else { 0u32 }
+            if under + 1 > (if links[k].how == FRESH { DEEP } else { LONG }) { links[k].how = WHOLE } else { links[k].depth = under + 1 }
+        }
+    }
+    links
+}
+
+priv struct Bench {
+    r: bgit.vault.Reader
+    base: bgit.vault.Reader
+    index: bgit.delta.Index
+    made: Vec<u8>
+    s: std.compress.deflate.CompressScratch
+    again: u64
+    fresh: u64
+    copied: u64
+    parts: Vec<(u64, Vec<u8>)>
+    trouble: Option<bgit.Refusal>
+}
+
+priv fn named(mut out: Vec<u8>, size: u64, base: bgit.Id) {
+    bgit.stow.head(mut out, 7, size)
+    base.push_raw(mut out)
+}
+
+priv fn one_entry(v: bgit.vault.Vault, one: Row, link: Link, mut b: Bench, mut out: Vec<u8>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if link.how == FRESH {
+        let kind = b.r.load(v, one.id)?
+        let size = b.r.data.len()
+        let read: Option<u8> = if size >= 50 && size <= bgit.LARGE { try b.base.load(v, link.base) } else { .None }
+        if read == .Some(kind) && b.base.data.len() <= bgit.LARGE && b.base.data.len() >= size / 32 {
+            b.index.fill(b.base.data)
+            if bgit.delta.make(b.index, b.base.data, b.r.data, size / 2 - 20, mut b.made) {
+                named(mut out, b.made.len(), link.base)
+                let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(b.made, 6, mut b.s, mut out)
+                b.fresh += 1
                 return
             }
         }
-        let base: Option<bgit.Id> = if h.code == 7 { .Some(h.base) } else { v.named(p.0, offset - h.back) }
-        if base is .Some(b) {
-            if inside.contains(b) {
-                let size = v.span(p.0, offset)
-                if size > 0 && offset + size >= h.body && v.sound(p.0, offset) {
-                    bgit.stow.head(mut out, 7, h.size)
-                    b.push_raw(mut out)
-                    out.push_bytes(pack.bytes()[h.body..offset + size])
-                    return
-                }
+    }
+    if v.place(one.id) is .Some(p) {
+        let pack = v.pack(p.0)
+        let offset = pack.offset(p.1)
+        let h = bgit.vault.head(pack.bytes(), offset)?
+        if (h.code < 5 || link.how == AGAIN) && whole_at(v, p.0, offset, h.body) {
+            if h.code < 5 { bgit.stow.head(mut out, h.code, h.size) } else {
+                named(mut out, h.size, link.base)
+                b.again += 1
             }
+            out.push_bytes(pack.bytes()[h.body..offset + v.span(p.0, offset)])
+            b.copied += 1
+            return
         }
     }
-    if !v.has(id) && hollow(id) {
-        bgit.stow.entry(mut out, bgit.vault.TREE, [], 4, mut s)
+    if !v.has(one.id) && hollow(one.id) {
+        bgit.stow.entry(mut out, bgit.vault.TREE, [], 4, mut b.s)
         return
     }
-    let kind = r.load(v, id)?
-    bgit.stow.entry(mut out, kind, r.data, 4, mut s)
+    let kind = b.r.load(v, one.id)?
+    bgit.stow.entry(mut out, kind, b.r.data, 4, mut b.s)
 }
 
-pub fn pack(v: bgit.vault.Vault, list: Vec<(bgit.Id, u8)>) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
-    let inside: Set<bgit.Id> = Set.new()
-    for one in list { let _ = inside.insert(one.0) }
-    let chunk: u64 = 64
-    let chunks = (list.len() + chunk - 1) / chunk
+priv const BATCH: u64 = 4096
+priv const CHUNK: u64 = 32
+
+pub struct Press {
+    pub count: u64
+    pub done: u64 = 0
+    pub deltas: u64 = 0
+    pub copied: u64 = 0
+    pub again: u64 = 0
+    list: Vec<Row>
+    links: Vec<Link>
+    benches: Vec<Bench>
+    sum: std.crypto.Sha1
+    stage: u8 = 0
+}
+
+pub fn press(v: bgit.vault.Vault, move list: Vec<Row>, thin: bool) -> Press needs { std.sys.Fs, std.tasks.Tasks } {
+    let links = linked(v, list, thin)
+    let benches: Vec<Bench> = []
+    for _ in 0..std.num.clamp(list.len() / CHUNK, 1, std.tasks.Tasks.width()) {
+        benches.push(Bench { r: bgit.vault.Reader.modest(8_388_608), base: bgit.vault.Reader.modest(8_388_608), index: bgit.delta.Index.new(), made: [], s: std.compress.deflate.CompressScratch.new(), again: 0, fresh: 0, copied: 0, parts: [], trouble: .None })
+    }
+    Press { count: list.len(), list, links, benches, sum: std.crypto.Sha1.new() }
+}
+
+pub fn Press.fresh(p: Press) -> u64 {
+    let n: u64 = 0
+    for one in p.links { if !one.kept { n += 1 } }
+    n
+}
+
+pub fn Press.next(mut p: Press, v: bgit.vault.Vault) -> Option<Vec<u8>> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let out: Vec<u8> = []
+    if p.stage == 0 {
+        p.stage = 1
+        out.push_bytes(b"PACK")
+        out.push_u32_be(2)
+        out.push_u32_be(p.count.to_u32())
+        p.sum.update(out)
+        return .Some(out)
+    }
+    if p.done >= p.count {
+        if p.stage == 2 { return .None }
+        p.stage = 2
+        let sum = std.mem.replace(mut p.sum, std.crypto.Sha1.new())
+        let end = sum.finish()
+        out.push_bytes(end)
+        return .Some(out)
+    }
+    let from = p.done
+    let to = std.num.min(from + BATCH, p.count)
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-    let hauls = std.tasks.run_workers(std.num.clamp(chunks, 1, std.tasks.Tasks.width())) { _w =>
-        let r = bgit.vault.Reader.new()
-        let s = std.compress.deflate.CompressScratch.new()
-        let out: Vec<(u64, Vec<u8>)> = []
-        let trouble: Option<bgit.Refusal> = .None
-        while trouble.is_none() {
-            let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
-            if c >= chunks { break }
+    let list = p.list.view_of()
+    let links = p.links.view_of()
+    std.tasks.par_for_chunks_mut(mut p.benches.slice_mut(0, p.benches.len()), 1) { _c, mut some =>
+        while some[0].trouble.is_none() {
+            let at = from + next.fetch_add(1, std.sync.Ordering.Relaxed) * CHUNK
+            if at >= to { break }
             let part: Vec<u8> = []
-            for i in c * chunk..std.num.min(c * chunk + chunk, list.len()) {
-                try { one_entry(v, mut r, list[i].0, inside, mut s, mut part)? } catch {
+            for i in at..std.num.min(at + CHUNK, to) {
+                try { one_entry(v, list[i], links[i], mut some[0], mut part)? } catch {
                     bgit.Refusal { code, message } => {
-                        trouble = .Some(bgit.Refusal { code, message })
+                        some[0].trouble = .Some(bgit.Refusal { code, message })
                         break
                     }
                 }
             }
-            out.push((c, move part))
+            some[0].parts.push((at, move part))
         }
-        (out, trouble)
     }
+    v.ease()
+    p.done = to
     let parts: Vec<(u64, Vec<u8>)> = []
-    for haul in move hauls {
-        let (rows, trouble) = move haul
-        if trouble is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } }
-        for row in move rows { parts.push(move row) }
+    let size: u64 = 0
+    p.deltas = 0
+    p.copied = 0
+    p.again = 0
+    for b in mut p.benches {
+        if b.trouble is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } }
+        p.again += b.again
+        p.deltas += b.again + b.fresh
+        p.copied += b.copied
+        for one in std.mem.take(mut b.parts) {
+            size += one.1.len()
+            parts.push((one.0, one.1.clone()))
+        }
     }
-    parts.sort_by { a, b => a.0.cmp(b.0) }
-    let whole: Vec<u8> = b"PACK"
-    whole.push_u32_be(2)
-    whole.push_u32_be(list.len().to_u32())
-    for p in parts { whole.push_bytes(p.1) }
-    let sum = std.crypto.sha1(whole)
-    whole.push_bytes(sum)
-    whole
+    parts.sort_by { x, y => x.0.cmp(y.0) }
+    out.reserve(size)
+    for one in parts { out.push_bytes(one.1) }
+    p.sum.update(out)
+    .Some(out)
 }
