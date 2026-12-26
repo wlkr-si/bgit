@@ -4,31 +4,39 @@ priv struct Tour {
     r: bgit.vault.Reader
     out: Vec<(bgit.Id, u8)>
     seen: Set<bgit.Id>
+    whole: Set<bgit.Id>
 }
+
+priv fn Tour.new() -> Tour { Tour { r: bgit.vault.Reader.new(), out: [], seen: Set.new(), whole: Set.new() } }
+
+priv fn Tour.push(mut t: Tour, id: bgit.Id, kind: u8) { if t.seen.insert(id) { t.out.push((id, kind)) } }
 
 priv fn everything(v: bgit.vault.Vault, mut t: Tour, tree: bgit.Id) needs { std.sys.Fs } fails { bgit.Refusal } {
     let line: Vec<bgit.Id> = [tree]
     while line.try_pop() is .Some(id) {
-        if !t.seen.insert(id) { continue }
-        t.out.push((id, bgit.vault.TREE))
+        if !t.whole.insert(id) { continue }
+        t.push(id, bgit.vault.TREE)
         t.r.expect(v, id, bgit.vault.TREE)?
         let at: u64 = 0
         while at < t.r.data.len() {
             let e = bgit.compare.row(t.r.data, mut at)
             if e.mode == 0 || (e.mode >> 12) == 14 { continue }
             let kid = bgit.Id.at(t.r.data, e.end + 1)
-            if bgit.compare.is_tree(e.mode) { line.push(kid) } else if t.seen.insert(kid) { t.out.push((kid, bgit.vault.BLOB)) }
+            if bgit.compare.is_tree(e.mode) { line.push(kid) } else { t.push(kid, bgit.vault.BLOB) }
         }
     }
 }
 
-priv fn fresh_in(v: bgit.vault.Vault, mut t: Tour, tree: bgit.Id, olds: Vec<bgit.Id>, depth: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn fresh_in(v: bgit.vault.Vault, mut t: Tour, tree: bgit.Id, olds: Vec<bgit.Id>, depth: u64) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     if depth > 2048 { fail bgit.compare.too_deep() }
-    for o in olds { if o == tree { return } }
-    if t.seen.contains(tree) { return }
-    if olds.len() == 0 { return everything(v, mut t, tree)? }
-    let _ = t.seen.insert(tree)
-    t.out.push((tree, bgit.vault.TREE))
+    for o in olds { if o == tree { return false } }
+    if t.whole.contains(tree) { return true }
+    if olds.len() == 0 {
+        everything(v, mut t, tree)?
+        return true
+    }
+    t.push(tree, bgit.vault.TREE)
+    let all = true
     t.r.expect(v, tree, bgit.vault.TREE)?
     let mine: Vec<u8> = []
     mine.push_bytes(t.r.data)
@@ -44,16 +52,20 @@ priv fn fresh_in(v: bgit.vault.Vault, mut t: Tour, tree: bgit.Id, olds: Vec<bgit
         let e = bgit.compare.row(mine, mut at)
         if e.mode == 0 || (e.mode >> 12) == 14 { continue }
         let kid = bgit.Id.at(mine, e.end + 1)
-        if t.seen.contains(kid) { continue }
         let known = false
         let under: Vec<bgit.Id> = []
         for one in theirs {
             let .Some(f) = bgit.names.entry(one, mine.view_range(e.name, e.end)) else { continue }
             if f.1 == kid { known = true } else if bgit.compare.is_tree(f.0) { under.push(f.1) }
         }
-        if known { continue }
-        if bgit.compare.is_tree(e.mode) { fresh_in(v, mut t, kid, under, depth + 1)? } else if t.seen.insert(kid) { t.out.push((kid, bgit.vault.BLOB)) }
+        if known {
+            all = false
+            continue
+        }
+        if bgit.compare.is_tree(e.mode) { if !fresh_in(v, mut t, kid, under, depth + 1)? { all = false } } else { t.push(kid, bgit.vault.BLOB) }
     }
+    if all { let _ = t.whole.insert(tree) }
+    all
 }
 
 pub fn lacking(
@@ -90,7 +102,7 @@ pub fn lacking(
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     for n in list { for k in 0..h.parents(n) { h.load(v, mut r, h.parent(n, k))? } }
     let hauls = std.tasks.run_workers(std.num.clamp(chunks, 1, std.tasks.Tasks.width())) { _w =>
-        let t = Tour { r: bgit.vault.Reader.new(), out: [], seen: Set.new() }
+        let t = Tour.new()
         let trouble: Option<bgit.Refusal> = .None
         while trouble.is_none() {
             let c = next.fetch_add(1, std.sync.Ordering.Relaxed)
@@ -98,7 +110,7 @@ pub fn lacking(
             for i in c * chunk..std.num.min(c * chunk + chunk, list.len()) {
                 let olds: Vec<bgit.Id> = []
                 for k in 0..h.parents(list[i]) { olds.push(h.tree(h.parent(list[i], k))) }
-                try { fresh_in(v, mut t, h.tree(list[i]), olds, 0)? } catch {
+                try { let _ = fresh_in(v, mut t, h.tree(list[i]), olds, 0)? } catch {
                     bgit.Refusal { code, message } => {
                         trouble = .Some(bgit.Refusal { code, message })
                         break
