@@ -27,6 +27,13 @@ pub struct Pick {
 
 priv fn noted(book: Option<bgit.ledger.Ledger>, path: str, whole: bool) needs { std.sys.Fs } fails { std.sys.IoError } { if book is .Some(l) { l.note([bgit.ledger.mark(path, whole)?])? } }
 
+priv fn filled(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    wrote?
+}
+
 priv fn landed(book: Option<bgit.ledger.Ledger>, repo: git.Repo, stem: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if stem.is_empty() { return }
     for tail in ["pack", "rev", "idx", "keep"] { if bgit.ledger.there("${repo.packs_dir()}/$stem.$tail") { noted(book, "${repo.packs_dir()}/$stem.$tail", true)? } }
@@ -38,10 +45,13 @@ priv fn brought(book: Option<bgit.ledger.Ledger>, repo: git.Repo, path: str) -> 
     n
 }
 
+priv fn appeared(path: str) -> bgit.Refusal { bgit.Refusal { code: "refused", message: "$path appeared while it was being cloned, and bgit did not make it, so nothing was written over it" } }
+
 priv fn written(book: bgit.ledger.Ledger, path: str, text: str) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
-    if bgit.ledger.there(path) && !book.holds(path) { fail bgit.Refusal { code: "refused", message: "$path appeared while it was being cloned, and bgit did not make it, so nothing was written over it" } }
-    std.sys.Fs.write_durable(path, text, .Ordered)?
-    book.note([bgit.ledger.mark(path, true)?])?
+    if bgit.ledger.there(path) && !book.holds(path) { fail appeared(path) }
+    let made: Vec<bgit.ledger.Mark> = []
+    bgit.house.written(path, text, true, .Some(book.clone()), mut made)?
+    bgit.shelf.durable(std.path.parent(path) ?? "/")?
 }
 
 pub const NO_TAGS: u8 = 0
@@ -287,7 +297,7 @@ pub fn bring(repo: git.Repo, url: str, p: Pick, loud: bool) -> Haul needs { http
                 let held: Vec<u8> = []
                 let said = relayed(mut held, f.words, true, wipes())
                 if said.len() > 0 { std.sys.Stdio.write_err_bytes(said) ?? () }
-                std.sys.Fs.write(path, pack)?
+                filled(path, pack)?
             }
             return Haul { offer: o, pieces: brought(p.book, repo, path)?, bytes: f.bytes, shallow: f.shallow.clone(), had }
         },
@@ -359,7 +369,7 @@ priv fn shallow_copy(there: git.Repo, to: git.Repo, o: bgit.fetch.Offer, p: Pick
     cut.shallow(v, to.common_dir)?
     let list = bgit.bundle.lacking(mut cut, v, mut r, tips, [])?
     let bytes = bgit.bundle.pack(v, list)?
-    std.sys.Fs.write(path, bytes)?
+    filled(path, bytes)?
     Haul { offer: offered, pieces: brought(p.book, to, path)?, bytes: bytes.len(), shallow, had: Set.new() }
 }
 
@@ -547,10 +557,16 @@ priv fn discard(spot: bgit.place.Folder, bare: bool, killed: bool, book: bgit.le
         return
     }
     if copied is .Some(repo) { if std.sys.Fs.exists("${repo.common_dir}/bgit.lock") ?? false { let _: Option<()> = try { std.sys.Fs.close_quiet(bgit.refs.hold(repo)?) } } }
+    let marks = book.read()
+    if copied is .Some(repo) {
+        for m in bgit.guard.jotted(repo.objects_dir()) { marks.push(bgit.ledger.kept(m)) }
+        let _ = try bgit.guard.left_behind(repo.packs_dir())
+    }
     if head.is_some() && killed {
         std.sys.Stdio.eprintln("warning: Clone succeeded, but checkout failed.\nYou can inspect what was checked out with 'git status'\nand retry with 'git restore --source=HEAD :/'")
         return
     }
+    if copied is .Some(repo) { bgit.ledger.undo(bgit.ledger.settled(marks, repo.packs_dir())) }
     bgit.ledger.undo(book.read())
     bgit.place.unmade(spot)
     if bgit.place.same(spot) && !(bgit.place.empty(spot) ?? true) { std.sys.Stdio.eprintln("warning: the clone failed, and ${spot.path} still holds files it did not make, so they were left there") }
@@ -634,8 +650,7 @@ pub fn run(args: [str], loud: bool) -> u8 needs { std.sys.FsSys, http.Client, st
         try { std.sys.Fs.create_dir("$dir/objects")? } catch { std.sys.IoError { .. } => fail bgit.Refusal { code: "refused", message: "$named already has something in it" } }
         book.note([bgit.ledger.mark("$dir/objects", false)?])?
     } else {
-        let .Some(made) = bgit.work.init(dir, "main")? else { fail bgit.Refusal { code: "refused", message: "$named already has something in it" } }
-        book.note(made)?
+        if bgit.work.init(dir, "main", .Some(book.clone()))?.is_none() { fail bgit.Refusal { code: "refused", message: "$named already has something in it" } }
     }
     p.book = .Some(book.clone())
     if !p.quiet { std.sys.Stdio.eprintln("Cloning into${if bare { " bare repository" } else { "" }} '$named'...") }
@@ -646,9 +661,8 @@ pub fn run(args: [str], loud: bool) -> u8 needs { std.sys.FsSys, http.Client, st
     if bare {
         let made: Vec<bgit.ledger.Mark> = []
         errdefer bgit.ledger.undo(made)
-        bgit.house.lay(dir, "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n", mut made)?
-        bgit.house.suit(dir, mut made)?
-        book.note(made)?
+        bgit.house.lay(dir, "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n", .Some(book.clone()), mut made)?
+        bgit.house.suit(dir, .Some(book.clone()), mut made)?
     }
     let repo = if bare { git.open_bare(dir)? } else { git.open(dir)? }
     bgit.config.trouble(bgit.config.all(repo), true)?
@@ -675,6 +689,7 @@ pub fn run(args: [str], loud: bool) -> u8 needs { std.sys.FsSys, http.Client, st
     if branch.contains("\"") || branch.contains("\\") || branch.contains("\n") || (!branch.is_empty() && !bgit.refs.sound("refs/heads/$branch")) { fail bad("the branch name there is not one bgit can use") }
     let kept = "${repo.common_dir}/bgit.lock"
     let ours = !bgit.ledger.there(kept)
+    if ours { book.note([bgit.ledger.intent(kept)])? }
     let held = bgit.refs.hold(repo)?
     defer std.sys.Fs.close_quiet(move held)
     if ours { book.note([bgit.ledger.mark(kept, false)?])? }
@@ -728,7 +743,10 @@ pub fn run(args: [str], loud: bool) -> u8 needs { std.sys.FsSys, http.Client, st
     if start is .Some(id) {
         let commit = bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)?
         let fresh: Vec<str> = []
-        for one in ["refs/heads/$branch", "refs/remotes/origin/HEAD", "logs/HEAD", "logs/refs/heads/$branch", "logs/refs/remotes/origin/HEAD"] { for path in bgit.ledger.absent("${repo.common_dir}/$one") { if !fresh.contains(path) { fresh.push(path.clone()) } } }
+        for one in ["refs/heads/$branch", "refs/remotes/origin/HEAD", "logs/HEAD", "logs/refs/heads/$branch", "logs/refs/remotes/origin/HEAD", "index"] {
+            if bgit.ledger.there("${repo.common_dir}/$one") && !one.ends_with("/") { fail appeared("${repo.common_dir}/$one") }
+            for path in bgit.ledger.absent("${repo.common_dir}/$one") { if !fresh.contains(path) { fresh.push(path.clone()) } }
+        }
         errdefer book.gather(fresh)
         if tag && commit != id && !p.branch.is_empty() { std.sys.Stdio.eprintln("warning: refs/tags/${p.branch} ${id.hex()} is not a commit!") }
         if tag {

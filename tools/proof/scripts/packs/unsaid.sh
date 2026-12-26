@@ -33,7 +33,7 @@ say() { if eval "$1"; then echo "ok    $2"; else echo "WRONG $2"; bad=$((bad + 1
 git init -qb main o; cd o; echo one > f; git add f; git commit -qm 1; git branch other; echo two > f; git commit -qam 2; cd ..
 git clone -q o a; cd a
 git switch -q other 2>/dev/null || git switch -qc other origin/other; git switch -q main
-LD_PRELOAD=$W/shim.so FAIL_CLOSE=bgit-new "$B" switch other > ../say 2>&1; rc=$?
+LD_PRELOAD=$W/shim.so FAIL_CLOSE=bgit-desk "$B" switch other > ../say 2>&1; rc=$?
 echo "      files: $(ls) holds: $(cat f)"
 say '[ $rc != 0 ]' "switch when closing the written file reports an error: exit $rc $(head -1 ../say | cut -c1-120)"
 rm -f .git/index.lock
