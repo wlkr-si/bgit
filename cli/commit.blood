@@ -620,10 +620,11 @@ priv fn shown_patch(at: bgit.view.look.Where, v: bgit.vault.Vault, x: bgit.index
     out
 }
 
-priv fn advice(mark: str, how: str, merging: bool, facts: str, bare: bool) -> str {
-    let out = "\n"
-    if merging { out.push(if how == "scissors" { "" } else { commented(mark, "\nIt looks like you may be committing a merge.\nIf this is not correct, please run\n\tgit update-ref -d MERGE_HEAD\nand try again.\n\n") }) }
-    if how == "scissors" { out.push(cut_line(mark)) }
+priv fn advice(mark: str, how: str, amid: str, facts: str, bare: bool, cut: bool) -> str {
+    let out = if amid.is_empty() { "\n" } else { "" }
+    if how == "scissors" && !cut { out.push(cut_line(mark)) }
+    if !amid.is_empty() { out.push("${commented(mark, "\nIt looks like you may be committing a $amid.\nIf this is not correct, please run\n\tgit update-ref -d ${if amid == "merge" { "MERGE_HEAD" } else { "CHERRY_PICK_HEAD" }}\nand try again.\n")}\n\n") }
+    if how == "scissors" {}
     else if how == "whitespace" || how == "verbatim" { out.push(commented(mark, "Please enter the commit message for your changes. Lines starting\nwith '$mark' will be kept; you may remove them yourself if you want to.\n${if bare { "" } else { "An empty message aborts the commit.\n" }}")) }
     else { out.push(commented(mark, "Please enter the commit message for your changes. Lines starting\nwith '$mark' will be ignored${if bare { "" } else { ", and an empty message aborts the commit" }}.\n")) }
     if !facts.is_empty() { out.push("$mark\n${commented(mark, facts)}") }
@@ -680,9 +681,8 @@ pub fn run_as(at: bgit.view.look.Where, args: [str], tty: bool, easy: bool) -> u
     let mark = comment_mark(set)?
     let others = heads("${repo.git_dir}/MERGE_HEAD")?
     let picked = heads("${repo.git_dir}/CHERRY_PICK_HEAD")?
-    if std.sys.Fs.exists("${repo.git_dir}/MERGE_AUTOSTASH")? { fail unusable("git merge --autostash put changes aside for this commit to bring back, which bgit does not do; use git commit") }
     if std.sys.Fs.exists("${repo.git_dir}/sequencer")? { fail unusable("a cherry-pick or revert of several commits is under way, whose list bgit does not tidy; use git commit") }
-    if (bgit.disk.text("${repo.git_dir}/MERGE_RR")? ?? "").len() > 0 { fail unusable("rerere is waiting to record how a conflict was settled, which bgit does not do; use git commit") }
+    bgit.cli.rerere.ready(repo, set)?
     if a.amend && others.len() + picked.len() > 0 { fail bad("a merge or a cherry-pick is under way, so there is nothing to amend") }
     if a.paths.len() > 0 && !a.also && others.len() + picked.len() > 0 { fail bad("only part of a merge or a cherry-pick cannot be committed") }
     let more: Vec<str> = []
@@ -711,6 +711,7 @@ pub fn run_as(at: bgit.view.look.Where, args: [str], tty: bool, easy: bool) -> u
     let v0 = bgit.vault.open(repo.objects_dir())?
     v0.asked = least
     defer bgit.vault.close(move v0)
+    for i in 0..others.len() { others[i] = bgit.names.peel(v0, mut r, others[i], bgit.vault.COMMIT)? }
     let head_raw: Vec<u8> = []
     if head is .Some(id) {
         r.expect(v0, id, bgit.vault.COMMIT)?
@@ -821,7 +822,7 @@ pub fn run_as(at: bgit.view.look.Where, args: [str], tty: bool, easy: bool) -> u
         if name_of(author) != me { facts.push("Author:    ${name_of(author)}\n") }
         if a.date != "" || !kept_author.is_empty() { facts.push("Date:      ${when_shown(author)}\n") }
         let shown = bgit.view.status.text(at, loose, false, bgit.view.status.Drawn { index: drawn_from.clone(), base, template: true })?
-        let lead = advice(mark, if how == "default" { "strip" } else { how }, others.len() > 0, facts, a.no_words)
+        let lead = advice(mark, if how == "default" { "strip" } else { how }, if others.len() > 0 { "merge" } else if picked.len() > 0 { "cherry-pick" } else { "" }, facts, a.no_words, told.contains("\n$mark $SCISSORS\n"))
         told.push(if tight { lead[1..lead.len()].clone() } else { lead })
         told.push(commented(mark, unhinted(std.text.from_utf8_lossy(shown))))
         if loud > 0 {
@@ -878,17 +879,22 @@ pub fn run_as(at: bgit.view.look.Where, args: [str], tty: bool, easy: bool) -> u
         if bgit.names.read(repo, "HEAD")? == .Some(id) { std.sys.Stdio.eprintln("the commit was made as ${id.hex()}, so do not make it again${if b.held { "; git restore --staged :/ puts the index right" } else { "" }}") }
         fail bgit.Refusal { code: code.clone(), message: message.clone() }
     } }
+    let before: Option<bgit.index.Index> = if b.held && bgit.cli.rerere.on(repo, set) { .Some(bgit.index.read(repo.git_dir)?) } else { .None }
     try { if b.held { bgit.cli.add.land(repo, mut d)? } } catch {
         std.sys.IoError { .. } => fail bgit.cli.switch.fatal("repository has been updated, but unable to write\nnew index file. Check that disk is not full and quota is\nnot exceeded, and then \"git restore --staged :/\" to recover."),
         _ => ?,
     }
-    bgit.cli.switch.over_with(repo)
-    remembering(repo, set, true)
+    bgit.cli.rerere.noticed(repo, set, .None, before)?
+    bgit.cli.switch.settled(repo)
     errdefer std.sys.Stdio.eprintln("the commit was made as ${id.hex()}, so do not make it again; what follows went wrong after it")
     let _ = bgit.cli.hook.run_on(repo, "post-commit", [], ordinary, given)?
     if a.amend && a.rewrites { if head is .Some(was) { let _ = bgit.cli.hook.told(repo, "post-rewrite", ["amend"], "${was.hex()} ${id.hex()}\n", exported(author))? } }
-    if a.quiet { return 0 }
+    if a.quiet {
+        bgit.cli.merging.bring_back_from(repo, set, "MERGE_AUTOSTASH")?
+        return 0
+    }
     summary(at, set, Made { id, raw, text, author, me, base_tree, tree, root: head.is_none(), many: parents.len() > 1, dated: a.date != "" || !kept_author.is_empty() })?
+    bgit.cli.merging.bring_back_from(repo, set, "MERGE_AUTOSTASH")?
     0
 }
 

@@ -1,0 +1,89 @@
+namespace bgit.cli.octopus
+
+pub struct Got {
+    pub tree: bgit.Id = bgit.NONE
+    pub notes: Vec<u8> = []
+    pub steps: Vec<(u64, bgit.Id)> = []
+    pub answer: bgit.merge.Answer = bgit.merge.Answer { tree: bgit.NONE, clean: true, clashes: [], notes: [], stuck: [], wanted: 0, warnings: [] }
+}
+
+priv fn same(a: bgit.merge.Version, b: bgit.merge.Version) -> bool { a.mode == b.mode && a.id == b.id }
+
+priv fn versions(v: bgit.vault.Vault, k: bgit.merge.Kit, trees: [bgit.Id; 3]) -> Map<Vec<u8>, [bgit.merge.Version; 3]> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Map<Vec<u8>, [bgit.merge.Version; 3]> = Map.new()
+    let _ = k.rules.renames
+    let r = bgit.vault.Reader.new()
+    for side in 1u64..3u64 {
+        let walk = bgit.compare.Walker.new([])
+        for one in walk.trees(v, trees[0], trees[side])? {
+            let has = out.lookup(one.path) ?? {
+                let base = bgit.merge.Version { mode: one.old_mode, id: one.old }
+                [base, base, base]
+            }
+            has[side] = bgit.merge.Version { mode: one.new_mode, id: one.new }
+            out.insert(one.path.clone(), has)
+        }
+    }
+    let _ = r.data.len()
+    out
+}
+
+pub fn merged(repo: git.Repo, set: str, v0: bgit.vault.Vault, head: bgit.Id, heads: Vec<bgit.cli.merging.Head>) -> Got needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = Got {}
+    let r = bgit.vault.Reader.new()
+    let from = bgit.names.peel(v0, mut r, head, bgit.vault.TREE)?
+    let h = bgit.history.History.new()
+    h.shallow(v0, repo.common_dir)?
+    let tree = from
+    let firm: Vec<u32> = [h.number(v0, head)]
+    let forward = true
+    for i in 0..heads.len() {
+        let one: view bgit.cli.merging.Head = heads[i]
+        let v = bgit.cli.weave.opened(repo, set)?
+        defer bgit.vault.close(move v)
+        let n = h.number(v0, one.commit)
+        let bases = bgit.merge.base.common(mut h, v0, mut r, n, firm)?
+        if bases.len() == 0 { fail bgit.Refusal { code: "unsupported", message: "${one.name} shares no history with the rest, and bgit does not merge several branches like that; use git for this one" } }
+        if bases.any({ b => b == n }) {
+            g.notes.push_str("Already up to date with ${one.name}\n")
+            continue
+        }
+        let theirs = bgit.names.peel(v, mut r, one.commit, bgit.vault.TREE)?
+        if forward && bases.len() == 1 && firm.len() == 1 && bases[0] == firm[0] {
+            g.notes.push_str("Fast-forwarding to: ${one.name}\n")
+            tree = theirs
+            g.steps.push((g.notes.len(), tree))
+            firm = [n]
+            continue
+        }
+        forward = false
+        if bases.len() > 1 { fail bgit.Refusal { code: "unsupported", message: "${one.name} has several merge bases with the rest, which bgit does not take into account when it merges several branches; merge them one by one, or use git" } }
+        g.notes.push_str("Trying simple merge with ${one.name}\n")
+        let said = g.notes.len()
+        let base = bgit.names.peel(v, mut r, h.id(v0, bases[0]), bgit.vault.TREE)?
+        let k = bgit.cli.weave.kit(repo, set, "", "", "", ["no-renames", "diff-algorithm=myers"])?
+        k.rules.moves = .Leave
+        let mixing: Vec<Vec<u8>> = []
+        versions(v, k, [base, tree, theirs])?.for_each { path, has =>
+            if !same(has[0], has[1]) && !same(has[0], has[2]) && !same(has[1], has[2]) { mixing.push(path.clone()) }
+        }
+        mixing.sort_by { a, b => std.bytes.cmp(a, b) }
+        let a = bgit.merge.trees(mut k, v, base, tree, theirs)?
+        if !a.clean { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(a.clashes[0].path)} clashes when ${one.name} is merged with the rest, and bgit settles clashes only between two branches; merge them one by one, or use git" } }
+        if mixing.len() > 0 {
+            g.notes.push_str("Simple merge did not work, trying automatic merge.\n")
+            for path in mixing {
+                g.notes.push_str("Auto-merging ")
+                g.notes.push_bytes(path)
+                g.notes.push('\n')
+            }
+        }
+        bgit.stow.keep(repo, k.store.reached(v, a)?)?
+        tree = a.tree
+        g.steps.push((said, tree))
+        firm.push(n)
+    }
+    g.tree = tree
+    g.answer.tree = tree
+    g
+}

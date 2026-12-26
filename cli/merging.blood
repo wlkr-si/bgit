@@ -1,0 +1,870 @@
+namespace bgit.cli.merging
+
+priv fn fatal(message: str) -> bgit.Refusal { bgit.cli.switch.fatal(message) }
+
+priv fn plain(message: str) -> bgit.Refusal { bgit.Refusal { code: "fatal", message: message.clone() } }
+
+pub struct Head {
+    pub name: str
+    pub id: bgit.Id
+    pub commit: bgit.Id
+    pub line: str
+}
+
+priv fn joined(one: str, many: str, list: Vec<str>) -> str {
+    if list.len() == 1 { return "$one${list[0]}" }
+    let out = "$many${list[0]}"
+    for i in 1..list.len() { out.push(if i + 1 == list.len() { " and ${list[i]}" } else { ", ${list[i]}" }) }
+    out
+}
+
+priv struct Source {
+    of: str
+    branches: Vec<str> = []
+    far: Vec<str> = []
+    tags: Vec<str> = []
+    whole: str = ""
+}
+
+priv fn sources(lines: Vec<str>) -> Vec<Source> {
+    let out: Vec<Source> = []
+    for line in lines {
+        let kinds: [(str, u64); 3] = [("branch ", 0), ("tag ", 1), ("remote-tracking branch ", 2)]
+        let cut = line.len()
+        let from: u64 = 0
+        while from + 4 <= line.len() {
+            if line[from..from + 4] == " of " { cut = from }
+            from += 1
+            if from + 4 <= line.len() { from = line.floor_char_boundary(from) }
+            while from + 4 <= line.len() && !(line.is_char_boundary(from) && line.is_char_boundary(from + 4)) { from += 1 }
+        }
+        let of: str = if cut < line.len() { line[cut + 4..line.len()].clone() } else { line.clone() }
+        let what: str = line[0..cut].clone()
+        let kind: Option<(str, u64)> = .None
+        for one in kinds { if what.starts_with(one.0) { kind = .Some((what[one.0.len()..what.len()].clone(), one.1)) } }
+        let at = out.len()
+        for i in 0..out.len() { if out[i].of == of { at = i } }
+        if at == out.len() { out.push(Source { of }) }
+        if kind is .Some(k) {
+            if k.1 == 0 { out[at].branches.push(k.0) } else if k.1 == 1 { out[at].tags.push(k.0) } else { out[at].far.push(k.0) }
+        } else { out[at].whole = what }
+    }
+    out
+}
+
+pub fn titled(lines: Vec<str>, into: str, set: str) -> str {
+    let parts: Vec<str> = []
+    for one in sources(lines) {
+        let some: Vec<str> = []
+        if one.branches.len() > 0 { some.push(joined("branch ", "branches ", one.branches)) }
+        if one.far.len() > 0 { some.push(joined("remote-tracking branch ", "remote-tracking branches ", one.far)) }
+        if one.tags.len() > 0 { some.push(joined("tag ", "tags ", one.tags)) }
+        if !one.whole.is_empty() { some.push(one.whole.clone()) }
+        parts.push("${std.text.join(some, ", ")}${if one.of == "." || !one.whole.is_empty() { "" } else { " of ${one.of}" }}")
+    }
+    let hidden: Vec<str> = []
+    let asked = bgit.config.every(set, "merge", "suppressdest")
+    if asked.len() == 0 { hidden = ["master", "main"] }
+    for one in asked { if one.is_empty() { hidden.clear() } else { hidden.push(one.clone()) } }
+    "Merge ${std.text.join(parts, "; ")}${if hidden.any({ one => bgit.wild.matches(one, into, false, false) }) { "" } else { " into $into" }}\n"
+}
+
+priv fn early(name: str) -> (str, bool) {
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) == '^' { end -= 1 }
+    if end < name.len() { return (name[0..end].clone(), true) }
+    let at = name.len()
+    while at > 0 && name.byte(at - 1) >= '0' && name.byte(at - 1) <= '9' { at -= 1 }
+    if at == 0 || name.byte(at - 1) != '~' { return (name.clone(), false) }
+    let some = name.len() == at
+    for i in at..name.len() { if name.byte(i) != '0' { some = true } }
+    (name[0..at - 1].clone(), some)
+}
+
+priv fn line_of(repo: git.Repo, name: str) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    let whole = if bgit.refs.sound(name) { bgit.names.full(repo, name)? ?? "" } else { "" }
+    if whole.starts_with("refs/heads/") { return "branch '$name' of ." }
+    if whole.starts_with("refs/tags/") { return "tag '$name' of ." }
+    if whole.starts_with("refs/remotes/") { return "remote-tracking branch '$name' of ." }
+    let (start, some) = early(name)
+    if start != name && bgit.refs.sound("refs/heads/$start") && bgit.names.read(repo, "refs/heads/$start")?.is_some() { return "branch '$start'${if some { " (early part)" } else { "" }} of ." }
+    "commit '$name'"
+}
+
+priv fn shortlog(repo: git.Repo, v: bgit.vault.Vault, set: str, h: Head, head: Option<bgit.Id>, most: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let r = bgit.vault.Reader.new()
+    let origin = h.line.clone()
+    let bare = ""
+    if origin.ends_with(" of .") { origin = origin[0..origin.len() - 5].clone() }
+    for lead in ["branch ", "remote-tracking branch "] { if origin.starts_with(lead) {
+        origin = origin[lead.len()..origin.len()].clone()
+        if origin.starts_with("'") && origin.ends_with("'") { origin = origin[1..origin.len() - 1].clone() }
+        if lead == "branch " { bare = origin.clone() }
+    } }
+    let history = bgit.history.History.new()
+    history.shallow(v, repo.common_dir)?
+    let c = bgit.choose.Choice.new()
+    c.tips.push(h.commit)
+    if head is .Some(id) { c.hide.push(id) }
+    c.merges = .Some(false)
+    let s = bgit.choose.Stream.open(c, mut history, v, mut r)?
+    let lines = ""
+    let n: u64 = 0
+    while s.next(c, mut history, v, mut r)? is .Some(k) {
+        n += 1
+        if n > most { continue }
+        r.expect(v, history.id(v, k), bgit.vault.COMMIT)?
+        lines.push("  ${bgit.cli.made.title_of(bgit.cli.made.spoken(r.data, h.name)?)?}\n")
+    }
+    let out = if n > most { "\n* $origin: ($n commits)\n" } else { "\n* $origin:\n" }
+    if !bare.is_empty() && bgit.config.yes(set, "merge", "branchdesc", false) && bgit.config.get(set, "branch.$bare", "description") is .Some(text) {
+        for line in text.trim().split("\n") { out.push("  : $line\n") }
+    }
+    out.push(lines)
+    if n > most { out.push("  ...\n") }
+    out
+}
+
+pub fn stat(at: bgit.view.look.Where, v: bgit.vault.Vault, from: bgit.Id, to: bgit.Id, compact: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let show = bgit.patch.Show.new()
+    show.way = at.set.way
+    show.stat = true
+    show.summary = !compact
+    show.quote = at.set.quote
+    show.renames = at.set.renames
+    show.copies = at.set.copies
+    show.limit = at.set.limit
+    show.width = at.wide
+    show.color = at.set.patch_color == .Some(true)
+    show.stat_graph = bgit.count(bgit.config.get(at.set.text, "diff", "statgraphwidth") ?? "", 0)
+    show.stat_name = bgit.count(bgit.config.get(at.set.text, "diff", "statnamewidth") ?? "", 0)
+    let habits = bgit.attrs.habits(at.repo)
+    let press = bgit.patch.Press.under([], at.repo.root, habits)
+    let list = press.changes(v, show, from, to)?
+    if !compact { return bgit.view.diff.emit(v, show, list, at.repo.root, habits)? }
+    let rows: Vec<bgit.patch.Tally> = []
+    for one in list {
+        let row = press.tally(v, one, show)?
+        let mark = marked(one)
+        if !mark.is_empty() {
+            row.name.push_str(" ($mark)")
+            row.wide += mark.len() + 3
+        }
+        rows.push(row)
+    }
+    if rows.len() == 0 { return }
+    let out: Vec<u8> = []
+    let _ = bgit.patch.heading(mut out, v, show, list, rows)
+    bgit.out.put(out)?
+}
+
+priv fn marked(c: bgit.compare.Change) -> str {
+    if c.old_mode == 0 { return if c.new_mode == 0o100755 { "new +x" } else if c.new_mode == 0o120000 { "new +l" } else { "new" } }
+    if c.new_mode == 0 { return "gone" }
+    if c.old_mode == 0o120000 && c.new_mode != 0o120000 { return "mode -l" }
+    if c.old_mode != 0o120000 && c.new_mode == 0o120000 { return "mode +l" }
+    if c.old_mode == 0o100644 && c.new_mode == 0o100755 { return "mode +x" }
+    if c.old_mode == 0o100755 && c.new_mode == 0o100644 { return "mode -x" }
+    ""
+}
+
+priv struct Ask {
+    stat: u64 = 1
+    log: u64 = 0
+    squash: bool = false
+    commit: Option<bool> = .None
+    edit: Option<bool> = .None
+    cleanup: str = ""
+    ff: u64 = 1
+    ways: Vec<str> = []
+    options: Vec<str> = []
+    words: Option<Vec<u8>> = .None
+    into: str = ""
+    loud: i64 = 0
+    apart: bool = false
+    sign: Option<str> = .None
+    unsigned: bool = false
+    stash: bool = false
+    signoff: bool = false
+    unhooked: bool = false
+    verify: bool = false
+    rerere: Option<bool> = .None
+}
+
+priv fn truth(text: str) -> Option<bool> { bgit.config.truth(text) }
+
+priv fn told(set: str, mut a: Ask) {
+    let how = std.text.ascii_lower_str(bgit.config.get(set, "merge", "stat") ?? "true")
+    a.stat = if how == "compact" { 2 } else if truth(how) == .Some(false) { 0 } else { 1 }
+    if bgit.config.get(set, "merge", "log") is .Some(n) { a.log = if truth(n) == .Some(true) && n != "1" { 20 } else if truth(n) == .Some(false) { 0 } else { bgit.count(n, 0) } }
+    let ff = std.text.ascii_lower_str(bgit.config.get(set, "merge", "ff") ?? "true")
+    a.ff = if ff == "only" { 2 } else if truth(ff) == .Some(false) { 0 } else { 1 }
+    a.cleanup = bgit.config.get(set, "commit", "cleanup") ?? ""
+    a.stash = bgit.config.yes(set, "merge", "autostash", false)
+    a.verify = bgit.config.yes(set, "merge", "verifysignatures", false)
+}
+
+priv fn heard(mut a: Ask, said: bgit.view.words.Read) needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    for one in said.flags {
+        let v = one.1.clone()
+        match one.0 {
+            "-n" | "--no-stat" => { a.stat = 0 },
+            "--stat" => { a.stat = 1 },
+            "--compact-summary" => { a.stat = 2 },
+            "--log" => { a.log = if v.is_empty() { 20 } else { bgit.count(v, 0) } },
+            "--no-log" => { a.log = 0 },
+            "--squash" => { a.squash = true },
+            "--no-squash" => { a.squash = false },
+            "--commit" => { a.commit = .Some(true) },
+            "--no-commit" => { a.commit = .Some(false) },
+            "-e" => { a.edit = .Some(true) },
+            "--no-edit" => { a.edit = .Some(false) },
+            "--cleanup" => { a.cleanup = v },
+            "--ff" => { a.ff = 1 },
+            "--no-ff" => { a.ff = 0 },
+            "--ff-only" => { a.ff = 2 },
+            "-s" => a.ways.push(v),
+            "-X" => a.options.push(v),
+            "-m" => {
+                let text = a.words.clone() ?? []
+                if text.len() > 0 { text.push('\n') }
+                text.push_str(v)
+                if text.len() > 0 && text[text.len() - 1] != '\n' { text.push('\n') }
+                a.words = .Some(text)
+            },
+            "-F" => {
+                let text = a.words.clone() ?? []
+                if text.len() > 0 { text.push('\n') }
+                if v == "-" {
+                    let read = std.sys.Stdio.read_all_bytes(16_777_216) catch { std.sys.IoError { .. } => fail fatal("could not read file '-'") }
+                    text.push_bytes(read.view_of())
+                } else { text.push_bytes(bgit.disk.bytes(v) catch { std.sys.IoError { kind, .. } => fail fatal("could not read file '$v': ${kind.message()}") }) }
+                if text.len() > 0 && text[text.len() - 1] != '\n' { text.push('\n') }
+                a.words = .Some(text)
+            },
+            "--into-name" => { a.into = v },
+            "-v" => { a.loud = std.num.max(a.loud, 0) + 1 },
+            "-q" => { a.loud = std.num.min(a.loud, 0) - 1 },
+            "--allow-unrelated-histories" => { a.apart = true },
+            "--no-allow-unrelated-histories" => { a.apart = false },
+            "-S" => {
+                a.sign = .Some(v)
+                a.unsigned = false
+            },
+            "--no-gpg-sign" => { a.unsigned = true },
+            "--autostash" => { a.stash = true },
+            "--no-autostash" => { a.stash = false },
+            "--signoff" => { a.signoff = true },
+            "--no-signoff" => { a.signoff = false },
+            "--no-verify" => { a.unhooked = true },
+            "--verify" => { a.unhooked = false },
+            "--verify-signatures" => { a.verify = true },
+            "--no-verify-signatures" => { a.verify = false },
+            "--rerere-autoupdate" => { a.rerere = .Some(true) },
+            "--no-rerere-autoupdate" => { a.rerere = .Some(false) },
+            _ => {},
+        }
+    }
+}
+
+pub fn busy(repo: git.Repo, set: str, verb: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    let hinted = bgit.config.yes(set, "advice", "resolveconflict", true)
+    if bgit.turn.calm(bgit.index.read(repo.git_dir)?).len() > 0 {
+        let _ = verb
+        std.sys.Stdio.eprintln("error: ${verb} is not possible because you have unmerged files.")
+        if hinted { bgit.cli.add.advise(set, "hint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.") }
+        fail fatal("Exiting because of an unresolved conflict.")
+    }
+    if bgit.cli.made.there(repo, "MERGE_HEAD")? { fail fatal("You have not concluded your merge (MERGE_HEAD exists).${if hinted { "\nPlease, commit your changes before you merge." } else { "" }}") }
+}
+
+priv fn likely(repo: git.Repo, name: str) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Vec<str> = []
+    for one in bgit.names.all(repo, "refs/remotes/")? {
+        let rest: str = one.name[13..one.name.len()].clone()
+        let cut = rest.find("/") ?? rest.len()
+        if cut < rest.len() && rest[cut + 1..rest.len()] == name { out.push(bgit.names.brief(repo, one.name, bgit.config.yes("", "core", "warnambiguousrefs", true))?) }
+    }
+    if out.len() == 0 { return "" }
+    "\n\nDid you mean ${if out.len() == 1 { "this" } else { "one of these" }}?\n\t${std.text.join(out, "\n\t")}"
+}
+
+priv fn heads_of(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, words: Vec<str>) -> Vec<Head> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let out: Vec<Head> = []
+    if words.len() == 1 && words[0] == "FETCH_HEAD" {
+        for row in bgit.cli.made.file_of(repo, "FETCH_HEAD")?.lines() {
+            let parts = row.split("\t")
+            if parts.len() < 3 || parts[1] == "not-for-merge" { continue }
+            let .Some(id) = bgit.Id.from_hex(parts[0]) else { continue }
+            out.push(Head { name: parts[0].clone(), id, commit: bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)?, line: parts[2].clone() })
+        }
+        if out.len() == 0 { fail bgit.cli.switch.stopped("fatal: not something we can merge in ${if repo.git_dir == "${repo.root}/.git" { ".git" } else { repo.git_dir }}/FETCH_HEAD: ") }
+        return out
+    }
+    for word in words {
+        let name = if word == "-" { "@{-1}" } else { word.clone() }
+        let real = if name.starts_with("@{-") { bgit.cli.switch.spoken(repo, name)? } else { name.clone() }
+        let id = bgit.view.look.version(repo, v, mut r, if real.starts_with("refs/") || !name.starts_with("@{-") { real } else { "refs/heads/$real" }) catch { bgit.Refusal { code, message } => {
+            if code != "not-found" { fail bgit.Refusal { code, message } }
+            fail bgit.cli.switch.stopped("merge: $name - not something we can merge${likely(repo, name)?}")
+        } }
+        let at = bgit.names.peel(v, mut r, id, 0)?
+        let kind = r.load(v, at)?
+        if kind != bgit.vault.COMMIT { fail bgit.cli.switch.stopped("error: $name: expected commit type, but the object dereferences to ${bgit.stow.name_of(kind)} type\nmerge: $name - not something we can merge") }
+        out.push(Head { name: if name.starts_with("@{-") { real } else { name }, id, commit: at, line: line_of(repo, real)? })
+    }
+    out
+}
+
+priv fn upstream(repo: git.Repo) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let set = bgit.config.all(repo)
+    let .Some(branch) = bgit.names.branch(repo) else { fail fatal("No current branch.") }
+    if bgit.config.get(set, "branch.$branch", "remote").is_none() { fail fatal("No remote for the current branch.") }
+    if bgit.config.every(set, "branch.$branch", "merge").len() == 0 { fail fatal("No default upstream defined for the current branch.") }
+    if bgit.config.every(set, "branch.$branch", "merge").len() > 1 { fail bgit.Refusal { code: "unsupported", message: "$branch follows more than one branch, which bgit merge does not gather; name them, or use git" } }
+    let .Some(up) = bgit.names.tracked(repo, branch)? else { fail fatal("No remote-tracking branch for ${bgit.config.every(set, "branch.$branch", "merge")[0]} from ${bgit.config.get(set, "branch.$branch", "remote") ?? ""}") }
+    [up]
+}
+
+pub fn by_whom(usual: str) -> str needs { std.sys.Env } { std.sys.Env.var("GIT_REFLOG_ACTION") ?? usual }
+
+priv fn laid_state(repo: git.Repo, name: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { bgit.disk.lay("${repo.git_dir}/$name", text)? }
+
+priv fn heads_told(repo: git.Repo, heads: Vec<Head>, ff: u64, words: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let list = ""
+    for one in heads { list.push("${one.id.hex()}\n") }
+    laid_state(repo, "MERGE_HEAD", list)?
+    laid_state(repo, "MERGE_MODE", if ff == 0 { "no-ff" } else { "" })?
+    laid_state(repo, "MERGE_MSG", words)?
+}
+
+priv fn squashed(at: bgit.view.look.Where, v: bgit.vault.Vault, heads: Vec<Head>, head: bgit.Id) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { bgit.Refusal } {
+    let out: Vec<u8> = []
+    out.push_str("Squashed commit of the following:\n")
+    let r = bgit.vault.Reader.new()
+    let h = bgit.history.History.new()
+    h.shallow(v, at.repo.common_dir)?
+    let c = bgit.choose.Choice.new()
+    for one in heads { c.tips.push(one.commit) }
+    c.hide.push(head)
+    let s = bgit.choose.Stream.open(c, mut h, v, mut r)?
+    let look = bgit.pretty.Look.new()
+    look.kind = .Medium
+    while s.next(c, mut h, v, mut r)? is .Some(k) {
+        let id = h.id(v, k)
+        r.expect(v, id, bgit.vault.COMMIT)?
+        out.push('\n')
+        bgit.pretty.render(mut out, look, v, id, r.data)?
+    }
+    out
+}
+
+priv fn hint_conflicts(x: bgit.index.Index, how: str, mark: str) -> str {
+    let text = "\n"
+    if how == "scissors" { text.push("${bgit.cli.commit.cut_line(mark)}$mark\n") }
+    text.push(bgit.cli.commit.commented(mark, bgit.cli.weave.clash_list(x)))
+    text
+}
+
+pub struct Auto {
+    pub id: bgit.Id
+    pub short: str
+}
+
+pub fn put_aside(repo: git.Repo, set: str, name: str) -> Option<Auto> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
+    let .Some(head) = bgit.names.read(repo, "HEAD")? else { return .None }
+    let d = bgit.cli.add.take(repo)?
+    defer d.leave()
+    let v = bgit.cli.weave.opened(repo, set)?
+    defer bgit.vault.close(move v)
+    let got = bgit.cli.stash.taken(repo, set, v, mut d, head, bgit.cli.stash.How { words: "autostash" }) catch {
+        bgit.Refusal { code, message } => fail bgit.Refusal { code: code.clone(), message: if code == "fatal" { "$message\nfatal: Cannot autostash" } else { message.clone() } },
+        _ => ?,
+    }
+    let .Some(t) = got else { return .None }
+    let w = bgit.cli.weave.opened(repo, set)?
+    defer bgit.vault.close(move w)
+    let plan = bgit.cli.stash.resetting(repo, w, d.index, head)?
+    let short = bgit.cli.made.short(w, t.id)
+    if !name.is_empty() { bgit.lock.replace("${repo.git_dir}/$name", "${t.id.hex()}\n")? }
+    bgit.cli.stash.acted(repo, w, mut d, plan)?
+    .Some(Auto { id: t.id, short })
+}
+
+pub fn bring_back(repo: git.Repo, set: str, id: bgit.Id) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
+    let v = bgit.cli.weave.opened(repo, set)?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let e = bgit.cli.stash.read_as(v, mut r, id, id.hex())?
+    let p = bgit.cli.stash.put_back(repo, set, e, bgit.config.yes(set, "stash", "index", false), bgit.cli.stash.Labels {})?
+    if p.clean {
+        std.sys.Stdio.eprintln("Applied autostash.")
+        return
+    }
+    bgit.cli.stash.listed(repo, id, "autostash")?
+    if p.code == 1 { std.sys.Stdio.eprintln("Your local changes are stashed, however applying them\nresulted in conflicts.  You can either resolve the conflicts\nand then discard the stash with \"git stash drop\", or, if you\ndo not want to resolve them now, run \"git reset --hard\" and\napply the local changes later by running \"git stash pop\".") } else {
+        std.sys.Stdio.write_err_bytes(p.words) ?? ()
+        std.sys.Stdio.eprintln("Applying autostash resulted in conflicts.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time.")
+    }
+}
+
+pub fn bring_back_from(repo: git.Repo, set: str, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
+    let .Some(id) = bgit.Id.from_hex(bgit.cli.made.file_of(repo, name)?.trim()) else { return }
+    bring_back(repo, set, id)?
+    bgit.cli.made.gone(repo, name)
+}
+
+pub fn over(repo: git.Repo) needs { std.sys.Fs } { for name in ["AUTO_MERGE", "MERGE_HEAD", "MERGE_RR", "MERGE_MSG", "MERGE_MODE"] { bgit.cli.made.gone(repo, name) } }
+
+priv fn head_line(repo: git.Repo, id: bgit.Id, about: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    bgit.refs.move_all(repo, bgit.cli.commit.teller(repo)?, [bgit.refs.Change { name: "HEAD", new: .Some(id), about: about.clone() }])?
+}
+
+pub fn run(at: bgit.view.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    if repo.root.is_empty() { fail fatal("this operation must be run in a work tree") }
+    bgit.cli.switch.unnested(repo)?
+    let set = bgit.config.all(repo)
+    let said = bgit.view.words.read("merge", args)?
+    for one in ["--abort", "--quit", "--continue"] {
+        if !said.has(one) { continue }
+        if said.words.len() > 0 || said.flags.len() > 1 { fail bgit.Refusal { code: "usage", message: "bgit merge $one takes nothing else" } }
+        if one != "--quit" && !bgit.cli.made.there(repo, "MERGE_HEAD")? { fail fatal(if one == "--abort" { "There is no merge to abort (MERGE_HEAD missing)." } else { "There is no merge in progress (MERGE_HEAD missing)." }) }
+        return if one == "--abort" { aborted(at, set)? } else if one == "--quit" { quit(repo)? } else { bgit.cli.commit.run(at, [], false)? }
+    }
+    let a = Ask {}
+    told(set, mut a)
+    let branch = bgit.names.branch(repo)
+    if branch is .Some(b) && bgit.config.get(set, "branch.$b", "mergeoptions") is .Some(more) {
+        let words: Vec<str> = []
+        for one in more.split(" ") { if !one.is_empty() { words.push(one.clone()) } }
+        heard(mut a, bgit.view.words.read("merge", words)?)?
+    }
+    heard(mut a, said)?
+    merged(at, set, a, said.words, by_whom("merge"))?
+}
+
+pub fn quit(repo: git.Repo) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    saved_auto(repo, "MERGE_AUTOSTASH")?
+    over(repo)
+    0
+}
+
+pub fn saved_auto(repo: git.Repo, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let .Some(id) = bgit.Id.from_hex(bgit.cli.made.file_of(repo, name)?.trim()) else { return }
+    bgit.cli.stash.listed(repo, id, "autostash")?
+    bgit.cli.made.gone(repo, name)
+    std.sys.Stdio.eprintln("Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time.")
+}
+
+priv fn aborted(at: bgit.view.look.Where, set: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    let auto = bgit.Id.from_hex(bgit.cli.made.file_of(repo, "MERGE_AUTOSTASH")?.trim())
+    if auto.is_some() { bgit.cli.made.gone(repo, "MERGE_AUTOSTASH") }
+    let code = bgit.cli.reset.run(at, ["--merge"]) catch { e => {
+        if auto is .Some(id) { bgit.lock.replace("${repo.git_dir}/MERGE_AUTOSTASH", "${id.hex()}\n")? }
+        fail e
+    } }
+    if auto is .Some(id) { bring_back(repo, set, id)? }
+    code
+}
+
+pub fn before(repo: git.Repo, id: bgit.Id) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { bgit.cli.switch.before_this(repo, id)? }
+
+priv fn forward(repo: git.Repo, set: str, old: bgit.Id, to: bgit.Id, telling: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let v = bgit.cli.weave.opened(repo, set)?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let d = bgit.cli.add.take(repo)?
+    defer d.leave()
+    let plan = bgit.turn.between(repo, v, d.index, bgit.names.peel(v, mut r, old, bgit.vault.TREE)?, bgit.names.peel(v, mut r, to, bgit.vault.TREE)?, false)?
+    if !plan.blocked.any() { plan.ready(repo, v)? }
+    if telling { before(repo, old)? }
+    if plan.blocked.any() { return plan.blocked.told("merge") }
+    let fresh = plan.carry(repo, v, d.index)?
+    d.index = plan.entered(repo.root, d.index, move fresh, mut d.cache)
+    bgit.cli.add.give(repo, mut d, true)?
+    if !plan.unlike().is_empty() { std.sys.Stdio.eprintln(plan.unlike()) }
+    ""
+}
+
+priv fn reduced(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, heads: Vec<Head>, head: bgit.Id) -> (Vec<Head>, bool) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let h = bgit.history.History.new()
+    h.shallow(v, repo.common_dir)?
+    let list: Vec<u32> = [h.number(v, head)]
+    for one in heads { list.push(h.number(v, one.commit)) }
+    let kept: Set<bgit.Id> = Set.new()
+    for n in bgit.merge.base.alone(mut h, v, mut r, list)? { let _ = kept.insert(h.id(v, n)) }
+    let out: Vec<Head> = []
+    for one in heads { if one.commit != head && kept.contains(one.commit) && !out.any({ had => had.commit == one.commit }) { out.push(Head { name: one.name.clone(), id: one.id, commit: one.commit, line: one.line.clone() }) } }
+    (out, kept.contains(head))
+}
+
+priv const EXPLAIN: str = "\nPlease enter a commit message to explain why this merge is necessary,\nespecially if it merges an updated upstream into a topic branch.\n\n"
+
+priv fn merged(at: bgit.view.look.Where, set: str, a: Ask, words: Vec<str>, action: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    let quiet = a.loud < 0
+    busy(repo, set, "Merging")?
+    if bgit.cli.made.there(repo, "CHERRY_PICK_HEAD")? { fail fatal("You have not concluded your cherry-pick (CHERRY_PICK_HEAD exists).${if bgit.config.yes(set, "advice", "resolveconflict", true) { "\nPlease, commit your changes before you merge." } else { "" }}") }
+    if a.squash && a.ff == 0 { fail fatal("options '--squash' and '--no-ff.' cannot be used together") }
+    if a.squash && a.commit == .Some(true) { fail fatal("options '--squash' and '--commit.' cannot be used together") }
+    let committing = !a.squash && (a.commit ?? true)
+    let names = words.clone()
+    if names.len() == 0 {
+        if !bgit.config.yes(set, "merge", "defaulttoupstream", true) { fail fatal("No commit specified and merge.defaultToUpstream not set.") }
+        names = upstream(repo)?
+    }
+    let v = bgit.cli.weave.opened(repo, set)?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let head = bgit.names.read(repo, "HEAD")?
+    let old = head ?? bgit.NONE
+    if head.is_none() {
+        if a.squash { fail fatal("Squash commit into empty head not supported yet") }
+        if a.ff == 0 { fail fatal("Non-fast-forward commit does not make sense into an empty head") }
+    }
+    let heads = heads_of(repo, v, mut r, names)?
+    let seen = ""
+    if a.verify { for one in heads { seen.push(bgit.cli.sign.trusted(repo, set, v, one.commit, !quiet)?) } }
+    for one in a.ways { known_way(one)? }
+    if head.is_none() {
+        if heads.len() > 1 { fail fatal("Can merge only exactly one commit into empty head") }
+        let d = bgit.cli.add.take(repo)?
+        defer d.leave()
+        let to = bgit.names.peel(v, mut r, heads[0].commit, bgit.vault.TREE)?
+        let plan = bgit.turn.between(repo, v, d.index, bgit.NONE, to, false)?
+        if plan.blocked.any() { fail plain("${plan.once()}\nfatal: read-tree failed") }
+        plan.ready(repo, v)?
+        let held = bgit.refs.reserve(repo, bgit.cli.commit.teller(repo)?, [bgit.refs.Change { name: "HEAD", old: .Some(.None), new: .Some(heads[0].commit), about: "initial pull" }])?
+        errdefer held.drop()
+        let fresh = plan.carry(repo, v, d.index)?
+        d.index = plan.entered(repo.root, d.index, move fresh, mut d.cache)
+        bgit.cli.add.give(repo, mut d, true)?
+        held.land()?
+        return 0
+    }
+    let said = action.clone()
+    let ff = a.ff
+    for one in heads { if one.id != one.commit && ff == 1 {
+        r.expect(v, one.id, bgit.vault.TAG)?
+        let name = ""
+        for line in std.text.from_utf8_lossy(r.data).lines() {
+            if line.is_empty() { break }
+            if line.starts_with("tag ") { name = line[4..line.len()].clone() }
+        }
+        if !bgit.refs.sound("refs/tags/$name") || bgit.names.read(repo, "refs/tags/$name")? != .Some(one.id) { ff = 0 }
+    } }
+    if a.ways.len() > 0 && (a.ways[0] == "ours" || a.ways[0] == "subtree") { ff = if ff == 2 { 2 } else { 0 } }
+    let (left, apart) = reduced(repo, v, mut r, heads, old)?
+    if std.sys.Env.var("GIT_REFLOG_ACTION").is_none() { for one in left { said.push(" ${one.name}") } }
+    let mark = bgit.cli.commit.comment_mark(set)?
+    let editing = a.edit ?? (if a.words.is_some() { false } else if std.sys.Env.var("GIT_MERGE_AUTOEDIT") is .Some(how) { truth(how) ?? { fail fatal("Bad value '$how' in environment 'GIT_MERGE_AUTOEDIT'") } } else { std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) })
+    bgit.out.put(seen)?
+    if left.len() == 0 {
+        before(repo, old)?
+        if !quiet { bgit.out.put("Already up to date.${if a.squash { " (nothing to squash)" } else { "" }}\n")? }
+        over(repo)
+        return 0
+    }
+    if !apart && left.len() == 1 && ff != 0 {
+        if a.stash { before(repo, old)? }
+        if !quiet { bgit.out.put("Updating ${bgit.cli.made.short(v, old)}..${bgit.cli.made.short(v, left[0].commit)}\n")? }
+        let auto: Option<Auto> = if a.stash { put_aside(repo, set, "MERGE_AUTOSTASH")? } else { .None }
+        if auto is .Some(one) { bgit.out.put("Created autostash: ${one.short}\n")? }
+        let stuck = forward(repo, set, old, left[0].commit, !a.stash)?
+        if !stuck.is_empty() {
+            if auto.is_some() { bring_back_from(repo, set, "MERGE_AUTOSTASH")? }
+            fail bgit.cli.switch.stopped(stuck)
+        }
+        let fast = if a.words.is_some() { "Fast-forward (no commit created; -m option ignored)" } else { "Fast-forward" }
+        if !a.squash { moved(repo, old, left[0].commit, "$said: $fast")? }
+        finished(at, set, a, v, old, left[0].commit, left, fast)?
+        over(repo)
+        return 0
+    }
+    if ff == 2 {
+        before(repo, old)?
+        if bgit.config.yes(set, "advice", "diverging", true) { bgit.cli.add.advise(set, "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \tgit merge --no-ff\nhint:\nhint: or:\nhint:\nhint: \tgit rebase\nhint:\nhint: Disable this message with \"git config set advice.diverging false\"") }
+        fail fatal("Not possible to fast-forward, aborting.")
+    }
+    let into = if a.into.is_empty() { bgit.names.branch(repo) ?? "HEAD" } else { a.into.clone() }
+    let text: Vec<u8> = a.words.clone() ?? []
+    if a.words.is_none() && !a.squash {
+        let lines: Vec<str> = []
+        for one in left { lines.push(one.line.clone()) }
+        text.push_str(titled(lines, into, set))
+        for one in left {
+            if one.id == one.commit { continue }
+            r.expect(v, one.id, bgit.vault.TAG)?
+            let cut = std.bytes.find(r.data, 0, r.data.len(), "\n\n")
+            let body = if cut < r.data.len() { r.data.view_range(cut + 2, r.data.len()).to_vec() } else { [] }
+            if std.bytes.find(body, 0, body.len(), "-----BEGIN ") < body.len() { fail bgit.Refusal { code: "unsupported", message: "${one.name} is a signed tag, whose signature Git describes in the message, which bgit does not; use git for this one" } }
+            text.push('\n')
+            text.push_bytes(body)
+        }
+    }
+    if a.log > 0 && !a.squash {
+        if editing { fail bgit.Refusal { code: "unsupported", message: "bgit merge does not list people in the message, as Git does for --log with an editor; add --no-edit, or use git" } }
+        for one in left { text.push_str(shortlog(repo, v, set, one, .Some(old), a.log)?) }
+    }
+    let how = way_for(a, set, left.len())?
+    if !["default", "strip", "whitespace", "verbatim", "scissors"].any({ one => one == a.cleanup || a.cleanup.is_empty() }) { fail fatal("Invalid cleanup mode ${a.cleanup}") }
+    let _ = bgit.cli.commit.person_or(repo, "COMMITTER", false)?
+    let from = bgit.names.peel(v, mut r, old, bgit.vault.TREE)?
+    let loud = bgit.cli.weave.loudness(set)
+    let k = bgit.cli.weave.kit(repo, set, "", "HEAD", left[0].name, a.options)?
+    let sum = bgit.cli.octopus.Got { tree: from }
+    if how == "octopus" { sum = bgit.cli.octopus.merged(repo, set, v, old, left)? } else if how != "ours" {
+        let h = bgit.history.History.new()
+        if !bgit.config.yes(set, "core", "commitgraph", true) { h.from_commits() }
+        h.shallow(v, repo.common_dir)?
+        let mine = h.number(v, old)
+        let other = h.number(v, left[0].commit)
+        let bases = bgit.merge.base.common(mut h, v, mut r, mine, [other])?
+        if bases.len() == 0 && !a.apart {
+            before(repo, old)?
+            fail fatal("refusing to merge unrelated histories")
+        }
+        sum.answer = bgit.merge.commits(mut k, v, mut h, mine, other, bases)?
+        sum.notes = bgit.outcome.notes(sum.answer, loud)
+    }
+    let answer: view bgit.merge.Answer = sum.answer
+    let tree = if how == "ours" { from } else { answer.tree }
+    if a.stash { before(repo, old)? }
+    let auto: Option<Auto> = if a.stash { put_aside(repo, set, "MERGE_AUTOSTASH")? } else { .None }
+    if auto is .Some(one) { bgit.out.put("Created autostash: ${one.short}\n")? }
+    let d = bgit.cli.add.take(repo)?
+    defer d.leave()
+    for i in 0..d.index.entries.len() {
+        let name = std.text.from_utf8_lossy(d.index.path(i))
+        if d.index.entries[i].promised() && (try std.sys.Fs.lstat("${repo.root}/$name")).is_ok() {
+            before(repo, old)?
+            fail plain("error: Entry '$name' not uptodate. Cannot merge.\nCannot save the current worktree state\nfatal: stash failed")
+        }
+    }
+    let blocked = ""
+    let halted = false
+    let names = changed_in(at, v, d.index, from)?
+    if names.len() > 0 {
+        halted = true
+        if how != "ours" { blocked = if how == "octopus" { "Error: Your local changes to the following files would be overwritten by merge\n    ${std.text.join(names, "\n    ")}\n" } else { "error: Your local changes to the following files would be overwritten by merge:\n  ${std.text.join(names, " ")}\n" } }
+    }
+    let landing: Option<bgit.cli.weave.Ready> = .None
+    if !halted && how != "ours" {
+        let laid = bgit.cli.weave.ready(repo, set, v, d.index, mut k, from, answer, how != "octopus") catch { e => {
+            d.leave()
+            if auto.is_some() { bring_back_from(repo, set, "MERGE_AUTOSTASH")? }
+            fail e
+        } }
+        blocked = laid.stopped.clone()
+        halted = !blocked.is_empty()
+        if halted && how == "octopus" {
+            for step in sum.steps {
+                let one = bgit.turn.between(repo, v, d.index, from, step.1, false)?
+                if !one.blocked.any() { continue }
+                sum.notes.truncate(step.0)
+                blocked = "${one.once()}\n"
+                break
+            }
+        }
+        landing = .Some(move laid)
+    }
+    before(repo, old)?
+    let notes: Vec<u8> = if !halted || (how == "octopus" && names.len() == 0) { sum.notes.clone() } else { [] }
+    if halted {
+        let put_by = bgit.cli.stash.taken(repo, set, v, mut d, old, bgit.cli.stash.How {}) catch {
+            bgit.Refusal { code, message } => {
+                if code == "fatal" { fail bgit.Refusal { code: code.clone(), message: "$message\nfatal: stash failed" } }
+                .None
+            },
+            _ => ?,
+        }
+        d.leave()
+        if put_by is .Some(t) {
+            if t.index != from { head_line(repo, old, "$said: updating HEAD")? }
+            if t.work != from { bgit.lock.replace("${repo.git_dir}/AUTO_MERGE", "${t.work.hex()}\n")? } else { notes.push_str("Already up to date.\n") }
+        }
+        if notes.len() > 0 { bgit.out.put(notes)? }
+        std.sys.Stdio.write_err_bytes(blocked) ?? ()
+        std.sys.Stdio.eprintln("Merge with strategy $how failed.")
+        if auto.is_some() { bring_back_from(repo, set, "MERGE_AUTOSTASH")? }
+        return 2
+    }
+    let clean = answer.clean
+    let hooked = (!a.unhooked && (bgit.cli.made.hooked(repo, "pre-merge-commit") || bgit.cli.made.hooked(repo, "commit-msg"))) || bgit.cli.made.hooked(repo, "prepare-commit-msg")
+    let straight = clean && committing && !hooked && !editing
+    let new = bgit.NONE
+    if a.signoff && clean && committing { text = std.bytes.of_str(bgit.cli.commit.put_above(std.text.from_utf8_lossy(text), "Signed-off-by: ${bgit.cli.commit.person_or(repo, "COMMITTER", false)?}", mark, set)) }
+    if straight {
+        text = std.bytes.of_str(bgit.cli.commit.cleaned(std.text.from_utf8_lossy(text), if a.cleanup.is_empty() || a.cleanup == "default" || a.cleanup == "scissors" { "whitespace" } else { a.cleanup }, mark, false))
+        if text.len() > 0 { new = joined_up(repo, set, a, tree, from, old, left, apart || ff == 0, text)? }
+    }
+    if landing is .Some(one) {
+        one.carry(repo, set, mut d)?
+        bgit.cli.add.give(repo, mut d, true)?
+        if !one.unlike().is_empty() { std.sys.Stdio.eprintln(one.unlike()) }
+    } else { d.leave() }
+    if !new.is_none() { moved(repo, old, new, "$said: Merge made by the '$how' strategy.")? }
+    bgit.out.put(notes)?
+    bgit.cli.weave.worries(answer, set)
+    let w = bgit.cli.weave.opened(repo, set)?
+    defer bgit.vault.close(move w)
+    if !clean {
+        if a.squash {
+            laid_state(repo, "SQUASH_MSG", squashed(at, w, left, old)?)?
+            bgit.out.put("Squash commit -- not updating HEAD\n")?
+            text.clear()
+        } else { heads_told(repo, left, ff, text)? }
+        text.push_str(hint_conflicts(bgit.index.read(repo.git_dir)?, a.cleanup, mark))
+        laid_state(repo, "MERGE_MSG", text)?
+        bgit.cli.rerere.noticed(repo, set, a.rerere)?
+        bgit.out.put("Automatic merge failed; fix conflicts and then commit the result.\n")?
+        if a.stash { bgit.out.put("When finished, apply stashed changes with `git stash pop`\n")? }
+        return 1
+    }
+    if !committing {
+        if a.squash {
+            laid_state(repo, "SQUASH_MSG", squashed(at, w, left, old)?)?
+            std.sys.Stdio.eprintln("Automatic merge went well; stopped before committing as requested")
+            bgit.out.put("Squash commit -- not updating HEAD\n")?
+        } else {
+            heads_told(repo, left, ff, text)?
+            std.sys.Stdio.eprintln("Automatic merge went well; stopped before committing as requested")
+        }
+        if a.stash { bgit.out.put("When finished, apply stashed changes with `git stash pop`\n")? }
+        return 0
+    }
+    if hooked || editing {
+        heads_told(repo, left, ff, text)?
+        let first = text.clone()
+        let .Some(got) = worded(repo, set, a, text, editing, mark, mut tree)? else {
+            laid_state(repo, "MERGE_MSG", first)?
+            return 1
+        }
+        text = got
+        if text.len() == 0 { laid_state(repo, "MERGE_MSG", first)? }
+    }
+    if text.len() == 0 {
+        if straight { heads_told(repo, left, ff, [])? }
+        std.sys.Stdio.eprintln("error: Empty commit message.\nNot committing merge; use 'git commit' to complete the merge.")
+        return 1
+    }
+    if new.is_none() {
+        new = joined_up(repo, set, a, tree, from, old, left, apart || ff == 0, text)?
+        moved(repo, old, new, "$said: Merge made by the '$how' strategy.")?
+    }
+    finished(at, set, a, w, old, new, left, "Merge made by the '$how' strategy.")?
+    over(repo)
+    0
+}
+
+priv fn moved(repo: git.Repo, old: bgit.Id, new: bgit.Id, about: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    bgit.refs.move_all(repo, bgit.cli.commit.teller(repo)?, [bgit.refs.Change { name: "HEAD", old: .Some(.Some(old)), new: .Some(new), about: about.clone() }])?
+}
+
+priv fn joined_up(repo: git.Repo, set: str, a: Ask, tree: bgit.Id, from: bgit.Id, old: bgit.Id, heads: Vec<Head>, both: bool, text: Vec<u8>) -> bgit.Id needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let parents: Vec<bgit.Id> = if both || heads.len() == 1 { [old] } else { [] }
+    for one in heads { parents.push(one.commit) }
+    let raw = bgit.cli.made.raw_of(repo, set, bgit.cli.made.Draft {
+        tree, parents: parents.clone(), author: bgit.cli.made.person(repo, "AUTHOR")?.line(), committer: bgit.cli.made.person(repo, "COMMITTER")?.line(), text: text.clone(), key: bgit.cli.sign.asked(set, a.sign.clone(), a.unsigned),
+    })?
+    bgit.cli.made.kept(repo, set, raw, tree, from, parents, [])?
+}
+
+pub fn changed_in(at: bgit.view.look.Where, v: bgit.vault.Vault, x: bgit.index.Index, tree: bgit.Id) -> Vec<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let staged = bgit.state.staged(v, x, tree)?
+    for i in 0..x.entries.len() { if x.entries[i].promised() { staged.push(bgit.compare.Change { path: x.path(i).to_vec(), old_path: x.path(i).to_vec(), old_mode: 0, new_mode: 0o100644, old: bgit.NONE, new: bgit.vault.NO_TEXT, score: 0, renamed: false }) } }
+    if staged.len() > 1 && at.set.renames {
+        let r = bgit.vault.Reader.new()
+        bgit.renames.find(mut staged, v, mut r, at.set.limit, Map.new(), at.set.copies)?
+    }
+    staged.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    let out: Vec<str> = []
+    for one in staged { out.push(std.text.from_utf8_lossy(one.path)) }
+    out
+}
+
+priv const WAYS: [str; 6] = ["ort", "octopus", "ours", "recursive", "resolve", "subtree"]
+
+priv fn known_way(name: str) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    if WAYS.any({ one => one == name }) { return }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if bgit.view.guard.runnable("$dir/git-merge-$name") { fail bgit.Refusal { code: "unsupported", message: "git-merge-$name is a program of its own, which bgit does not run; use git for this one" } } }
+    fail bgit.cli.switch.stopped("Could not find merge strategy '$name'.\nAvailable strategies are: octopus ours recursive resolve subtree.")
+}
+
+priv fn way_for(a: Ask, set: str, many: u64) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let ways = a.ways.clone()
+    if ways.len() == 0 && bgit.config.get(set, "pull", if many == 1 { "twohead" } else { "octopus" }) is .Some(list) { for one in list.split(" ") { if !one.is_empty() { ways.push(one.clone()) } } }
+    if ways.len() == 0 { return if many == 1 { "ort" } else { "octopus" } }
+    if ways.len() > 1 { fail bgit.Refusal { code: "unsupported", message: "bgit merge does not try several strategies; name one, or use git" } }
+    let name = ways[0].clone()
+    known_way(name)?
+    if name == "ours" || (name == "octopus" && many > 1) || ((name == "ort" || name == "recursive") && many == 1) { return name }
+    fail bgit.Refusal { code: "unsupported", message: "bgit merge does not do -s $name here; leave it out, or use git" }
+}
+
+priv fn worded(repo: git.Repo, set: str, a: Ask, first: Vec<u8>, editing: bool, mark: str, mut tree: bgit.Id) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let path = "${repo.git_dir}/MERGE_MSG"
+    let near = bgit.cli.hook.near(repo, path)
+    let index = if repo.git_dir == "${repo.root}/.git" { ".git/index" } else { "${repo.git_dir}/index" }
+    let given: Vec<str> = if editing { [] } else { ["GIT_EDITOR=:"] }
+    if !a.unhooked {
+        if !bgit.cli.hook.run_on(repo, "pre-merge-commit", [], index, given)? {
+            std.sys.Stdio.eprintln("Not committing merge; use 'git commit' to complete the merge.")
+            return .None
+        }
+        let d = bgit.cli.add.desk(repo)?
+        let v = bgit.cli.weave.opened(repo, set)?
+        defer bgit.vault.close(move v)
+        let items: Vec<bgit.stow.Item> = []
+        tree = bgit.tree.build(mut d.cache, v, d.index, mut items)?
+        bgit.stow.keep(repo, items)?
+    }
+    let how = if a.cleanup.is_empty() || a.cleanup == "default" { if editing { "strip" } else { "whitespace" } } else if a.cleanup == "scissors" && !editing { "whitespace" } else { a.cleanup.clone() }
+    let text = first.clone()
+    if editing {
+        if how == "scissors" { text.push_str(bgit.cli.commit.cut_line(mark)) }
+        text.push_str("${bgit.cli.commit.commented(mark, "$EXPLAIN${if how == "scissors" { "An empty message aborts the commit.\n" } else { "Lines starting with '$mark' will be ignored, and an empty message aborts\nthe commit.\n" }}")}")
+    }
+    laid_state(repo, "MERGE_MSG", text)?
+    if !bgit.cli.hook.run_on(repo, "prepare-commit-msg", [near.clone(), "merge"], index, given)? {
+        std.sys.Stdio.eprintln("Not committing merge; use 'git commit' to complete the merge.")
+        return .None
+    }
+    if editing {
+        bgit.cli.commit.edited(repo, path, "") catch {
+            bgit.Refusal { code, message } => {
+                if code != "stopped" { fail bgit.Refusal { code, message } }
+                std.sys.Stdio.write_err_bytes(message) ?? ()
+                std.sys.Stdio.eprintln("Not committing merge; use 'git commit' to complete the merge.")
+                return .None
+            },
+            _ => ?,
+        }
+    }
+    if !a.unhooked && !bgit.cli.hook.run_on(repo, "commit-msg", [near.clone()], index, given)? {
+        std.sys.Stdio.eprintln("Not committing merge; use 'git commit' to complete the merge.")
+        return .None
+    }
+    let read = std.sys.Fs.read_text(path) catch { _ => fail bgit.Refusal { code: "unsupported", message: "the message is not UTF-8 text; use git commit to conclude this merge" } }
+    .Some(std.bytes.of_str(bgit.cli.commit.cleaned(read, how, mark, false)))
+}
+
+priv fn finished(at: bgit.view.look.Where, set: str, a: Ask, v: bgit.vault.Vault, old: bgit.Id, new: bgit.Id, heads: Vec<Head>, words: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    let quiet = a.loud < 0
+    let w = bgit.cli.weave.opened(repo, set)?
+    defer bgit.vault.close(move w)
+    let _ = v.count()
+    if a.squash {
+        laid_state(repo, "SQUASH_MSG", squashed(at, w, heads, old)?)?
+        bgit.out.put("${if quiet { "" } else { "$words\n" }}Squash commit -- not updating HEAD\n")?
+    } else if !quiet { bgit.out.put("$words\n")? }
+    if !quiet && a.stat > 0 {
+        let r = bgit.vault.Reader.new()
+        stat(at, w, bgit.names.peel(w, mut r, old, bgit.vault.TREE)?, bgit.names.peel(w, mut r, new, bgit.vault.TREE)?, a.stat == 2)?
+    }
+    let _ = bgit.cli.hook.run(repo, "post-merge", [if a.squash { "1" } else { "0" }])?
+    bring_back_from(repo, set, "MERGE_AUTOSTASH")?
+}
