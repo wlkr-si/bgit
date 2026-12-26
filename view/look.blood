@@ -4,16 +4,17 @@ pub struct Where {
     pub repo: git.Repo
     pub base: str
     pub wide: u64 = 80
+    pub folders: Vec<str> = []
     pub set: bgit.settings.Settings
 }
 
 pub struct Asked {
     pub revs: Vec<str>
     pub paths: Vec<str>
-    pub every: bool
-    pub branches: bool
-    pub tags: bool
-    pub remotes: bool
+    pub groups: Vec<(str, u64)>
+    pub short: std.sync.Atomic<u64>
+    pub hold: bool = false
+    pub folders: Vec<str> = []
     pub choice: bgit.choose.Choice
     pub look: bgit.pretty.Look
     pub show: bgit.patch.Show
@@ -24,7 +25,6 @@ pub struct Asked {
     pub late: u64
     pub referred: bool
     pub formed: bool
-    pub lead: bool
     pub whole_names: bool
     pub unnoted: bool
     pub counted: bool
@@ -41,6 +41,15 @@ pub struct Asked {
     pub quiet: bool
     pub habits: bgit.attrs.Habits = bgit.attrs.Habits {}
 }
+
+pub fn Asked.lacks(q: Asked, short: u64) {
+    while short > q.short.load(std.sync.Ordering.Relaxed) {
+        let had = q.short.load(std.sync.Ordering.Relaxed)
+        if had < short { let _ = q.short.compare_exchange(had, short, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed) }
+    }
+}
+
+pub fn Asked.told(q: Asked) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } { bgit.renames.told(q.short.load(std.sync.Ordering.Relaxed))? }
 
 priv fn usage(message: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: message.clone() } }
 
@@ -204,6 +213,30 @@ priv fn plain_time() -> bool needs { std.sys.Env } {
     said.is_empty() || said == "C" || said == "POSIX" || said.starts_with("C.")
 }
 
+priv fn english() -> bool needs { std.sys.Env } {
+    let said = ""
+    for name in ["LC_ALL", "LC_TIME", "LANG"] { if said.is_empty() { said = std.sys.Env.var(name) ?? "" } }
+    said == "en_US" || said.starts_with("en_US.")
+}
+
+priv fn local_letter(format: str, names: bool) -> u8 {
+    let d: [u8] = format
+    let at: u64 = 0
+    while at + 1 < d.len() {
+        if d[at] != '%' {
+            at += 1
+            continue
+        }
+        at += 1
+        while at + 1 < d.len() && (d[at] == '_' || d[at] == '-' || d[at] == '^' || d[at] == '#' || (d[at] >= '0' && d[at] <= '9')) { at += 1 }
+        let c = d[at]
+        let named = ["a", "A", "b", "B", "h", "p"].any({ one => one.byte(0) == c })
+        if ["c", "x", "X", "r", "P", "E", "O", "+"].any({ one => one.byte(0) == c }) || (named && !names) { return c }
+        at += 1
+    }
+    0
+}
+
 priv fn refers(l: bgit.pretty.Look) -> bool {
     if l.kind is .Custom { format, ends: _ } { return format == REFERENCE }
     false
@@ -215,10 +248,7 @@ priv fn Asked.chosen(mut q: Asked, name: str, value: str) -> bool needs { std.sy
         "--skip" => q.choice.skip = number(value)?,
         "--since" => q.choice.since = .Some(when(value)?),
         "--until" => q.choice.until = .Some(when(value)?),
-        "--all" => q.every = true,
-        "--branches" => q.branches = true,
-        "--tags" => q.tags = true,
-        "--remotes" => q.remotes = true,
+        "--all" | "--branches" | "--tags" | "--remotes" => {},
         "--first-parent" => q.choice.first = true,
         "--merges" => q.choice.merges = .Some(true),
         "--no-merges" => q.choice.merges = .Some(false),
@@ -358,8 +388,8 @@ priv fn Asked.compared(mut q: Asked, name: str, value: str) -> bool fails { bgit
 
 pub fn read_args(verb: str, said: bgit.view.words.Read, tty: bool, set: bgit.settings.Settings) -> Asked needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { bgit.Refusal } {
     let q = Asked {
-        revs: said.words.clone(), paths: said.files.clone(), every: false, branches: false, tags: false, remotes: false, choice: bgit.choose.Choice.new(),
-        look: bgit.pretty.Look.new(), show: bgit.patch.Show.new(), count: false, silent: false, joined: false, whole_names: false, unnoted: false, counted: false, words: [], grep: "", fold: false, wide: false, fixed: false, narrow: narrow(), not: false, every_word: false, cached: false, verdict: false, quiet: false, dashed: said.dashed, lead: false, formed: false, referred: false,
+        revs: said.words.clone(), paths: said.files.clone(), groups: [], short: std.sync.Atomic.new(0), choice: bgit.choose.Choice.new(),
+        look: bgit.pretty.Look.new(), show: bgit.patch.Show.new(), count: false, silent: false, joined: false, whole_names: false, unnoted: false, counted: false, words: [], grep: "", fold: false, wide: false, fixed: false, narrow: narrow(), not: false, every_word: false, cached: false, verdict: false, quiet: false, dashed: said.dashed, formed: false, referred: false,
         late: if said.spots.len() > 0 { said.spots[said.spots.len() - 1] } else { 0 },
     }
     q.look.color = tty
@@ -399,7 +429,7 @@ pub fn read_args(verb: str, said: bgit.view.words.Read, tty: bool, set: bgit.set
     q.show.color = tty
     for k in 0..said.flags.len() {
         let (name, value) = (said.flags[k].0.clone(), said.flags[k].1.clone())
-        if ["--all", "--branches", "--tags", "--remotes"].any({ one => one == name }) && said.spots[k] == 0 { q.lead = true }
+        if ["--all", "--branches", "--tags", "--remotes"].any({ one => one == name }) { q.groups.push((name.clone(), said.spots[k])) }
         if !q.chosen(name, value)? && !q.worded(name, value, set)? && !q.compared(name, value)? { fail usage("bgit $verb does not know $name yet; use git for this one") }
     }
     if q.referred && !refers(q.look) { fail usage("the reference format changes how dates are written in the format that comes after it, which bgit does not do; use git for this one") }
@@ -436,7 +466,10 @@ pub fn read_args(verb: str, said: bgit.view.words.Read, tty: bool, set: bgit.set
         _ => false,
     })
     if spoken { bgit.tongue.plain("dates such as '3 days ago'")? }
-    if q.look.date.style is .Format && ["%c", "%x", "%X"].any({ w => q.look.date.format.contains(w) }) && !plain_time() { fail bgit.Refusal { code: "unsupported", message: "%c, %x and %X in a date are written as your locale says, which bgit does not read; spell the date out, as %Y-%m-%d, or use git" } }
+    if q.look.date.style is .Format && !plain_time() {
+        let letter = local_letter(q.look.date.format, english())
+        if letter != 0 { fail bgit.Refusal { code: "unsupported", message: "%${std.text.from_utf8_lossy([letter])} in a date is written as your locale says, which bgit does not read; spell the date out, as %Y-%m-%d, or use git" } }
+    }
     if q.grep != "" { q.show.grep = .Some(bgit.seek.Pattern.new(q.grep, q.fold, true, false, q.narrow, true)?) }
     q.show.loose = q.fold
     let sought: [u8] = q.show.needle
@@ -529,6 +562,7 @@ priv fn sift(
                 } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
             }
         }
+        q.lacks(press.short)
         (out, trouble)
     }
     let all: Vec<u64> = []
@@ -546,14 +580,20 @@ priv fn sift(
 priv fn diffs_of(
     v: bgit.vault.Vault, h: bgit.history.History, q: Asked, mut r: bgit.vault.Reader, mut press: bgit.patch.Press, n: u32,
 ) -> Vec<bgit.compare.Change> needs { std.sys.Fs } fails { bgit.Refusal } {
+    if h.parents(n) > 1 && !q.choice.first { return [] }
+    changed(v, h, mut r, mut press, n, 0, q.show)?
+}
+
+priv fn changed(
+    v: bgit.vault.Vault, h: bgit.history.History, mut r: bgit.vault.Reader, mut press: bgit.patch.Press, n: u32, k: u64, show: bgit.patch.Show,
+) -> Vec<bgit.compare.Change> needs { std.sys.Fs } fails { bgit.Refusal } {
     let many = h.parents(n)
-    if many > 1 && !q.choice.first { return [] }
-    let old = if many == 0 { bgit.NONE } else { h.tree(h.parent(n, 0)) }
+    let old = if many == 0 { bgit.NONE } else { h.tree(h.parent(n, k)) }
     if many > 0 && old.is_none() {
-        let parent = h.id(v, h.parent(n, 0))
+        let parent = h.id(v, h.parent(n, k))
         old = bgit.names.peel(v, mut r, parent, bgit.vault.TREE)?
     }
-    press.changes(v, q.show, old, h.tree(n))?
+    press.changes(v, show, old, h.tree(n))?
 }
 
 priv fn scopes(verb: str, said: bgit.view.words.Read, set: bgit.settings.Settings, color: bool) -> Vec<str> {
@@ -632,14 +672,14 @@ pub fn spans(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, text
 priv fn add(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut c: bgit.choose.Choice, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
     if text.starts_with("^") {
         let id = version(repo, v, mut r, text[1..text.len()].clone())?
-        if walked(v, mut r, id)? is .Some(one) { c.hide.push(one) }
+        c.hide(walked(v, mut r, id)?)
         return
     }
     if text.ends_with("^!") {
         let id = version(repo, v, mut r, text[0..text.len() - 2].clone())?
         let one = bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)?
-        for p in parents_of(v, mut r, one)? { c.hide.push(p) }
-        c.tips.push(one)
+        for p in parents_of(v, mut r, one)? { c.hide(.Some(p)) }
+        c.tip(.Some(one))
         return
     }
     let three = text.find("...") ?? text.len()
@@ -653,15 +693,15 @@ priv fn add(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut c
         if gap == 3 {
             let a = bgit.names.peel(v, mut r, x, bgit.vault.COMMIT)?
             let b = bgit.names.peel(v, mut r, y, bgit.vault.COMMIT)?
-            c.sides.push((a, b))
+            c.starts.push(bgit.choose.Start { id: a, how: bgit.choose.SIDE, other: b })
         } else {
-            if walked(v, mut r, x)? is .Some(one) { c.hide.push(one) }
-            if walked(v, mut r, y)? is .Some(one) { c.tips.push(one) }
+            c.hide(walked(v, mut r, x)?)
+            c.tip(walked(v, mut r, y)?)
         }
         return
     }
     let id = version(repo, v, mut r, text)?
-    if walked(v, mut r, id)? is .Some(one) { c.tips.push(one) }
+    c.tip(walked(v, mut r, id)?)
 }
 
 pub fn parents_of(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -706,12 +746,29 @@ pub fn single(repo: git.Repo, dashed: bool, given: str) needs { std.sys.Fs } fai
     }
 }
 
+priv fn group(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut q: Asked, spot: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
+    for one in q.groups {
+        if if spot == std.u64.MAX { one.1 < q.revs.len() } else { one.1 != spot } { continue }
+        let under = match one.0 {
+            "--branches" => "refs/heads/",
+            "--tags" => "refs/tags/",
+            "--remotes" => "refs/remotes/",
+            _ => "refs/",
+        }
+        for f in bgit.names.all(repo, under)? { q.choice.tip(bgit.names.tip(v, mut r, f.id, f.name)?) }
+        if under != "refs/" { continue }
+        q.choice.tip(bgit.names.read(repo, "HEAD")?)
+        for id in bgit.names.other_heads(repo, q.folders)? { q.choice.tip(.Some(id)) }
+    }
+}
+
 pub fn gather(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut q: Asked) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
     let i: u64 = 0
     let versions: u64 = 0
     while i < q.revs.len() {
         let text = q.revs[i].clone()
-        let was = q.choice.tips.len()
+        group(repo, v, mut r, mut q, i)?
+        let was = q.choice.starts.len()
         if q.look.listed && (!text.contains("..") || text.contains(":")) { sure(repo, v, if text.starts_with("^") { text[1..text.len()].clone() } else { text })? }
         let bad = if text == ".." { "nothing here is called '..'" } else { try { add(repo, v, mut r, mut q.choice, text)?; "" } catch { bgit.Refusal { code, message } => {
             if code != "not-found" { fail bgit.Refusal { code, message } }
@@ -722,7 +779,7 @@ pub fn gather(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut
             if text.starts_with(":/") || text.starts_with("^:/") { fail bgit.names.unknown(text) }
             if !q.dashed && !repo.root.is_empty() && (onhand(repo, text) || bgit.compare.widens(text)) {
                 if text != ".." { unclear(text)? }
-                q.choice.tips.truncate(was)
+                q.choice.starts.truncate(was)
                 trailing(repo, mut q, i)?
                 break
             }
@@ -731,32 +788,12 @@ pub fn gather(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut
         versions += 1
         i += 1
     }
-    let asked = q.every || q.branches || q.tags || q.remotes
-    let named = q.choice.tips.len()
-    if asked {
-        for f in bgit.names.all(repo, "refs/")? {
-            if !q.every {
-                let wanted = (q.branches && f.name.starts_with("refs/heads/")) || (q.tags && f.name.starts_with("refs/tags/")) || (q.remotes && f.name.starts_with("refs/remotes/"))
-                if !wanted { continue }
-            }
-            let .Some(id) = bgit.names.tip(v, mut r, f.id, f.name)? else { continue }
-            q.choice.tips.push(id)
-        }
-        if q.every {
-            if bgit.names.read(repo, "HEAD")? is .Some(id) { q.choice.tips.push(id) }
-            for id in bgit.names.other_heads(repo)? { q.choice.tips.push(id) }
-        }
-        if q.lead && named > 0 {
-            let first: Vec<bgit.Id> = []
-            for k in named..q.choice.tips.len() { first.push(q.choice.tips[k]) }
-            for k in 0..named { first.push(q.choice.tips[k]) }
-            q.choice.tips = move first
-        }
-    }
+    group(repo, v, mut r, mut q, std.u64.MAX)?
+    let asked = q.groups.len() > 0
     if !asked && versions == 0 {
         if q.look.listed { fail usage("say which version bgit rev-list starts from") }
         let .Some(id) = bgit.names.read(repo, "HEAD")? else { fail bgit.Refusal { code: "not-found", message: "nothing has been saved here yet" } }
-        q.choice.tips.push(id)
+        q.choice.tip(.Some(id))
     }
     for p in q.paths {
         q.choice.paths.push(spec(repo.prefix, p)?)
@@ -766,6 +803,37 @@ pub fn gather(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut
 pub fn write_log(
     v: bgit.vault.Vault, h: bgit.history.History, q: Asked, list: [u32], root: str, mut first: bool,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let page = drawn(v, h, q, list, root, mut first)?
+    if page.len() > 0 { bgit.out.put(page)? }
+}
+
+priv fn guarded(v: bgit.vault.Vault, h: bgit.history.History, mut q: Asked, list: [u32], repo: git.Repo, mut first: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let next = first
+    let page: Result<Vec<u8>, bgit.Refusal> = .Ok([])
+    let odd = false
+    let seen = q.habits.clone()
+    q.hold = true
+    scope {
+        let job = fork {
+            let mine = seen.clone()
+            let bad = bgit.attrs.wary(repo.root, repo.git_dir, mut mine)
+            (bad, mine)
+        }
+        page = try drawn(v, h, q, list, repo.root, mut next)
+        let (bad, mine) = job.join_ok()
+        odd = bad
+        q.habits = move mine
+    }
+    q.hold = false
+    if odd { return false }
+    first = next
+    bgit.out.put((move page)?)?
+    true
+}
+
+priv fn drawn(
+    v: bgit.vault.Vault, h: bgit.history.History, q: Asked, list: [u32], root: str, mut first: bool,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let look = q.look
     let show = q.show
     let ends = look.listed || (match look.kind {
@@ -778,7 +846,7 @@ pub fn write_log(
     let picky = show.needle != "" || show.filter != "" || show.grep.is_some()
     let size: u64 = if diffs || picky { std.num.clamp(list.len() / 512, 1, 32) } else { 64 }
     let chunks = (list.len() + size - 1) / size
-    let belt = bgit.crew.Belt.new(chunks, first && !ends)
+    let belt = bgit.crew.Belt.new(chunks, first && !ends, q.hold)
     let hands = std.num.clamp(list.len() / (if diffs || picky { 4 } else { 256 }), 1, belt.hands())
     let crew = std.tasks.run_workers(hands) { _n =>
         let r = bgit.vault.Reader.new()
@@ -795,11 +863,12 @@ pub fn write_log(
             if trouble.is_some() { belt.stop() }
             belt.give(c, move out)
         }
+        q.lacks(press.short)
+        if trouble.is_none() && q.habits.careful { try { press.attrs.readable()? } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } } }
         trouble
     }
     if belt.wrote() { first = false }
-    belt.close()?
-    for w in crew { if w is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } } }
+    belt.close(crew)?
 }
 
 priv fn empty(kind: bgit.pretty.Kind) -> bool {
@@ -916,16 +985,31 @@ pub fn mapped(kind: bgit.pretty.Kind, asked: bool) -> bool {
     false
 }
 
-pub fn steady(repo: git.Repo, habits: bgit.attrs.Habits) needs { std.sys.Fs } fails { bgit.Refusal } {
-    if repo.root.is_empty() { return }
-    let found: Option<bgit.index.Index> = try bgit.index.read(repo.git_dir)
-    if found is .Some(x) { bgit.attrs.checked(repo.root, x, habits, true)? }
+pub fn heeded(v: bgit.vault.Vault, h: bgit.history.History, q: Asked, list: Vec<u32>, root: str) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let parts = std.tasks.run_workers(std.num.clamp(list.len() / 4, 1, std.tasks.Tasks.width())) { _n =>
+        let r = bgit.vault.Reader.new()
+        let press = bgit.patch.Press.under(q.choice.paths, root, q.habits)
+        let trouble: Option<bgit.Refusal> = .None
+        while trouble.is_none() {
+            let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if i >= list.len() { break }
+            try {
+                for k in 0..std.num.max(if q.joined && !q.choice.first { h.parents(list[i]) } else { 1 }, 1) {
+                    for c in changed(v, h, mut r, mut press, list[i], k, q.show)? { for path in [c.path.view_of(), c.old_path.view_of()] { if path.len() > 0 { press.attrs.heeded(path, q.habits.driven, true)? } } }
+                }
+            } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
+        }
+        trouble
+    }
+    for one in parts { if one is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } } }
 }
 
 pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showing: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let q = read_args(if plain { "rev-list" } else if showing { "show" } else { "log" }, said, tty, if plain { bgit.settings.Settings { pretty: "", short_ids: false, date: "", decorate: .Some(false), whole_names: false, ..at.set.clone() } } else { at.set.clone() })?
+    q.folders = at.folders.clone()
     if showing { q.joined = true }
-    if plain && q.revs.len() == 0 && !q.every && !q.branches && !q.tags && !q.remotes { fail usage("say which version bgit rev-list starts from") }
+    if plain && q.revs.len() == 0 && q.groups.len() == 0 { fail usage("say which version bgit rev-list starts from") }
     bgit.shape.sound(at.repo.objects_dir(), at.set.text)?
     let v = bgit.vault.open(at.repo.objects_dir())?
     defer bgit.vault.close(move v)
@@ -943,18 +1027,19 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
     if !plain && !showing && q.choice.paths.len() > 0 { bgit.settings.heeded(at.set.text, ["paths"])? }
     if !showing && q.choice.paths.len() > 0 && bgit.config.yes(at.set.text, "core", "commitgraph", true) && bgit.config.yes(at.set.text, "commitgraph", "readchangedpaths", true) && !v.sieved() { fail bgit.Refusal { code: "unsupported", message: "the commit-graph file holds filters that do not fit together, which Git warns about and bgit does not; use git for this one" } }
     if showing {
-        for side in q.choice.sides {
+        for side in q.choice.starts {
             let seen: Vec<u32> = []
-            if bgit.choose.bases(mut h, v, mut r, side.0, side.1, mut seen)?.len() == 0 { fail bgit.Refusal { code: "unsupported", message: "two versions named with ... share no history, which bgit show does not handle; use git show" } }
+            if side.how == bgit.choose.SIDE && bgit.choose.bases(mut h, v, mut r, side.id, side.other, mut seen)?.len() == 0 { fail bgit.Refusal { code: "unsupported", message: "two versions named with ... share no history, which bgit show does not handle; use git show" } }
         }
     }
     if !q.counted { q.look.digits = v.short() }
     if q.joined && !q.show.any() && !q.silent { q.show.patch = true }
+    let sure = true
     if q.show.any() || q.joined || q.show.needle != "" || q.show.filter != "" || q.show.grep.is_some() {
         q.habits = bgit.attrs.habits(at.repo)
         q.habits.careful = true
         q.habits.driven = if q.show.patch || q.show.grep.is_some() || q.show.needle != "" { bgit.attrs.DRIVES } else if q.show.stat || q.show.numbers || q.show.short_stat { bgit.attrs.COUNTS } else { "" }
-        steady(at.repo, q.habits)?
+        sure = false
     }
     if q.look.show_parents && q.choice.paths.len() > 0 { fail usage("bgit does not know --parents together with a path yet; use git for this one") }
     if q.joined && !q.choice.first && (q.show.needle != "" || q.show.filter != "" || q.show.grep.is_some()) { fail usage("bgit log does not know --cc together with -S, -G or --diff-filter yet; use git for this one") }
@@ -973,7 +1058,7 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
         if wants { q.look.marks = bgit.pretty.marks(at.repo, v, mut r, q.whole_names)? }
         if !plain && !q.unnoted { q.look.notes = bgit.pretty.notes(at.repo, v, mut r)? }
     }
-    if q.choice.hide.len() == 0 && q.choice.sides.len() == 0 && q.choice.since.is_none() && q.choice.most.is_none() { h.patience = 3000 }
+    if !q.choice.ranged() && q.choice.since.is_none() && q.choice.most.is_none() { h.patience = 3000 }
     if q.choice.most is .Some(m) {
         if m > 20_000 { h.patience = 5000 } else if q.choice.paths.len() > 0 { h.patience = 32_768 }
     }
@@ -995,6 +1080,7 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
     let round: u64 = if q.count || q.choice.reverse { std.u64.MAX } else { 64 }
     let held: Vec<u32> = []
     let first = true
+    let waiting: Vec<u32> = []
     let total: u64 = 0
     while true {
         let list: Vec<u32> = []
@@ -1002,7 +1088,7 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
             let .Some(n) = s.next(q.choice, mut h, v, mut r)? else { break }
             list.push(n)
         }
-        if list.len() == 0 { break }
+        if list.len() == 0 && waiting.len() == 0 { break }
         let short = list.len() < round
         let done = false
         if sifts {
@@ -1019,6 +1105,11 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
             }
             given += list.len()
         }
+        if waiting.len() > 0 {
+            for n in list { waiting.push(n) }
+            list = std.mem.take(mut waiting)
+            heeded(v, h, q, list, at.repo.root)?
+        }
         total += list.len()
         if list.len() == 0 {
             if short || done { break }
@@ -1026,6 +1117,30 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
             continue
         }
         if q.count { break }
+        if !sure {
+            sure = true
+            let whole = short || done
+            let mute = q.joined && !q.show.any()
+            let calm = if whole && list.len() <= 64 && !mute {
+                q.hold = true
+                true
+            } else if whole || plain || choosy || mute {
+                !bgit.attrs.wary(at.repo.root, at.repo.git_dir, mut q.habits)
+            } else {
+                guarded(v, h, mut q, list, at.repo, mut first)?
+            }
+            if calm && !whole && !plain && !choosy && !mute {
+                round *= if sifts { 4 } else { 8 }
+                continue
+            }
+            if !calm && whole { heeded(v, h, q, list, at.repo.root)? }
+            if !calm && !whole {
+                total -= list.len()
+                waiting = move list
+                round = std.u64.MAX
+                continue
+            }
+        }
         if plain && q.quiet {
             if short || done { break }
             round = std.num.min(round * 8, 262_144)
@@ -1044,11 +1159,30 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
     }
     if held.len() > 0 && !q.count { if bare { ids_only(v, h, q.look, held)? } else { write_log(v, h, q, held, at.repo.root, mut first)? } }
     if q.count { bgit.out.put("$total\n")? }
+    q.told()?
     0
 }
 
 pub shareable extern service Screen {
     fn ioctl(fd: i32, request: u64, ...mut value: std.os.SockValue) -> i32 fails { std.os.Errno } = "ioctl";
+}
+
+pub shareable service Folders { fn names(dir: str) -> Vec<str>; }
+
+priv fn entries(dir: str, mut out: Vec<std.sys.DirEntry>) needs { std.os.Libc } fails { std.os.Errno } {
+    let at = std.os.DirFd.open_dir(dir)?
+    defer std.os.DirFd.close_quiet(move at)
+    at.list_dir_into(mut out)?
+}
+
+pub layer Unsorted: Folders needs { std.os.Libc } {
+    fn names(dir: str) -> Vec<str> {
+        let found: Vec<std.sys.DirEntry> = []
+        let _: Result<(), std.os.Errno> = try entries(dir, mut found)
+        let out: Vec<str> = []
+        for e in found { out.push(e.name.clone()) }
+        out
+    }
 }
 
 pub fn measured() -> u64 needs { Screen } {
@@ -1093,9 +1227,10 @@ pub fn opened(repo: git.Repo, verb: str, args: [str], said: bgit.view.words.Read
     Where { wide: std.num.max(wide, 20), ..at }
 }
 
-pub fn read(repo: git.Repo, verb: str, args: [str], said: bgit.view.words.Read) -> u8 needs { Screen, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+pub fn read(repo: git.Repo, verb: str, args: [str], said: bgit.view.words.Read) -> u8 needs { Screen, Folders, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let tty = false
     let at = opened(repo, verb, args, said, mut tty)?
+    if said.has("--all") && bgit.disk.there("${repo.common_dir}/worktrees")? { at.folders = Folders.names("${repo.common_dir}/worktrees") }
     bgit.settings.checked(at.set.text, scopes(verb, said, at.set, tty))?
     if said.has("--cc") && said.has("--first-parent") { fail bgit.Refusal { code: "usage", message: "bgit does not know --cc together with --first-parent yet; use git for this one" } }
     match verb {

@@ -9,13 +9,15 @@ WORKDIR /app
 
 FROM blood AS build
 ARG CPU=
+ARG COMMIT=unknown
 COPY workspace.blood package.lock ./
 COPY core core
 COPY cli cli
 COPY view view
 COPY reader reader
+COPY tools/stamped tools/stamped
 RUN blood pkg fetch
-RUN if [ -n "$CPU" ]; then export BLOOD_CPU="$CPU"; fi; mkdir -p /out && blood build bgit.cli.main --opt 3 -o /out/bgit
+RUN if [ -n "$CPU" ]; then export BLOOD_CPU="$CPU"; fi; mkdir -p /out && BGIT_COMMIT="$COMMIT" tools/stamped blood build bgit.cli.main --opt 3 -o /out/bgit
 
 FROM scratch
 COPY --from=build /out/bgit /bgit
