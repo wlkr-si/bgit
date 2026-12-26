@@ -163,10 +163,6 @@ priv fn explicit(y: Yard, v: bgit.vault.Vault, mut r: bgit.vault.Reader, spec: b
                 return false
             }
         }
-        if id.is_none() {
-            std.sys.Stdio.eprintln("error: unable to delete '$dst': remote ref does not exist")
-            return false
-        }
         k = aims.len()
         aims.push(aim(whole, bgit.NONE))
     }
@@ -365,13 +361,20 @@ priv fn load(y: Yard, v: bgit.vault.Vault, mut r: bgit.vault.Reader, o: bgit.fet
     for id in o.also { there.push(id) }
     let h = bgit.history.History.new()
     h.shallow(v, y.repo.common_dir)?
-    bgit.bundle.pack(v, bgit.bundle.lacking(mut h, v, mut r, tips, there)?)?
+    let list: Result<Vec<(bgit.Id, u8)>, bgit.Refusal> = try bgit.bundle.lacking(mut h, v, mut r, tips, there)
+    if list is .Ok(all) { return bgit.bundle.pack(v, all)? }
+    let ours: Set<bgit.Id> = Set.new()
+    for one in y.mine { let _ = ours.insert(one.id) }
+    let sure = there.filter { id => ours.contains(id) }
+    let again = bgit.history.History.new()
+    again.shallow(v, y.repo.common_dir)?
+    bgit.bundle.pack(v, bgit.bundle.lacking(mut again, v, mut r, tips, sure)?)?
 }
 
-priv fn report(mut road: bgit.cli.pipe.Road, banded: bool, mute: bool, mut words: Vec<u8>) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
+priv fn report(mut road: bgit.cli.pipe.Road, banded: bool, mute: bool, mut words: Vec<u8>) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
     let held: Vec<u8> = []
     let plain: Vec<u8> = []
-    let wipe = bgit.cli.deal.wipes()
+    let voice = road.voice()?
     let out: Vec<str> = []
     while true {
         match road.line()? {
@@ -386,7 +389,7 @@ priv fn report(mut road: bgit.cli.pipe.Road, banded: bool, mute: bool, mut words
                     1 => plain.push_bytes(data),
                     2 => {
                         words.push_bytes(data)
-                        let said = bgit.cli.deal.relayed(mut held, data, false, wipe)
+                        let said = bgit.cli.deal.relayed(mut held, data, false, voice)
                         if said.len() > 0 && !mute { std.sys.Stdio.write_err_bytes(said) ?? () }
                     },
                     _ => fail fatal("remote error: ${std.text.from_utf8_lossy(bgit.wire.clean(bgit.wire.chomp(data)))}"),
@@ -395,7 +398,7 @@ priv fn report(mut road: bgit.cli.pipe.Road, banded: bool, mute: bool, mut words
             _ => break,
         }
     }
-    let said = bgit.cli.deal.relayed(mut held, [], true, wipe)
+    let said = bgit.cli.deal.relayed(mut held, [], true, voice)
     if said.len() > 0 && !mute { std.sys.Stdio.write_err_bytes(said) ?? () }
     let at: u64 = 0
     while banded {
@@ -510,7 +513,7 @@ priv fn table(v: bgit.vault.Vault, p: Plan, url: str, aims: Vec<Aim>) needs { st
                 let n: Option<Note> = if a.state == GOOD && a.notes.len() > 0 { .Some(Note { name: a.notes[k].name.clone(), old: a.notes[k].old, new: a.notes[k].new, forced: a.notes[k].forced }) } else { .None }
                 let t = told(v, a, n)
                 let to = if n is .Some(x) { if x.name.is_empty() { a.name.clone() } else { x.name.clone() } } else { a.name.clone() }
-                let from = if a.new.is_none() || a.state == NODELETE { "" } else { a.from.clone() }
+                let from = if a.new.is_none() && (a.state == GOOD || a.state == REFUSED || a.state == SILENT || a.state == NODELETE) { "" } else { a.from.clone() }
                 let why = if t.why.is_empty() { "" } else { " (${t.why})" }
                 if p.porcelain {
                     out.push("${t.flag}\t$from:$to\t${t.summary}$why\n")
@@ -626,7 +629,7 @@ pub fn to_one(repo: git.Repo, m: bgit.remote.Remote, url: str, p: Plan) -> Sent 
     let hail = bgit.cli.pipe.Hail {
         settings: settings.clone(), service: "git-receive-pack", remote: if m.known { m.name.clone() } else { "" },
         program: if p.program.is_empty() { bgit.config.get(settings, "remote.${m.name}", "receivepack") ?? "" } else { p.program.clone() },
-        cwd: if repo.root.is_empty() { repo.git_dir.clone() } else { repo.root.clone() }, family: p.family.clone(), version: std.num.min(bgit.cli.pipe.version(settings)?, 1),
+        cwd: if repo.root.is_empty() { repo.git_dir.clone() } else { repo.root.clone() }, family: p.family.clone(), version: bgit.cli.pipe.push_version(settings)?, url: url.clone(),
     }
     let least = bgit.config.abbrev(settings)?
     let v = bgit.vault.open(repo.objects_dir())?
@@ -695,13 +698,17 @@ pub fn to_one(repo: git.Repo, m: bgit.remote.Remote, url: str, p: Plan) -> Sent 
     }
     let sending = out.aims.any({ a => a.set && a.state == WAITING })
     let unpacked = true
+    let sound = true
     if sending && p.dry { for a in mut out.aims { if a.set && a.state == WAITING { a.state = GOOD } } } else if sending {
         let cuts = bgit.history.cuts(repo.common_dir)?
         let pack = load(y, v, mut r, o, out.aims)?
         road.say(commands(o, p, out.aims, cuts))
         if pack.len() > 0 { road.say(pack) }
         road.hush()
-        unpacked = read_report(report(mut road, o.has("side-band-64k"), p.mute, mut out.words)?, mut out.aims)
+        let lines = report(mut road, o.has("side-band-64k"), p.mute, mut out.words)?
+        unpacked = read_report(lines, mut out.aims)
+        sound = lines.len() > 0 && !lines.any({ l => l.starts_with("unpack ") && l != "unpack ok" })
+        if !road.finished() { unpacked = false }
     }
     if !sending || p.dry { bgit.cli.deal.leave(mut road, o) }
     left = true
@@ -709,7 +716,7 @@ pub fn to_one(repo: git.Repo, m: bgit.remote.Remote, url: str, p: Plan) -> Sent 
     if (!p.quiet || wrong) && !p.mute { table(v, p, url, out.aims)? }
     if !p.dry { noted(repo, m, settings, p, out.aims)? }
     if p.track { upstreams(repo, m, p, out.aims)? }
-    if p.porcelain { std.sys.Stdio.write_out("Done\n")? } else if !p.quiet && !wrong && !out.aims.any({ a => a.set && a.state != SAME }) { std.sys.Stdio.eprintln("Everything up-to-date") }
+    if p.porcelain && sound { std.sys.Stdio.write_out("Done\n")? } else if p.porcelain {} else if !p.quiet && !wrong && !out.aims.any({ a => a.set && a.state != SAME }) { std.sys.Stdio.eprintln("Everything up-to-date") }
     if wrong {
         out.code = 1
         if p.mute { return out }
@@ -868,7 +875,16 @@ pub fn alone(repo: git.Repo, settings: str, said: bgit.cli.words.Read) -> str ne
     if sign == "if-asked" { sign } else if bgit.config.truth(sign) == .Some(true) { "yes" } else { "no" }
 }
 
-pub fn far(repo: git.Repo, settings: str, name: str) -> bgit.remote.Remote needs { std.sys.Fs } fails { bgit.Refusal } {
+pub fn far(repo: git.Repo, settings: str, name: str) -> bgit.remote.Remote needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    let slash = name.find("/") ?? 0
+    if slash > 0 && !name.contains(":") && !bgit.remote.names(settings).contains(name) && !(std.sys.Fs.exists(name) ?? false) {
+        let lead: str = name[0..slash].clone()
+        if bgit.remote.names(settings).contains(lead) {
+            std.sys.Stdio.eprintln("fatal: '$name' is not a valid push target")
+            if advised(settings, "pushrepolookslikeref") { hint("Did you mean to use: git push $lead ${name[slash + 1..name.len()]}?\nDisable this message with \"git config set advice.pushRepoLooksLikeRef false\"") }
+            fail bgit.Refusal { code: "told", message: "" }
+        }
+    }
     let home = bgit.remote.push_home(settings, bgit.names.branch(repo) ?? "")
     let asked = if name.is_empty() { home.name.clone() } else { name.clone() }
     if asked.is_empty() { fail fatal("bad repository ''") }
@@ -962,7 +978,21 @@ pub fn run(at: bgit.cli.look.Where, args: [str], loud: bool) -> u8 needs { http.
     }
     for job in jobs {
         if jobs.len() > 1 && !p.quiet { std.sys.Stdio.eprintln("Pushing to ${job.0.name}") }
-        for url in job.0.pushes { if to_one(repo, job.0, url, job.1)?.code != 0 { code = 1 } }
+        for url in job.0.pushes {
+            if jobs.len() == 1 {
+                if to_one(repo, job.0, url, job.1)?.code != 0 { code = 1 }
+                continue
+            }
+            let good = try { to_one(repo, job.0, url, job.1)?.code == 0 } catch {
+                bgit.Refusal { code: how, message } => {
+                    if how != "fatal" { fail bgit.Refusal { code: how, message } }
+                    std.sys.Stdio.eprintln("fatal: ${std.text.from_utf8_lossy(bgit.wire.clean(message))}")
+                    false
+                },
+                _ => ?,
+            }
+            if !good { code = 1 }
+        }
     }
     code
 }

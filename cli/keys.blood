@@ -1,0 +1,110 @@
+namespace bgit.cli.keys
+
+pub struct Key {
+    pub user: str
+    pub pass: str
+    pub found: bool
+}
+
+priv struct Shop {
+    protocol: str
+    host: str
+    path: str
+}
+
+priv fn shop(settings: str, url: str) -> Shop {
+    let cut = url.find("://") ?? 0
+    let from = cut + 3
+    let end = url.find_from("/", from) ?? url.len()
+    let host: str = url[from..end].clone()
+    let at = host.find("@") ?? host.len()
+    if at < host.len() { host = host[at + 1..host.len()].clone() }
+    let path: str = if end < url.len() && set(settings, url, "usehttppath") is .Some(v) && bgit.config.truth(v) == .Some(true) { url[end + 1..url.len()].clone() } else { "" }
+    Shop { protocol: url[0..cut].clone(), host, path }
+}
+
+priv fn set(settings: str, url: str, key: str) -> Option<str> {
+    let all = bgit.cli.pipe.matching(settings, "credential", url, key)
+    if all.len() == 0 { .None } else { .Some(all[all.len() - 1].clone()) }
+}
+
+priv fn helpers(settings: str, url: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in bgit.cli.pipe.matching(settings, "credential", url, "helper") { if one.is_empty() { out.clear() } else { out.push(one.clone()) } }
+    out
+}
+
+priv fn described(s: Shop, k: Key) -> str {
+    let out = "protocol=${s.protocol}\nhost=${s.host}\n"
+    if !s.path.is_empty() { out.push("path=${s.path}\n") }
+    if !k.user.is_empty() { out.push("username=${k.user}\n") }
+    if !k.pass.is_empty() { out.push("password=${k.pass}\n") }
+    "$out\n"
+}
+
+priv fn heard(words: Vec<str>, said: str) -> str needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args.push(bgit.cli.pipe.beside())
+    for w in words { cmd.args.push(w.clone()) }
+    let how = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let c = std.sys.spawn_io(cmd, how) catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "${words[0]} could not start: ${kind.message()}" } }
+    let _ = try c.write_all(said)
+    c.close_stdin()
+    let out = std.bytes.Bytes.new()
+    let _: Option<()> = try { while c.read_stdout_some(mut out)? > 0 {} }
+    let _ = try std.sys.IoChild.close_exit(move c)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn helped(helper: str, verb: str, said: str) -> str needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
+    let line = if helper.starts_with("!") { "${helper[1..helper.len()]} $verb" } else if helper.starts_with("/") { "$helper $verb" } else { "git-credential-$helper $verb" }
+    heard(["/bin/sh", "-c", line], said)?
+}
+
+priv fn prompted(program: str, words: str) -> str needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
+    let told = heard([program.clone(), words.clone()], "")?
+    let lines = told.lines()
+    if lines.len() == 0 { "" } else { lines[0].clone() }
+}
+
+priv fn escaped(text: str) -> str {
+    let out = ""
+    for c in std.bytes.of_str(text) {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' { std.text.push_byte(mut out, c) } else {
+            out.push("%")
+            std.text.push_hex_u64(mut out, c.to_u64(), 2)
+        }
+    }
+    out
+}
+
+pub fn get(settings: str, url: str, user: str) -> Option<Key> needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
+    let s = shop(settings, url)
+    let k = Key { user: if user.is_empty() { set(settings, url, "username") ?? "" } else { user.clone() }, pass: "", found: false }
+    for helper in helpers(settings, url) {
+        let told = helped(helper, "get", described(s, k))?
+        let stop = false
+        for line in told.lines() {
+            if line.starts_with("username=") { k.user = line[9..line.len()].clone() }
+            if line.starts_with("password=") { k.pass = line[9..line.len()].clone() }
+            if line == "quit=1" || line == "quit=true" { stop = true }
+        }
+        if !k.user.is_empty() && !k.pass.is_empty() {
+            k.found = true
+            return .Some(k)
+        }
+        if stop { fail bgit.Refusal { code: "fatal", message: "credential helper '$helper' told us to quit" } }
+    }
+    let program = std.sys.Env.var("GIT_ASKPASS") ?? bgit.config.get(settings, "core", "askpass") ?? std.sys.Env.var("SSH_ASKPASS") ?? ""
+    if program.is_empty() { return .None }
+    let place = "${s.protocol}://"
+    let where_to = "${s.host}${if s.path.is_empty() { "" } else { "/${s.path}" }}"
+    if k.user.is_empty() { k.user = prompted(program, "Username for '$place$where_to': ")? }
+    k.pass = prompted(program, "Password for '$place${escaped(k.user)}@$where_to': ")?
+    if k.user.is_empty() && k.pass.is_empty() { .None } else { .Some(k) }
+}
+
+pub fn settle(settings: str, url: str, k: Key, good: bool) needs { std.sys.Process, std.sys.Env } {
+    let s = shop(settings, url)
+    for helper in helpers(settings, url) { let _ = try helped(helper, if good { "store" } else { "erase" }, described(s, k)) }
+}

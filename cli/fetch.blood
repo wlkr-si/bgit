@@ -53,6 +53,7 @@ pub struct Order {
     pub edges: bool = false
     pub wide: u64 = 80
     pub keep_to: u8 = 0
+    pub tips: Vec<str> = []
 }
 
 pub struct Done {
@@ -370,6 +371,23 @@ pub fn fit(repo: git.Repo, settings: str, m: bgit.remote.Remote, url: str) needs
     if road is .Local { path } { if (std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => std.sys.Stat { kind: .Dir, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }).kind is .File && !path.ends_with(".git") { fail no("$path is a file, such as a bundle, which bgit does not read; use git for this one") } }
 }
 
+priv fn restricted(repo: git.Repo, q: Order, usual: Vec<str>, v: bgit.vault.Vault) -> Option<Vec<bgit.Id>> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let some = if q.tips.len() > 0 { q.tips.clone() } else { usual }
+    if some.len() == 0 { return .None }
+    let out: Vec<bgit.Id> = []
+    let r = bgit.vault.Reader.new()
+    for one in some {
+        if one.contains("*") || one.contains("?") || one.contains("[") {
+            for x in bgit.names.all(repo, "refs/")? { if bgit.wild.matches(one, x.name, false, false) { out.push(x.id) } }
+            continue
+        }
+        let got: Option<bgit.Id> = try bgit.names.parse(repo, v, mut r, one)
+        let .Some(id) = got else { fail fatal("$one is not a valid object") }
+        out.push(id)
+    }
+    .Some(out)
+}
+
 priv fn limit(settings: str) -> u64 fails { bgit.Refusal } {
     let text = bgit.config.get(settings, "fetch", "unpacklimit") ?? bgit.config.get(settings, "transfer", "unpacklimit") ?? "100"
     let digits: [u8] = text
@@ -389,22 +407,29 @@ pub fn lent(repo: git.Repo) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Re
     out
 }
 
-pub fn run_one(repo: git.Repo, m: bgit.remote.Remote, q: Order) -> Done needs { std.sys.FsSys, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+pub fn run_one(repo: git.Repo, given: bgit.remote.Remote, asked: Order) -> Done needs { std.sys.FsSys, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let settings = bgit.config.all(repo)
-    let url = m.urls[0].clone()
-    fit(repo, settings, m, url)?
-    let section = "remote.${m.name}"
+    let q = asked.clone()
+    let url = given.urls[0].clone()
+    fit(repo, settings, given, url)?
+    let section = "remote.${given.name}"
     let when = bgit.cli.commit.moment(repo, "COMMITTER")?
+    for l in bgit.config.entries(settings) { if l.section == "branch." || (l.section == section && l.bare && l.key == "serveroption") { fail no("${l.section}.${l.key} is set, which Git does not accept") } }
     for l in bgit.config.entries(settings) { if l.bare && ((l.section == "fetch" && (l.key == "output" || l.key == "negotiationalgorithm")) || (l.section == section && l.key == "followremotehead")) { fail no("${l.section}.${l.key} has no value, which Git does not accept") } }
     if bgit.config.yes(settings, "transfer", "bundleuri", false) { fail no("transfer.bundleURI is set, which bgit does not follow; use git for this one") }
     let form = bgit.config.get(settings, "fetch", "output") ?? "full"
     if form != "full" && form != "compact" { fail fatal("invalid value for 'fetch.output': '$form'") }
     let how = (if q.tags == NEAR && !q.tagged { match bgit.config.get(settings, section, "tagopt") ?? "" { "--tags" => EVERY, "--no-tags" => NONE, _ => NEAR } } else { q.tags })
     let x = Order { tags: how, ..q.clone() }
+    let prune_tags = q.prune_tags ?? bgit.config.yes(settings, section, "prunetags", bgit.config.yes(settings, "fetch", "prunetags", false))
+    let m = given.clone()
+    if prune_tags && q.specs.len() == 0 {
+        if bgit.refspec.read("refs/tags/*:refs/tags/*", true) is .Some(r) { if m.known { m.fetch.push(r) } else { x.specs.push(r) } }
+    }
+    let q = x.clone()
     let branch = bgit.names.branch(repo) ?? ""
     let merges = if q.specs.len() > 0 { [] } else { followed(settings, branch, m.name) }
     let prune = q.prune ?? bgit.config.yes(settings, section, "prune", bgit.config.yes(settings, "fetch", "prune", false))
-    let prune_tags = q.prune_tags ?? bgit.config.yes(settings, section, "prunetags", bgit.config.yes(settings, "fetch", "prunetags", false))
     let forced_check = q.unforced ?? bgit.config.yes(settings, "fetch", "showforcedupdates", true)
     let note_path = "${repo.git_dir}/FETCH_HEAD"
     let writing = q.note && !q.dry
@@ -412,13 +437,13 @@ pub fn run_one(repo: git.Repo, m: bgit.remote.Remote, q: Order) -> Done needs { 
     let prefixes = bgit.refspec.prefixes(if q.specs.len() > 0 { q.specs.clone() } else { m.fetch.clone() })
     for one in merges { if bgit.refspec.read(one, true) is .Some(r) { for p in bgit.refspec.prefixes([r]) { prefixes.push(p.clone()) } } }
     let heads = std.text.lower(bgit.config.get(settings, section, "followremotehead") ?? (bgit.config.get(settings, "fetch", "followremotehead") ?? "create"))
-    let heading = m.known && heads != "never" && m.fetch.len() > 0
+    let heading = m.known && heads != "never" && m.fetch.len() > 0 && q.specs.len() == 0
     if prefixes.len() == 0 && !q.specs.any({ r => r.exact }) { prefixes.push("HEAD") } else if heading { prefixes.push("HEAD") }
     if how != NONE { prefixes.push("refs/tags/") }
     let hail = bgit.cli.pipe.Hail {
         settings: settings.clone(), service: "git-upload-pack", remote: if m.known { m.name.clone() } else { "" },
         program: if q.program.is_empty() { bgit.config.get(settings, section, "uploadpack") ?? "" } else { q.program.clone() },
-        cwd: if repo.root.is_empty() { repo.git_dir.clone() } else { repo.root.clone() }, family: q.family.clone(), version: bgit.cli.pipe.version(settings)?,
+        cwd: if repo.root.is_empty() { repo.git_dir.clone() } else { repo.root.clone() }, family: q.family.clone(), version: bgit.cli.pipe.version(settings)?, url: url.clone(),
     }
     let options = if q.options.len() > 0 { q.options.clone() } else { bgit.remote.listed(settings, section, "serveroption") }
     let road = bgit.cli.pipe.open(bgit.cli.pipe.way(url)?, hail)?
@@ -465,11 +490,10 @@ pub fn run_one(repo: git.Repo, m: bgit.remote.Remote, q: Order) -> Done needs { 
     let compact = form == "compact" && !q.porcelain
     let steps: Vec<bgit.cli.settle.Step> = []
     let who = bgit.cli.commit.person(repo, "COMMITTER") catch { bgit.Refusal { .. } => "bgit <bgit>" }
-    let action = std.sys.Env.var("GIT_REFLOG_ACTION") ?? q.about
+    let action = std.sys.Env.var("GIT_REFLOG_ACTION") ?? scrubbed(q.about)
     let gone: Vec<str> = []
     if prune {
         let rules = if q.specs.len() > 0 { q.specs.clone() } else { m.fetch.clone() }
-        if prune_tags && q.specs.len() == 0 && m.known { if bgit.refspec.read("refs/tags/*:refs/tags/*", true) is .Some(r) { rules.push(r) } }
         gone = stale(repo, rules, takes, had)
         for name in gone { steps.push(bgit.cli.settle.Step { name: name.clone(), old: had.lookup(name), new: .None, about: "" }) }
     }
@@ -486,11 +510,18 @@ pub fn run_one(repo: git.Repo, m: bgit.remote.Remote, q: Order) -> Done needs { 
     }
     let host = std.sys.Env.hostname() ?? "unknown"
     if wants.len() > 0 {
-        let w = bgit.fetch.Want { ids: wants, cut: cuts.clone(), depth: q.depth, since: q.since.clone(), apart: q.apart.clone(), further: q.further, quiet: !q.loud, tags: near, options: options.clone() }
+        let w = bgit.fetch.Want { ids: wants.clone(), cut: cuts.clone(), depth: q.depth, since: q.since.clone(), apart: q.apart.clone(), further: q.further, quiet: !q.loud, tags: near, options: options.clone() }
         let (path, fd) = bgit.fetch.draft(repo)?
         defer std.sys.Fs.close_quiet(move fd)
         defer std.sys.Fs.remove(path) ?? ()
-        let base = if q.again || std.text.lower(bgit.config.get(settings, "fetch", "negotiationalgorithm") ?? "") == "noop" { Vec.new<bgit.Id>() } else { mine.clone() }
+        if o.version != 2 {
+            for t in takes {
+                if t.from.len() != 40 || !wants.contains(t.id) || o.refs.any({ x => x.1 == t.id }) || o.has("allow-tip-sha1-in-want") || o.has("allow-reachable-sha1-in-want") { continue }
+                fail bgit.Refusal { code: "error", message: "Server does not allow request for unadvertised object ${t.id.hex()}" }
+            }
+        }
+        let tips = restricted(repo, q, bgit.remote.listed(settings, section, "negotiationrestrict"), v)?
+        let base = if tips is .Some(some) { some } else if q.again || std.text.lower(bgit.config.get(settings, "fetch", "negotiationalgorithm") ?? "") == "noop" { Vec.new<bgit.Id>() } else { mine.clone() }
         let got = bgit.cli.deal.bring(mut road, o, w, v, repo.common_dir, base, fd)?
         if got.bytes > 0 { keep = bgit.fetch.land(repo, path, fd, v, host, if q.pack { 0 } else { limit(settings)? })?.keep }
         if !road.finished() { fail bgit.Refusal { code: "failed", message: "the other side ended with an error, so nothing was moved; what it said is above" } }
@@ -588,6 +619,12 @@ priv fn straight(repo: git.Repo, v: bgit.vault.Vault, mut h: bgit.history.Histor
         if bgit.choose.reaches(mut h, v, mut r, mine, tip)? || (how == STRAIGHT && bgit.choose.reaches(mut h, v, mut r, tip, mine)?) { continue }
         fail bgit.Refusal { code: "diverged", message: "git would merge or replay commits here, which bgit does not do, so nothing was moved; use git pull" }
     }
+}
+
+priv fn scrubbed(about: str) -> str {
+    let out: Vec<str> = []
+    for w in about.split(" ") { out.push(if w.contains("://") { bgit.remote.plain_url(w) } else { w.clone() }) }
+    std.text.join(out, " ")
 }
 
 priv fn widest(rows: Vec<Row>, v: bgit.vault.Vault, takes: Vec<Take>, had: Map<str, bgit.Id>) -> u64 needs { std.sys.Fs } {
@@ -809,6 +846,7 @@ pub fn order(settings: str, said: bgit.cli.words.Read, about: str, wide: u64, lo
     q.family = if said.has("-4") { "-4" } else if said.has("-6") { "-6" } else { "" }
     q.program = latest(said, "--upload-pack", "") ?? ""
     q.options = every(said, "-o", "")
+    q.tips = every(said, "--negotiation-tip", "")
     q.since = latest(said, "--shallow-since", "") ?? ""
     q.apart = every(said, "--shallow-exclude", "")
     if q.since != "" {

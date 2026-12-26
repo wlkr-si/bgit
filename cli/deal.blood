@@ -10,7 +10,119 @@ priv fn broken(raw: [u8]) -> bgit.Refusal { bgit.cli.pipe.fatal("remote error: $
 
 priv fn strange() -> bgit.Refusal { bgit.Refusal { code: "failed", message: "the server's answer is not Git" } }
 
-pub fn relayed(mut held: Vec<u8>, words: [u8], last: bool, wipe: bool) -> Vec<u8> {
+pub struct Voice {
+    pub wipe: bool
+    pub hint: str = ""
+    pub warning: str = ""
+    pub success: str = ""
+    pub error: str = ""
+    pub bare: bool = false
+    pub open: bool = false
+    pub moves: bool = false
+    pub rubs: bool = false
+    pub colors: bool = true
+}
+
+pub fn voice(settings: str, url: str) -> Voice needs { std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    let x = Voice { wipe: wipes() }
+    let set = bgit.config.get(settings, "color", "remote") ?? bgit.config.get(settings, "color", "ui") ?? "auto"
+    if bgit.settings.colored(set) ?? x.wipe {
+        let slots = [("hint", "yellow"), ("warning", "bold yellow"), ("success", "bold green"), ("error", "bold red")]
+        for one in slots {
+            let named = bgit.config.get(settings, "color.remote", one.0) ?? one.1.clone()
+            let .Some(code) = bgit.pretty.paint(named) else { fail bgit.Refusal { code: "unsupported", message: "color.remote.${one.0} is a colour bgit does not read; use git for this one" } }
+            match one.0 {
+                "hint" => x.hint = code,
+                "warning" => x.warning = code,
+                "success" => x.success = code,
+                _ => x.error = code,
+            }
+        }
+    }
+    let all = bgit.cli.pipe.matching(settings, "sideband", url, "allowcontrolcharacters")
+    if all.len() == 0 { return x }
+    let how = std.text.lower(all[all.len() - 1])
+    if bgit.config.truth(how) is .Some(yes) {
+        x.open = yes
+        x.colors = yes
+        return x
+    }
+    x.colors = false
+    for one in how.split(",") {
+        match one.trim() {
+            "color" | "default" => x.colors = true,
+            "cursor" => x.moves = true,
+            "erase" => x.rubs = true,
+            _ => fail bgit.Refusal { code: "unsupported", message: "sideband.allowControlCharacters is '$how', which bgit does not read; use git for this one" },
+        }
+    }
+    x
+}
+
+priv fn escape(x: Voice, data: [u8], at: u64) -> u64 {
+    if data[at] != 27 || at + 1 >= data.len() || data[at + 1] != '[' { return 0 }
+    let i = at + 2
+    while i < data.len() && (data[i] == ';' || (data[i] >= '0' && data[i] <= '9')) { i += 1 }
+    if i >= data.len() { return 0 }
+    let c = data[i]
+    let good = (x.colors && c == 'm') || (x.moves && ((c >= 'A' && c <= 'H') || c == 'f' || c == 'd')) || (x.rubs && (c == 'J' || c == 'K'))
+    if good { i + 1 - at } else { 0 }
+}
+
+priv fn scrubbed(x: Voice, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    if x.open {
+        out.push_bytes(data)
+        return out
+    }
+    let i: u64 = 0
+    while i < data.len() {
+        let c = data[i]
+        let n = escape(x, data, i)
+        if n > 0 {
+            out.push_bytes(data[i..i + n])
+            i += n
+            continue
+        }
+        if (c >= 32 && c != 127) || c == '\t' { out.push(c) } else {
+            out.push('^')
+            out.push(if c == 127 { '?' } else { c + 64 })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+
+priv fn painted(x: Voice, line: [u8], mut out: Vec<u8>) {
+    if x.error.is_empty() {
+        out.push_bytes(scrubbed(x, line))
+        return
+    }
+    let i: u64 = 0
+    while i < line.len() && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+    let end = i
+    while end < line.len() && letter(line[end]) { end += 1 }
+    let code = match std.text.lower(std.text.from_utf8_lossy(line[i..end])) {
+        "hint" => x.hint.clone(),
+        "warning" => x.warning.clone(),
+        "success" => x.success.clone(),
+        "error" => x.error.clone(),
+        _ => "",
+    }
+    if code.is_empty() {
+        out.push_bytes(scrubbed(x, line))
+        return
+    }
+    out.push_bytes(line[0..i])
+    out.push_str(code)
+    out.push_bytes(line[i..end])
+    out.push_str("\x1b[m")
+    out.push_bytes(scrubbed(x, line[end..line.len()]))
+}
+
+pub fn relayed(mut held: Vec<u8>, words: [u8], last: bool, x: Voice) -> Vec<u8> {
     let out: Vec<u8> = []
     held.push_bytes(words)
     let from: u64 = 0
@@ -18,8 +130,8 @@ pub fn relayed(mut held: Vec<u8>, words: [u8], last: bool, wipe: bool) -> Vec<u8
         if held[i] != '\n' && held[i] != '\r' { continue }
         out.push_str("remote: ")
         if i > from {
-            out.push_bytes(bgit.wire.clean(held[from..i]))
-            if wipe {
+            painted(x, held[from..i], mut out)
+            if x.wipe {
                 out.push(27)
                 out.push_str("[K")
             } else {
@@ -32,7 +144,7 @@ pub fn relayed(mut held: Vec<u8>, words: [u8], last: bool, wipe: bool) -> Vec<u8
     held.consume(from)
     if last && held.len() > 0 {
         out.push_str("remote: ")
-        out.push_bytes(bgit.wire.clean(held))
+        painted(x, held, mut out)
         out.push('\n')
         held.clear()
     }
@@ -45,9 +157,10 @@ pub fn wipes() -> bool needs { std.sys.Env, std.sys.Stdio } {
 }
 
 
-pub fn offered(mut road: bgit.cli.pipe.Road, prefixes: Vec<str>, options: Vec<str>, listing: bool) -> bgit.fetch.Offer needs { std.sys.Process, std.sys.Env, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
+pub fn offered(mut road: bgit.cli.pipe.Road, prefixes: Vec<str>, options: Vec<str>, listing: bool) -> bgit.fetch.Offer needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
     let o = road.greet()?
     if o.version != 2 {
+        if options.len() > 0 { std.sys.Stdio.eprintln("hint: see protocol.version in 'git help config' for more details") }
         if options.len() > 0 { fail bgit.cli.pipe.fatal("server options require protocol version 2 or later") }
         return o
     }
@@ -73,11 +186,11 @@ priv struct Reel {
     held: Vec<u8>
     pack: Vec<u8>
     bytes: u64
-    wipe: bool
+    voice: Voice
 }
 
 priv fn Reel.speak(mut x: Reel, words: [u8], last: bool) needs { std.sys.Stdio } {
-    let said = relayed(mut x.held, words, last, x.wipe)
+    let said = relayed(mut x.held, words, last, x.voice)
     if said.len() > 0 { std.sys.Stdio.write_err_bytes(said) ?? () }
 }
 
@@ -88,8 +201,8 @@ priv fn Reel.keep(mut x: Reel, fd: std.os.Fd, last: bool) needs { std.sys.Fs } f
     x.pack.clear()
 }
 
-priv fn filled(mut road: bgit.cli.pipe.Road, banded: bool, fd: std.os.Fd) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
-    let x = Reel { held: [], pack: [], bytes: 0, wipe: wipes() }
+priv fn filled(mut road: bgit.cli.pipe.Road, banded: bool, move voice: Voice, fd: std.os.Fd) -> u64 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
+    let x = Reel { held: [], pack: [], bytes: 0, voice }
     if !banded {
         while true {
             x.pack.push_bytes(road.buf.view_range(road.at, road.buf.len()))
@@ -249,7 +362,7 @@ priv fn older(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer, w: bgit.fetch.W
     }
 }
 
-priv fn answered(mut road: bgit.cli.pipe.Road) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
+priv fn answered(mut road: bgit.cli.pipe.Road) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
     while true {
         while road.buf.len() - road.at < 4 { if !road.more()? { fail bgit.cli.pipe.fatal("the remote end hung up unexpectedly") } }
         if road.buf.view_range(road.at, road.at + 4).eq("PACK") { return false }
@@ -319,7 +432,7 @@ pub fn bring(mut road: bgit.cli.pipe.Road, o: bgit.fetch.Offer, w: bgit.fetch.Wa
         older(mut road, o, w, v, mut g, mut got)?
         banded = answered(mut road)? && o.has("side-band-64k")
     }
-    got.bytes = filled(mut road, banded, fd)?
+    got.bytes = filled(mut road, banded, move road.voice()?, fd)?
     got
 }
 

@@ -25,6 +25,7 @@ priv struct Plan {
     links: bool
     shared: bool
     whole: bool
+    alone: bool
     borrow: Vec<str>
     set: Vec<str>
     template: Option<str>
@@ -69,23 +70,8 @@ priv fn put(path: str, text: [u8], mode: u32, made: std.sync.Mutex<Vec<str>>) ne
     wrote?
 }
 
-priv fn planted(path: str) -> bgit.Refusal { bgit.Refusal { code: "refused", message: "$path is a link or not an ordinary file, so nothing was copied; if you trust that repository, use git with --no-local" } }
+priv fn planted(path: str) -> bgit.Refusal { fatal("symlink '$path' exists, refusing to clone with --local") }
 
-priv fn plain_only(root: str) needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
-    if !(std.sys.Fs.lstat(root)?.kind is .Dir) { fail planted(root) }
-    let left: Vec<str> = [root.clone()]
-    while left.len() > 0 {
-        let .Some(here) = left.try_pop() else { break }
-        for e in std.sys.Fs.list(here)? {
-            let at = bgit.join(here, e.name)
-            match e.kind {
-                .Dir => left.push(at),
-                .File => {},
-                _ => fail planted(at),
-            }
-        }
-    }
-}
 
 priv fn link(from: str, to: str, links: bool, made: std.sync.Mutex<Vec<str>>) needs { std.sys.Fs, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
     if std.sys.Fs.exists(to)? { return }
@@ -103,24 +89,20 @@ priv fn link(from: str, to: str, links: bool, made: std.sync.Mutex<Vec<str>>) ne
     done?
 }
 
-priv fn copy_all(from: git.Repo, b: str, links: bool, made: std.sync.Mutex<Vec<str>>) needs { std.sys.Fs, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
-    let a = from.objects_dir()
-    plain_only(a)?
-    folder("$b/pack", made)?
-    let names: Vec<str> = []
-    for e in std.sys.Fs.list("$a/pack")? { if e.name.starts_with("pack-") && (e.name.ends_with(".pack") || e.name.ends_with(".rev") || e.name.ends_with(".idx")) { names.push(e.name.clone()) } }
-    names.sort_by { x, y => (if x.ends_with(".idx") { 1u64 } else { 0 }).cmp(if y.ends_with(".idx") { 1u64 } else { 0 }) }
-    for name in names { link("$a/pack/$name", "$b/pack/$name", links, made)? }
-    bgit.shelf.sync_dir("$b/pack")?
-    for d in std.sys.Fs.list(a)? {
-        if !(d.kind is .Dir) || d.name.len() != 2 { continue }
-        let list = std.sys.Fs.list("$a/${d.name}")?
-        if list.len() == 0 { continue }
-        folder("$b/${d.name}", made)?
-        for e in list { if e.name.len() == 38 { link("$a/${d.name}/${e.name}", "$b/${d.name}/${e.name}", links, made)? } }
-        bgit.shelf.sync_dir("$b/${d.name}")?
+priv fn copy_all(a: str, b: str, under: str, links: bool, made: std.sync.Mutex<Vec<str>>) needs { std.sys.Fs, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
+    let list = std.sys.Fs.list("$a${if under.is_empty() { "" } else { "/$under" }}")?
+    list.sort_by { x, y => (if x.name.ends_with(".idx") { 1u64 } else { 0 }).cmp(if y.name.ends_with(".idx") { 1u64 } else { 0 }) }
+    folder("$b${if under.is_empty() { "" } else { "/$under" }}", made)?
+    for e in list {
+        let name = if under.is_empty() { e.name.clone() } else { "$under/${e.name}" }
+        match e.kind {
+            .Dir => copy_all(a, b, name, links, made)?,
+            .File => if name != "info/alternates" { link("$a/$name", "$b/$name", links, made)? },
+            .Symlink => fail planted(name),
+            _ => {},
+        }
     }
-    bgit.shelf.sync_dir(b)?
+    bgit.shelf.sync_dir("$b${if under.is_empty() { "" } else { "/$under" }}")?
 }
 
 priv fn borrowed(objects: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -130,7 +112,8 @@ priv fn borrowed(objects: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Ref
 }
 
 priv fn near(there: git.Repo) -> bgit.fetch.Offer needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    bgit.names.parsed(there)?
+    if !(there.object_format()? is .Sha1) { fail no("that repository uses names bgit does not read; use git for this one") }
+    try { bgit.names.parsed(there)? } catch { bgit.Refusal { message, .. } => fail no(message) }
     let o = bgit.fetch.Offer { head_id: bgit.names.read(there, "HEAD")?, ..bgit.fetch.Offer.new() }
     let v = bgit.vault.open(there.objects_dir())?
     defer bgit.vault.close(move v)
@@ -354,14 +337,18 @@ priv fn work(p: Plan, made: std.sync.Mutex<Vec<str>>) -> u8 needs { std.sys.FsSy
     if !bgit.refspec.named("refs/remotes/${p.origin}/test") || p.origin.is_empty() { fail fatal("'${p.origin}' is not a valid remote name") }
     let section = "remote.${p.origin}"
     for key in ["url", "vcs", "mirror", "proxy", "push", "pushurl"] { if bgit.config.get(settings, section, key).is_some() { fail no("your settings already describe a remote called ${p.origin}, which bgit clone does not follow; use git clone") } }
+    for l in bgit.config.entries(settings) { if l.section == section && l.bare { fail no("$section.${l.key} has no value, which Git does not accept") } }
     let more = bgit.config.every(settings, section, "fetch")
     let lines: Vec<bgit.config.Edit> = [.Put { head: "remote", sub: p.origin.clone(), key: "url", value: p.url.clone() }]
     if (!p.tags || p.mirror) && p.revision.is_empty() { lines.push(.Put { head: "remote", sub: p.origin.clone(), key: "tagOpt", value: "--no-tags" }) }
     let objects = "${p.git_dir}/objects"
     let lend: Vec<str> = p.borrow.clone()
     if p.local is .Some(there) {
-        if p.shared { lend.push(there.objects_dir()) } else { for one in borrowed(there.objects_dir())? { lend.push(one.clone()) } }
+        if p.shared { lend.push(there.objects_dir()) } else if !p.alone { for one in borrowed(there.objects_dir())? { lend.push(one.clone()) } }
     }
+    let once: Vec<str> = []
+    for one in lend { if !once.contains(one) { once.push(one.clone()) } }
+    lend = once
     if lend.len() > 0 { put("$objects/info/alternates", "${std.text.join(lend, "\n")}\n", 0o666, made)? }
     let usual = p.start.clone()
     let all = rules(p, more)?
@@ -376,7 +363,7 @@ priv fn work(p: Plan, made: std.sync.Mutex<Vec<str>>) -> u8 needs { std.sys.FsSy
         bgit.cli.trust_source(there)?
         o = near(there)?
     } else {
-        let hail = bgit.cli.pipe.Hail { settings: settings.clone(), service: "git-upload-pack", remote: p.origin.clone(), program: p.program.clone(), family: p.family.clone(), version: bgit.cli.pipe.version(settings)? }
+        let hail = bgit.cli.pipe.Hail { settings: settings.clone(), service: "git-upload-pack", remote: p.origin.clone(), program: p.program.clone(), family: p.family.clone(), version: bgit.cli.pipe.version(settings)?, url: p.reach.clone() }
         let road = bgit.cli.pipe.open(bgit.cli.pipe.way(p.reach)?, hail)?
         let left = false
         defer if left { let _ = bgit.cli.pipe.Road.done(move road) } else { bgit.cli.pipe.Road.shut_down(move road) }
@@ -430,8 +417,14 @@ priv fn work(p: Plan, made: std.sync.Mutex<Vec<str>>) -> u8 needs { std.sys.FsSy
     } else if !theirs.is_empty() && o.find(theirs).is_some() {
         picked = theirs.clone()
         start = o.find(theirs)
-    } else if o.head_id is .Some(id) { start = .Some(id) }
-    if p.local is .Some(there) { if !p.shared { copy_all(there, objects, p.links, made)? } }
+    } else if o.head_id is .Some(id) { start = .Some(id) } else if o.head.is_empty() && !p.single && o.find(usual).is_some() {
+        picked = usual.clone()
+        start = o.find(usual)
+    }
+    if p.local is .Some(there) {
+        if !p.shared { copy_all(there.objects_dir(), objects, "", p.links, made)? }
+        if !p.shared && p.alone { for one in borrowed(there.objects_dir())? { copy_all(one, objects, "", p.links, made)? } }
+    }
     let least = bgit.config.abbrev(settings)?
     let v = bgit.vault.open(repo.objects_dir())?
     v.asked = least
@@ -534,7 +527,7 @@ priv fn work(p: Plan, made: std.sync.Mutex<Vec<str>>) -> u8 needs { std.sys.FsSy
             fail std.sys.IoError { kind, path }
         },
     }
-    if bgit.cli.hook.run(repo, "post-checkout", [bgit.NONE.hex(), commit.hex(), "1"])? { 0 } else { 1 }
+    if bgit.cli.hook.run_on(repo, "post-checkout", [bgit.NONE.hex(), commit.hex(), "1"], "", ["GIT_DIR=${p.git_dir}"])? { 0 } else { 1 }
 }
 
 priv const HALF: str = "warning: Clone succeeded, but checkout failed.\nYou can inspect what was checked out with 'git status'\nand retry with 'git restore --source=HEAD :/'\n"
@@ -572,6 +565,14 @@ priv fn repository(path: str) -> Option<git.Repo> needs { std.sys.Fs } {
     for tail in ["/.git", "", ".git/.git", ".git"] {
         let at = "$path$tail"
         if !(std.sys.Fs.exists(at) ?? false) { continue }
+        let st = std.sys.Fs.stat(at) catch { std.sys.IoError { .. } => continue }
+        let told = if st.kind is .File { bgit.disk.maybe(at) ?? "" } else { "" }
+        if told.starts_with("gitdir: ") {
+            let to = told[8..told.len()].trim().clone()
+            let real = if to.starts_with("/") { to } else { "${std.path.parent(at) ?? "."}/$to" }
+            let pointed: Option<git.Repo> = try bgit.house.exact(real)
+            if pointed.is_some() { return pointed }
+        }
         let found: Option<git.Repo> = try bgit.house.exact(at)
         if found.is_some() { return found }
     }
@@ -675,7 +676,7 @@ pub fn run(args: [str], loud: bool) -> u8 needs { std.sys.FsSys, http.Client, st
     let p = Plan {
         url, reach, local: if use_local { far } else { .None }, named, dir, git_dir, apart: apart.clone(), origin: bgit.cli.fetch.latest(said, "-o", "") ?? bgit.config.get(set, "clone", "defaultremotename") ?? "origin",
         bare, mirror, files: !bare && !said.has("-n"), quiet, loud: bgit.cli.fetch.switched(said, "--progress", "--no-progress") ?? (loud && !quiet), branch, revision, single: (single || !revision.is_empty()) && !(limited && use_local && !said.has("--single-branch")),
-        tags: bgit.cli.fetch.switched(said, "--tags", "--no-tags") ?? true, links: !said.has("--no-hardlinks"), shared: said.has("-s") && !said.has("--dissociate"), whole, borrow, set: bgit.cli.fetch.every(said, "-c", ""),
+        tags: bgit.cli.fetch.switched(said, "--tags", "--no-tags") ?? true, links: !said.has("--no-hardlinks"), shared: said.has("-s") && !said.has("--dissociate"), whole, alone: said.has("--dissociate"), borrow, set: bgit.cli.fetch.every(said, "-c", ""),
         template: bgit.cli.fetch.latest(said, "--template", ""), program: used, options: bgit.cli.fetch.every(said, "--server-option", ""), family: if said.has("-4") { "-4" } else if said.has("-6") { "-6" } else { "" },
         depth: deep, since: if use_local { "" } else { since }, without: if use_local { [] } else { without },
         start: "refs/heads/${bgit.config.get(set, "init", "defaultbranch") ?? "master"}",
