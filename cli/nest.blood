@@ -1,0 +1,123 @@
+namespace bgit.cli.nest
+
+pub const BOOK: str = ".gitmodules"
+
+pub fn part(x: bgit.index.Index, keep: Vec<u64>) -> bgit.index.Index {
+    let out = bgit.index.Index { entries: [], paths: x.paths.clone(), stamp: x.stamp, cache: [], version: x.version, home: x.home.clone() }
+    for i in keep { out.entries.push(x.entries[i]) }
+    out
+}
+
+pub fn listed(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for l in bgit.config.entries(text) { if l.section.starts_with("submodule.") && l.key == "path" { out.push((l.section[10..l.section.len()].clone(), l.value.clone())) } }
+    out
+}
+
+pub fn name_of(text: str, path: str) -> Option<str> {
+    let found: Option<str> = .None
+    for one in listed(text) { if one.1 == path { found = .Some(one.0.clone()) } }
+    found
+}
+
+pub fn unchanged(repo: git.Repo, x: bgit.index.Index) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let .Some(k) = x.find(BOOK) else { return true }
+    let there: Option<std.sys.Stat> = try std.sys.Fs.lstat("${repo.root}/$BOOK")
+    if there.is_none() || x.entries[k].stage() != 0 { return true }
+    bgit.state.look(repo.root, part(x, [k]), .None, bgit.state.shared(repo)).local.len() == 0
+}
+
+pub fn conflicted(x: bgit.index.Index) -> bool { if x.find(BOOK) is .Some(k) { x.entries[k].stage() != 0 } else { false } }
+
+pub fn populated(full: str) -> bool needs { std.sys.Fs } { bgit.disk.maybe("$full/.git").is_some() || bgit.state.nested(full) }
+
+pub fn hollow(full: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => return true }
+    st.kind is .Dir && (std.sys.Fs.list(full) ?? [std.sys.DirEntry { name: "-", kind: .File }]).len() == 0
+}
+
+pub fn own_folder(full: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat("$full/.git") catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+pub fn messy(full: str) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    if hollow(full) { return false }
+    if own_folder(full) || !populated(full) { return true }
+    let got: Option<bool> = try bgit.state.muddy(full, .Normal, 0)
+    got ?? true
+}
+
+pub fn between(from: str, to: str) -> str {
+    let a = from.split("/")
+    let b = to.split("/")
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a[n] == b[n] { n += 1 }
+    let out: Vec<str> = []
+    for _ in n..a.len() { out.push("..") }
+    for i in n..b.len() { out.push(b[i].clone()) }
+    if out.len() == 0 { "." } else { std.text.join(out, "/") }
+}
+
+pub fn joined(work: str, dir: str) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let here = std.path.resolve(work)?
+    let there = std.path.resolve(dir)?
+    bgit.lock.replace("$here/.git", "gitdir: ${between(here, there)}\n")?
+    let l = bgit.lock.take("$there/config")?
+    defer l.drop()
+    let _ = bgit.config.land(l, bgit.config.drafted(l, [.Set { section: "core", key: "worktree", value: between(there, here) }])?)?
+}
+
+priv fn nested(full: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Vec<str> = []
+    let dir = gitdir(full)
+    if dir.is_empty() { return out }
+    let x = bgit.index.read(dir)?
+    for i in 0..x.entries.len() { if x.entries[i].mode == bgit.index.LINK && x.entries[i].stage() == 0 { out.push(std.text.from_utf8_lossy(x.path(i))) } }
+    out
+}
+
+pub fn gitdir(full: str) -> str needs { std.sys.Fs } {
+    if own_folder(full) { return "$full/.git" }
+    let text = bgit.disk.maybe("$full/.git") ?? ""
+    if !text.starts_with("gitdir:") { return "" }
+    let to: str = text[7..text.len()].trim().clone()
+    if to.starts_with("/") { to } else { std.path.normalize("$full/$to") }
+}
+
+pub fn absorb(root: str, common: str, path: str, shown: str) needs { std.sys.Fs, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let full = "$root/$path"
+    if hollow(full) || !populated(full) { return }
+    let text = bgit.disk.text("$root/$BOOK")? ?? ""
+    let .Some(name) = name_of(text, path) else {
+        if !own_folder(full) { return }
+        fail bgit.cli.stand.die("could not lookup name for submodule '$path'")
+    }
+    let home = "$common/modules/$name"
+    if own_folder(full) {
+        if bgit.disk.there(home)? { fail bgit.cli.stand.no("$home is there already, so the repository in $path cannot be moved into it") }
+        if (bgit.disk.list("$full/.git/worktrees")?).len() > 0 { fail bgit.cli.stand.die("could not lookup name for submodule '$path'") }
+        let from = std.path.resolve("$full/.git")?
+        std.sys.Stdio.eprintln("Migrating git directory of '$shown$path' from\n'$from' to\n'$home'")
+        std.sys.Fs.make_dir_all(std.path.parent(home) ?? common)?
+        std.sys.Fs.rename("$full/.git", home)?
+        bgit.shelf.sync_dir(std.path.parent(home) ?? common)?
+        joined(full, home)?
+    }
+    let dir = std.path.resolve(gitdir(full))?
+    for one in nested(full)? { absorb(full, dir, one, "$shown$path/")? }
+}
+
+pub fn follows(full: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Refusal } { nested(full)?.filter { one => populated("$full/$one") } }
+
+pub fn rejoin(full: str, dir: str) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    joined(full, dir)?
+    for one in follows(full)? {
+        let below = "$full/$one"
+        if own_folder(below) { continue }
+        let text = bgit.disk.text("$full/$BOOK")? ?? ""
+        let .Some(name) = name_of(text, one) else { continue }
+        let home = "$dir/modules/$name"
+        if bgit.disk.there(home)? { rejoin(below, home)? }
+    }
+}

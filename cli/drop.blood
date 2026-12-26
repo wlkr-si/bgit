@@ -1,0 +1,195 @@
+namespace bgit.cli.drop
+
+priv const TABLE: [str; 9] = ["-n --dry-run", "-q --quiet", "--cached", "-f --force", "-r", "--ignore-unmatch", "--sparse", "--pathspec-from-file=", "--pathspec-file-nul"]
+
+priv fn text(path: [u8]) -> str { std.text.from_utf8_lossy(path) }
+
+priv fn listed(mut out: str, names: Vec<str>, one: str, many: str, hint: str, hints: bool) {
+    if names.len() == 0 { return }
+    out.push("error: ${if names.len() == 1 { one } else { many }}")
+    for name in names { out.push("\n    $name") }
+    if hints { out.push("\n$hint") }
+    out.push("\n")
+}
+
+pub fn over(repo: git.Repo, path: [u8]) -> bool needs { std.sys.Fs } {
+    let seen: Map<Vec<u8>, bool> = Map.new()
+    if !bgit.plant.linked(repo.root, path, mut seen) { return false }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${repo.root}/${text(path)}")
+    st.is_some()
+}
+
+pub fn pruned(root: str, path: str, standing: str) needs { std.sys.Fs } {
+    let up: str = std.path.parent(path) ?? ""
+    while !up.is_empty() && up != "." && "$up/" != standing {
+        let real = try { std.sys.Fs.lstat("$root/$up")?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+        if !real || (std.sys.Fs.list("$root/$up") ?? [std.sys.DirEntry { name: "-", kind: .File }]).len() > 0 { return }
+        let went: Option<()> = try std.sys.Fs.remove("$root/$up")
+        if went.is_none() { return }
+        up = std.path.parent(up) ?? ""
+    }
+}
+
+pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.sys.FsSys, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let g = bgit.view.opts.read("rm", args, TABLE, false)?
+    let words = bgit.cli.stand.paths(g)?
+    if words.len() == 0 { fail bgit.cli.stand.die("No pathspec was given. Which files should I remove?") }
+    let cached = g.has("--cached")
+    let force = g.has("-f")
+    let dry = g.has("-n")
+    let (d, k) = bgit.cli.stand.staging("rm")?
+    defer k.leave()
+    let repo = d.home.repo
+    let set = d.home.text.clone()
+    let which = bgit.view.paths.make(d.home, words, true)?
+    let x = k.index.clone()
+    let rules = bgit.sparse.read(repo)?
+    let hits: Vec<u8> = []
+    let away: Vec<bool> = []
+    for _ in which.items {
+        hits.push(0)
+        away.push(false)
+    }
+    let picked: Vec<u64> = []
+    let last: Vec<u8> = []
+    for i in 0..x.entries.len() {
+        let path = x.path(i)
+        let link = x.entries[i].mode == bgit.index.LINK
+        let how: Vec<u8> = []
+        let some = false
+        let barred = false
+        for n in 0..which.items.len() {
+            let s = which.items[n]
+            let got = if hits[n] == 3 { 0u8 } else { bgit.cli.stand.hits(s, path, link) }
+            how.push(got)
+            if got > 0 { if s.barred { barred = true } else { some = true } }
+        }
+        if !some { continue }
+        let out = !g.has("--sparse") && (x.entries[i].skipped() || !rules.has(path))
+        for n in 0..how.len() { if out { if how[n] > 0 { away[n] = true } } else { hits[n] = std.num.max(hits[n], how[n]) } }
+        if out || barred || path.eq(last) { continue }
+        last = path.to_vec()
+        picked.push(i)
+    }
+    if !cached && picked.any({ i => x.entries[i].mode == bgit.index.LINK }) && !bgit.cli.nest.unchanged(repo, x) { fail bgit.cli.stand.die("please stage your changes to .gitmodules or stash them to proceed") }
+    let missed: Vec<str> = []
+    let any = false
+    for n in 0..which.items.len() {
+        let s = which.items[n].clone()
+        if hits[n] > 0 { any = true } else if g.has("--ignore-unmatch") { continue } else if away[n] {
+            missed.push(s.said.clone())
+        } else { fail bgit.cli.stand.die("pathspec '${s.said}' did not match any files") }
+        if !g.has("-r") && hits[n] == 1 { fail bgit.cli.stand.die("not removing '${if s.said.is_empty() { "." } else { s.said }}' recursively without -r") }
+    }
+    let ending: u8 = if missed.len() > 0 { 1 } else { 0 }
+    if missed.len() > 0 { bgit.cli.add.beyond(repo, missed) }
+    if !any { return ending }
+    let gone: Vec<Vec<u8>> = []
+    for i in picked {
+        gone.push(x.path(i).to_vec())
+        if !cached && over(repo, x.path(i)) { fail bgit.cli.stand.no("'${text(x.path(i))}' is beyond a symbolic link, and bgit does not follow one to remove a file") }
+    }
+    if !cached && !dry { for i in picked { if x.entries[i].mode == bgit.index.LINK { bgit.cli.nest.absorb(repo.root, repo.common_dir, text(x.path(i)), "")? } } }
+    if !force { harmless(mut d, x, picked, cached, set)? }
+    let said = ""
+    if !g.has("-q") { for path in gone { said.push("rm '${text(path)}'\n") } }
+    if dry {
+        bgit.out.put(said)?
+        return ending
+    }
+    let edits: Vec<bgit.stage.Edit> = []
+    for path in gone { edits.push(.Cut { path: path.clone() }) }
+    let links: Vec<str> = []
+    for i in picked { if x.entries[i].mode == bgit.index.LINK { links.push(text(x.path(i))) } }
+    k.index = bgit.stage.apply(x, move edits, mut k.cache)
+    k.index.undo = x.undo.clone()
+    if !cached {
+        let book = bgit.disk.text("${repo.root}/${bgit.cli.nest.BOOK}")?
+        let cuts: Vec<bgit.config.Edit> = []
+        if book is .Some(b) { for path in links {
+            if bgit.cli.nest.conflicted(x) { fail bgit.cli.stand.die("Cannot change unmerged .gitmodules, resolve merge conflicts first") }
+            if bgit.cli.nest.name_of(b, path) is .Some(name) { cuts.push(.Drop { head: "submodule", sub: name }) } else { std.sys.Stdio.eprintln("warning: Could not find section in .gitmodules where path=$path") }
+        } }
+        if cuts.len() > 0 { bgit.config.tried("${repo.root}/${bgit.cli.nest.BOOK}", cuts)? }
+        bgit.cli.add.fill(repo, mut k)?
+        let done = false
+        for path in gone {
+            let name = text(path)
+            let full = "${repo.root}/$name"
+            let linked = links.contains(name)
+            let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
+            if st is .Some(one) {
+                if linked && one.kind is .Dir {
+                    std.sys.Fs.remove_tree(full) catch { std.sys.IoError { kind, .. } => fail bgit.cli.stand.die("could not remove '$name': ${kind.message()}") }
+                } else {
+                    let went: Result<(), std.sys.IoError> = if one.kind is .Dir { Result<(), std.sys.IoError>.Err(std.sys.IoError { kind: .IsDir, path: full.clone() }) } else { try std.sys.Fs.remove(full) }
+                    if went is .Err(e) {
+                        if !done { fail bgit.cli.stand.die("git rm: '$name': ${e.kind.message()}") }
+                        continue
+                    }
+                }
+            }
+            done = true
+            pruned(repo.root, name, repo.prefix)
+        }
+        if cuts.len() > 0 {
+            let l = bgit.lock.take("${repo.root}/${bgit.cli.nest.BOOK}")?
+            defer l.drop()
+            let _ = bgit.config.land(l, bgit.config.drafted(l, cuts)?)?
+            if k.index.find(bgit.cli.nest.BOOK).is_some() {
+                let least = bgit.config.abbrev(set)?
+                let v = d.vault()?
+                v.asked = least
+                defer bgit.vault.close(move v)
+                bgit.cli.add.put(repo, v, mut k, [std.bytes.of_str(bgit.cli.nest.BOOK)], [], [])?
+            }
+        }
+    }
+    bgit.cli.add.give(repo, mut k, false)?
+    bgit.out.put(said)?
+    ending
+}
+
+priv fn harmless(mut d: bgit.view.ask.Desk, x: bgit.index.Index, picked: Vec<u64>, cached: bool, set: str) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+    let repo = d.home.repo
+    let found = bgit.state.look(repo.root, bgit.cli.nest.part(x, picked), .None, bgit.state.shared(repo))
+    if !found.trouble.is_empty() { fail bgit.Refusal { code: "failed", message: found.trouble.clone() } }
+    if !found.unknown.is_empty() { fail bgit.Refusal { code: "unsupported", message: found.unknown.clone() } }
+    let dirty: Set<u64> = Set.new()
+    for l in found.local { let _ = dirty.insert(l.entry.to_u64()) }
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let tree: Option<bgit.Id> = if d.find.store.id("HEAD")? is .Some(id) { .Some(bgit.names.peel(v, mut r, id, bgit.vault.TREE)?) } else { .None }
+    let both: Vec<str> = []
+    let staged: Vec<str> = []
+    let local: Vec<str> = []
+    for n in 0..picked.len() {
+        let e = x.entries[picked[n]]
+        let name = text(x.path(picked[n]))
+        let full = "${repo.root}/$name"
+        let link = e.mode == bgit.index.LINK
+        if e.stage() != 0 {
+            let .Some(ours) = x.ours(x.path(picked[n])) else { continue }
+            if ours.stage() != 2 || ours.mode != bgit.index.LINK || !bgit.cli.nest.populated(full) { continue }
+            e = ours
+            link = true
+        }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
+        let .Some(here) = st else { continue }
+        if here.kind is .Dir && !link { continue }
+        let changed = dirty.contains(n) || e.promised()
+        if link { changed = bgit.cli.nest.messy(full) || (bgit.cli.nest.populated(full) && bgit.state.head_of(full) != .Some(e.id)) }
+        let was: Option<(u32, bgit.Id)> = if tree is .Some(top) { bgit.names.inside(v, mut r, top, name)? } else { .None }
+        let moved = was != .Some((e.mode, e.id))
+        if changed && moved { if !cached || !e.promised() { both.push(name) } } else if !cached {
+            if moved { staged.push(name) } else if changed { local.push(name) }
+        }
+    }
+    let hints = bgit.config.yes(set, "advice", "rmhints", true)
+    let out = ""
+    listed(mut out, both, "the following file has staged content different from both the\nfile and the HEAD:", "the following files have staged content different from both the\nfile and the HEAD:", "(use -f to force removal)", hints)
+    listed(mut out, staged, "the following file has changes staged in the index:", "the following files have changes staged in the index:", "(use --cached to keep the file, or -f to force removal)", hints)
+    listed(mut out, local, "the following file has local modifications:", "the following files have local modifications:", "(use --cached to keep the file, or -f to force removal)", hints)
+    if !out.is_empty() { fail bgit.view.home.stop(1, out) }
+}
