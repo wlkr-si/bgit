@@ -26,6 +26,7 @@ priv struct Heft {
     size: u64 = 0
     marks: Vec<u64> = []
     ready: bool = false
+    crs: bool = false
 }
 
 @derive(Copy)
@@ -112,8 +113,20 @@ priv fn weighed(v: bgit.vault.Vault, mut r: bgit.vault.Reader, s: Store, id: bgi
     let out = Heft { ready: true }
     s.load(v, mut r, id, bgit.vault.BLOB)?
     out.size = r.data.len()
-    bgit.renames.print(r.data, mut out.marks)
+    out.crs = std.bytes.find(r.data, 0, r.data.len(), "\r\n") < r.data.len()
+    bgit.renames.print(r.data, mut out.marks, !bgit.renames.binary(r.data))
     out
+}
+
+priv fn as_told(v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut m: Mixer, s: Store, ids: [bgit.Id], paths: [Vec<u8>], list: [u64], mut hefts: Vec<Heft>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    for i in list {
+        if !hefts[i].crs { continue }
+        hefts[i].crs = false
+        let kind = m.attrs.of(paths[i])
+        if !kind.binary && !kind.text { continue }
+        s.load(v, mut r, ids[i], bgit.vault.BLOB)?
+        bgit.renames.print(r.data, mut hefts[i].marks, kind.text)
+    }
 }
 
 priv fn weigh_all(v: bgit.vault.Vault, mut r: bgit.vault.Reader, s: Store, ids: [bgit.Id], list: [u64], mut hefts: Vec<Heft>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
@@ -278,7 +291,7 @@ priv fn row(hefts: [Heft], spots: [Spot], p: Sides, left: [u32], t: u32, least: 
     four
 }
 
-priv fn renamed(mut j: Job, v: bgit.vault.Vault, mut r: bgit.vault.Reader, s: Store, trail: [u32], side: u64, rules: Rules, mut known: Map<Vec<u8>, Option<Vec<u8>>>) -> (Vec<Pair>, Counted) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+priv fn renamed(mut j: Job, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut m: Mixer, s: Store, trail: [u32], side: u64, rules: Rules, mut known: Map<Vec<u8>, Option<Vec<u8>>>) -> (Vec<Pair>, Counted) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     let k = side - 1
     let bit: u8 = if side == 1 { 2 } else { 4 }
     let p = Sides { from: [], to: [], pair: [], used: [] }
@@ -300,7 +313,7 @@ priv fn renamed(mut j: Job, v: bgit.vault.Vault, mut r: bgit.vault.Reader, s: St
         p.pair = std.Vec.filled(p.to.len(), NOWHERE)
         p.used = std.Vec.filled(p.from.len(), false)
         exactly(mut p, j.spots, side)
-        if rules.least < bgit.renames.FULL { likely(mut j, v, mut r, s, mut p, side, rules, mut counts)? }
+        if rules.least < bgit.renames.FULL { likely(mut j, v, mut r, mut m, s, mut p, side, rules, mut counts)? }
     }
     let to_of: Map<u32, u32> = Map.new()
     for t in 0..p.pair.len() { if p.pair[t] != NOWHERE { to_of.insert(p.to[t], p.from[p.pair[t].to_u64()]) } }
@@ -310,12 +323,13 @@ priv fn renamed(mut j: Job, v: bgit.vault.Vault, mut r: bgit.vault.Reader, s: St
         let new = j.spots[to.to_u64()].path.clone()
         out.push(Pair { from, to, side, old: if from == NOWHERE { new.clone() } else { j.spots[from.to_u64()].path.clone() }, new })
     }
-    let gone: Map<u32, u32> = Map.new()
-    to_of.for_each { to, from => gone.insert(from, to) }
+    let gone: Set<u32> = Set.new()
+    to_of.for_each { _to, from => { let _ = gone.insert(from) } }
     for one in trail {
-        let i = (one / 2).to_u64()
-        if (one & 1) != 0 || (j.spots[i].need[k] != FOR_PLACE && j.spots[i].need[k] != FOR_TEXT) { continue }
-        known.insert(j.spots[i].path.clone(), if gone.lookup(one / 2) is .Some(to) { .Some(j.spots[to.to_u64()].path.clone()) } else { .None })
+        if (one & 1) != 0 || gone.contains(one / 2) { continue }
+        let i = (to_of.lookup(one / 2) ?? one / 2).to_u64()
+        if j.spots[i].need[k] != FOR_PLACE && j.spots[i].need[k] != FOR_TEXT { continue }
+        known.insert(j.spots[i].path.clone(), if to_of.contains(one / 2) { .Some(j.spots[(one / 2).to_u64()].path.clone()) } else { .None })
     }
     let told = Counted { from: [], to: [], ran: need && adds.len() + p.from.len() > 0 }
     counts.for_each { d, c =>
@@ -334,18 +348,21 @@ priv fn added(j: Job, trail: [u32], side: u64) -> Vec<u32> {
     out
 }
 
-priv fn likely(mut j: Job, v: bgit.vault.Vault, mut r: bgit.vault.Reader, s: Store, mut p: Sides, side: u64, rules: Rules, mut counts: Map<u32, Counts>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+priv fn likely(mut j: Job, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut m: Mixer, s: Store, mut p: Sides, side: u64, rules: Rules, mut counts: Map<u32, Counts>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     let k = side - 1
     for t in 0..p.to.len() { if p.pair[t] != NOWHERE { note_move(mut counts, j.dirs, k, j.spots[p.from[p.pair[t].to_u64()].to_u64()].dir, j.spots[p.to[t].to_u64()].dir) } }
     let many = p.from.len()
     let ids: Vec<bgit.Id> = Vec.with_capacity(many + p.to.len())
     let plain: Vec<bool> = Vec.with_capacity(many + p.to.len())
+    let paths: Vec<Vec<u8>> = Vec.with_capacity(many + p.to.len())
     for f in p.from {
         ids.push(j.spots[f.to_u64()].has[0].id)
+        paths.push(j.spots[f.to_u64()].path.clone())
         plain.push(bgit.renames.plain(j.spots[f.to_u64()].has[0].mode))
     }
     for t in p.to {
         ids.push(j.spots[t.to_u64()].has[side].id)
+        paths.push(j.spots[t.to_u64()].path.clone())
         plain.push(bgit.renames.plain(j.spots[t.to_u64()].has[side].mode))
     }
     let hefts: Vec<Heft> = []
@@ -358,6 +375,7 @@ priv fn likely(mut j: Job, v: bgit.vault.Vault, mut r: bgit.vault.Reader, s: Sto
         list.push(many + one.1.to_u64())
     }
     weigh_all(v, mut r, s, ids, list, mut hefts)?
+    as_told(v, mut r, mut m, s, ids, paths, list, mut hefts)?
     let enough = rules.least + (bgit.renames.FULL - rules.least) / 2
     for one in near {
         let f = one.0.to_u64()
@@ -379,6 +397,7 @@ priv fn likely(mut j: Job, v: bgit.vault.Vault, mut r: bgit.vault.Reader, s: Sto
     for f in left { if plain[f.to_u64()] { list.push(f.to_u64()) } }
     for t in open { if plain[many + t.to_u64()] { list.push(many + t.to_u64()) } }
     weigh_all(v, mut r, s, ids, list, mut hefts)?
+    as_told(v, mut r, mut m, s, ids, paths, list, mut hefts)?
     let board: Vec<Guess> = Vec.with_capacity(open.len() * 4)
     if left.len() * open.len() < 4096 {
         for t in open { for g in row(hefts, j.spots, p, left, t, rules.least) { board.push(g) } }

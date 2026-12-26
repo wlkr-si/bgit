@@ -40,6 +40,7 @@ pub struct History {
     priv texts: Map<u32, Vec<u8>>
     priv title_chunks: Vec<Vec<u8>>
     pub patience: u64
+    priv claimed: Vec<Vec<std.sync.Atomic<u32>>> = []
 }
 
 @derive(Copy)
@@ -91,26 +92,7 @@ priv fn History.promote(mut h: History, v: bgit.vault.Vault) {
 
 pub fn History.number(mut h: History, v: bgit.vault.Vault, id: bgit.Id) -> u32 {
     if !h.plain && v.known() > 0 && v.known_find(id) is .Some(at) { return h.charted(v, at) }
-    if v.place(id) is .Some(p) {
-        if h.sparse {
-            let key = (p.0 << 32) | p.1
-            if h.small.lookup(key) is .Some(n) { return n }
-            if h.small.len() < 4096 {
-                let n = h.nodes.len().to_u32()
-                h.small.insert(key, n)
-                h.nodes.push(Node { pack: p.0.to_u32(), place: p.1.to_u32(), offset: v.pack(p.0).offset(p.1), ..NEW })
-                return n
-            }
-            h.promote(v)
-        }
-        h.ready(v, p.0)
-        let had = seen_at(h.back[p.0], p.1)
-        if had != 0 { return had - 1 }
-        let n = h.nodes.len().to_u32()
-        set_at(h.back[p.0], p.1, n + 1)
-        h.nodes.push(Node { pack: p.0.to_u32(), place: p.1.to_u32(), offset: v.pack(p.0).offset(p.1), ..NEW })
-        return n
-    }
+    if v.place(id) is .Some(p) { return h.placed(v, p.0, p.1) }
     if h.loose.lookup(id) is .Some(n) { return n }
     let n = h.nodes.len().to_u32()
     h.nodes.push(Node { place: h.loose_ids.len().to_u32(), ..NEW })
@@ -326,7 +308,7 @@ pub fn History.load(mut h: History, v: bgit.vault.Vault, mut r: bgit.vault.Reade
         h.sweep(v)
         if (h.nodes[i].flags & LOADED) != 0 { return }
     }
-    h.read(v, mut r, n)?
+    if !h.keep && h.spot(n) is .Some(s) { r.header(v, s)? } else { h.read(v, mut r, n)? }
     let parents: Vec<bgit.Id> = []
     let f = facts(r.data, mut parents)?
     if h.keep && h.held < 67_108_864 {
@@ -337,6 +319,145 @@ pub fn History.load(mut h: History, v: bgit.vault.Vault, mut r: bgit.vault.Reade
     h.nodes[i].time = f.time
     h.link(v, i, parents)
     h.nodes[i].flags = h.nodes[i].flags | LOADED
+}
+
+@derive(Copy)
+priv struct Met {
+    pack: u64
+    place: u64
+    facts: Facts
+    from: u64
+}
+
+priv struct Haul {
+    list: Vec<Met> = []
+    up: Vec<(u64, u64)> = []
+}
+
+priv const SHARE: u64 = 32
+
+priv fn first_at(row: [std.sync.Atomic<u32>], i: u64) -> bool {
+    let bit: u32 = 1 << (i & 31).to_u32()
+    (row[i / 32].fetch_or(bit, std.sync.Ordering.Relaxed) & bit) == 0
+}
+
+priv struct Pool {
+    line: Vec<(u64, u64)>
+    busy: u64
+}
+
+priv fn Haul.take(mut o: Haul, v: bgit.vault.Vault, mut r: bgit.vault.Reader, at: (u64, u64), cut: i64, mut stack: Vec<(u64, u64)>) needs { std.sys.Fs } {
+    let (pack, place) = at
+    let offset = v.pack(pack).offset(place)
+    let parents: Vec<bgit.Id> = []
+    let got: Option<Facts> = try {
+        r.header(v, bgit.vault.Spot { pack, offset })?
+        .Some(facts(r.data, mut parents)?)
+    } catch { bgit.Refusal { .. } => .None }
+    let .Some(f) = got else { return }
+    let start = o.up.len()
+    for id in parents {
+        let .Some(p) = v.place(id) else {
+            o.up.truncate(start)
+            return
+        }
+        o.up.push(p)
+    }
+    o.list.push(Met { pack, place, facts: f, from: start })
+    if f.time >= cut { for i in start..o.up.len() { stack.push(o.up[i]) } }
+}
+
+priv fn drawn(pool: std.sync.Mutex<Pool>, mut stack: Vec<(u64, u64)>, first: bool) -> bool {
+    pool.with { mut p =>
+        if first { p.busy += 1 }
+        let most = std.num.min(p.line.len() / 4 + 1, SHARE)
+        for _ in 0..most { if p.line.try_pop() is .Some(at) { stack.push(at) } }
+        if stack.len() == 0 { p.busy -= 1 }
+        stack.len() > 0
+    }
+}
+
+priv fn rested(pool: std.sync.Mutex<Pool>) -> bool { pool.with { mut p => p.busy == 0 && p.line.len() == 0 } }
+
+priv fn shared_out(pool: std.sync.Mutex<Pool>, mut stack: Vec<(u64, u64)>) {
+    pool.with { mut p =>
+        let keep = (stack.len() + 1) / 2
+        while stack.len() > keep { if stack.try_pop() is .Some(at) { p.line.push(at) } }
+    }
+}
+
+pub fn History.loaded(h: History, n: u32) -> bool { (h.nodes[n.to_u64()].flags & LOADED) != 0 }
+
+pub fn History.flood(mut h: History, v: bgit.vault.Vault, seeds: [u32], cut: i64) needs { std.sys.Fs, std.tasks.Tasks } {
+    if !h.plain && v.known() > 0 { return }
+    let line: Vec<(u64, u64)> = []
+    for n in seeds {
+        let (pack, place) = h.location(n)
+        if pack != std.u64.MAX && !h.loaded(n) { line.push((pack, place)) }
+    }
+    for k in h.claimed.len()..v.count() { h.claimed.push(std.Vec.zeroed_atomic_u32(v.pack(k).count / 32 + 1)) }
+    let claimed = h.claimed.view_of()
+    let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool { line, busy: 0 })
+    let idle: std.sync.Atomic<u32> = std.sync.Atomic.new(std.tasks.Tasks.width().to_u32())
+    let parts = std.tasks.run_workers(std.tasks.Tasks.width()) { _w =>
+        let r = bgit.vault.Reader.new()
+        let got = Haul {}
+        let stack: Vec<(u64, u64)> = []
+        let first = true
+        while true {
+            if !drawn(pool, mut stack, first) {
+                if !first { let _ = idle.fetch_add(1, std.sync.Ordering.Relaxed) }
+                first = true
+                if rested(pool) { break }
+                for _ in 0..200 { std.sync.fence(std.sync.Ordering.SeqCst) }
+                continue
+            }
+            if first { let _ = idle.fetch_sub(1, std.sync.Ordering.Relaxed) }
+            first = false
+            while stack.try_pop() is .Some(at) {
+                if !first_at(claimed[at.0].view_of(), at.1) { continue }
+                got.take(v, mut r, at, cut, mut stack)
+                if stack.len() > 1 && idle.load(std.sync.Ordering.Relaxed) > 0 { shared_out(pool, mut stack) }
+            }
+        }
+        got
+    }
+    let _ = std.sync.Mutex.into_inner(move pool)
+    for one in parts {
+        for c in one.list {
+            let i = h.placed(v, c.pack, c.place).to_u64()
+            if (h.nodes[i].flags & LOADED) != 0 { continue }
+            h.nodes[i].tree = c.facts.tree
+            h.nodes[i].time = c.facts.time
+            let many = if (h.nodes[i].flags & SHALLOW) == 0 { c.facts.parents } else { 0 }
+            h.nodes[i].many = many.to_u32()
+            h.nodes[i].flags = h.nodes[i].flags | LOADED
+            let extra: Vec<u32> = []
+            for q in 0..many {
+                let up = one.up[c.from + q]
+                let p = h.placed(v, up.0, up.1)
+                if q == 0 { h.nodes[i].a = p } else if q == 1 { h.nodes[i].b = p } else { extra.push(p) }
+            }
+            if extra.len() > 0 { h.more.insert(i.to_u32(), move extra) }
+        }
+    }
+}
+
+priv fn History.placed(mut h: History, v: bgit.vault.Vault, k: u64, place: u64) -> u32 {
+    let n = h.nodes.len().to_u32()
+    if h.sparse {
+        let key = (k << 32) | place
+        if h.small.lookup(key) is .Some(had) { return had }
+        if h.small.len() >= std.num.max(4096, v.objects() / 256) { h.promote(v) } else { h.small.insert(key, n) }
+    }
+    if !h.sparse {
+        h.ready(v, k)
+        let had = seen_at(h.back[k], place)
+        if had != 0 { return had - 1 }
+        set_at(h.back[k], place, n + 1)
+    }
+    h.nodes.push(Node { pack: k.to_u32(), place: place.to_u32(), offset: v.pack(k).offset(place), ..NEW })
+    n
 }
 
 pub fn History.parents(h: History, n: u32) -> u64 { h.nodes[n.to_u64()].many.to_u64() }
