@@ -1,5 +1,9 @@
 namespace bgit.cli
 
+pub shareable extern service Owners {
+    fn lstat(path: std.ffi.CStr, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
+}
+
 priv fn owner(path: str) -> Option<u32> needs { std.sys.FsSys } {
     let st = std.sys.zero_stat()
     let code = std.sys.FsSys.lstat(path, mut st) catch { std.os.Errno { .. } => return .None }
@@ -11,13 +15,23 @@ pub fn own(path: str) -> bool needs { std.sys.FsSys } {
     owner(path) == std.os.current_euid() && std.os.current_euid().is_some()
 }
 
-priv fn owned(paths: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } {
+priv fn seen(path: str) -> Option<u32> needs { Owners } {
+    let st = std.sys.zero_stat()
+    let code = provide { Arena } {
+        let name: std.ffi.CStr = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None }
+        Owners.lstat(name, mut st) catch { std.os.Errno { .. } => return .None }
+    }
+    if code != 0 { return .None }
+    .Some(std.sys.stat_uid(st))
+}
+
+priv fn owned(paths: Vec<str>, owners: Vec<Option<u32>>) -> bool needs { std.sys.Fs, std.sys.Env } {
     let .Some(me) = std.os.current_euid() else { return false }
     let asked: Option<u64> = if me == 0 && std.sys.Env.var("SUDO_UID") is .Some(v) { .Some(bgit.count(v, 0)) } else { .None }
-    for path in paths {
-        if owner(path) is .Some(who) {
+    for i in 0..paths.len() {
+        if owners[i] is .Some(who) {
             if who != me && asked != .Some(who.to_u64()) { return false }
-        } else if std.sys.Fs.exists(path) ?? true {
+        } else if std.sys.Fs.exists(paths[i]) ?? true {
             return false
         }
     }
@@ -84,20 +98,36 @@ priv fn inside_dot_git(dir: str) -> bool {
     dir.ends_with("/.git") || dir.contains("/.git/worktrees/") || dir.contains("/.git/modules/")
 }
 
+priv fn places(repo: git.Repo) -> Vec<str> {
+    let top = if repo.root.is_empty() { repo.git_dir.clone() } else { repo.root.clone() }
+    [top.clone(), repo.git_dir.clone(), bgit.join(top, ".git")]
+}
+
 pub fn trust(repo: git.Repo) needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } fails { bgit.Refusal } {
+    let owners: Vec<Option<u32>> = []
+    for path in places(repo) { owners.push(owner(path)) }
+    judged(repo, owners)?
+}
+
+pub fn trusted(repo: git.Repo) needs { std.sys.Fs, std.sys.Env, Owners } fails { bgit.Refusal } {
+    let owners: Vec<Option<u32>> = []
+    for path in places(repo) { owners.push(seen(path)) }
+    judged(repo, owners)?
+}
+
+priv fn judged(repo: git.Repo, owners: Vec<Option<u32>>) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
     if chosen(repo) { return }
     let bare = repo.root.is_empty()
     if bare && !inside_dot_git(resolved(repo.git_dir)) && explicit_only() {
         fail bgit.Refusal { code: "refused", message: "safe.bareRepository is explicit and this is a bare repository, so nothing was done; name it with GIT_DIR if you mean it" }
     }
-    let top = if bare { repo.git_dir.clone() } else { repo.root.clone() }
-    if owned([top.clone(), repo.git_dir.clone(), bgit.join(top, ".git")]) { return }
-    let (good, real) = allowed(top)
+    if owned(places(repo), owners) { return }
+    let (good, real) = allowed(places(repo)[0])
     if !good { fail stranger(real) }
 }
 
 pub fn trust_source(repo: git.Repo) needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } fails { bgit.Refusal } {
-    if owned([repo.git_dir.clone()]) { return }
+    if owned([repo.git_dir.clone()], [owner(repo.git_dir)]) { return }
     let (good, real) = allowed(repo.git_dir)
     if !good { fail stranger(real) }
 }

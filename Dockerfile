@@ -12,6 +12,7 @@ ARG CPU=
 COPY workspace.blood package.lock ./
 COPY core core
 COPY cli cli
+COPY reader reader
 RUN blood pkg fetch
 RUN if [ -n "$CPU" ]; then export BLOOD_CPU="$CPU"; fi; mkdir -p /out && blood build bgit.cli.main --opt 3 -o /out/bgit
 
