@@ -18,11 +18,13 @@ bgit is a library in `core/`, six reading commands in `view/` and the full comma
 
 **A reading command takes only what a table says.** `view/words` lists every flag of `log`, `show`, `diff`, `blame`, `status` and `rev-list`: the values it takes, whether the value may be the next word, whether it may come twice, and which flags exclude each other. The rest is refused before a repository is opened, and so is an empty value. A flag or a pair goes into the table once it has been compared with Git. A name that is neither a version nor clearly a file is refused too, since it may be a way of naming a version that bgit does not know.
 
-**Settings are checked first, against one table.** `settings` lists every setting of Git 2.56 and every `GIT_` variable in its program, and says for each whether it is followed, has no effect on these commands or is refused, for which output, and what it may hold. A setting of one of Git's own sections that is not listed is refused. Git stops at a value it does not accept, such as `push.default=bad`, and so do these commands and `branch`, before they print anything. A setting that belongs to another program is left alone. The lists were made by running Git with and without each one.
+**Settings are checked first, against one table.** `settings` lists every setting of Git 2.56 and every `GIT_` variable in its program, and says for each whether it is followed, has no effect on these commands or is refused, for which output, and what it may hold. A setting of one of Git's own sections that is not listed is refused. Git stops at a value it does not accept, such as `push.default=bad`, and so do these commands and `branch`, before they print anything. A setting that belongs to another program is left alone. The lists were made by running Git with and without each one. Any command can ask with `settings.checked(text, scopes)`: `text` is what `config.all` gives, and `scopes` are the words in the third column that apply to this run, with `always` among them. **"nothing" was proved for the six reading commands only.** A command that writes adds a row for each setting that matters to it, with its own scope, before it relies on the table.
 
 **A warning is output too.** Where Git warns, bgit prints the same words or refuses. Lines in `.gitattributes` that Git complains about are looked for before anything is printed, which means reading the index and every folder's attributes for commands that show changes. Where Git would write in another language, bgit refuses what is translated.
 
 **Every byte leaves one way.** `out` writes to standard output and turns the first failure into an ending: 128 and a message for a full disk (255 for a single file from `show`, as in Git), and the same signal as Git for a closed pipe. The commands that write ignore a closed pipe, so it never stops one between two changes. In a reading command a failure is never 1, because 1 means that `diff` found a difference.
+
+**Helper files are looked at first.** `shape` checks a commit-graph and a multi-pack-index before a reading command uses the pack. Git complains about a damaged one, so bgit refuses it. A piece that a partial clone does not hold is a refusal too, since Git would fetch it.
 
 **The pager is started directly.** `pager` waits until there is something to show, then starts the program Git would start, with a shell only when its command needs one, and hands it standard output. An interrupt closes the pipe and waits for the pager before bgit ends. A pager that only the settings of a repository name is refused.
 
@@ -85,5 +87,6 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `upload` `receive` `refs` `shelf` `house` `snapshot` | The server, branches, the lock and its journal |
 | `folder` `lay` `work` `graph` `ask` | `save`, `send`, `receive` and `recover` |
 | `settings` `config` `tongue` | What the settings say, which values Git accepts, and whether Git would speak another language |
+| `shape` | Whether the commit-graph and the multi-pack-index are whole |
 | `out` `crew` | Standard output, and many workers writing to it in order |
 | `view/pager` `view/words` `view/guard` | The pager, the options, and what kind of repository this is |
