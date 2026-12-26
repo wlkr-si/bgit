@@ -24,7 +24,7 @@ The first send makes the repository on the server. Plain `git` can use the same 
 
 ## What it obeys
 
-The server reads the settings of a repository again for every request, and those of the user it runs as once, when it starts.
+The server reads the settings of a repository and those of the user it runs as again for every request. A settings file of the user that it may not read counts as absent, as in Git, so nothing under `/home` matters behind the walls of the service file.
 
 - **Every `receive` and `transfer` setting is followed, or the repository is not served.** With `receive.denyDeletes`, `denyNonFastForwards`, `denyDeleteCurrent`, `denyCurrentBranch`, `hideRefs`, `fsckObjects`, `receive.fsck.*`, `maxInputSize`, `unpackLimit`, `shallowUpdate`, `advertiseAtomic`, `advertisePushOptions` and `updateServerInfo` it does what `git receive-pack` does and says it in the same words. `uploadpack.hideRefs`, `allowFilter`, the `allow…SHA1InWant` settings, `lsrefs.unborn`, `http.receivepack`, `http.uploadpack` and `core.logAllRefUpdates` are followed too.
 - **It refuses a repository** with `receive.procReceiveRefs`, `receive.certNonceSeed`, `uploadpack.packObjectsHook` or `blobPackfileUri`, with `include` in its own settings, with a working folder, with a setting Git does not accept or a `receive` or `transfer` setting it does not know. The person asking is told why, and so is the log, also when the server starts. The other repositories are served. One with `core.sharedRepository` can be read and not written.
@@ -33,17 +33,20 @@ The server reads the settings of a repository again for every request, and those
 - **What is sent is checked** as with `receive.fsckObjects=true`, unless the repository says otherwise. An old history with a fault Git would name today is turned away. `git config receive.fsck.NAME ignore` in the repository on the server lets it in. The backup is not that strict: it copies what is odd and says so.
 - Both versions of Git's protocol work, with `--depth`, `--shallow-since`, `--shallow-exclude`, `--deepen` and, where `uploadpack.allowFilter` is on, `--filter=blob:none` and `blob:limit`.
 
-It differs from `git http-backend` in four ways. What a forced change or a deleted branch replaced is kept, and names under `refs/kept/` cannot be changed. A version can be asked for by its id even where no branch leads to it, unless the settings say no. A `reference-transaction` hook that says no is reported, where Git breaks the connection. `receive.autogc` and `receive.keepAlive` have no effect: nothing is tidied unless you run `bgit gc`.
+It differs from `git http-backend` in five ways. What a forced change or a deleted branch replaced is kept, and names under `refs/kept/` cannot be changed. A branch that stands for `HEAD` cannot be deleted, where Git deletes `HEAD` itself and with it the repository. A version can be asked for by its id even where no branch leads to it, unless the settings say no. A `reference-transaction` hook that says no is reported, where Git breaks the connection. `receive.autogc` and `receive.keepAlive` have no effect: nothing is tidied unless you run `bgit gc`.
 
 ## What it takes at once
 
+Every clone, fetch and push is worked on by a process of its own, which is bgit again. The process that listens only reads the head of a request, checks and counts it and passes the bytes on. It opens no repository. If a process crashes, is killed or takes too long, one request fails, its unfinished files are cleared away, the log says which request it was, and everybody else goes on. Four processes wait ready, so nobody waits for one to start.
+
 - Pushes that are arriving may add up to 2 GB. Git does not say how big a push over 1 MiB is, so each of those counts as 128 MB, and 16 can arrive together. Past that the server answers 503 and the push has to be run again. A push that says it is 1 MiB or less is not counted.
 - Reading is never counted against that and never refused: clone, fetch and receive wait their turn.
-- 24 pushes are worked on at once and 8 for one repository, so a hook that hangs holds up its own repository and nobody who reads. A push that finds no place for a second answers 503.
+- 24 pushes are worked on at once and 8 for one repository, so a hook that hangs holds up its own repository and nobody who reads. Others wait their turn: a minute, and a second more for each MiB they sent. After that the server answers 503.
+- A process may take an hour over a push, and 15 minutes in which it says nothing over a clone or fetch. Then it is stopped.
 - A push over 8 MB is kept as one pack, also where `receive.unpackLimit` would have it taken apart.
 - Making an answer takes two to three times the size of what is sent in memory. The server makes as many at once as fit in 2 GB, and a larger repository alone.
 - An answer over 256 KB is put on disk in the root folder, without a name, and sent from there. A reader that stops reading costs disk space and no memory, and is dropped after 15 minutes. If the disk is full the answer is sent from memory instead, so that reading still works.
-- There are 512 connections. A request that has started may take as long as 6 hours, so long as it does not stop for more than 1 minute, so a slow line can still send 512 MB. A connection that says nothing at all is also held for 6 hours.
+- There are 512 connections. A request that has started may take as long as 6 hours, so long as it does not stop for more than 1 minute, so a slow line can still send 512 MB. A connection that says nothing is closed after 1 minute. When all 512 are taken, a new caller gets the place of the one that has been silent longest.
 - The count is a guess for a push that does not say its size. Sixteen of them that each grew to 512 MB would reach the 8 GB the service file allows, and systemd would restart the server.
 
 ## Run it
@@ -80,12 +83,30 @@ COPIES/2026-12-26T03-42-11Z/notes.git
 - **A copy gets its name only once it is whole.** It is made as `.new-…`, written to the disk, read back and checked, and then renamed. No other copy is touched by that, so a kill, a power cut or a full disk leaves every earlier one as it was.
 - **Whole means that Git opens it.** The settings and the shallow list are ones Git accepts. Every piece is unpacked and compared with its name. Every branch, tag and `HEAD` opens with all its history, folders and files.
 - **Odd is not damaged.** What `git fsck` finds fault with in a piece that opens is printed after `odd:`, once for each kind with an example and a count. The copy is made and the command ends with 0. `git config fsck.NAME ignore` in the repository silences a line, as in Git.
-- **Seven copies stay,** or as many as `--keep` says. The oldest goes only after that many newer ones have passed the same check again in this run. Before the first one goes, the new copy is opened once more under its own name and every file and folder in it is compared with its list.
+- **Every earlier copy is read again on every run,** each file against the list in it, so damage is told the next night and not when the copy is needed. The command says how many it checked. A repository that has not changed is opened only once in a run, however many copies have it.
+- **Seven copies stay,** or as many as `--keep` says. The oldest goes only after that many newer ones have passed the check in this run. Before the first one goes, the new copy is opened once more under its own name and every file and folder in it is compared with its list.
 - **A version without a name is told until it is gone.** If you delete a branch, or move it back, the copies made before still have what it led to. Each run says so after `gone:`, with the name, the id and the night on which the last copy with it goes. It ends with 0. Nothing on the server is lost that way if the change was sent through bgit, which keeps what it replaced under `refs/kept/`.
 - **What nobody can have meant stops the cleaning up.** If a repository is missing, or has no branch, tag or `HEAD` left, or its history is cut off where an earlier copy has it all, the new copy is still made, the command says `LOST:`, names the copies that still have it, ends with 3 and removes nothing. If it was meant to go, remove those copies by hand.
 - **A damaged copy is named** as well, after `DAMAGED:`, and ends with 3. A copy with anything added, changed or missing counts as damaged.
 - **A damaged server makes no copy.** The command names the repository and the fault and ends with 1 or 3. Nothing else changes.
 - **The copies share no files with the server.** A piece that has not changed is shared between the copies, so each night costs only what is new. If a file of an earlier copy is also a file of the server, the new copy gets one of its own. `COPIES` may be on another disk. A disk that fails takes all of them, so back up `COPIES` somewhere else too.
+
+### Every night, and when a person is needed
+
+`tools/deploy` puts two units beside the server. `deploy/backup-pre.sh` is for whatever runs your nightly backup: call it first, and then copy `COPIES` to another place. It ends with 0 when there is a whole new copy, also if an earlier copy is damaged or a repository has gone, so that the rest of your backup goes on. It fails when there is no whole new copy.
+
+What needs a person is then in `/srv/bgit/backup/needs-a-person`, one line for each `LOST:` or `DAMAGED:`. As long as that file has a line in it, `bgit-backup.service` fails, and `systemctl --failed` lists it. A timer looks every hour and after every start of the machine.
+
+```sh
+cat /srv/bgit/backup/needs-a-person          # what is wrong, and in which copy
+```
+
+- **`LOST:`** and it was not meant: bring the repository back from the copy the line names, with `cp -R`. If it was meant to go: remove the copies that still have it.
+- **`DAMAGED:`** remove the copy the line names, once a newer one is whole. If more than one copy is damaged, look at the disk first.
+
+Then run `sudo /srv/bgit/backup-pre.sh` again. It writes the file anew, and with nothing left to say the unit is quiet. No copy is removed for age while the file has something to say.
+
+### Bring it back
 
 To bring everything back, put the newest copy into an empty root:
 
@@ -107,4 +128,4 @@ sudo systemctl start bgit
 
 **Coming from 0.3.0:** give the folder *around* the old copy. `deploy/backup-pre.sh` does. The copy made by 0.3.0, such as `backup/repositories`, is then compared with like any earlier copy and never changed or removed. 0.3.0 can go on using it, so going back needs no change to the disk. Remove it by hand once you have seven new ones.
 
-A server that is killed while someone sends can leave an empty repository called `.new-NUMBER-NUMBER` or an empty file called `.bgit-answer-NUMBER_NUMBER` in the root folder, a folder called `tmp_objdir-incoming-…` under `objects` or a `.keep` beside a pack, as Git does. Nothing removes them but `git gc`, which clears the third. They can go when the server is stopped.
+A process that is killed is cleaned up after by the server. If the server and all its processes are killed at once, as in a power cut while someone sends, there can be left an empty repository called `.new-NUMBER-NUMBER` or an empty file called `.bgit-answer-NUMBER_NUMBER` in the root folder, a folder called `tmp_objdir-incoming-…` under `objects` or a `.keep` beside a pack, as Git does. Nothing removes them but `git gc`, which clears the third. They can go when the server is stopped.

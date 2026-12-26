@@ -99,6 +99,9 @@ The guess is then proved. The first section starts at a known place, so its chai
 
 ## The server and the backup
 
+- **One request, one process.** `cli/serve` is a single loop over sockets and pipes. It never opens a repository, so nothing in one can stop it. `cli/hand` is the other end: the same program, started with `--worker`, which gets one line saying what is asked, then the body, and answers on its standard output. Memory goes back to the machine when it ends. An answer under 256 KB is held until the process has ended well, so a crash is a plain 500 and not half an answer.
+- **A worker says what it makes.** Every lock and draft goes to the server through `mark`, with its device and inode, before it is used. If the worker ends badly, the server removes those files if they are still the same ones, and nothing else.
+- **The end of a push comes last.** A large push goes to its process while it arrives, but its last 32 bytes stay back until all of it is there and it is its turn. Without them no pack is whole, so nothing can move in early.
 - **A push waits outside.** What arrives is stored in `objects/tmp_objdir-incoming-…`, checked there and shown there to a `pre-receive` hook. It moves in only once it is wanted, so what is refused leaves nothing behind. All of this is Git's own way.
 - **The rules are read in one place.** `rules` holds every setting of `receive` and `transfer`, what it may be, and whether bgit follows it. A name that is not in the tables stops the repository from being served.
 - **`fsck` knows the faults Git knows,** by Git's names and with Git's words. A push is refused for them. A backup only tells them, since a piece of an odd shape that opens is no reason to have no copy.
@@ -125,6 +128,7 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `shelf` | What is flushed, and storing what `receive` brings |
 | `folder` `work` `graph` | `save`, `send`, `receive` and `recover` |
 | `cli/pipe` `cli/deal` `cli/settle` `cli/meter` `cli/trace` | The road to another repository, the talk on it, moving names, progress, traces |
+| `cli/serve` `cli/hand` `cli/kid` | The loop that listens, the process that works on one request, starting and hearing one |
 | `settings` `config` `tongue` | What the settings say, which values Git accepts, and whether Git would speak another language |
 | `ident` | Whose name goes on a commit |
 | `shape` | Whether the commit-graph and the multi-pack-index are whole |
