@@ -21,6 +21,7 @@ pub linear struct Road {
     priv base: str
     priv hail: Hail
     pub web: bool
+    pub loud: bool
     pub buf: std.bytes.Bytes
     pub at: u64
 }
@@ -131,6 +132,7 @@ pub fn way(url: str) -> Way fails { bgit.Refusal } {
         safe(host, port, path)?
         return .Ssh { host, port, path }
     }
+    safe("", "", url)?
     .Local { path: url.clone() }
 }
 
@@ -141,12 +143,20 @@ priv const OURS: [str; 17] = [
     "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR", "GIT_INTERNAL_SUPER_PREFIX", "GIT_PROTOCOL",
 ]
 
-priv fn started(h: Hail, words: Vec<str>, silent: bool) -> std.sys.IoChild needs { std.sys.Process } fails { bgit.Refusal } {
+priv const HOMES: str = "/usr/lib/git-core:/usr/libexec/git-core:/usr/local/libexec/git-core:/opt/homebrew/opt/git/libexec/git-core:/Library/Developer/CommandLineTools/usr/libexec/git-core"
+
+priv fn beside() -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("GIT_EXEC_PATH") ?? ""
+    "PATH=${if own.is_empty() { "" } else { "$own:" }}${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}:$HOMES"
+}
+
+priv fn started(h: Hail, words: Vec<str>, silent: bool) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
     let cmd = std.sys.command("/usr/bin/env")
     for name in OURS {
         cmd.args.push("-u")
         cmd.args.push(name.clone())
     }
+    cmd.args.push(beside())
     if h.version > 0 { cmd.args.push("GIT_PROTOCOL=version=${h.version}") }
     for w in words { cmd.args.push(w.clone()) }
     if !h.cwd.is_empty() { cmd.cwd = h.cwd.clone() }
@@ -213,7 +223,7 @@ priv fn by_ssh(h: Hail, host: str, port: str, what: str) -> std.sys.IoChild need
 
 pub fn open(road: Way, h: Hail) -> Road needs { std.sys.Process, std.sys.Env, http.Client } fails { bgit.Refusal } {
     let program = if h.program.is_empty() { h.service.clone() } else { h.program.clone() }
-    let r = Road { kids: [], bodies: Vec.new_linear(), waiting: [], ended: false, secure: false, base: "", hail: h.clone(), web: false, buf: std.bytes.Bytes.new(), at: 0 }
+    let r = Road { kids: [], bodies: Vec.new_linear(), waiting: [], ended: false, secure: false, base: "", hail: h.clone(), web: false, loud: false, buf: std.bytes.Bytes.new(), at: 0 }
     errdefer Road.shut_down(move r)
     match road {
         .Local { path } => {
@@ -473,6 +483,7 @@ priv fn Road.first(mut r: Road) needs { std.sys.Process, std.sys.Env, std.sys.St
     if moved && got.status == 200 {
         if !url.ends_with(tail) { fail fatal("unable to update url base from redirection:\n  asked for: ${r.base}$tail\n   redirect: ${bgit.remote.plain_url(url)}") }
         r.base = url[0..url.len() - tail.len()].clone()
+        reached(r.hail.settings, .Web { url: r.base.clone() }, false)?
         std.sys.Stdio.eprintln(std.text.from_utf8_lossy(bgit.wire.clean("warning: redirecting to ${bgit.remote.plain_url(r.base)}/")))
     }
     if got.status == 404 || got.status == 410 { fail fatal("repository '$shown/' not found") }
@@ -484,10 +495,14 @@ priv fn Road.first(mut r: Road) needs { std.sys.Process, std.sys.Env, std.sys.St
     }
 }
 
-priv fn Road.posted(mut r: Road) needs { std.sys.Process, std.sys.Env, http.Client } fails { bgit.Refusal } {
+priv fn Road.posted(mut r: Road) needs { std.sys.Process, std.sys.Env, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
     let url = "${r.base}/${r.hail.service}"
     let kind = "application/x-${r.hail.service}"
     let body: Vec<u8> = std.mem.take(mut r.waiting)
+    while r.kids.try_pop() is .Some(old) { std.sys.IoChild.abort(move old) }
+    r.buf.clear()
+    r.at = 0
+    if r.loud { std.sys.Stdio.eprintln("POST ${r.hail.service} (${body.len()} bytes)") }
     if r.secure {
         let words = curl_words(r.hail, url)?
         for w in ["--fail", "-X", "POST", "-H", "Content-Type: $kind-request", "-H", "Accept: $kind-result", "-H", "Expect:", "--data-binary", "@-", url.clone()] { words.push(w.clone()) }
@@ -515,7 +530,7 @@ pub fn Road.say(mut r: Road, bytes: [u8]) {
     if r.kids.len() > 0 { let _ = try r.kids[0].write_all(bytes) }
 }
 
-pub fn Road.more(mut r: Road) -> bool needs { std.sys.Process, std.sys.Env, http.Client } fails { bgit.Refusal } {
+pub fn Road.more(mut r: Road) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
     if r.web && r.waiting.len() > 0 {
         r.close_body()
         r.posted()?
@@ -550,7 +565,7 @@ pub fn Road.more(mut r: Road) -> bool needs { std.sys.Process, std.sys.Env, http
     n > 0
 }
 
-pub fn Road.line(mut r: Road) -> Line needs { std.sys.Process, std.sys.Env, http.Client } fails { bgit.Refusal } {
+pub fn Road.line(mut r: Road) -> Line needs { std.sys.Process, std.sys.Env, std.sys.Stdio, http.Client } fails { bgit.Refusal } {
     while r.buf.len() - r.at < 4 {
         if !r.more()? {
             if r.buf.len() == r.at { return .End }
@@ -599,6 +614,16 @@ pub fn Road.greet(mut r: Road) -> bgit.fetch.Offer needs { std.sys.Process, std.
     o
 }
 
+pub fn Road.finished(mut r: Road) -> bool needs { std.sys.Process } {
+    let good = true
+    while r.kids.try_pop() is .Some(c) {
+        c.close_stdin()
+        let exit = std.sys.IoChild.close_exit(move c) catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+        if !(exit is .Code { code: 0 }) { good = false }
+    }
+    good
+}
+
 pub fn Road.hush(mut r: Road) needs { std.sys.Process } { if !r.web && r.kids.len() > 0 { r.kids[0].close_stdin() } }
 
 pub fn Road.done(move r: Road) -> bool needs { std.sys.Process, http.Client } {
@@ -613,7 +638,9 @@ pub fn Road.done(move r: Road) -> bool needs { std.sys.Process, http.Client } {
     good
 }
 
-pub fn allowed(settings: str, road: Way) needs { std.sys.Env } fails { bgit.Refusal } {
+pub fn allowed(settings: str, road: Way) needs { std.sys.Env } fails { bgit.Refusal } { reached(settings, road, bgit.config.truth(std.sys.Env.var("GIT_PROTOCOL_FROM_USER") ?? "1") != .Some(false))? }
+
+priv fn reached(settings: str, road: Way, asked: bool) needs { std.sys.Env } fails { bgit.Refusal } {
     let name = match road {
         .Ssh { .. } => "ssh",
         .Local { .. } => "file",
@@ -623,7 +650,7 @@ pub fn allowed(settings: str, road: Way) needs { std.sys.Env } fails { bgit.Refu
     if std.sys.Env.var("GIT_ALLOW_PROTOCOL") is .Some(list) { good = list.split(":").any({ p => p == name }) } else {
         let how = std.text.lower(bgit.config.get(settings, "protocol.$name", "allow") ?? bgit.config.get(settings, "protocol", "allow") ?? (if name == "file" { "user" } else { "always" }))
         if how != "always" && how != "never" && how != "user" { fail fatal("unknown value for config 'protocol.$name.allow': $how") }
-        good = how == "always" || (how == "user" && bgit.config.truth(std.sys.Env.var("GIT_PROTOCOL_FROM_USER") ?? "1") != .Some(false))
+        good = how == "always" || (how == "user" && asked)
     }
     if !good { fail fatal("transport '$name' not allowed") }
 }
