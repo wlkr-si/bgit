@@ -295,3 +295,18 @@ seed; echo n>f; git add f; hook commit-msg "echo other>g; git add g"; $G commit 
 === hold fetch-setting-from-environment
 set +e
 seed; git init -q --bare ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git branch saved; ! GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.fetch GIT_CONFIG_VALUE_0=+refs/heads/main:refs/heads/saved $G fetch -q && [ "$(git log -1 --format=%s saved)" = base ]
+
+=== check verbose-editor state
+{ seed; echo a>a; git add a; echo n>f; } >/dev/null 2>&1; export GIT_EDITOR=cat
+$G commit -v 2>&1; $G commit -av 2>&1; $G commit -av --cleanup=scissors 2>&1; $G commit -a --amend -v 2>&1; echo z>f; $G commit -av --dry-run; $G -c commit.verbose=true commit -a 2>&1; $G commit -av --no-status 2>&1; echo rc=$?
+
+=== check trailers state
+seed; for t in "A: b" "A=b" "Nokey" " Sp : x = y " "Co-authored-by: X <x@y>" "a b: c" ": v"; do $G commit -q --allow-empty -m m --trailer "$t" 2>&1; echo rc=$?; done; $G commit -q --allow-empty -m m -m "R: 1" --trailer A:b --trailer A:b --trailer C:d -s; $G commit -q --amend --no-edit --trailer C:d --allow-empty; GIT_EDITOR=cat $G commit --allow-empty --trailer Q:r 2>&1; git log --format=%B
+
+=== check signed-with-ssh
+seed; ssh-keygen -q -t ed25519 -N '' -f ../key -C t; echo "t@example.invalid $(cat ../key.pub)" > ../allowed; git config gpg.format ssh; git config gpg.ssh.allowedSignersFile ../allowed; git config user.signingkey ../key.pub; echo 2 > f; $G commit -qam s -S; echo rc=$?; git config commit.gpgsign true; echo 3 > f; $G commit -qam t; $G commit -q --amend -m u --no-gpg-sign; $G commit -q --allow-empty -m v -S../key.pub; git config user.signingkey nosuch; $G commit --amend -m w 2>&1; echo rc=$?; git config --unset user.signingkey; $G commit --amend -m w 2>&1; echo rc=$?; git log --format='%s %G?'; ls .git; git fsck
+
+=== refuse signed-without-a-key
+seed; git config commit.gpgsign true; git config gpg.program /nowhere/gpg; echo n>f; git add f
+--- then
+$G commit -qm n
