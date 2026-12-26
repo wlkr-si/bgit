@@ -1,0 +1,575 @@
+namespace bgit.view.parse
+
+priv const REVS: u8 = 1
+priv const NOREV: u8 = 2
+priv const FLAGS: u8 = 4
+priv const NONFLAGS: u8 = 8
+
+priv enum Names { None, Same, Full, Short { strict: bool } }
+
+priv struct Run {
+    filter: u8
+    verify: bool
+    quiet: bool
+    sq: bool
+    turned: bool
+    abbrev: Option<u64>
+    names: Names
+    default: str
+    shown: u64
+    prefix: Option<str>
+    held: Option<(bool, bgit.Id, str)>
+    absolute: Option<bool>
+    dashed: bool
+    exclude: Vec<str>
+    marked: bool
+}
+
+priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
+
+priv fn single(quiet: bool) -> bgit.Refusal { if quiet { bgit.view.home.stop(1, "") } else { die("Needed a single revision") } }
+
+priv fn Run.show(r: Run, mut out: Vec<u8>, given: str) {
+    let text = given.clone()
+    if r.sq && text.starts_with("^") && r.marked {
+        out.push('^')
+        text = text[1..text.len()].clone()
+    }
+    if !r.sq {
+        out.push_str(text)
+        out.push('\n')
+        return
+    }
+    let d: [u8] = text
+    out.push('\'')
+    for c in d {
+        if c == '\'' { out.push_str("'\\'") }
+        out.push(c)
+    }
+    out.push_str("' ")
+}
+
+pub fn short_name(mut f: bgit.view.revs.Finder, name: str, strict: bool) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    let ways: Vec<(str, str)> = [("refs/remotes/", "/HEAD"), ("refs/remotes/", ""), ("refs/heads/", ""), ("refs/tags/", ""), ("refs/", "")]
+    for k in 0..ways.len() {
+        let (lead, tail) = (ways[k].0.clone(), ways[k].1.clone())
+        if !name.starts_with(lead) || !name.ends_with(tail) || name.len() <= lead.len() + tail.len() { continue }
+        let short: str = name[lead.len()..name.len() - tail.len()].clone()
+        if !tail.is_empty() && short.contains("/") { continue }
+        let mine = ways.len() - k
+        let clear = true
+        let rules: Vec<(str, str)> = [("", ""), ("refs/", ""), ("refs/tags/", ""), ("refs/heads/", ""), ("refs/remotes/", ""), ("refs/remotes/", "/HEAD")]
+        for j in 0..rules.len() {
+            if j == mine || (!strict && j > mine) { continue }
+            let whole = "${rules[j].0}$short${rules[j].1}"
+            if f.store.follow(whole)?.state is .Fine { clear = false }
+        }
+        if clear { return short }
+    }
+    name.clone()
+}
+
+priv fn Run.rev(mut r: Run, mut out: Vec<u8>, mut f: bgit.view.revs.Finder, v: Option<view bgit.vault.Vault>, turned: bool, id: bgit.Id, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    if (r.filter & REVS) == 0 { return }
+    r.default = ""
+    r.shown += 1
+    let sign = if turned != r.turned { "^" } else { "" }
+    r.marked = true
+    defer { r.marked = false }
+    if !(r.names is .None) && !name.is_empty() {
+        if r.names is .Same {
+            r.show(mut out, "$sign$name")
+            return
+        }
+        let .Some(plain) = f.spell(name)? else { return }
+        let m = f.dwim(plain)?
+        if m.count == 0 { return }
+        if m.count > 1 {
+            std.sys.Stdio.eprintln("error: refname '$name' is ambiguous")
+            return
+        }
+        let full = if m.name == "HEAD" || !(f.store.raw(m.name)? is .Link { .. }) { m.name.clone() } else { m.real.clone() }
+        if m.name == "HEAD" { full = m.real.clone() }
+        if r.names is .Short { strict } { full = short_name(mut f, full, strict)? }
+        r.show(mut out, "$sign$full")
+        return
+    }
+    if r.abbrev is .Some(least) && v is .Some(vault) {
+        let line: Vec<u8> = []
+        line.push_str(sign)
+        id.push_hex(mut line, vault.digits(id, if least == 0 { vault.short() } else { least }))
+        r.show(mut out, std.text.from_utf8_lossy(line))
+        return
+    }
+    r.show(mut out, "$sign${id.hex()}")
+}
+
+priv fn Run.fallback(mut r: Run, mut out: Vec<u8>, mut f: bgit.view.revs.Finder, v: bgit.vault.Vault) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    if r.default.is_empty() { return false }
+    let name = r.default.clone()
+    r.default = ""
+    let .Some(hit) = f.find(v, name, .Any, false)? else { return false }
+    r.rev(mut out, mut f, .Some(v), false, hit.id, name)?
+    true
+}
+
+priv fn Run.file(mut r: Run, mut out: Vec<u8>, mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, text: str, placed: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let _ = r.fallback(mut out, mut f, v)?
+    if (r.filter & (NONFLAGS | NOREV)) != (NONFLAGS | NOREV) { return false }
+    if placed && r.prefix is .Some(lead) { r.show(mut out, if text.starts_with("/") { text.clone() } else { "$lead$text" }) } else { r.show(mut out, text) }
+    true
+}
+
+pub fn wild(text: str) -> bool {
+    let d: [u8] = text
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '\\' && i + 1 < d.len() {
+            i += 2
+            continue
+        }
+        if d[i] == '*' || d[i] == '?' || d[i] == '[' { return true }
+        i += 1
+    }
+    text.starts_with(":(")
+}
+
+pub fn on_disk(h: bgit.view.home.Home, text: str) -> bool needs { std.sys.Fs } {
+    let path = text.clone()
+    let lead = h.repo.prefix.clone()
+    if path.starts_with(":/") {
+        if path.len() == 2 { return true }
+        path = path[2..path.len()].clone()
+        lead = ""
+    }
+    if path.starts_with(":!") || path.starts_with(":^") {
+        if path.len() == 2 { return true }
+        path = path[2..path.len()].clone()
+    }
+    if path.is_empty() && lead.is_empty() { return false }
+    let base = if h.repo.root.is_empty() || h.outside() { h.here.clone() } else { h.repo.root.clone() }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(if path.starts_with("/") { path.clone() } else { "$base/$lead$path" })
+    st.is_some()
+}
+
+pub fn filed(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, text: str, first: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    if text.starts_with("-") { fail die("option '$text' must come before non-option arguments") }
+    if wild(text) || on_disk(f.home, text) { return }
+    if !first { fail bgit.view.home.stop(128, "fatal: $text: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.\n") }
+    let magic = text.starts_with(":") && !(text.len() > 1 && ((text.byte(1) >= '0' && text.byte(1) <= '9') || (text.byte(1) >= 'a' && text.byte(1) <= 'z') || (text.byte(1) >= 'A' && text.byte(1) <= 'Z')))
+    if !magic { let _ = f.find(v, text, .Any, true)? }
+    fail bgit.view.revs.unknown(text)
+}
+
+priv fn Run.span(mut r: Run, mut out: Vec<u8>, mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let two = text.find("..") ?? text.len()
+    if two == text.len() { return false }
+    let three = two + 2 < text.len() && text.byte(two + 2) == '.'
+    let left: str = if two == 0 { "HEAD" } else { text[0..two].clone() }
+    let right: str = text[two + (if three { 3 } else { 2 })..text.len()].clone()
+    if right.is_empty() { right = "HEAD" }
+    if text == ".." { return false }
+    let .Some(a) = f.find(v, left, .Committish, false)? else { return false }
+    let .Some(b) = f.find(v, right, .Committish, false)? else { return false }
+    r.rev(mut out, mut f, .Some(v), false, b.id, right)?
+    r.rev(mut out, mut f, .Some(v), !three, a.id, left)?
+    if three {
+        let (.Some((x, _)), .Some((y, _))) = (f.kin(v, a.id)?, f.kin(v, b.id)?) else { return true }
+        let h = bgit.history.History.new()
+        h.shallow(v, f.home.repo.common_dir)?
+        let seen: Vec<u32> = []
+        for id in bgit.choose.bases(mut h, v, mut f.r, x, y, mut seen)? { r.rev(mut out, mut f, .Some(v), true, id, "")? }
+    }
+    true
+}
+
+priv fn Run.family(mut r: Run, mut out: Vec<u8>, mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let cut = text.len()
+    let own = true
+    let only: u64 = 0
+    if text.ends_with("^!") { cut -= 2 } else if text.ends_with("^@") {
+        cut -= 2
+        own = false
+    } else {
+        let at = text.len()
+        while at > 0 && text.byte(at - 1) >= '0' && text.byte(at - 1) <= '9' { at -= 1 }
+        if at < 2 || text.byte(at - 1) != '-' || text.byte(at - 2) != '^' { return false }
+        cut = at - 2
+        only = if at == text.len() { 1 } else { bgit.count(text[at..text.len()], 0) }
+        if only == 0 { return false }
+    }
+    let name: str = text[0..cut].clone()
+    let .Some(hit) = f.find(v, name, .Committish, false)? else { return false }
+    let .Some((_, kin)) = f.kin(v, hit.id)? else { return false }
+    if only > kin.len() { return false }
+    if own { r.rev(mut out, mut f, .Some(v), false, hit.id, name)? }
+    for i in 0..kin.len() {
+        if only > 0 && only != i + 1 { continue }
+        r.rev(mut out, mut f, .Some(v), own, kin[i], if r.names is .None { "" } else { "$name^${i + 1}" })?
+    }
+    true
+}
+
+pub fn lies(base: str, to: str) -> str {
+    let a = base.split("/").filter { one => !one.is_empty() }
+    let b = to.split("/").filter { one => !one.is_empty() }
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    let out = ""
+    for _ in same..a.len() { out.push("../") }
+    if same == b.len() { return if out.is_empty() { "./" } else { out } }
+    for i in same..b.len() {
+        if i > same { out.push("/") }
+        out.push(b[i])
+    }
+    out
+}
+
+priv fn join(base: str, tail: str) -> str { if base == "." { tail.clone() } else { "$base/$tail" } }
+
+priv fn truth(yes: bool) -> str { if yes { "true" } else { "false" } }
+
+priv fn Run.path(r: Run, h: bgit.view.home.Home, path: str, usual: u8) -> str needs { std.sys.Fs } {
+    let base = if h.repo.root.is_empty() || h.outside() || h.repo.prefix.is_empty() { h.here.clone() } else { h.repo.root.clone() }
+    let far = if path.starts_with("/") { path.clone() } else { std.path.normalize("$base/$path") }
+    if r.absolute is .Some(yes) {
+        let whole = std.path.resolve(far) catch { std.sys.IoError { .. } => far.clone() }
+        return if yes { whole } else { lies(h.here, whole) }
+    }
+    if path.starts_with("/") || usual == 'k' { return path.clone() }
+    if usual == 'r' { return if h.repo.prefix.is_empty() { path.clone() } else { lies(h.here, far) } }
+    far
+}
+
+pub fn git_path(h: bgit.view.home.Home, sub: str) -> str needs { std.sys.Env } {
+    let common = if h.repo.git_dir == h.repo.common_dir { h.shown.clone() } else { h.repo.common_dir.clone() }
+    let part: str = sub[0..(sub.find("/") ?? sub.len())].clone()
+    if sub == "index" && std.sys.Env.var_non_empty("GIT_INDEX_FILE") is .Some(own) { return own }
+    if part == "objects" && std.sys.Env.var_non_empty("GIT_OBJECT_DIRECTORY") is .Some(own) { return if sub.len() > 7 { "$own${sub[7..sub.len()]}" } else { own } }
+    if h.repo.git_dir == h.repo.common_dir { return join(common, sub) }
+    let mine = sub.starts_with("logs/refs/bisect") || sub.starts_with("logs/refs/worktree") || sub.starts_with("logs/refs/rewritten") || sub == "logs/HEAD" || sub.starts_with("refs/bisect") || sub.starts_with("refs/worktree") || sub.starts_with("refs/rewritten") || sub == "info/sparse-checkout"
+    let shared = ["branches", "common", "hooks", "info", "lost-found", "modules", "objects", "refs", "remotes", "rr-cache", "svn", "worktrees", "logs"].any({ one => one == part }) || ["config", "gc.pid", "packed-refs", "shallow"].any({ one => one == sub })
+    if shared && !mine { join(common, sub) } else { join(h.shown, sub) }
+}
+
+priv fn superior(h: bgit.view.home.Home) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    if h.repo.root.is_empty() || h.repo.root == "/" { return .None }
+    let up = std.path.parent(h.repo.root) ?? "/"
+    if up.is_empty() { up = "/" }
+    let .Some((top, dir)) = bgit.view.home.over(up)? else { return .None }
+    if top.is_empty() { return .None }
+    let x = bgit.index.read(dir)?
+    let path: str = h.repo.root[(if top == "/" { 1 } else { top.len() + 1 })..h.repo.root.len()].clone()
+    let .Some(i) = x.find(path) else { return .None }
+    if x.entries[i].mode == bgit.index.LINK { .Some(top) } else { .None }
+}
+
+priv fn Run.many(mut r: Run, mut out: Vec<u8>, mut f: bgit.view.revs.Finder, v: Option<view bgit.vault.Vault>, lead: str, pattern: str, strip: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    let glob = if pattern.is_empty() { "" } else if lead.is_empty() { if pattern.starts_with("refs/") { pattern.clone() } else { "refs/$pattern" } } else { "$lead$pattern" }
+    if !glob.is_empty() && !["*", "?", "["].any({ c => glob.contains(c) }) { glob = if glob.ends_with("/") { "$glob*" } else { "$glob/*" } }
+    let drops = std.mem.take(mut r.exclude)
+    for t in f.store.list(if lead.is_empty() { "refs/" } else { lead })? {
+        if !(t.state is .Fine) { continue }
+        if !glob.is_empty() && !bgit.wild.matches(glob, t.name, false, false) { continue }
+        let name: str = if strip && glob.is_empty() { t.name[lead.len()..t.name.len()].clone() } else { t.name.clone() }
+        if drops.any({ one => bgit.wild.matches(one, name, false, false) }) { continue }
+        r.rev(mut out, mut f, v, false, t.id, name)?
+    }
+}
+
+priv const LOCAL: str = "GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_OBJECT_DIRECTORY GIT_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_GRAFT_FILE GIT_INDEX_FILE GIT_NO_REPLACE_OBJECTS GIT_REPLACE_REF_BASE GIT_PREFIX GIT_SHALLOW_FILE GIT_COMMON_DIR"
+
+priv const TREELESS: [str; 21] = ["--git-dir", "--absolute-git-dir", "--git-common-dir", "--is-inside-git-dir", "--is-inside-work-tree", "--is-bare-repository", "--is-shallow-repository", "--show-prefix", "--show-cdup", "--show-toplevel", "--show-superproject-working-tree", "--show-object-format", "--show-ref-format", "--shared-index-path", "--verify", "-q", "--quiet", "--sq", "--symbolic", "--symbolic-full-name", "--abbrev-ref"]
+
+priv fn light(args: [str]) -> bool {
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if i > 0 && args[i - 1] == "--git-path" { continue }
+        if TREELESS.any({ one => one == a }) || a == "--git-path" || a.starts_with("--path-format=") || a == "--abbrev-ref=strict" || a == "--abbrev-ref=loose" || a == "--all" || a == "--branches" || a == "--tags" || a == "--remotes" || a == "--revs-only" || a == "--no-flags" { continue }
+        if a.starts_with("-") || !bgit.view.revs.quick(a) || a.contains("..") { return false }
+    }
+    true
+}
+
+pub fn run(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    if args.len() > 0 && args[0] == "--parseopt" { fail bgit.Refusal { code: "usage", message: "bgit rev-parse does not know --parseopt yet; use git for this one" } }
+    if args.len() > 0 && args[0] == "--sq-quote" {
+        for i in 1..args.len() {
+            out.push(' ')
+            bgit.view.ask.quoted(mut out, args[i])
+        }
+        out.push('\n')
+        return 0
+    }
+    if args.len() == 1 && args[0] == "-h" { fail bgit.Refusal { code: "usage", message: "bgit rev-parse has no -h; see git help rev-parse" } }
+    let k: u64 = 0
+    while k < args.len() {
+        if args[k] == "--local-env-vars" { for one in LOCAL.split(" ") { out.push_str("$one\n") } } else if args[k] == "--resolve-git-dir" {
+            if k + 1 >= args.len() { fail die("--resolve-git-dir requires an argument") }
+            k += 1
+            let .Some(to) = bgit.view.home.resolved(args[k])? else { fail die("not a gitdir '${args[k]}'") }
+            out.push_str("$to\n")
+        } else { break }
+        k += 1
+    }
+    if k > 0 && k == args.len() { return 0 }
+    let rest = args[k..args.len()]
+    let d = bgit.view.ask.opened(["rev-parse"])?
+    let r = Run { filter: 15, verify: false, quiet: false, sq: false, turned: false, abbrev: .None, names: .None, default: "", shown: 0, prefix: .None, held: .None, absolute: .None, dashed: args.any({ a => a == "--" }), exclude: [], marked: false }
+    if light(rest) && fast(mut r, mut out, mut d, rest)? { return 0 }
+    r = Run { filter: 15, verify: false, quiet: false, sq: false, turned: false, abbrev: .None, names: .None, default: "", shown: 0, prefix: .None, held: .None, absolute: .None, dashed: args.any({ a => a == "--" }), exclude: [], marked: false }
+    out.clear()
+    d.find.noticed = false
+    d.find.quiet = false
+    let v = d.vault()?
+    defer bgit.vault.close(move v)
+    full(mut r, mut out, mut d, v, rest)?
+    0
+}
+
+priv fn fast(mut r: Run, mut out: Vec<u8>, mut d: bgit.view.ask.Desk, args: [str]) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let revs: Vec<(bgit.Id, str)> = []
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if (i > 0 && args[i - 1] == "--git-path") || a.starts_with("-") { continue }
+        d.find.quiet = true
+        d.find.mute = true
+        let got = d.find.basic(.None, a) catch { bgit.Refusal { code, message } => {
+            if !code.starts_with("git ") { fail bgit.Refusal { code, message } }
+            .None
+        } }
+        d.find.quiet = false
+        let many = d.find.warns && a.len() != 40 && !a.contains("@{") && d.find.dwim(d.find.spell(a)? ?? "")?.count != 1
+        d.find.mute = false
+        if many || d.find.noticed { return false }
+        let .Some(one) = got else { return false }
+        revs.push((one.id, a))
+    }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--git-path" {
+            if i >= args.len() { fail die("--git-path requires an argument") }
+            let sub = args[i].clone()
+            i += 1
+            r.show(mut out, r.path(d.home, git_path(d.home, sub), 'r'))
+            continue
+        }
+        if a.starts_with("-") {
+            if !r.option(mut out, mut d, .None, a)? { return false }
+            continue
+        }
+        let one = revs[n]
+        n += 1
+        if r.verify {
+            r.shown += 1
+            r.held = .Some((false, one.0, one.1.clone()))
+        } else { r.rev(mut out, mut d.find, .None, false, one.0, one.1)? }
+    }
+    if r.verify { r.last(mut out, mut d.find, .None)? }
+    true
+}
+
+priv fn Run.last(mut r: Run, mut out: Vec<u8>, mut f: bgit.view.revs.Finder, v: Option<view bgit.vault.Vault>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    if r.shown == 1 && r.held is .Some((turned, id, name)) {
+        r.rev(mut out, mut f, v, turned, id, name)?
+        return
+    }
+    fail single(r.quiet)
+}
+
+priv fn Run.option(mut r: Run, mut out: Vec<u8>, mut d: bgit.view.ask.Desk, v: Option<view bgit.vault.Vault>, a: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let h = d.home.clone()
+    match a {
+        "--revs-only" => r.filter &= 0xFF ^ NOREV,
+        "--no-revs" => r.filter &= 0xFF ^ REVS,
+        "--flags" => r.filter &= 0xFF ^ NONFLAGS,
+        "--no-flags" => r.filter &= 0xFF ^ FLAGS,
+        "--verify" => {
+            r.filter &= 0xFF ^ (FLAGS | NOREV)
+            r.verify = true
+        },
+        "-q" | "--quiet" => {
+            r.quiet = true
+            d.find.quiet = true
+        },
+        "--short" => {
+            r.filter &= 0xFF ^ (FLAGS | NOREV)
+            r.verify = true
+            r.abbrev = .Some(bgit.config.abbrev(h.text)?)
+        },
+        "--sq" => r.sq = true,
+        "--not" => r.turned = !r.turned,
+        "--symbolic" => r.names = .Same,
+        "--symbolic-full-name" => r.names = .Full,
+        "--abbrev-ref" => r.names = .Short { strict: d.find.warns },
+        "--abbrev-ref=strict" => r.names = .Short { strict: true },
+        "--abbrev-ref=loose" => r.names = .Short { strict: false },
+        "--all" => r.many(mut out, mut d.find, v, "", "", false)?,
+        "--branches" => r.many(mut out, mut d.find, v, "refs/heads/", "", true)?,
+        "--tags" => r.many(mut out, mut d.find, v, "refs/tags/", "", true)?,
+        "--remotes" => r.many(mut out, mut d.find, v, "refs/remotes/", "", true)?,
+        "--bisect" => {
+            for t in d.find.store.list("refs/bisect/bad")? { if t.state is .Fine { r.rev(mut out, mut d.find, v, false, t.id, t.name)? } }
+            for t in d.find.store.list("refs/bisect/good")? { if t.state is .Fine { r.rev(mut out, mut d.find, v, true, t.id, t.name)? } }
+        },
+        "--show-toplevel" => {
+            if h.repo.root.is_empty() { fail die("this operation must be run in a work tree") }
+            r.show_plain(mut out, r.path(h, h.repo.root, 'k'))
+        },
+        "--show-superproject-working-tree" => if superior(h)? is .Some(top) { r.show_plain(mut out, r.path(h, top, 'k')) },
+        "--show-prefix" => r.show_plain(mut out, h.repo.prefix),
+        "--show-cdup" => if !h.repo.root.is_empty() { r.show_plain(mut out, if h.outside() { h.repo.root.clone() } else { h.climb() }) },
+        "--git-dir" => {
+            let to = if h.shown.starts_with("/") || h.given || h.repo.prefix.is_empty() { h.shown.clone() } else { h.repo.git_dir.clone() }
+            r.show_plain(mut out, r.path(h, if r.absolute.is_some() { h.repo.git_dir.clone() } else { to }, 'k'))
+        },
+        "--absolute-git-dir" => r.show_plain(mut out, h.repo.git_dir),
+        "--git-common-dir" => r.show_plain(mut out, r.path(h, if h.repo.git_dir == h.repo.common_dir { h.shown.clone() } else { h.repo.common_dir.clone() }, 'r')),
+        "--is-inside-git-dir" => r.show_plain(mut out, truth(h.within)),
+        "--is-inside-work-tree" => r.show_plain(mut out, truth(!h.repo.root.is_empty() && !h.outside())),
+        "--is-bare-repository" => r.show_plain(mut out, truth(h.naked)),
+        "--is-shallow-repository" => r.show_plain(mut out, truth(std.sys.Fs.exists("${h.repo.common_dir}/shallow") ?? false)),
+        "--shared-index-path" => { let _ = bgit.index.read_at(h.index)? },
+        "--show-object-format" | "--show-object-format=storage" | "--show-object-format=input" | "--show-object-format=output" => r.show_plain(mut out, "sha1"),
+        "--show-ref-format" => r.show_plain(mut out, "files"),
+        "--path-format=absolute" => r.absolute = .Some(true),
+        "--path-format=relative" => r.absolute = .Some(false),
+        _ => return false,
+    }
+    true
+}
+
+priv fn Run.show_plain(r: Run, mut out: Vec<u8>, text: str) {
+    out.push_str(text)
+    out.push('\n')
+}
+
+priv fn after(a: str, name: str) -> Option<str> { if a.starts_with(name) { .Some(a[name.len()..a.len()].clone()) } else { .None } }
+
+priv fn dated(text: str, now: i64) -> i64 needs { std.sys.Clock } fails { bgit.Refusal } {
+    let .Some(t) = bgit.when.parse(text, now) else { fail bgit.view.home.no("'$text' is not a date bgit reads in full") }
+    t
+}
+
+priv fn revish(a: str) -> bool {
+    if a.starts_with("-") && a.len() > 1 && a.byte(1) >= '0' && a.byte(1) <= '9' { return true }
+    ["--all", "--bisect", "--dense", "--branches", "--header", "--ignore-missing", "--max-age", "--max-count", "--min-age", "--no-merges", "--min-parents", "--no-min-parents", "--max-parents", "--no-max-parents", "--objects", "--objects-edge", "--parents", "--pretty", "--remotes", "--sparse", "--tags", "--topo-order", "--date-order", "--unpacked"].any({ one => one == a }) || ["--branches=", "--glob=", "--max-age=", "--max-count=", "--min-age=", "--min-parents=", "--max-parents=", "--remotes=", "--tags=", "--unpacked=", "--exclude=", "--disambiguate=", "--no-", "-n"].any({ one => one != "--no-" && one != "-n" && a.starts_with(one) })
+}
+
+priv fn full(mut r: Run, mut out: Vec<u8>, mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, args: [str]) needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let asis: u8 = 0
+    let over = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if asis > 0 {
+            if r.file(mut out, mut d.find, v, a, true)? && asis < 2 { filed(mut d.find, v, a, false)? }
+            continue
+        }
+        if a == "--" {
+            asis = 2
+            if (r.filter & (FLAGS | REVS)) != 0 { let _ = r.file(mut out, mut d.find, v, a, false)? }
+            continue
+        }
+        if !over && a.starts_with("-") {
+            if a == "--end-of-options" {
+                over = true
+                if (r.filter & (FLAGS | REVS)) != 0 { let _ = r.file(mut out, mut d.find, v, a, false)? }
+                continue
+            }
+            if a == "--git-path" || a == "--default" || a == "--prefix" || a == "-n" {
+                if i >= args.len() { fail die("$a requires an argument") }
+                let to = args[i].clone()
+                i += 1
+                if a == "--git-path" { r.show_plain(mut out, r.path(d.home, git_path(d.home, to), 'r')) } else if a == "--default" { r.default = to } else if a == "--prefix" {
+                    r.prefix = .Some(to.clone())
+                    fail bgit.view.home.no("--prefix asks for the paths of another folder, which bgit does not work out")
+                } else if (r.filter & (FLAGS | REVS)) == (FLAGS | REVS) {
+                    r.show(mut out, a)
+                    r.show(mut out, to)
+                }
+                continue
+            }
+            if a.starts_with("-n") {
+                if (r.filter & (FLAGS | REVS)) == (FLAGS | REVS) { r.show(mut out, a) }
+                continue
+            }
+            if r.option(mut out, mut d, .Some(v), a)? { continue }
+            if after(a, "--short=") is .Some(n) {
+                if n.is_empty() || !std.bytes.of_str(n).all({ c => c >= '0' && c <= '9' }) || n.len() > 6 { fail bgit.Refusal { code: "usage", message: "bgit rev-parse does not take $a; use git for this one" } }
+                r.filter &= 0xFF ^ (FLAGS | NOREV)
+                r.verify = true
+                r.abbrev = .Some(std.num.clamp(bgit.count(n, 0), 4, 40))
+                continue
+            }
+            if after(a, "--abbrev-ref=") is .Some(how) { fail die("unknown mode for --abbrev-ref: $how") }
+            if after(a, "--branches=") is .Some(p) {
+                r.many(mut out, mut d.find, .Some(v), "refs/heads/", p, false)?
+                continue
+            }
+            if after(a, "--tags=") is .Some(p) {
+                r.many(mut out, mut d.find, .Some(v), "refs/tags/", p, false)?
+                continue
+            }
+            if after(a, "--remotes=") is .Some(p) {
+                r.many(mut out, mut d.find, .Some(v), "refs/remotes/", p, false)?
+                continue
+            }
+            if after(a, "--glob=") is .Some(p) {
+                r.many(mut out, mut d.find, .Some(v), "", p, false)?
+                continue
+            }
+            if after(a, "--exclude=") is .Some(p) {
+                r.exclude.push(p)
+                continue
+            }
+            if after(a, "--disambiguate=") is .Some(p) {
+                if p.len() < 4 { fail bgit.Refusal { code: "usage", message: "bgit rev-parse wants four digits or more for --disambiguate; use git for this one" } }
+                if p.len() <= 40 && bgit.view.revs.hexed(p) { for id in v.starting(std.text.ascii_lower_str(p)) { r.rev(mut out, mut d.find, .Some(v), false, id, "")? } }
+                continue
+            }
+            let day: Option<(str, str)> = .None
+            for pair in [("--since=", "--max-age="), ("--after=", "--max-age="), ("--before=", "--min-age="), ("--until=", "--min-age=")] { if after(a, pair.0) is .Some(t) { day = .Some((pair.1.clone(), t)) } }
+            if day is .Some((name, t)) {
+                if (r.filter & (FLAGS | REVS)) == (FLAGS | REVS) { r.show(mut out, "$name${dated(t, d.find.now)?}") }
+                continue
+            }
+            if a.starts_with("--path-format=") { fail die("unknown argument to --path-format: ${a[14..a.len()]}") }
+            if ["--exclude-hidden", "--parseopt", "--local-env-vars", "--resolve-git-dir", "--output-object-format", "--show-object-format=", "--sq-quote", "--path-format", "--glob", "--exclude", "--since", "--until", "--disambiguate"].any({ one => a.starts_with(one) }) { fail bgit.Refusal { code: "usage", message: "bgit rev-parse does not know '$a' here yet; use git for this one" } }
+            if (r.filter & FLAGS) != 0 && (r.filter & (if revish(a) { REVS } else { NOREV })) != 0 {
+                r.show(mut out, a)
+                if r.verify { fail single(r.quiet) }
+            }
+            continue
+        }
+        d.find.quiet = false
+        let two = r.span(mut out, mut d.find, v, a)? || r.family(mut out, mut d.find, v, a)?
+        d.find.quiet = r.quiet
+        if two { continue }
+        let turned = a.starts_with("^")
+        let name: str = if turned { a[1..a.len()].clone() } else { a.clone() }
+        if d.find.find(v, name, .Any, false)? is .Some(hit) {
+            if r.verify {
+                r.shown += 1
+                r.held = .Some((turned, hit.id, name))
+            } else { r.rev(mut out, mut d.find, .Some(v), turned, hit.id, name)? }
+            continue
+        }
+        if r.verify { fail single(r.quiet) }
+        if r.dashed { fail die("bad revision '$a'") }
+        asis = 1
+        if !r.file(mut out, mut d.find, v, a, true)? { return }
+        filed(mut d.find, v, a, true)?
+    }
+    if r.verify {
+        if r.shown == 0 && r.fallback(mut out, mut d.find, v)? { return }
+        r.shown = if r.shown == 1 && r.held.is_some() { 1 } else { 2 }
+        r.last(mut out, mut d.find, .Some(v))?
+        return
+    }
+    let _ = r.fallback(mut out, mut d.find, v)?
+}

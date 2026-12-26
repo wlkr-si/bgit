@@ -1,0 +1,721 @@
+namespace bgit.view.revs
+
+pub struct Hit {
+    pub id: bgit.Id
+    pub path: str
+    pub mode: u32
+}
+
+pub struct Finder {
+    pub home: bgit.view.home.Home
+    pub store: bgit.view.tips.Store
+    pub r: bgit.vault.Reader
+    pub warns: bool
+    pub quiet: bool
+    pub mute: bool
+    pub noticed: bool
+    pub now: i64
+    pub lines: Vec<bgit.config.Line>
+}
+
+@derive(Copy, Eq)
+pub enum Want { Any, Committish, Treeish, Commit, Tree, Blob }
+
+priv const RULES: [str; 6] = ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/", "refs/remotes/"]
+
+priv fn no(why: str) -> bgit.Refusal { bgit.view.home.no(why) }
+
+priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
+
+pub fn Finder.new(home: bgit.view.home.Home, now: i64) -> Finder {
+    Finder { store: bgit.view.tips.Store.new(home.repo.git_dir, home.repo.common_dir), r: bgit.vault.Reader.new(), warns: bgit.config.yes(home.text, "core", "warnambiguousrefs", true), quiet: false, mute: false, noticed: false, now, lines: bgit.config.entries(home.text), home: home.clone() }
+}
+
+pub fn Finder.set(f: Finder, section: str, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for l in f.lines { if l.section == section && l.key == key { found = .Some(l.value.clone()) } }
+    found
+}
+
+pub fn hexed(text: str) -> bool {
+    let b: [u8] = text
+    b.len() > 0 && b.all({ c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') })
+}
+
+priv fn digits(text: str) -> bool {
+    let b: [u8] = text
+    b.len() > 0 && b.all({ c => c >= '0' && c <= '9' })
+}
+
+pub fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("warning: $text") }
+
+pub fn Finder.warn(mut f: Finder, text: str) needs { std.sys.Stdio } { if f.mute { f.noticed = true } else { warn(text) } }
+
+pub struct Match {
+    pub count: u64
+    pub name: str
+    pub real: str
+    pub id: bgit.Id
+}
+
+pub fn Finder.dwim(mut f: Finder, text: str) -> Match needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    let out = Match { count: 0, name: "", real: "", id: bgit.NONE }
+    if text.is_empty() || !bgit.view.tips.formed(text, true, false) { return out }
+    for i in 0u64..6u64 {
+        let name = if i == 5 { "${RULES[i]}$text/HEAD" } else { "${RULES[i]}$text" }
+        let t = f.store.follow(name)?
+        if t.state is .Fine {
+            if out.count == 0 {
+                out.id = t.id
+                out.real = t.name
+                out.name = name.clone()
+            }
+            out.count += 1
+            if !f.warns { break }
+        } else if t.state is .Dangling && !t.link.is_empty() && name != "HEAD" {
+            f.warn("ignoring dangling symref $name")
+        } else if t.state is .Broken && name.contains("/") {
+            f.warn("ignoring broken ref $name")
+        }
+    }
+    out
+}
+
+pub fn Finder.branch(mut f: Finder) -> Option<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    if f.store.raw("HEAD")? is .Link { to } { if to.starts_with("refs/heads/") { return .Some(to[11..to.len()].clone()) } }
+    .None
+}
+
+priv fn mark(text: str, at: u64) -> (u8, u64) {
+    let rest = std.text.ascii_lower_str(text[at..text.floor_char_boundary(std.num.min(text.len(), at + 12))].clone())
+    if rest.starts_with("@{upstream}") { return (1, 11) }
+    if rest.starts_with("@{u}") { return (1, 4) }
+    if rest.starts_with("@{push}") { return (2, 7) }
+    (0, 0)
+}
+
+pub fn Finder.moves(f: Finder) -> Vec<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Vec<str> = []
+    let .Some(log) = f.store.log("HEAD")? else { return out }
+    let at: u64 = 0
+    let lead: [u8] = "\tcheckout: moving from "
+    while at < log.len() {
+        let end = std.bytes.find_byte(log, at, log.len(), '\n')
+        let tab = std.bytes.find_byte(log, at, end, '\t')
+        if log.view_range(tab, end).starts_with(lead) {
+            let from = tab + lead.len()
+            let stop = std.bytes.find(log, from, end, " to ")
+            if stop < end { out.push(std.text.from_utf8_lossy(log.view_range(from, stop))) }
+        }
+        at = end + 1
+    }
+    out.reverse()
+    out
+}
+
+priv fn gives(rules: Vec<bgit.names.Rule>, name: str) -> Option<str> {
+    if rules.any({ r => r.barred && bgit.names.swap(r.from, r.to, name).is_some() }) { return .None }
+    for r in rules {
+        if r.barred || r.to.is_empty() { continue }
+        if bgit.names.swap(r.from, r.to, name) is .Some(to) { return .Some(to) }
+    }
+    .None
+}
+
+pub struct Track {
+    pub remote: str
+    pub merge: str
+    pub name: Result<str, str>
+}
+
+pub fn Finder.upstream(f: Finder, branch: str) -> Track fails { bgit.Refusal } {
+    let merge = ""
+    for l in f.lines { if l.section == "branch.$branch" && l.key == "merge" && merge.is_empty() { merge = l.value.clone() } }
+    let remote = f.set("branch.$branch", "remote") ?? ""
+    if merge.is_empty() || remote.is_empty() { return Track { remote, merge, name: .Err("no upstream configured for branch '$branch'") } }
+    if remote == "." { return Track { remote, name: .Ok(if merge.starts_with("refs/") { merge.clone() } else { "refs/heads/$merge" }), merge } }
+    let got = gives(bgit.names.rules(f.home.text, remote)?, merge)
+    if got is .Some(to) { return Track { remote, merge, name: .Ok(to) } }
+    Track { remote, name: .Err("upstream branch '$merge' not stored as a remote-tracking branch"), merge }
+}
+
+pub fn Finder.remote_for(f: Finder, branch: str, pushing: bool) -> str {
+    if pushing {
+        if f.set("branch.$branch", "pushremote") is .Some(one) { return one }
+        if f.set("remote", "pushdefault") is .Some(one) { return one }
+    }
+    if f.set("branch.$branch", "remote") is .Some(one) { return one }
+    let names: Vec<str> = []
+    for l in f.lines { if l.section.starts_with("remote.") && !names.contains(l.section) { names.push(l.section.clone()) } }
+    if names.len() == 1 { names[0][7..names[0].len()].clone() } else { "origin" }
+}
+
+priv fn Finder.kept(f: Finder, remote: str, name: str) -> Result<str, str> fails { bgit.Refusal } {
+    if gives(bgit.names.rules(f.home.text, remote)?, name) is .Some(to) { return .Ok(to) }
+    .Err("push destination '$name' on remote '$remote' has no local tracking branch")
+}
+
+pub fn Finder.push(f: Finder, branch: str) -> Track fails { bgit.Refusal } {
+    let remote = f.remote_for(branch, true)
+    let whole = "refs/heads/$branch"
+    let up = f.upstream(branch)?
+    if remote == "." { fail no("pushing to this repository itself is something bgit does not follow") }
+    let specs = bgit.config.every(f.home.text, "remote.$remote", "push")
+    if specs.len() > 0 {
+        for spec in specs {
+            let plain: str = if spec.starts_with("+") { spec[1..spec.len()].clone() } else { spec.clone() }
+            if plain.starts_with("^") { fail no("remote.$remote.push is $spec, which bgit does not follow") }
+            let cut = plain.find(":") ?? plain.len()
+            let from: str = plain[0..cut].clone()
+            let to: str = if cut < plain.len() { plain[cut + 1..plain.len()].clone() } else { from.clone() }
+            if from == "HEAD" || from.is_empty() || !from.starts_with("refs/") || !to.starts_with("refs/") { fail no("remote.$remote.push is $spec, which bgit does not follow") }
+            if bgit.names.swap(from, to, whole) is .Some(there) { return Track { name: f.kept(remote, there)?, remote, merge: there } }
+        }
+        return Track { remote: remote.clone(), merge: "", name: .Err("push refspecs for '$remote' do not include '$branch'") }
+    }
+    if f.set("remote.$remote", "mirror") is .Some(m) && bgit.config.truth(m) == .Some(true) { return Track { name: f.kept(remote, whole)?, remote, merge: whole } }
+    let how = f.set("push", "default") ?? "simple"
+    if how == "nothing" { return Track { remote, merge: "", name: .Err("push has no destination (push.default is 'nothing')") } }
+    if how == "matching" || how == "current" { return Track { name: f.kept(remote, whole)?, remote, merge: whole } }
+    if how == "upstream" || how == "tracking" { return up }
+    if up.name is .Err(_) { return up }
+    let here = f.kept(remote, whole)?
+    if here is .Ok(a) && up.name is .Ok(b) && a != b { return Track { remote, merge: "", name: .Err("cannot resolve 'simple' push to a single destination") } }
+    Track { remote, merge: whole, name: here }
+}
+
+priv fn Finder.lost(f: Finder, why: str) -> Option<str> fails { bgit.Refusal } {
+    if f.quiet { return .None }
+    fail die(why)
+}
+
+pub fn Finder.spell(mut f: Finder, text: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    let now = text.clone()
+    if now == "@" || now.starts_with("@@{") { now = "HEAD${now[1..now.len()]}" }
+    if now.starts_with("@{-") {
+        let end = now.find("}") ?? now.len()
+        if end < now.len() && digits(now[3..end]) {
+            let n = bgit.count(now[3..end], 0)
+            let moves = f.moves()?
+            if n == 0 || n > moves.len() { return .None }
+            let rest: str = now[end + 1..now.len()].clone()
+            let was = moves[n - 1].clone()
+            if was.len() == 40 && hexed(was) { return if rest.is_empty() { .Some(was) } else { .None } }
+            now = "$was$rest"
+        }
+    }
+    let i: u64 = 0
+    while i < now.len() {
+        if now.byte(i) != '@' {
+            i += 1
+            continue
+        }
+        let (kind, size) = mark(now, i)
+        if kind == 0 {
+            i += 1
+            continue
+        }
+        let name: str = now[0..i].clone()
+        let rest: str = now[i + size..now.len()].clone()
+        let branch = ""
+        if name.is_empty() || name == "HEAD" {
+            let .Some(b) = f.branch()? else {
+                if f.quiet { return .None }
+                fail die("HEAD does not point to a branch")
+            }
+            branch = b
+        } else if name.starts_with("refs/heads/") {
+            branch = name[11..name.len()].clone()
+        } else if name.starts_with("refs/") {
+            return f.lost("no such branch: '$name'")?
+        } else {
+            branch = name.clone()
+            if f.store.id("refs/heads/$name")?.is_none() && !f.lines.any({ l => l.section == "branch.$name" && l.key == "merge" }) { return f.lost("no such branch: '$name'")? }
+        }
+        let t = if kind == 1 { f.upstream(branch)? } else { f.push(branch)? }
+        match t.name {
+            .Err(why) => return f.lost(why)?,
+            .Ok(to) => now = "$to$rest",
+        }
+        i = 0
+    }
+    .Some(now)
+}
+
+priv fn pathlike(text: str) -> bool {
+    let parts = text.split("/")
+    for i in 0..parts.len() { if parts[i] == "." || parts[i] == ".." || (parts[i].is_empty() && i > 0) { return true } }
+    false
+}
+
+pub struct Row {
+    pub old: bgit.Id
+    pub new: bgit.Id
+    pub time: i64
+    pub zone: i64
+    pub from: u64
+    pub to: u64
+    pub tab: u64
+}
+
+pub fn rows(log: [u8]) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let at: u64 = 0
+    while at < log.len() {
+        let end = std.bytes.find_byte(log, at, log.len(), '\n')
+        let from = at
+        at = end + 1
+        if end < from + 83 { continue }
+        let (.Some(old), .Some(new)) = (bgit.Id.from_hex(log[from..from + 40]), bgit.Id.from_hex(log[from + 41..from + 81])) else { continue }
+        let tab = std.bytes.find_byte(log, from, end, '\t')
+        let zone = tab
+        while zone > from && log[zone - 1] != ' ' { zone -= 1 }
+        let start = std.num.max(zone, from + 1) - 1
+        while start > from && log[start - 1] != ' ' { start -= 1 }
+        let time = try { std.num.parse_i64(std.text.from_utf8_lossy(log[start..std.num.max(zone, from + 1) - 1]))? } catch { _ => continue }
+        let far = std.text.from_utf8_lossy(log[zone..tab])
+        let east = try { std.num.parse_i64(if far.starts_with("+") { far[1..far.len()].clone() } else { far })? } catch { _ => 0 }
+        out.push(Row { old, new, time, zone: east, from, to: end, tab })
+    }
+    out
+}
+
+priv fn Finder.past(mut f: Finder, name: str, shown: str, when: str) -> Option<bgit.Id> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let nth: Option<u64> = if digits(when) && when.len() < 9 { .Some(bgit.count(when, 0)) } else { .None }
+    let at: i64 = 0
+    if nth.is_none() {
+        if digits(when) { at = std.num.parse_i64(when) catch { _ => return .None } } else {
+            let .Some(t) = bgit.when.parse(when, f.now) else { fail no("'$when' is not a date bgit reads in full") }
+            at = t
+        }
+    }
+    let log = f.store.log(name)? ?? []
+    let all = rows(log)
+    if nth is .Some(n) {
+        if n == 0 { return f.store.id(name)? }
+        if n < all.len() {
+            let one = all[all.len() - 1 - n]
+            if n > 0 && all[all.len() - n].old != one.new { f.warn("log for ref $name has gap after ${dated(one)}") }
+            return .Some(one.new)
+        }
+        if all.len() == 0 {
+            if f.quiet { fail bgit.view.home.stop(128, "") }
+            fail die("log for $name is empty")
+        }
+        if n == all.len() && !all[0].old.is_none() { return .Some(all[0].old) }
+        if f.quiet { fail bgit.view.home.stop(128, "") }
+        fail die("log for '$shown' only has ${all.len()} entries")
+    }
+    if all.len() == 0 {
+        if f.quiet { fail bgit.view.home.stop(128, "") }
+        fail die("log for $name is empty")
+    }
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        if all[i].time > at { continue }
+        if i + 1 < all.len() && all[i + 1].old != all[i].new { f.warn("log for ref $name has gap after ${dated(all[i])}") }
+        if i + 1 == all.len() && f.store.id(name)? is .Some(now) && now != all[i].new { f.warn("log for ref $name unexpectedly ended on ${dated(all[i])}") }
+        return .Some(all[i].new)
+    }
+    if !f.quiet || f.mute { f.warn("log for '$shown' only goes back to ${dated(all[0])}") }
+    .Some(if all[0].old.is_none() { all[0].new } else { all[0].old })
+}
+
+priv fn dated(one: Row) -> str {
+    let line: Vec<u8> = []
+    bgit.when.push(mut line, bgit.when.Moment { time: one.time, zone: one.zone }, .Rfc, 0)
+    std.text.from_utf8_lossy(line)
+}
+
+pub struct Named {
+    pub id: bgit.Id
+    pub name: str
+}
+
+pub fn Finder.basic(mut f: Finder, v: Option<view bgit.vault.Vault>, given: str) -> Option<Named> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    if given.len() == 40 && bgit.Id.from_hex(given) is .Some(id) {
+        if f.warns && f.dwim(given)?.count > 0 {
+            f.warn("refname '$given' is ambiguous.")
+            std.sys.Stdio.eprintln("Git normally never creates a ref that ends with 40 hex characters\nbecause it will be ignored when you just specify 40-hex. These refs\nmay be created by mistake. For example,\n\n  git switch -c $$br $$(git rev-parse ...)\n\nwhere \"$$br\" is somehow empty and a 40-hex ref is created. Please\nexamine these refs and maybe delete them. Turn this message off by\nrunning \"git config set advice.objectNameWarning false\"")
+        }
+        return .Some(Named { id, name: "" })
+    }
+    let text = given.clone()
+    let when: Option<str> = .None
+    if text.len() > 3 && text.ends_with("}") {
+        let at = text.len() - 2
+        while at > 0 && !(text.byte(at) == '@' && text.byte(at + 1) == '{') { at -= 1 }
+        if text.byte(at) == '@' && text.byte(at + 1) == '{' && mark(text, at).0 == 0 && !(at == 0 && text.byte(2) == '-') {
+            when = .Some(text[at + 2..text.len() - 1].clone())
+            text = text[0..at].clone()
+        }
+    }
+    if when is .Some(w) && w.is_empty() { return .None }
+    if pathlike(text) { return .None }
+    let .Some(name) = f.spell(text)? else { return .None }
+    if name.len() == 40 && hexed(name) && text != name { return if when.is_none() { if bgit.Id.from_hex(name) is .Some(id) { .Some(Named { id, name: "" }) } else { .None } } else { .None } }
+    if name.is_empty() {
+        let .Some(w) = when else { return .None }
+        let t = f.store.follow("HEAD")?
+        let shown = if t.name.starts_with("refs/heads/") { t.name[11..t.name.len()].clone() } else { t.name.clone() }
+        if f.store.log(t.name)?.is_none() {
+            if w == "0" && t.state is .Fine { return .Some(Named { id: t.id, name: t.name }) }
+            if t.state is .Dangling { return .None }
+        }
+        let .Some(id) = f.past(t.name, shown, w)? else { return .None }
+        return .Some(Named { id, name: t.name })
+    }
+    if when is .Some(w) {
+        let found = ""
+        let count: u64 = 0
+        for i in 0u64..6u64 {
+            let whole = if i == 5 { "${RULES[i]}$name/HEAD" } else { "${RULES[i]}$name" }
+            let t = f.store.follow(whole)?
+            if t.state is .Broken || (t.state is .Dangling && t.link.is_empty()) { continue }
+            let own = f.store.log(whole)?.is_some()
+            let other = !own && t.name != whole && f.store.log(t.name)?.is_some()
+            if !own && !other { continue }
+            if count == 0 { found = if own { whole } else { t.name } }
+            count += 1
+            if !f.warns { break }
+        }
+        if count == 0 { return .None }
+        if count > 1 && !f.quiet { f.warn("refname '$text' is ambiguous.") }
+        let .Some(id) = f.past(found, text, w)? else { return .None }
+        return .Some(Named { id, name: found })
+    }
+    let m = f.dwim(name)?
+    if m.count == 0 { return .None }
+    if f.warns && !f.quiet {
+        let short = m.count == 1 && name.len() >= 4 && name.len() < 40 && hexed(name) && (if v is .Some(vault) { vault.starting(std.text.ascii_lower_str(name)).len() == 1 } else { false })
+        if m.count > 1 || short { f.warn("refname '$text' is ambiguous.") }
+    }
+    .Some(Named { id: m.id, name: m.name })
+}
+
+pub fn quick(text: str) -> bool {
+    let d: [u8] = text
+    if d.len() == 0 || text.contains("-g") || d.any({ c => c == '^' || c == '~' || c == ':' }) { return false }
+    d.len() == 40 || !hexed(text)
+}
+
+pub fn Finder.deref(mut f: Finder, v: bgit.vault.Vault, id: bgit.Id) -> Option<(bgit.Id, u8)> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let at = id
+    for _ in 0u64..64u64 {
+        if !v.has(at) { return .None }
+        let kind = f.r.load(v, at)?
+        if kind != bgit.vault.TAG { return .Some((at, kind)) }
+        let .Some(t) = bgit.names.target(f.r.data) else { return .None }
+        at = t.0
+    }
+    .None
+}
+
+pub fn kind_name(kind: u8) -> str { if kind == bgit.vault.COMMIT { "commit" } else if kind == bgit.vault.TREE { "tree" } else if kind == bgit.vault.TAG { "tag" } else { "blob" } }
+
+priv fn Finder.suits(mut f: Finder, v: bgit.vault.Vault, id: bgit.Id, want: Want) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    if want is .Any { return true }
+    let own = f.r.load(v, id)?
+    if want is .Commit { return own == bgit.vault.COMMIT }
+    if want is .Tree { return own == bgit.vault.TREE }
+    if want is .Blob { return own == bgit.vault.BLOB }
+    let .Some((_, kind)) = f.deref(v, id)? else { return false }
+    kind == bgit.vault.COMMIT || (want is .Treeish && kind == bgit.vault.TREE)
+}
+
+pub fn Finder.fitting(mut f: Finder, v: bgit.vault.Vault, text: str, want: Want) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let all = v.starting(std.text.ascii_lower_str(text))
+    if all.len() <= 1 || want is .Any { return all }
+    let out: Vec<bgit.Id> = []
+    for id in all { if f.suits(v, id, want)? { out.push(id) } }
+    out
+}
+
+priv fn Finder.short(mut f: Finder, v: bgit.vault.Vault, text: str, want: Want) -> Option<bgit.Id> needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    if text.len() < 4 || text.len() > 40 || !hexed(text) { return .None }
+    let good = f.fitting(v, text, want)?
+    if good.len() == 1 { return .Some(good[0]) }
+    let every = v.starting(std.text.ascii_lower_str(text))
+    if every.len() == 0 { return .None }
+    if f.quiet { return .None }
+    std.sys.Stdio.eprintln("error: short object ID $text is ambiguous")
+    let list: Vec<(u8, bgit.Id)> = []
+    for id in if good.len() == 0 { every } else { good } {
+        let kind = f.r.load(v, id)?
+        list.push((if kind == bgit.vault.TAG { 0 } else { kind }, id))
+    }
+    list.sort_by({ a, b => if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } } else { a.1.cmp(b.1) } })
+    if bgit.config.yes(f.home.text, "advice", "ambiguousfetchrefspec", true) { }
+    std.sys.Stdio.eprintln("hint: The candidates are:")
+    for one in list {
+        let line: Vec<u8> = b"hint:   "
+        one.1.push_hex(mut line, v.digits(one.1, std.num.max(v.short(), 7)))
+        line.push(' ')
+        let kind = f.r.load(v, one.1)?
+        line.push_str(kind_name(kind))
+        if kind == bgit.vault.COMMIT {
+            let p = bgit.pretty.parts(f.r.data)?
+            line.push(' ')
+            bgit.when.push(mut line, p.author.when, .Short, 0)
+            line.push_str(" - ")
+            bgit.pretty.title(mut line, f.r.data, p.message)
+        } else if kind == bgit.vault.TAG {
+            let found = bgit.view.revs.tagged(f.r.data)
+            line.push(' ')
+            bgit.when.push(mut line, found.when, .Short, 0)
+            line.push_str(" - ")
+            line.push_str(found.name)
+        }
+        std.sys.Stdio.eprintln(std.text.from_utf8_lossy(line))
+    }
+    .None
+}
+
+pub struct Tagged {
+    pub name: str
+    pub when: bgit.when.Moment
+    pub body: u64
+}
+
+pub fn tagged(data: [u8]) -> Tagged {
+    let out = Tagged { name: "", when: bgit.when.Moment { time: 0, zone: 0 }, body: data.len() }
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        if end == at {
+            out.body = end + 1
+            break
+        }
+        let line = data[at..end]
+        if line.starts_with("tag ") { out.name = std.text.from_utf8_lossy(line[4..line.len()]) }
+        if line.starts_with("tagger ") { out.when = bgit.pretty.person(data, at + 7, end).when }
+        at = end + 1
+    }
+    out
+}
+
+priv fn Finder.parents(mut f: Finder, v: bgit.vault.Vault, id: bgit.Id) -> Option<(bgit.Id, Vec<bgit.Id>)> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let .Some((at, kind)) = f.deref(v, id)? else { return .None }
+    if kind != bgit.vault.COMMIT { return .None }
+    let out: Vec<bgit.Id> = []
+    if bgit.history.cuts(f.home.repo.common_dir)?.any({ one => one == at }) { return .Some((at, out)) }
+    let _ = bgit.history.facts(f.r.data, mut out)?
+    .Some((at, out))
+}
+
+pub fn Finder.kin(mut f: Finder, v: bgit.vault.Vault, id: bgit.Id) -> Option<(bgit.Id, Vec<bgit.Id>)> needs { std.sys.Fs } fails { bgit.Refusal } { f.parents(v, id)? }
+
+priv fn Finder.worded(mut f: Finder, v: bgit.vault.Vault, from: Vec<bgit.Id>, given: str) -> Option<bgit.Id> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { bgit.Refusal } {
+    let text = given.clone()
+    let not = false
+    if text.starts_with("!") {
+        if text.starts_with("!-") { not = true } else if !text.starts_with("!!") { return .None }
+        text = text[(if not { 2u64 } else { 1 })..text.len()].clone()
+    }
+    let p = bgit.view.pattern.Pattern.whole(text)?
+    let h = bgit.history.History.new()
+    h.shallow(v, f.home.repo.common_dir)?
+    let walk = bgit.history.Walk.new()
+    for id in from {
+        let n = h.number(v, id)
+        walk.start(mut h, v, mut f.r, n)?
+    }
+    while walk.next(mut h, v, mut f.r)? is .Some(n) {
+        h.read(v, mut f.r, n)?
+        let gap = std.bytes.find(f.r.data, 0, f.r.data.len(), "\n\n")
+        if gap == f.r.data.len() { continue }
+        if p.hits(f.r.data.view_range(gap + 2, f.r.data.len())) != not { return .Some(h.id(v, n)) }
+    }
+    .None
+}
+
+priv fn Finder.peel(mut f: Finder, v: bgit.vault.Vault, text: str, want: Want) -> Option<Option<bgit.Id>> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    if text.len() < 4 || !text.ends_with("}") { return .None }
+    let at = text.len() - 1
+    while at > 0 && !(text.byte(at) == '{' && text.byte(at - 1) == '^') { at -= 1 }
+    if at == 0 { return .None }
+    let what: str = text[at + 1..text.len() - 1].clone()
+    let need: Want = match what {
+        "commit" => .Commit,
+        "tree" => .Tree,
+        "blob" => .Blob,
+        "tag" | "object" | "" => .Any,
+        _ => if what.starts_with("/") { .Commit } else { return .None },
+    }
+    let hint: Want = if need is .Commit { .Committish } else if need is .Tree { .Treeish } else { want }
+    let head: str = text[0..at - 1].clone()
+    let .Some(id) = f.one(v, head, hint)? else { return .Some(.None) }
+    if !v.has(id) { return .Some(.None) }
+    if what == "object" { return .Some(.Some(id)) }
+    if what == "tag" { return .Some(if f.r.load(v, id)? == bgit.vault.TAG { .Some(id) } else { .None }) }
+    let .Some((end, found)) = f.deref(v, id)? else { return .Some(.None) }
+    let kind = found
+    if what.is_empty() { return .Some(.Some(end)) }
+    if what.starts_with("/") {
+        if kind != bgit.vault.COMMIT { return .Some(.None) }
+        if what.len() == 1 { return .Some(.Some(end)) }
+        return .Some(f.worded(v, [end], what[1..what.len()])?)
+    }
+    if need is .Tree && kind == bgit.vault.COMMIT {
+        let none: Vec<bgit.Id> = []
+        return .Some(.Some(bgit.history.facts(f.r.data, mut none)?.tree))
+    }
+    if kind_name(kind) == what { return .Some(.Some(end)) }
+    if kind == bgit.vault.COMMIT { kind = bgit.vault.TREE }
+    std.sys.Stdio.eprintln("error: $text: expected $what type, but the object dereferences to ${kind_name(kind)} type")
+    .Some(.None)
+}
+
+pub fn Finder.one(mut f: Finder, v: bgit.vault.Vault, text: str, want: Want) -> Option<bgit.Id> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let cut = text.len()
+    while cut > 0 && text.byte(cut - 1) >= '0' && text.byte(cut - 1) <= '9' { cut -= 1 }
+    if cut > 0 && (text.byte(cut - 1) == '^' || text.byte(cut - 1) == '~') {
+        let tail: str = text[cut..text.len()].clone()
+        if tail.len() > 9 { return .None }
+        let n = if tail.is_empty() { 1 } else { bgit.count(tail, 0) }
+        let head: str = text[0..cut - 1].clone()
+        let .Some(id) = f.one(v, head, .Committish)? else { return .None }
+        let .Some((at, kin)) = f.parents(v, id)? else { return .None }
+        if text.byte(cut - 1) == '^' { return if n == 0 { .Some(at) } else if n <= kin.len() { .Some(kin[n - 1]) } else { .None } }
+        for _ in 0..n {
+            if kin.len() == 0 { return .None }
+            let next = kin[0]
+            let .Some((there, more)) = f.parents(v, next)? else { return .None }
+            at = there
+            kin = move more
+        }
+        return .Some(at)
+    }
+    if f.peel(v, text, want)? is .Some(got) { return got }
+    if f.basic(.Some(v), text)? is .Some(got) { return .Some(got.id) }
+    let k = text.len()
+    while k > 0 && text.byte(k - 1) != '-' { k -= 1 }
+    if k > 1 && k + 1 < text.len() && text.byte(k) == 'g' && hexed(text[k + 1..text.len()]) {
+        let tail: str = text[k + 1..text.len()].clone()
+        if f.short(v, tail, .Commit)? is .Some(id) { return .Some(id) }
+    }
+    f.short(v, text, want)?
+}
+
+priv fn Finder.placed(f: Finder, path: str) -> str fails { bgit.Refusal } {
+    if !path.starts_with("./") && !path.starts_with("../") && path != "." && path != ".." { return path.clone() }
+    if f.home.repo.root.is_empty() { fail die("relative path syntax can't be used outside working tree") }
+    let depth: u64 = 0
+    for part in f.home.repo.prefix.split("/") { if !part.is_empty() { depth += 1 } }
+    for part in path.split("/") {
+        if part == ".." {
+            if depth == 0 { fail die("'$path' is outside repository at '${f.home.repo.root}'") }
+            depth -= 1
+        } else if !part.is_empty() && part != "." { depth += 1 }
+    }
+    let whole = std.path.normalize("${f.home.repo.prefix}$path")
+    if whole == "." { return "" }
+    if path.ends_with("/") && !whole.ends_with("/") { "$whole/" } else { whole }
+}
+
+priv fn split(text: str) -> u64 {
+    let depth: u64 = 0
+    let d: [u8] = text
+    for i in 0..d.len() {
+        if d[i] == '{' { depth += 1 } else if d[i] == '}' && depth > 0 { depth -= 1 } else if d[i] == ':' && depth == 0 { return i }
+    }
+    d.len()
+}
+
+priv fn Finder.disk(f: Finder, path: str) -> bool needs { std.sys.Fs } {
+    if f.home.repo.root.is_empty() { return false }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${f.home.repo.root}/$path")
+    st.is_some()
+}
+
+pub fn Finder.find(mut f: Finder, v: bgit.vault.Vault, text: str, want: Want, last: bool) -> Option<Hit> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    if f.one(v, text, want)? is .Some(id) { return .Some(Hit { id, path: "", mode: 0 }) }
+    if text.starts_with(":") {
+        if text.starts_with(":/") {
+            if text.len() == 2 { return .None }
+            let from: Vec<bgit.Id> = []
+            for t in f.store.list("refs/")? { if t.state is .Fine && f.deref(v, t.id)? is .Some((id, kind)) && kind == bgit.vault.COMMIT { from.push(id) } }
+            if f.store.id("HEAD")? is .Some(id) && f.deref(v, id)? is .Some((c, kind)) && kind == bgit.vault.COMMIT { from.push(c) }
+            if f.worded(v, from, text[2..text.len()])? is .Some(id) { return .Some(Hit { id, path: "", mode: 0 }) }
+            return .None
+        }
+        let staged = text.len() > 2 && text.byte(2) == ':' && text.byte(1) >= '0' && text.byte(1) <= '3'
+        let stage: u16 = if staged { (text.byte(1) - '0').to_u16() } else { 0 }
+        let said: str = text[(if staged { 3u64 } else { 1 })..text.len()].clone()
+        let path = f.placed(said)?
+        let x = bgit.index.read_at(f.home.index)?
+        let i = x.floor(path)
+        while i < x.entries.len() && x.path(i).eq(path) {
+            if x.entries[i].stage() == stage { return .Some(Hit { id: x.entries[i].id, path, mode: x.entries[i].mode }) }
+            i += 1
+        }
+        if last {
+            let k = x.floor(path)
+            if k < x.entries.len() && x.path(k).eq(path) {
+                let there = x.entries[k].stage()
+                fail bgit.view.home.stop(128, "fatal: path '$path' is in the index, but not at stage $stage\nhint: Did you mean ':$there:$path'?\n")
+            }
+            if !f.home.repo.prefix.is_empty() {
+                let full = "${f.home.repo.prefix}$path"
+                let j = x.floor(full)
+                if j < x.entries.len() && x.path(j).eq(full) {
+                    let there = x.entries[j].stage()
+                    fail bgit.view.home.stop(128, "fatal: path '$full' is in the index, but not '$path'\nhint: Did you mean ':$there:$full' aka ':$there:./$path'?\n")
+                }
+            }
+            if f.disk(path) { fail die("path '$path' exists on disk, but not in the index") }
+            fail die("path '$path' does not exist (neither on disk nor in the index)")
+        }
+        return .None
+    }
+    let cut = split(text)
+    if cut == text.len() { return .None }
+    let rev: str = text[0..cut].clone()
+    let said: str = text[cut + 1..text.len()].clone()
+    let start = f.one(v, rev, .Treeish)?
+    if start is .None {
+        if last { fail die("invalid object name '$rev'.") }
+        return .None
+    }
+    let tree = bgit.NONE
+    if start is .Some(id) && f.deref(v, id)? is .Some((at, kind)) {
+        if kind == bgit.vault.TREE { tree = at } else if kind == bgit.vault.COMMIT {
+            let none: Vec<bgit.Id> = []
+            tree = bgit.history.facts(f.r.data, mut none)?.tree
+        }
+    }
+    let path = f.placed(said)?
+    if !tree.is_none() {
+        if path.is_empty() { return .Some(Hit { id: tree, path, mode: 0 }) }
+        if f.within(v, tree, path)? is .Some(e) { return .Some(Hit { id: e.1, path, mode: e.0 }) }
+    }
+    if last {
+        if f.disk(path) { fail die("path '$path' exists on disk, but not in '$rev'") }
+        if !f.home.repo.prefix.is_empty() {
+            let full = "${f.home.repo.prefix}$path"
+            if f.within(v, tree, full)?.is_some() { fail bgit.view.home.stop(128, "fatal: path '$full' exists, but not '$path'\nhint: Did you mean '$rev:$full' aka '$rev:./$path'?\n") }
+        }
+        fail die("path '$path' does not exist in '$rev'")
+    }
+    .None
+}
+
+pub fn Finder.within(mut f: Finder, v: bgit.vault.Vault, tree: bgit.Id, path: str) -> Option<(u32, bgit.Id)> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let at = tree
+    let mode: u32 = 0o040000
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if mode != 0o040000 { return .None }
+        if parts[i].is_empty() { return if i > 0 && i + 1 == parts.len() { .Some((mode, at)) } else { .None } }
+        f.r.expect(v, at, bgit.vault.TREE)?
+        let .Some(e) = bgit.names.entry(f.r.data, parts[i]) else { return .None }
+        mode = e.0
+        at = e.1
+    }
+    .Some((mode, at))
+}
+
+pub fn unknown(text: str) -> bgit.Refusal {
+    bgit.view.home.stop(128, "fatal: ambiguous argument '$text': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'\n")
+}

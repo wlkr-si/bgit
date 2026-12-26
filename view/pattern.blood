@@ -1,0 +1,419 @@
+namespace bgit.view.pattern
+
+@derive(Copy, Eq)
+pub enum Manner { Basic, Extended, Fixed, Perl }
+
+pub struct Pattern {
+    priv plain: Vec<u8>
+    priv exact: bool
+    priv line: Option<regex.Matcher>
+    priv field: Option<regex.Matcher>
+    priv perl: Option<regex.PcreMatcher>
+    priv old: Option<bgit.seek.Pattern>
+    priv anchored: bool
+    pub empty: bool
+}
+
+@derive(Copy)
+pub struct Tongue {
+    pub narrow: bool
+    pub sorted: bool
+}
+
+priv fn no(what: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "bgit does not read $what in a pattern the way Git does; use git for this one" } }
+
+pub fn tongue() -> Tongue needs { std.sys.Env } {
+    let said = ""
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] { if said.is_empty() { said = std.sys.Env.var(name) ?? "" } }
+    let order = ""
+    for name in ["LC_ALL", "LC_COLLATE", "LANG"] { if order.is_empty() { order = std.sys.Env.var(name) ?? "" } }
+    let low = std.text.lower(said)
+    Tongue { narrow: !(low.contains("utf-8") || low.contains("utf8")), sorted: order.is_empty() || order == "C" || order == "POSIX" || order.starts_with("C.") }
+}
+
+priv const SIGNS: str = "$()*+.?[\\^{|"
+
+pub fn simple(text: [u8]) -> bool {
+    let signs: [u8] = SIGNS
+    !text.any({ c => std.bytes.find_byte(signs, 0, signs.len(), c) < signs.len() })
+}
+
+priv struct Spell {
+    fold: bool
+    narrow: bool
+    sorted: bool
+    field: bool
+    whole: bool
+}
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn coded(mut out: Vec<u8>, c: u8) {
+    if letter(c) || digit(c) {
+        out.push(c)
+        return
+    }
+    let hex: [u8] = "0123456789abcdef"
+    out.push_str("\\x")
+    out.push(hex[(c >> 4).to_u64()])
+    out.push(hex[(c & 15).to_u64()])
+}
+
+priv const WORDS: str = "0-9A-Za-z"
+priv const WIDE: str = "\\p{Alphabetic}\\p{Nd}"
+priv const GAPS: str = " \\t\\r\\x0b\\x0c"
+priv const WIDE_GAPS: str = "\\x{1680}\\x{2000}-\\x{2006}\\x{2008}-\\x{200a}\\x{2028}\\x{2029}\\x{205f}\\x{3000}"
+
+priv fn Spell.words(s: Spell) -> str { if s.narrow { "${WORDS}_" } else { "${WORDS}_$WIDE" } }
+
+priv fn Spell.gaps(s: Spell, nots: bool) -> str { "$GAPS${if s.narrow { "" } else { WIDE_GAPS }}${if s.whole || nots { "\\n" } else { "" }}" }
+
+priv fn Spell.class(s: Spell, name: str) -> str fails { bgit.Refusal } {
+    let ascii = match name {
+        "alpha" => "A-Za-z",
+        "alnum" => WORDS,
+        "digit" => "0-9",
+        "xdigit" => "0-9A-Fa-f",
+        "upper" => if s.fold { "A-Za-z" } else { "A-Z" },
+        "lower" => if s.fold { "A-Za-z" } else { "a-z" },
+        "space" => return s.gaps(false),
+        "blank" => return if s.narrow { " \\t" } else { " \\t\\x{1680}\\x{2000}-\\x{2006}\\x{2008}-\\x{200a}\\x{205f}\\x{3000}" },
+        "punct" => "!-/:-@\\[-`\\{-~",
+        "print" => " -~",
+        "graph" => "!-~",
+        "cntrl" => "\\x00-\\x09\\x0b-\\x1f\\x7f",
+        _ => fail no("[:$name:]"),
+    }
+    if s.narrow || name == "digit" || name == "xdigit" { return ascii.clone() }
+    match name {
+        "alpha" | "alnum" => "$ascii$WIDE",
+        "cntrl" => "$ascii\\x{80}-\\x{9f}\\x{2028}\\x{2029}",
+        _ => fail no("[:$name:] beside letters outside ASCII"),
+    }
+}
+
+priv fn scalar(d: [u8], at: u64) -> u64 {
+    let c = d[at]
+    let size: u64 = if c < 0x80 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+    std.num.min(size, d.len() - at)
+}
+
+priv fn Spell.put(s: Spell, mut out: Vec<u8>, unit: [u8]) fails { bgit.Refusal } {
+    if unit.len() == 1 {
+        let c = unit[0]
+        if s.fold && letter(c) {
+            out.push('[')
+            out.push(c)
+            out.push(c ^ 32)
+            if !s.narrow && (c | 32) == 's' { out.push_str("\\x{17f}") }
+            if !s.narrow && (c | 32) == 'i' { out.push_str("\\x{131}") }
+            out.push(']')
+        } else { coded(mut out, c) }
+        return
+    }
+    if s.fold { fail no("letters outside ASCII without regard to case") }
+    out.push_bytes(unit)
+}
+
+priv fn Spell.bracket(s: Spell, d: [u8], from: u64, mut out: Vec<u8>) -> u64 fails { bgit.Refusal } {
+    let i = from
+    let nots = i < d.len() && d[i] == '^'
+    if nots { i += 1 }
+    out.push_str(if nots { "[^" } else { "[" })
+    let first = i
+    let holds = false
+    while true {
+        if i >= d.len() { fail no("an open [") }
+        if d[i] == ']' && i > first { break }
+        if d[i] == '[' && i + 1 < d.len() && (d[i + 1] == ':' || d[i + 1] == '.' || d[i + 1] == '=') {
+            if d[i + 1] != ':' { fail no("[${if d[i + 1] == '.' { "." } else { "=" }} ]") }
+            let end = std.bytes.find(d, i + 2, d.len(), ":]")
+            if end >= d.len() { fail no("an open [:") }
+            out.push_str(s.class(std.text.from_utf8_lossy(d[i + 2..end]))?)
+            i = end + 2
+            if i + 1 < d.len() && d[i] == '-' && d[i + 1] != ']' { fail no("a - after a class") }
+            holds = true
+            continue
+        }
+        let a = if s.narrow { 1 } else { scalar(d, i) }
+        let dash = i + a
+        if dash + 1 < d.len() && d[dash] == '-' && d[dash + 1] != ']' {
+            let b = if s.narrow { 1 } else { scalar(d, dash + 1) }
+            let (x, y) = (d[i], d[dash + 1])
+            if y == '[' && dash + 2 < d.len() && (d[dash + 2] == ':' || d[dash + 2] == '.' || d[dash + 2] == '=') { fail no("a range that ends in a class") }
+            let same = a == 1 && b == 1 && ((digit(x) && digit(y)) || (letter(x) && letter(y) && (x & 32) == (y & 32)))
+            if !same && !s.sorted { fail no("the range ${std.text.from_utf8_lossy(d[i..dash + 1 + b])}") }
+            if std.bytes.cmp(d[i..i + a], d[dash + 1..dash + 1 + b]) is .Greater { fail no("a range that runs backwards") }
+            if s.fold && !same { fail no("the range ${std.text.from_utf8_lossy(d[i..dash + 1 + b])} without regard to case") }
+            if a == 1 { coded(mut out, x) } else { out.push_bytes(d[i..i + a]) }
+            out.push('-')
+            if b == 1 { coded(mut out, y) } else { out.push_bytes(d[dash + 1..dash + 1 + b]) }
+            if s.fold && letter(x) {
+                coded(mut out, x ^ 32)
+                out.push('-')
+                coded(mut out, y ^ 32)
+                if !s.narrow && (x | 32) <= 's' && (y | 32) >= 's' { out.push_str("\\x{17f}") }
+                if !s.narrow && (x | 32) <= 'i' && (y | 32) >= 'i' { out.push_str("\\x{131}") }
+            }
+            i = dash + 1 + b
+            holds = true
+            if i + 1 < d.len() && d[i] == '-' && d[i + 1] != ']' { fail no("a - after a range") }
+            continue
+        }
+        if a == 1 {
+            coded(mut out, d[i])
+            if s.fold && letter(d[i]) {
+                out.push(d[i] ^ 32)
+                if !s.narrow && (d[i] | 32) == 's' { out.push_str("\\x{17f}") }
+                if !s.narrow && (d[i] | 32) == 'i' { out.push_str("\\x{131}") }
+            }
+        } else {
+            if s.fold { fail no("letters outside ASCII without regard to case") }
+            out.push_bytes(d[i..i + a])
+        }
+        holds = true
+        i += a
+    }
+    if !holds { fail no("an empty [ ]") }
+    if nots && !s.whole { out.push_str("\\n") }
+    out.push(']')
+    i + 1
+}
+
+priv fn interval(d: [u8], from: u64, wide: bool, mut out: Vec<u8>) -> u64 fails { bgit.Refusal } {
+    let i = from
+    let start = i
+    while i < d.len() && digit(d[i]) { i += 1 }
+    let low = std.text.from_utf8_lossy(d[start..i])
+    let high = low.clone()
+    let comma = i < d.len() && d[i] == ','
+    if comma {
+        i += 1
+        let k = i
+        while i < d.len() && digit(d[i]) { i += 1 }
+        high = std.text.from_utf8_lossy(d[k..i])
+    }
+    if low.is_empty() && !comma { fail no("this kind of { }") }
+    if low.is_empty() { low = "0" }
+    if low.len() > 3 || high.len() > 3 || bgit.count(low, 0) > 255 || bgit.count(high, 0) > 255 || (!high.is_empty() && bgit.count(high, 0) < bgit.count(low, 0)) { fail no("this kind of { }") }
+    let close: [u8] = if wide { "}" } else { "\\}" }
+    if i + close.len() > d.len() || !d[i..i + close.len()].eq(close) { fail no("this kind of { }") }
+    out.push('{')
+    out.push_str(low)
+    if comma {
+        out.push(',')
+        out.push_str(high)
+    }
+    out.push('}')
+    i + close.len()
+}
+
+priv struct Group {
+    fresh: bool
+    fixed: bool
+}
+
+priv fn ends(d: [u8], at: u64) -> bool { at >= d.len() || (at + 1 < d.len() && d[at] == '\\' && (d[at + 1] == ')' || d[at + 1] == '|')) }
+
+priv fn Spell.told(s: Spell, d: [u8], wide: bool) -> str fails { bgit.Refusal } {
+    let out: Vec<u8> = []
+    let stack: Vec<Group> = []
+    let fresh = true
+    let again = false
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        let mark: u8 = 0
+        let size: u64 = 1
+        if c == '\\' {
+            if i + 1 >= d.len() { fail no("a backslash at the end") }
+            let n = d[i + 1]
+            if n == 'w' || n == 'W' {
+                out.push_str("[${if n == 'W' { "^" } else { "" }}${s.words()}${if n == 'W' && !s.whole { "\\n" } else { "" }}]")
+            } else if n == 's' || n == 'S' {
+                out.push_str("[${if n == 'S' { "^" } else { "" }}${s.gaps(n == 'S')}]")
+            } else if n == 'b' || n == 'B' || n == '<' || n == '>' || n == '`' || n == '\'' {
+                if n == '<' || n == '>' || n == '`' || n == '\'' || !s.narrow { fail no("\\${std.text.from_utf8_lossy([n])}") }
+                out.push('\\')
+                out.push(n)
+                fresh = false
+                again = false
+                i += 2
+                continue
+            } else if n >= '1' && n <= '9' {
+                fail no("a reference to an earlier group")
+            } else if !wide && (n == '(' || n == ')' || n == '|' || n == '+' || n == '?' || n == '{' || n == '}') {
+                mark = n
+            } else {
+                size = if s.narrow { 1 } else { scalar(d, i + 1) }
+                s.put(mut out, d[i + 1..i + 1 + size])?
+            }
+            i += 1 + size
+            if mark == 0 {
+                fresh = false
+                again = true
+                continue
+            }
+        } else {
+            if c == '.' || c == '*' || c == '[' || c == '^' || c == '$' || (wide && (c == '(' || c == '|' || c == '+' || c == '?' || c == '{' || (c == ')' && stack.len() > 0))) { mark = c }
+            size = if s.narrow { 1 } else { scalar(d, i) }
+            i += size
+            if !wide && ((mark == '*' && fresh) || (mark == '^' && !fresh) || (mark == '$' && !ends(d, i))) { mark = 0 }
+            if mark == 0 {
+                s.put(mut out, d[i - size..i])?
+                fresh = false
+                again = true
+                continue
+            }
+        }
+        if mark == '.' {
+            out.push_str(if s.whole { "(?s:.)" } else { "." })
+            fresh = false
+            again = true
+        } else if mark == '[' {
+            i = s.bracket(d, i, mut out)?
+            fresh = false
+            again = true
+        } else if mark == '^' {
+            if wide && !fresh { fail no("a ^ that is not at the start") }
+            out.push_str(if s.field { "(?m:^)" } else { "^" })
+            again = false
+            if wide { fresh = false }
+        } else if mark == '$' {
+            if wide && i < d.len() && d[i] != ')' && d[i] != '|' { fail no("a $$ that is not at the end") }
+            out.push_str(if s.field { "(?m:$)" } else { "$" })
+            again = false
+            fresh = false
+        } else if mark == '(' {
+            stack.push(Group { fresh, fixed: false })
+            out.push_str("(?:")
+            fresh = true
+            again = false
+        } else if mark == ')' {
+            if stack.len() == 0 { fail no("a \\) without its \\(") }
+            stack.truncate(stack.len() - 1)
+            out.push(')')
+            fresh = false
+            again = true
+        } else if mark == '|' {
+            out.push('|')
+            fresh = true
+            again = false
+        } else if mark == '}' {
+            fail no("a \\} without its \\{")
+        } else {
+            if !again { fail no("a repeat with nothing to repeat before it, or two in a row") }
+            if mark == '{' { i = interval(d, i, wide, mut out)? } else { out.push(mark) }
+            again = false
+        }
+    }
+    if stack.len() > 0 { fail no("an open (") }
+    bgit.text_of(out) ?? fail no("bytes that are not text")
+}
+
+priv fn compiled(text: str, narrow: bool) -> regex.Matcher fails { bgit.Refusal } {
+    try { regex.Matcher.compile(text, regex.CompileOptions { longest: true, unicode: !narrow, budget: regex.BudgetMode.Runtime })? } catch { regex.Refused { why, .. } => fail no("'$text' ($why)") }
+}
+
+pub fn Pattern.whole(text: str) -> Pattern needs { std.sys.Env } fails { bgit.Refusal } {
+    let t = tongue()
+    let d: [u8] = text
+    if simple(d) { return Pattern { plain: d.to_vec(), exact: true, line: .None, field: .None, perl: .None, old: .None, anchored: false, empty: d.len() == 0 } }
+    if std.os.target() is .MacOs { fail no("signs such as * and [") }
+    let made = compiled(Spell { fold: false, narrow: t.narrow, sorted: t.sorted, field: false, whole: true }.told(d, true)?, t.narrow)?
+    Pattern { plain: [], exact: false, line: .Some(made), field: .None, perl: .None, old: .None, anchored: true, empty: false }
+}
+
+priv const PERLS: str = "wWsSdDbB"
+
+priv fn perlish(d: [u8]) fails { bgit.Refusal } {
+    let i: u64 = 0
+    let deep = false
+    while i < d.len() {
+        if d[i] == '\\' {
+            if i + 1 >= d.len() { fail no("a backslash at the end") }
+            let n = d[i + 1]
+            let known: [u8] = PERLS
+            if (letter(n) || digit(n)) && std.bytes.find_byte(known, 0, known.len(), n) == known.len() && n != 't' && n != 'K' { fail no("\\${std.text.from_utf8_lossy([n])}") }
+            if deep && (n == 'b' || n == 'B') { fail no("\\b inside [ ]") }
+            i += 2
+            continue
+        }
+        if d[i] >= 128 { fail no("letters outside ASCII with -P") }
+        if deep && d[i] == '[' { fail no("a [ inside [ ] with -P") }
+        if d[i] == '[' { deep = true } else if d[i] == ']' { deep = false }
+        if !deep && d[i] == '(' && i + 1 < d.len() && (d[i + 1] == '*' || (d[i + 1] == '?' && i + 2 < d.len() && d[i + 2] != ':' && d[i + 2] != '=' && d[i + 2] != '!' && d[i + 2] != '<')) { fail no("this kind of ( )") }
+        i += 1
+    }
+}
+
+pub fn Pattern.make(text: [u8], how: Manner, fold: bool, t: Tongue) -> Pattern fails { bgit.Refusal } {
+    let mac = std.os.target() is .MacOs
+    let fixed = how is .Fixed || simple(text)
+    let .Some(said) = bgit.text_of(text) else { fail no("bytes that are not text") }
+    if std.bytes.find_byte(text, 0, text.len(), 0) < text.len() { fail no("a zero byte") }
+    let none = Pattern { plain: [], exact: false, line: .None, field: .None, perl: .None, old: .None, anchored: false, empty: false }
+    if fixed && !fold && !(mac && text.any({ c => c >= 128 })) { return Pattern { plain: text.to_vec(), exact: true, empty: text.len() == 0, ..none } }
+    if fixed && text.len() == 0 { return Pattern { exact: true, empty: true, ..none } }
+    if mac {
+        if how is .Perl { fail no("anything with -P on a Mac, where Git has no such patterns, or") }
+        return Pattern { old: .Some(bgit.seek.Pattern.new(said, fold, how is .Extended, fixed, t.narrow, false)?), ..none }
+    }
+    if fixed {
+        let out = "(?i)"
+        let body: Vec<u8> = []
+        for c in text { if c < 128 || !t.narrow { if c < 128 { coded(mut body, c) } else { body.push(c) } } else { coded(mut body, c) } }
+        out.push(bgit.text_of(body) ?? "")
+        return Pattern { line: .Some(compiled(out, t.narrow)?), field: .Some(compiled(out, t.narrow)?), ..none }
+    }
+    if how is .Perl {
+        perlish(text)?
+        let made = regex.compile_pcre_with(said, regex.PcreOptions { case_insensitive: fold, multi_line: true }) catch { regex.Refused { why, .. } => fail no("'$said' ($why)") }
+        return Pattern { perl: .Some(made), anchored: true, ..none }
+    }
+    let s = Spell { fold, narrow: t.narrow, sorted: t.sorted, field: false, whole: false }
+    let wide = how is .Extended
+    let line = compiled(s.told(text, wide)?, t.narrow)?
+    let field: Option<regex.Matcher> = try compiled(Spell { field: true, ..s }.told(text, wide)?, t.narrow)
+    Pattern { line: .Some(line), field, anchored: std.bytes.find_byte(text, 0, text.len(), '^') < text.len(), ..none }
+}
+
+pub fn Pattern.next(p: Pattern, line: [u8], from: u64) -> Option<(u64, u64)> {
+    if p.exact {
+        let at = std.bytes.find(line, from, line.len(), p.plain)
+        if p.plain.len() == 0 { return .Some((from, from)) }
+        return if at < line.len() { .Some((at, at + p.plain.len())) } else { .None }
+    }
+    if p.old is .Some(o) { return o.next(line, from) }
+    if p.perl is .Some(m) {
+        let .Some(s) = m.find_at(line, from) else { return .None }
+        return .Some((s.lo, s.hi))
+    }
+    let .Some(m) = p.line else { return .None }
+    if from == 0 || p.anchored {
+        let .Some(s) = m.find_bytes_at(line, from) else { return .None }
+        return .Some((s.lo, s.hi))
+    }
+    let .Some(s) = m.find_bytes_at(line[from..line.len()], 0) else { return .None }
+    .Some((from + s.lo, from + s.hi))
+}
+
+pub fn Pattern.hits(p: Pattern, line: [u8]) -> bool {
+    if p.exact { return p.plain.len() == 0 || std.bytes.find(line, 0, line.len(), p.plain) < line.len() }
+    if p.old is .Some(o) { return o.hits(line) }
+    if p.perl is .Some(m) { return m.find_at(line, 0).is_some() }
+    let .Some(m) = p.line else { return false }
+    m.is_match_bytes_at(line, 0)
+}
+
+pub fn Pattern.scan(p: Pattern, data: [u8], from: u64) -> u64 {
+    if p.empty { return from }
+    if p.exact { return std.bytes.find(data, from, data.len(), p.plain) }
+    if p.field is .Some(m) {
+        let .Some(s) = m.find_bytes_at(data, from) else { return data.len() }
+        return s.lo
+    }
+    from
+}
