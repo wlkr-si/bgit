@@ -12,15 +12,107 @@ pub fn symbolic(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, s
     if !bgit.view.tips.formed(name, true, false) || !(bgit.view.tips.safe(name) || !name.starts_with("refs/")) { fail die("No such ref: $name") }
     let deep = !g.flags.any({ f => f.name == "--recurse" && f.off })
     let raw = d.find.store.raw(name)?
-    if raw is .Broken || d.find.store.follow(name)?.state is .Lost { fail die("No such ref: $name") }
+    if raw is .Broken { fail die("No such ref: $name") }
     if !(raw is .Link { .. }) {
         if g.has("-q") { return 1 }
         fail die("ref $name is not a symbolic ref")
     }
-    let to = if deep { d.find.store.follow(name)?.name } else { d.find.store.follow(name)?.link }
+    let to = d.find.store.follow(name)?.link
+    let turns: u64 = 0
+    while deep && bgit.view.tips.formed(to, true, false) && bgit.view.tips.safe(to) && d.find.store.raw(to)? is .Link { to: next } {
+        to = next
+        turns += 1
+        if turns > 4 { fail die("No such ref: $name") }
+    }
     if g.has("--short") { to = bgit.view.parse.short_name(mut d.find, to, false)? }
     out.push_str("$to\n")
     0
+}
+
+pub fn lists(args: [str]) -> bool {
+    if args.any({ a => ["-l", "--list", "-n", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"].any({ one => a == one || a.starts_with("$one=") }) }) { return true }
+    !args.any({ a => !a.starts_with("-") || ["-a", "-s", "-d", "-v", "-f", "-m", "-F", "-u", "-e"].any({ one => a.starts_with(one) }) || ["--annotate", "--sign", "--delete", "--verify", "--force", "--message", "--file", "--local-user", "--edit"].any({ one => a.starts_with(one) }) })
+}
+
+priv struct Grid {
+    on: u8
+    rows: bool
+    dense: bool
+    plain: bool = false
+}
+
+priv fn Grid.read(mut g: Grid, text: str) fails { bgit.Refusal } {
+    let set = false
+    for word in text.replace(",", " ").split(" ") {
+        match word {
+            "" => {},
+            "always" => { g.on = 1; set = true },
+            "never" => { g.on = 0; set = true },
+            "auto" => { g.on = 2; set = true },
+            "column" => { g.rows = false; g.plain = false; if !set { g.on = 1 } },
+            "row" => { g.rows = true; g.plain = false; if !set { g.on = 1 } },
+            "plain" => { g.plain = true; if !set { g.on = 1 } },
+            "dense" => { g.dense = true; if !set { g.on = 1 } },
+            "nodense" => { g.dense = false; if !set { g.on = 1 } },
+            _ => fail bgit.view.home.no("column settings such as '$word' are ones bgit does not know"),
+        }
+    }
+}
+
+priv fn Grid.sized(g: Grid, widths: Vec<u64>, across: u64, down: u64) -> Vec<u64> {
+    let sizes: Vec<u64> = []
+    for _ in 0..across { sizes.push(0) }
+    for i in 0..widths.len() {
+        let x = if g.rows { i % across } else { i / down }
+        sizes[x] = std.num.max(sizes[x], widths[i])
+    }
+    sizes
+}
+
+priv fn Grid.lay(g: Grid, text: Vec<u8>, wide: u64) -> Vec<u8> {
+    let items: Vec<(u64, u64)> = []
+    let most: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        items.push((at, end))
+        most = std.num.max(most, bgit.view.format.wide(text.view_range(at, end)))
+        at = end + 1
+    }
+    let out: Vec<u8> = []
+    if items.len() == 0 { return out }
+    if g.plain { return text.clone() }
+    let room = if wide > 1 { wide - 1 } else { 1 }
+    let across = std.num.max(room / (most + 2), 1)
+    let down = (items.len() + across - 1) / across
+    let widths: Vec<u64> = []
+    for one in items { widths.push(bgit.view.format.wide(text.view_range(one.0, one.1)) + 2) }
+    let cells = if g.dense { g.sized(widths, across, down) } else { widths.slice(0, 0) }
+    if !g.dense { for _ in 0..across { cells.push(most + 2) } }
+    while g.dense && down > 1 {
+        let less = down - 1
+        let more = (items.len() + less - 1) / less
+        let sizes = g.sized(widths, more, less)
+        let total: u64 = 0
+        for one in sizes { total += one }
+        if total > room { break }
+        down = less
+        across = more
+        cells = sizes
+    }
+    for y in 0..down {
+        for x in 0..across {
+            let i = if g.rows { y * across + x } else { x * down + y }
+            if i >= items.len() { continue }
+            let last = if g.rows { x + 1 == across || i + 1 == items.len() } else { i + down >= items.len() }
+            let one = text.view_range(items[i].0, items[i].1)
+            out.push_bytes(one)
+            if last { break }
+            for _ in bgit.view.format.wide(one)..cells[x] { out.push(' ') }
+        }
+        out.push('\n')
+    }
+    out
 }
 
 priv struct Mode {
@@ -44,6 +136,9 @@ priv fn put(mut out: Vec<u8>, v: bgit.vault.Vault, mut r: bgit.vault.Reader, m: 
     if v.find(id) is .Some(spot) && bgit.vault.kind_at(v.pack(spot.pack).bytes(), spot.offset) is 1 | 2 | 3 { return }
     if r.load(v, id)? != bgit.vault.TAG { return }
     let end = bgit.names.peel(v, mut r, id, 0)?
+    let last = r.load(v, end)?
+    r.expect(v, id, bgit.vault.TAG)?
+    if bgit.names.target(r.data) is .Some(t) && t.0 == end && t.1 != last { fail bgit.view.home.no("a tag says that it names another kind of piece than it does") }
     end.push_hex(mut out, if m.digits is .Some(n) { v.digits(end, if n == 0 { v.short() } else { n }) } else { 40 })
     out.push_str(" $name^{}\n")
 }
@@ -330,7 +425,6 @@ pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.vie
     for one in if tagging { ["-l --list", "-n?", "--column?", "-i"] } else { ["-s --shell", "-p --perl", "--python", "--tcl"] } { table.push(one.clone()) }
     let g = bgit.view.opts.read(verb, args, table, false)?
     if g.has("--stdin") { fail usage("bgit for-each-ref does not read patterns from standard input yet; use git for this one") }
-    for f in g.flags { if f.name == "--column" && !f.off && f.value != "never" { fail usage("bgit tag does not write columns yet; use git for this one") } }
     if tagging && g.words.len() > 0 && !["-l", "-n", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"].any({ one => g.has(one) }) { fail usage("bgit tag only lists tags; use git to make one") }
     let lines: Option<str> = .None
     for f in g.flags {
@@ -347,8 +441,20 @@ pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.vie
     } }
     if quotes > 1 { fail usage("only one of --shell, --perl, --python and --tcl makes sense") }
     let d = bgit.view.ask.opened(["asking", if tagging { "tag" } else { "for-each-ref" }])?
-    if tagging && !g.flags.any({ f => f.name == "--column" }) && lines.is_none() {
-        for l in d.find.lines { if (l.section == "column") && (l.key == "ui" || l.key == "tag") && l.value != "never" && (l.value != "auto" || std.sys.Stdio.is_tty(1)) { fail bgit.view.home.no("column.${l.key} is set, and bgit does not write columns yet") } }
+    let grid = Grid { on: 0, rows: false, dense: false }
+    if tagging {
+        for l in d.find.lines { if l.section == "column" && (l.key == "ui" || l.key == "tag") { grid.read(l.value)? } }
+        let asked = false
+        for f in g.flags {
+            if f.name != "--column" { continue }
+            asked = !f.off
+            grid.on = if f.off { 0 } else { 1 }
+            if f.given { grid.read(f.value)? }
+        }
+        if lines.is_some() {
+            if asked && grid.on == 1 { fail die("options '--column' and '-n' cannot be used together") }
+            grid.on = 0
+        }
     }
     let format = g.last("--format") ?? (if !tagging { "%(objectname) %(objecttype)\t%(refname)" } else if lines is .Some(n) { "%(align:15)%(refname:strip=2)%(end) %(contents:lines=$n)" } else { "%(refname:strip=2)" })
     let pieces = bgit.view.format.compile(format)?
@@ -406,7 +512,11 @@ pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.vie
     for t in list { rows.push(bgit.view.format.Row { tip: bgit.view.tips.Tip { name: t.name.clone(), id: t.id, link: t.link.clone(), state: t.state }, own: .None, end: .None }) }
     if own > 0 || end > 0 { fill(v, mut rows, own, end)? }
     let local = atoms.any({ a => (a.arg ?? "").contains("local") })
+    let paged = bgit.config.truth(std.sys.Env.var("GIT_PAGER_IN_USE") ?? "") == .Some(true)
+    if grid.on == 2 { grid.on = if std.sys.Stdio.is_tty(1) || paged { 1 } else { 0 } }
+    let room = bgit.count(std.sys.Env.var("COLUMNS") ?? "", 0)
     let shown = bgit.view.format.Setting {
+        seats: bgit.view.format.Seats {},
         color: if atoms.any({ a => a.name == "color" }) { bgit.view.grep.colored(if tagging { d.home.text.clone() } else { "" }, "", g.last("--color"))? } else { false }, quote, strict: d.find.warns, people: .None, short: v.short(),
         here: bgit.when.Here { zones: if local { bgit.view.look.zones() } else { [] }, now: d.find.now, zone: bgit.view.look.zone() }, head: d.find.store.follow("HEAD")?.name, places: if atoms.any({ a => a.name == "worktreepath" }) { places(d)? } else { [] }, find: d.find,
     }
@@ -432,8 +542,9 @@ pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.vie
         let from = out.len()
         shown.show(v, pieces, rows[i], mut out)?
         if out.len() > from || !omits { out.push('\n') }
-        bgit.view.ask.brim(mut out)?
+        if grid.on != 1 { bgit.view.ask.brim(mut out)? }
     }
+    if grid.on == 1 { out = grid.lay(out, if room > 0 { room } else { 80 }) }
     0
 }
 
