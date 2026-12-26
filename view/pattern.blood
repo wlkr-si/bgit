@@ -7,6 +7,7 @@ pub struct Pattern {
     priv plain: Vec<u8>
     priv exact: bool
     priv line: Option<regex.Matcher>
+    priv later: Option<regex.Matcher> = .None
     priv field: Option<regex.Matcher>
     priv perl: Option<regex.PcreMatcher>
     priv old: Option<bgit.seek.Pattern>
@@ -48,6 +49,7 @@ priv struct Spell {
     field: bool
     whole: bool
     loose: bool = false
+    later: bool = false
 }
 
 priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
@@ -223,6 +225,20 @@ priv struct Group {
     fixed: bool
 }
 
+priv struct Marks {
+    top: bool = false
+    group: u64 = 0
+    odd: bool = false
+}
+
+priv fn Marks.add(mut m: Marks, deep: u64, group: u64) {
+    if deep == 0 { m.top = true } else {
+        if deep > 1 || (m.group > 0 && m.group != group) { m.odd = true }
+        m.group = group
+    }
+    if m.top && m.group > 0 { m.odd = true }
+}
+
 priv fn ends(d: [u8], at: u64) -> bool { at >= d.len() || (at + 1 < d.len() && d[at] == '\\' && (d[at + 1] == ')' || d[at + 1] == '|')) }
 
 priv fn firm(d: [u8], at: u64, wide: bool) -> bool {
@@ -246,6 +262,8 @@ priv fn Spell.told(s: Spell, d: [u8], wide: bool) -> str fails { bgit.Refusal } 
     let lone = true
     let begun = false
     let again = false
+    let (heads, tails) = (Marks {}, Marks {})
+    let (root, shut): (u64, u64) = (0, 0)
     let i: u64 = 0
     while i < d.len() {
         let c = d[i]
@@ -304,16 +322,19 @@ priv fn Spell.told(s: Spell, d: [u8], wide: bool) -> str fails { bgit.Refusal } 
         } else if mark == '^' {
             if wide && !fresh { fail no("a ^ that is not at the start") }
             if wide && i < d.len() && (d[i] == '^' || d[i] == '*' || d[i] == '+' || d[i] == '?' || d[i] == '{') { fail no("a repeat of ^") }
-            out.push_str(if s.field { "(?:\\A|\\n)" } else { "^" })
+            out.push_str(if s.field { "(?:\\A|\\n)" } else if s.later { "(?!a)a" } else { "^" })
+            heads.add(stack.len(), root)
             again = false
             fresh = false
             begun = true
         } else if mark == '$' {
             if wide && i < d.len() && d[i] != ')' && d[i] != '|' { fail no("a $$ that is not at the end") }
             out.push_str(if s.field { "(?:\\n|\\z)" } else { "$" })
+            tails.add(stack.len(), root)
             again = false
             fresh = false
         } else if mark == '(' {
+            if stack.len() == 0 { root = i }
             stack.push(Group { fresh, fixed: false })
             out.push_str("(?:")
             fresh = true
@@ -321,6 +342,11 @@ priv fn Spell.told(s: Spell, d: [u8], wide: bool) -> str fails { bgit.Refusal } 
         } else if mark == ')' {
             if stack.len() == 0 { fail no("a \\) without its \\(") }
             stack.truncate(stack.len() - 1)
+            if stack.len() == 0 {
+                shut = i
+                if tails.group == root && root > 0 && i < d.len() { tails.odd = true }
+                if heads.group == root && root > (if wide { 1 } else { 2 }) { heads.odd = true }
+            }
             out.push(')')
             fresh = false
             again = true
@@ -332,11 +358,13 @@ priv fn Spell.told(s: Spell, d: [u8], wide: bool) -> str fails { bgit.Refusal } 
             fail no("a \\} without its \\{")
         } else {
             if !again { fail no("a repeat with nothing to repeat before it, or two in a row") }
+            if heads.group > 0 && heads.group == root && stack.len() == 0 && i == shut + (if c == '\\' { 2 } else { 1 }) { heads.odd = true }
             if mark == '{' { i = interval(d, i, wide, mut out)? } else { out.push(mark) }
             again = false
         }
     }
     if stack.len() > 0 { fail no("an open (") }
+    if s.field && (heads.odd || tails.odd) { fail no("^ or $$ in a group") }
     bgit.text_of(out) ?? fail no("bytes that are not text")
 }
 
@@ -405,11 +433,16 @@ pub fn Pattern.make(text: [u8], how: Manner, fold: bool, t: Tongue) -> Pattern f
     }
     let s = Spell { fold, narrow: t.narrow, sorted: t.sorted, field: false, whole: false }
     let wide = how is .Extended
-    let line = compiled(s.told(text, wide)?, t.narrow)?
+    let words = s.told(text, wide)?
+    let line = compiled(words, t.narrow)?
+    let bare: [u8] = words
+    let anchored = false
+    for i in 0..bare.len() { if bare[i] == '^' && (i == 0 || bare[i - 1] != '[') { anchored = true } }
+    let later: Option<regex.Matcher> = if anchored { .Some(compiled(Spell { later: true, ..s }.told(text, wide)?, t.narrow)?) } else { .None }
     let edged = !t.narrow && ["\\b", "\\<", "\\>"].any({ one => std.bytes.find(text, 0, text.len(), one) < text.len() })
     let relaxed: Option<regex.Matcher> = if edged { try compiled(Spell { loose: true, ..s }.told(text, wide)?, t.narrow) } else { .None }
-    let field: Option<regex.Matcher> = try compiled(Spell { field: true, loose: edged, ..s }.told(text, wide)?, t.narrow)
-    Pattern { line: .Some(line), field, anchored: std.bytes.find_byte(text, 0, text.len(), '^') < text.len(), edged, relaxed, ..none }
+    let field: Option<regex.Matcher> = try { compiled(Spell { field: true, loose: edged, ..s }.told(text, wide)?, t.narrow)? }
+    Pattern { line: .Some(line), later, field, anchored, edged, relaxed, ..none }
 }
 
 pub fn joiners() -> regex.Matcher fails { bgit.Refusal } { compiled("[[\\p{M}--\\p{Alphabetic}]\\x{200c}\\x{200d}\\x{203f}\\x{2040}\\x{2054}\\x{fe33}\\x{fe34}\\x{fe4d}-\\x{fe4f}\\x{ff3f}]", false)? }
@@ -443,11 +476,12 @@ pub fn Pattern.next(p: Pattern, line: [u8], from: u64) -> Option<(u64, u64)> {
         let .Some(s) = m.find_at(line[skip..line.len()], from - skip) else { return .None }
         return .Some((skip + s.lo, skip + s.hi))
     }
-    let .Some(m) = p.line else { return .None }
-    if from == 0 || p.anchored {
-        let .Some(s) = m.find_bytes_at(line, from) else { return .None }
+    if from == 0 {
+        let .Some(m) = p.line else { return .None }
+        let .Some(s) = m.find_bytes_at(line, 0) else { return .None }
         return .Some((s.lo, s.hi))
     }
+    let .Some(m) = (if p.anchored { p.later } else { p.line }) else { return .None }
     let .Some(s) = m.find_bytes_at(line[from..line.len()], 0) else { return .None }
     .Some((from + s.lo, from + s.hi))
 }
