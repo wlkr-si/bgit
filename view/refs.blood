@@ -11,7 +11,9 @@ pub fn symbolic(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, s
     let name = g.words[0].clone()
     if !bgit.view.tips.formed(name, true, false) || !(bgit.view.tips.safe(name) || !name.starts_with("refs/")) { fail die("No such ref: $name") }
     let deep = !g.flags.any({ f => f.name == "--recurse" && f.off })
-    if !(d.find.store.raw(name)? is .Link { .. }) {
+    let raw = d.find.store.raw(name)?
+    if raw is .Broken || d.find.store.follow(name)?.state is .Lost { fail die("No such ref: $name") }
+    if !(raw is .Link { .. }) {
         if g.has("-q") { return 1 }
         fail die("ref $name is not a symbolic ref")
     }
@@ -64,10 +66,11 @@ pub fn show(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.s
         m.digits = if f.given && n == 0 { .None } else if !f.given && usual == 0 { .Some(0) } else { .Some(std.num.clamp(n, 4, 40)) }
     }
     if g.has("--exists") {
+        if g.words.len() == 0 { fail die("--exists requires a reference") }
         if g.words.len() != 1 { fail die("--exists requires exactly one reference") }
         match d.find.store.raw(g.words[0])? {
             .None => fail bgit.view.home.stop(2, "error: reference does not exist\n"),
-            .Broken => fail bgit.view.home.no("${g.words[0]} is broken"),
+            .Broken => fail bgit.view.home.stop(1, "error: failed to look up reference: Invalid argument\n"),
             _ => return 0,
         }
     }
@@ -96,14 +99,11 @@ pub fn show(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.s
         }
     }
     for t in d.find.store.list("refs/")? {
-        if t.state is .Dangling { continue }
-        if t.state is .Broken {
-            bgit.view.revs.warn("ignoring broken ref ${t.name}")
-            continue
-        }
+        if t.state is .Dangling | .Lost { continue }
         if (heads || tags) && !(heads && t.name.starts_with("refs/heads/")) && !(tags && t.name.starts_with("refs/tags/")) { continue }
         if g.words.len() > 0 && !g.words.any({ w => t.name.ends_with(w) && (t.name.len() == w.len() || (t.name.len() > w.len() && t.name.byte(t.name.len() - w.len() - 1) == '/')) }) { continue }
         found = true
+        if t.id.is_none() { fail die("git show-ref: bad ref ${t.name} (${t.id.hex()})") }
         put(mut out, v, mut d.find.r, m, t.id, t.name)?
         if m.quiet { return 0 }
         bgit.view.ask.brim(mut out)?
@@ -143,6 +143,7 @@ priv fn key(text: str) -> Key fails { bgit.Refusal } {
         }
     }
     let a = bgit.view.format.atom(rest)?
+    if a.name.ends_with("date") && ((a.arg ?? "").contains("relative") || (a.arg ?? "").contains("human")) { fail usage("bgit does not sort by dates such as '3 days ago'; use git for this one") }
     let dated = a.name.ends_with("date") && a.arg.is_none()
     let number = dated || a.name == "objectsize" || a.name == "numparent" || (a.name == "raw" && a.arg == .Some("size")) || (a.name == "contents" && a.arg == .Some("size"))
     if a.name == "ahead-behind" { fail usage("bgit does not sort by %(ahead-behind) yet; use git for this one") }
@@ -225,11 +226,15 @@ priv fn sifted(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, s: Sift, list:
     let history = s.holds.len() > 0 || s.lacks.len() > 0 || s.merged.len() > 0 || s.apart.len() > 0
     let ids: Vec<bgit.Id> = []
     for t in list {
-        if t.state is .Dangling { continue }
+        if t.state is .Dangling | .Lost { continue }
         if !matched(s, t.name) { continue }
         if s.out.any({ w => { let p: [u8] = w; let d: [u8] = t.name; (d.starts_with(p) && (d.len() == p.len() || d[p.len()] == '/' || (p.len() > 0 && p[p.len() - 1] == '/'))) || bgit.wild.matches(p, d, true, s.fold) } }) { continue }
         if t.state is .Broken {
             bgit.view.revs.warn("ignoring broken ref ${t.name}")
+            continue
+        }
+        if t.state is .Misnamed {
+            bgit.view.revs.warn("ignoring ref with broken name ${t.name}")
             continue
         }
         if s.points.len() > 0 && !s.points.contains(t.id) {
@@ -342,8 +347,12 @@ pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.vie
     } }
     if quotes > 1 { fail usage("only one of --shell, --perl, --python and --tcl makes sense") }
     let d = bgit.view.ask.opened(["asking", if tagging { "tag" } else { "for-each-ref" }])?
+    if tagging && !g.flags.any({ f => f.name == "--column" }) && lines.is_none() {
+        for l in d.find.lines { if (l.section == "column") && (l.key == "ui" || l.key == "tag") && l.value != "never" && (l.value != "auto" || std.sys.Stdio.is_tty(1)) { fail bgit.view.home.no("column.${l.key} is set, and bgit does not write columns yet") } }
+    }
     let format = g.last("--format") ?? (if !tagging { "%(objectname) %(objecttype)\t%(refname)" } else if lines is .Some(n) { "%(align:15)%(refname:strip=2)%(end) %(contents:lines=$n)" } else { "%(refname:strip=2)" })
     let pieces = bgit.view.format.compile(format)?
+    if quote > 0 && quote != 'p' { for p in pieces { if p.atom is .Some(a) && a.name == "raw" && a.arg.is_none() { fail die("--format=${a.text} cannot be used with --python, --shell, --tcl") } } }
     let keys: Vec<Key> = []
     let said: Vec<str> = []
     for f in g.flags { if f.name == "--sort" { if f.off { said.clear() } else { said.push(f.value.clone()) } } }
@@ -398,7 +407,7 @@ pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.vie
     if own > 0 || end > 0 { fill(v, mut rows, own, end)? }
     let local = atoms.any({ a => (a.arg ?? "").contains("local") })
     let shown = bgit.view.format.Setting {
-        color: if atoms.any({ a => a.name == "color" }) { bgit.view.grep.colored(d.home.text, "", g.last("--color"))? } else { false }, quote, strict: d.find.warns, people: .None, short: v.short(),
+        color: if atoms.any({ a => a.name == "color" }) { bgit.view.grep.colored(if tagging { d.home.text.clone() } else { "" }, "", g.last("--color"))? } else { false }, quote, strict: d.find.warns, people: .None, short: v.short(),
         here: bgit.when.Here { zones: if local { bgit.view.look.zones() } else { [] }, now: d.find.now, zone: bgit.view.look.zone() }, head: d.find.store.follow("HEAD")?.name, places: if atoms.any({ a => a.name == "worktreepath" }) { places(d)? } else { [] }, find: d.find,
     }
     if atoms.any({ a => (a.name.ends_with("date") && ((a.arg ?? "").contains("relative") || (a.arg ?? "").contains("human"))) }) { bgit.tongue.plain("dates such as '3 days ago'")? }
