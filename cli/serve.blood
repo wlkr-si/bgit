@@ -139,7 +139,7 @@ priv fn note(what: str, name: str, more: str, began: u64) needs { std.sys.Stdio,
 priv const HOOK_MS: u64 = 600_000
 priv const HOOK_SAYS: u64 = 1_048_576
 
-priv layer Runner: bgit.receive.Hooks needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv layer Runner: bgit.receive.Hooks needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     fn run(repo: git.Repo, rules: bgit.rules.Rules, name: str, args: Vec<str>, input: str, extra: Vec<str>) -> bgit.receive.Ran { hooked(repo, rules, name, args, input, extra) }
 }
 
@@ -174,7 +174,7 @@ priv fn unstarted(path: str) -> bool needs { std.sys.Fs } {
     program.starts_with("/") && !(std.sys.Fs.exists(program) ?? true)
 }
 
-priv fn hooked(repo: git.Repo, rules: bgit.rules.Rules, name: str, args: Vec<str>, input: str, extra: Vec<str>) -> bgit.receive.Ran needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn hooked(repo: git.Repo, rules: bgit.rules.Rules, name: str, args: Vec<str>, input: str, extra: Vec<str>) -> bgit.receive.Ran needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let ran = bgit.receive.Ran { present: false, good: true, said: [] }
     let own = configured(rules.text, name)
     if own[0] == "off" { return ran }
@@ -182,35 +182,43 @@ priv fn hooked(repo: git.Repo, rules: bgit.rules.Rules, name: str, args: Vec<str
     let dir = if set.starts_with("~/") { bgit.join(rules.world.home, set[2..set.len()]) } else { set }
     let path = "$dir/$name"
     let real = if path.starts_with("/") { path.clone() } else { "${repo.common_dir}/$path" }
-    for i in 1..own.len() { launch(repo, own[i], ["-c", "${own[i]} \"$@\"", own[i].clone()], args, input, extra, mut ran) }
+    let live = if rules.live != bgit.receive.ASIDE && (name == "reference-transaction" || name == "push-to-checkout") { bgit.receive.STRAIGHT } else { rules.live }
+    for i in 1..own.len() { launch(repo, live, own[i], ["/bin/sh", "-c", "${own[i]} \"$@\"", own[i].clone()], args, input, extra, mut ran) }
     if bgit.view.guard.runnable(real) {
         if unstarted(real) {
             ran.present = true
             ran.good = false
-            ran.said.push_str("fatal: cannot exec '$path': No such file or directory\n")
-        } else { launch(repo, path, ["-c", "exec \"$0\" \"$@\"", path.clone()], args, input, extra, mut ran) }
+            let why = "${if live == bgit.receive.ASIDE { "fatal" } else { "error" }}: cannot ${if live == bgit.receive.ASIDE { "exec" } else { "run" }} '$path': No such file or directory\n"
+            if live == bgit.receive.ASIDE { ran.said.push_str(why) } else { bgit.receive.spoken(bgit.receive.STRAIGHT, why) }
+        } else { launch(repo, live, path, if path.contains("=") { ["/bin/sh", "-c", "exec \"$0\" \"$@\"", path.clone()] } else { [path.clone()] }, args, input, extra, mut ran) }
     }
     ran
 }
 
-priv fn launch(repo: git.Repo, title: str, lead: Vec<str>, args: Vec<str>, input: str, extra: Vec<str>, mut ran: bgit.receive.Ran) needs { std.sys.Clock, std.sys.Process } {
+priv fn launch(repo: git.Repo, live: u8, title: str, lead: Vec<str>, args: Vec<str>, input: str, extra: Vec<str>, mut ran: bgit.receive.Ran) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     ran.present = true
     let cmd = std.sys.command("/usr/bin/env")
     cmd.args.push("GIT_DIR=.")
     for one in extra { cmd.args.push(one.clone()) }
-    cmd.args.push("/bin/sh")
     for one in lead { cmd.args.push(one.clone()) }
     for one in args { cmd.args.push(one.clone()) }
     cmd.cwd = repo.common_dir.clone()
+    let aside = live == bgit.receive.ASIDE
     let ended: Option<std.sys.Exit> = try {
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: aside, reset_sigpipe: true })?
         child.write_all(std.bytes.of_str(input)) ?? ()
         child.close_stdin()
-        let until = std.sys.Clock.now() + HOOK_MS * 1_000_000
+        let until = if aside { std.sys.Clock.now() + HOOK_MS * 1_000_000 } else { std.u64.MAX }
         let some = std.bytes.Bytes.new()
         let late = false
         while true {
             some.clear()
+            if !aside {
+                let n: Option<u64> = try child.read_stdout_some(mut some)
+                if (n ?? 0) == 0 { break }
+                bgit.receive.spoken(live, some.view_of())
+                continue
+            }
             let now = std.sys.Clock.now()
             if now >= until {
                 late = true
@@ -267,7 +275,7 @@ priv fn reply(req: http.Request, meta: http.RequestMeta) -> http.Outcome needs {
             let rules = bgit.rules.read(repo, House.world())?
             if !(if service == bgit.upload.FETCH { rules.fetches } else { rules.pushes }) { fail bgit.Refusal { code: "forbidden", message: "service not enabled: '$service'" } }
             if service == bgit.upload.PUSH && !rules.closed.is_empty() { fail bgit.Refusal { code: "unsupported", message: rules.closed.clone() } }
-            bgit.upload.advertise(repo, rules, service, version, bgit.mark.run().replace("+", "-"))?
+            bgit.upload.advertise(repo, rules, service, bgit.upload.Greeting { version, session: bgit.mark.run().replace("+", "-"), web: true, once: true })?
         } catch {
             git.Error.NotARepo => {
                 if service == bgit.upload.FETCH { fail bgit.Refusal { code: "not-found", message: "there is no $name here yet; send to it first" } }
