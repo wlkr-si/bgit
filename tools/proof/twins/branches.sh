@@ -202,3 +202,12 @@ $G branch -D mid
 
 === check delete-removes-history state 
 seed; git branch a; $G branch -d a; git reflog exists refs/heads/a; echo $?
+
+=== check sorted-and-in-columns
+seed; i=0; for b in c a b dd eee; do i=$((i+1)); git switch -q main; git switch -qc $b; GIT_COMMITTER_DATE="170000010$i +0000" GIT_AUTHOR_DATE="17000009$((9-i))0 +0000" git commit -q --allow-empty -m $b; git branch $b-2; git update-ref refs/remotes/origin/$b HEAD~1; done
+for s in committerdate -committerdate authordate -authordate creatordate -creatordate -refname; do $G branch -a --sort=$s; done; git switch -q --detach; git config branch.sort -committerdate; $G branch -a
+for w in 13 14 15 21 22 28 29 40 80; do echo "== $w"; COLUMNS=$w $G -c column.ui=always branch -a | sed 's/$/|/'; done; $G branch --column; $G -c column.ui=always -c column.branch=plain branch; $G -c column.ui=auto branch; $G branch --column=never
+
+=== check edit-description state
+seed; git branch q; export GIT_EDITOR='sh -c "cat \$1; echo hello > \$1; echo two >> \$1" x'
+$G branch --edit-description; $G branch --edit-description; $G branch --edit-description q; GIT_EDITOR='sh -c ": > \$1" x' $G branch --edit-description; $G branch --edit-description nope 2>&1; echo rc=$?; git switch -q --detach; $G branch --edit-description 2>&1; echo rc=$?; cat .git/config

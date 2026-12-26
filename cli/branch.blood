@@ -115,15 +115,60 @@ priv fn Sift.keeps(s: Sift, mut h: bgit.history.History, v: bgit.vault.Vault, mu
     true
 }
 
-priv fn in_columns(set: str, tty: bool) -> bool {
+priv fn in_columns(set: str, asked: Option<str>, tty: bool) -> bool fails { bgit.Refusal } {
     let when = ""
     let shaped = false
-    for text in [bgit.config.get(set, "column", "ui") ?? "", bgit.config.get(set, "column", "branch") ?? ""] {
+    let plain = false
+    let texts: Vec<str> = []
+    for l in bgit.config.entries(set) { if l.section == "column" && (l.key == "ui" || l.key == "branch") { texts.push(l.value.clone()) } }
+    if asked is .Some(own) { texts.push(if own.is_empty() { "always" } else { own.clone() }) }
+    for text in texts {
         for word in std.text.lower(text).replace(",", " ").split(" ") {
-            if word == "always" || word == "never" || word == "auto" { when = word.clone() } else if bgit.config.truth(word) is .Some(on) && !word.is_empty() { when = if on { "auto" } else { "never" } } else if !word.is_empty() { shaped = true }
+            if word.is_empty() || word == "nodense" { continue }
+            if word == "row" || word == "dense" { fail bgit.Refusal { code: "unsupported", message: "columns are asked for with $word, which bgit does not draw; use git for this one" } }
+            if word == "always" || word == "never" || word == "auto" { when = word.clone() } else if bgit.config.truth(word) is .Some(on) { when = if on { "auto" } else { "never" } } else {
+                plain = word == "plain"
+                shaped = true
+            }
         }
     }
-    when == "always" || (when == "auto" && tty) || (when.is_empty() && shaped)
+    !plain && (when == "always" || (when == "auto" && tty) || (when.is_empty() && shaped))
+}
+
+priv fn wide_as(line: str) -> u64 {
+    let n: u64 = 0
+    let hidden = false
+    for c in line.chars() {
+        if c == 27 { hidden = true } else if hidden { hidden = c != 109 } else { n += 1 }
+    }
+    n
+}
+
+priv fn laid_out(text: str, room: u64) -> str {
+    let items = text.split("\n")
+    if items.len() > 0 && items[items.len() - 1].is_empty() { let _ = items.try_pop() }
+    let cell: u64 = 1
+    for one in items { cell = std.num.max(cell, wide_as(one) + 1) }
+    let across = std.num.max((std.num.max(room, 1) - 1) / cell, 1)
+    let down = (items.len() + across - 1) / across
+    let out = ""
+    for y in 0..down {
+        let i = y
+        while i < items.len() {
+            out.push(items[i])
+            if i + down < items.len() { for _ in wide_as(items[i])..cell { out.push(" ") } }
+            i += down
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn dated(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id, author: bool) -> i64 needs { std.sys.Fs } fails { bgit.Refusal } {
+    let c = bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)?
+    r.expect(v, c, bgit.vault.COMMIT)?
+    let p = bgit.pretty.parts(r.data)?
+    if author { p.author.when.time } else { p.committer.when.time }
 }
 
 priv fn unspoiled(repo: git.Repo) needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -150,9 +195,12 @@ priv fn list_all(at: bgit.cli.look.Where, v: bgit.vault.Vault, said: bgit.cli.wo
     }
     for one in said.flags { if one.0 == "--points-at" { sift.at.push(bgit.names.parse(repo, v, mut r, one.1)?) } }
     unspoiled(repo)?
-    if loud == 0 && !said.has("--no-column") && in_columns(at.set.text, tty) { fail bgit.Refusal { code: "unsupported", message: "column.branch or column.ui asks for columns, which bgit does not draw; use git for this one" } }
-    let sort = said.value("--sort") ?? "refname"
-    if !said.has("--sort") && bgit.config.get(at.set.text, "branch", "sort").is_some() { fail bgit.Refusal { code: "unsupported", message: "branch.sort is set, which bgit does not follow; use git for this one" } }
+    if loud > 0 && said.has("--column") { fail bgit.cli.switch.fatal("options '--column' and '--verbose' cannot be used together") }
+    let spread = loud == 0 && !said.has("--no-column") && in_columns(at.set.text, said.value("--column"), tty)?
+    let sort = said.value("--sort") ?? (bgit.config.get(at.set.text, "branch", "sort") ?? "refname")
+    let back = sort.starts_with("-")
+    let by = if back { sort[1..sort.len()].clone() } else { sort.clone() }
+    if !["refname", "committerdate", "authordate", "creatordate"].any({ one => one == by }) { fail bgit.Refusal { code: "unsupported", message: "bgit does not sort branches by $by; use git for this one" } }
     let list: Vec<(str, bgit.Id, u8)> = []
     if current.is_none() && !far && bgit.names.read(repo, "HEAD")? is .Some(id) { list.push((headless(repo, v, id)?, id, 2)) }
     if !far { for f in bgit.names.all(repo, "refs/heads/")? { list.push((f.name[11..f.name.len()].clone(), f.id, 0)) } }
@@ -166,7 +214,18 @@ priv fn list_all(at: bgit.cli.look.Where, v: bgit.vault.Vault, said: bgit.cli.wo
         if sift.keeps(mut h, v, mut r, plain, one.1)? { kept.push(one.clone()) }
     }
     list = move kept
-    if sort == "-refname" { list.reverse() }
+    let first: Vec<(str, bgit.Id, u8)> = []
+    if list.len() > 0 && list[0].2 == 2 {
+        first.push(list[0].clone())
+        list = list.slice(1, list.len())
+    }
+    if by != "refname" {
+        let times: Map<bgit.Id, i64> = Map.new()
+        for one in list { if !times.contains(one.1) { times.insert(one.1, dated(v, mut r, one.1, by == "authordate")?) } }
+        list.sort_by { a, b => if back { (times.lookup(b.1) ?? 0).cmp(times.lookup(a.1) ?? 0) } else { (times.lookup(a.1) ?? 0).cmp(times.lookup(b.1) ?? 0) } }
+    } else if back { list.reverse() }
+    for one in list { first.push(one.clone()) }
+    list = move first
     let digits: u64 = if said.has("--no-abbrev") { 40 } else { bgit.count(said.value("--abbrev") ?? "", 0) }
     let wide: u64 = 0
     for one in list { wide = std.num.max(wide, one.0.len()) }
@@ -203,6 +262,7 @@ priv fn list_all(at: bgit.cli.look.Where, v: bgit.vault.Vault, said: bgit.cli.wo
         }
         out.push('\n')
     }
+    if spread { out = std.bytes.of_str(laid_out(std.text.from_utf8_lossy(out), if bgit.count(std.sys.Env.var("COLUMNS") ?? "", 0) > 0 { bgit.count(std.sys.Env.var("COLUMNS") ?? "", 0) } else { at.wide })) }
     bgit.out.put(out)?
 }
 
@@ -377,7 +437,7 @@ pub fn run(at: bgit.cli.look.Where, args: [str], tty: bool) -> u8 needs { std.sy
         let _ = bgit.config.land(l, bgit.config.drafted(l, [.Unset { head: "branch", sub: name.clone(), key: "remote" }, .Unset { head: "branch", sub: name, key: "merge" }])?)?
         return 0
     }
-    let listing = ["-r", "-a", "-v", "--list", "--merged", "--no-merged", "--contains", "--no-contains", "--points-at", "--sort"].any({ one => asked.has(one) })
+    let listing = ["-r", "-a", "-v", "--list", "--merged", "--no-merged", "--contains", "--no-contains", "--points-at", "--sort", "--column"].any({ one => asked.has(one) })
     if words.len() == 0 || listing {
         list_all(at, v, asked, tty)?
         return 0
