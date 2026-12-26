@@ -153,6 +153,7 @@ def scenario(name,base,out,tool):
         S['cmds']=[push]; return S
     if name.startswith('snapshot'):
         os.makedirs(base+'/srv'); repo(out+'/c'); git(out,'clone','-q','--bare','c',base+'/srv/s.git')
+        git(base+'/srv/s.git','config','receive.autogc','false')
         if name=='snapshot-again':
             mnt=os.path.dirname(base)+'/mnt'; os.rmdir(mnt); os.rename(base,mnt); run(mnt,B,'snapshot','--root',mnt+'/srv','--to',mnt+'/copy'); os.rename(mnt,base); os.mkdir(mnt)
         news(out+'/c','news',True); git(out+'/c','push','-q',base+'/srv/s.git','main')
