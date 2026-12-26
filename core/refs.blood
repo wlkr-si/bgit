@@ -8,14 +8,6 @@ pub fn is_kept(name: str) -> bool {
     true
 }
 
-pub fn valid(name: str) -> bool {
-    if name.len() > 180 || !name.starts_with("refs/") || !git.refs.is_safe_ref_name(name) || name.contains("@{") { return false }
-    let parts = name.split("/")
-    if parts.len() < 3 { return false }
-    for p in parts { if p.ends_with(".lock") { return false } }
-    true
-}
-
 pub fn sound(name: str) -> bool {
     if !git.refs.is_safe_ref_name(name) || name.contains("@{") || name.ends_with(".") { return false }
     for p in name.split("/") { if p.ends_with(".lock") { return false } }
@@ -555,6 +547,11 @@ pub fn read(repo: git.Repo, name: str) -> Option<git.Oid> needs { std.sys.Fs } f
 }
 
 pub fn pack_new(repo: git.Repo, news: Vec<(str, bgit.Id)>) needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    if !bgit.mark.Mark.mine(repo.common_dir) {
+        let all: Vec<Change> = []
+        for one in news { all.push(Change { name: one.0.clone(), old: .Some(.None), new: .Some(one.1) }) }
+        return reserve_with(repo, bgit.config.local(repo), "", all)?.land()?
+    }
     let seen = Listed { dirs: Set.new(), entries: Set.new() }
     for one in news { if !sound(one.0) || (std.os.target() is .MacOs && !spelled_in(repo, one.0, mut seen)?) { fail conflict("${one.0} cannot be kept on this disk") } }
     let shelf = guarded(shelf_of(repo), 1000)?
@@ -583,16 +580,6 @@ pub fn pack_new(repo: git.Repo, news: Vec<(str, bgit.Id)>) needs { std.sys.Fs, s
     landed(repo)?
 }
 
-pub struct Moved {
-    pub name: str
-    pub kept: Option<str>
-}
-
-pub struct Entry {
-    pub line: Vec<u8>
-    pub files: Vec<str>
-}
-
 priv const WAIT_MS: u64 = 30_000
 
 pub fn hold(repo: git.Repo) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
@@ -616,63 +603,13 @@ pub fn hold(repo: git.Repo) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock, bgit
     fd
 }
 
-pub fn begin(held: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } { let _ = std.sys.Fs.size(held)? }
-
 pub fn finish(held: std.os.Fd) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } { let _ = std.sys.Fs.size(held)? }
 
-pub fn lock_file(repo: git.Repo, held: std.os.Fd, path: str) -> str needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    raised(std.path.parent(path) ?? repo.common_dir.clone())?
-    let _ = std.sys.Fs.size(held)?
-    bgit.lock.take(path)?.at
-}
-
-pub fn seal(lock: str, path: str, bytes: [u8]) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
-    let l = bgit.lock.Lock { path: bgit.lock.followed(path), at: lock.clone() }
-    errdefer l.drop()
-    l.fill(bytes)?
-    l.land()?
-}
-
-pub fn unlock(held: std.os.Fd, lock: str) needs { std.sys.Fs, bgit.mark.Mark } {
-    let _ = std.sys.Fs.size(held) ?? 0
-    bgit.mark.Mark.drop(lock)
-}
-
-pub fn record(e: Entry, name: str) needs { std.sys.Fs } fails { bgit.Refusal } {
-    for path in e.files { try { append(path, e.line)? } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "the history of $name cannot be written (${kind.message()}), so it was not moved" } } }
-}
-
 priv fn id_of(oid: Option<git.Oid>) -> Option<bgit.Id> { if oid is .Some(o) { .Some(bgit.Id.of(o)) } else { .None } }
-
-pub fn put_logged(repo: git.Repo, held: std.os.Fd, name: str, old: Option<git.Oid>, new: git.Oid, move e: Entry) needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let _ = std.sys.Fs.size(held)?
-    let r = reserve_with(repo, bgit.config.local(repo), "", [Change { name: name.clone(), old: .Some(id_of(old)), new: .Some(bgit.Id.of(new)) }])?
-    errdefer r.drop()
-    record(e, name)?
-    r.land()?
-}
 
 pub fn put(repo: git.Repo, held: std.os.Fd, name: str, old: Option<git.Oid>, new: Option<git.Oid>) needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let _ = std.sys.Fs.size(held)?
     reserve_with(repo, bgit.config.local(repo), "", [Change { name: name.clone(), old: .Some(id_of(old)), new: id_of(new), itself: new.is_none() }])?.land()?
-}
-
-pub fn drop_many(repo: git.Repo, held: std.os.Fd, gone: Vec<(str, git.Oid)>) needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let _ = std.sys.Fs.size(held)?
-    let from: u64 = 0
-    while from < gone.len() {
-        let some: Vec<Change> = []
-        for k in from..std.num.min(from + 500, gone.len()) { some.push(Change { name: gone[k].0.clone(), old: .Some(.Some(bgit.Id.of(gone[k].1))), itself: true }) }
-        reserve_with(repo, bgit.config.local(repo), "", some)?.land()?
-        from += 500
-    }
-}
-
-pub fn add_packed(repo: git.Repo, held: std.os.Fd, news: Vec<(str, git.Oid)>) needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    let _ = std.sys.Fs.size(held)?
-    let all: Vec<(str, bgit.Id)> = []
-    for one in news { all.push((one.0.clone(), bgit.Id.of(one.1))) }
-    pack_new(repo, all)?
 }
 
 pub fn sync_tree(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -691,22 +628,4 @@ priv fn keep(repo: git.Repo, held: std.os.Fd, name: str, oid: git.Oid) -> str ne
     let kept = kept_as(name, oid)
     if read(repo, kept)? is .None { put(repo, held, kept, .None, .Some(oid))? }
     kept
-}
-
-pub fn change_roomed(
-    repo: git.Repo, mut store: git.object.Store, held: std.os.Fd, name: str, old: Option<git.Oid>, new: Option<git.Oid>,
-) -> Moved needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let now = read(repo, name)?
-    if now != old { fail conflict("$name changed since you last looked") }
-    if now == new { return Moved { name: name.clone(), kept: .None } }
-    let kept: Option<str> = .None
-    if now is .Some(was) {
-        let follows = false
-        if new is .Some(to) && store.read_header(to)?.kind is .Commit && store.read_header(was)?.kind is .Commit {
-            follows = bgit.graph.reaches(mut store, to, was)?
-        }
-        if !follows { kept = .Some(keep(repo, held, name, was)?) }
-    }
-    put(repo, held, name, old, new)?
-    Moved { name: name.clone(), kept }
 }

@@ -129,23 +129,6 @@ pub struct Checked {
     priv kept: Vec<bgit.look.Fresh>
 }
 
-pub fn check(repo: git.Repo, pack: [u8]) -> Checked needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let n = bgit.pack.count(pack)?
-    let links = bgit.look.Links.new(if n <= LOOSE_MOST { LOOSE_BYTES } else { 0 })
-    let entries = bgit.pack.scan(pack, mut links)?
-    let store = git.object.Store.open(repo)?
-    for need in links.need.keys_view() {
-        let .Some(want) = links.need.lookup(need) else { continue }
-        let got = if links.have.lookup(need) is .Some(k) { k } else {
-            if !store.exists(need) { fail bgit.Refusal { code: "incomplete", message: "the bundle leaves out ${need.short_hex(12)}, which it needs" } }
-            store.read_header(need)?.kind
-        }
-        if got != want { fail bgit.Refusal { code: "bad-object", message: "${need.short_hex(12)} is not the kind of piece it is used as" } }
-    }
-    let bgit.look.Links { have: _, need: _, kept, room: _ } = move links
-    Checked { count: n, entries, kept }
-}
-
 pub fn keep(repo: git.Repo, pack: [u8], c: Checked) needs { std.sys.Fs, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     if c.count == 0 { return }
     if c.count <= LOOSE_MOST && c.kept.len() == c.count {
@@ -173,72 +156,6 @@ priv fn find(spots: Vec<Spot>, at: u64) -> Option<u64> {
         if spots[mid].at < at { lo = mid + 1 } else { hi = mid }
     }
     .None
-}
-
-pub fn bundle(
-    repo: git.Repo, wanted: Vec<git.Oid>, level: u8,
-) -> bgit.pack.Builder needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let b = bgit.pack.Builder.new(level)
-    let going: Set<git.Oid> = Set.with_capacity(wanted.len())
-    for w in wanted { let _ = going.insert(w) }
-    let done: Set<git.Oid> = Set.new()
-    let dir = repo.packs_dir()
-    let names: Vec<std.sys.DirEntry> = if wanted.len() >= 16 { std.sys.Fs.list(dir) ?? [] } else { [] }
-    for f in names {
-        if !f.name.ends_with(".idx") { continue }
-        let stem = "${dir}/${f.name[0..f.name.len() - 4]}"
-        if !std.sys.Fs.exists("${stem}.pack")? { continue }
-        let listed = std.sys.Fs.read("${stem}.idx")?
-        if listed.len() < 1032 || std.bytes.load_u32_be(listed, 0) != 0xFF74_4F63 { continue }
-        let ix = git.pack.parse_idx_options(.Sha1, listed.clone(), false)?
-        let hits: Vec<Spot> = []
-        for w in wanted {
-            if done.contains(w) { continue }
-            if ix.find(w) is .Some(at) { hits.push(Spot { at, oid: w, n: 0 }) }
-        }
-        if hits.len() < 16 { continue }
-        let spots: Vec<Spot> = Vec.with_capacity(ix.len())
-        for i in 0..ix.len() {
-            let .Some(oid) = ix.oid_at(i) else { continue }
-            if ix.find(oid) is .Some(at) { spots.push(Spot { at, oid, n: i }) }
-        }
-        spots.sort_by { a, b => a.at.cmp(b.at) }
-        hits.sort_by { a, b => a.at.cmp(b.at) }
-        let raw = std.sys.Fs.read("${stem}.pack")?
-        if raw.len() < 32 { continue }
-        let limit = raw.len() - 20
-        for h in hits {
-            let .Some(i) = find(spots, h.at) else { continue }
-            let end = if i + 1 < spots.len() { spots[i + 1].at } else { limit }
-            let sum = 1032 + ix.len() * 20 + spots[i].n * 4
-            if sum + 4 > listed.len() || bgit.crc.of(raw.view_of()[h.at..end]) != std.bytes.load_u32_be(listed, sum) { continue }
-            let head = bgit.pack.head(raw, h.at, end)?
-            let base: Option<git.Oid> = if head.code == 6 {
-                if find(spots, head.base) is .Some(j) { .Some(spots[j].oid) } else { .None }
-            } else { head.name }
-            if head.code >= 6 {
-                let .Some(from) = base else { continue }
-                if !going.contains(from) { continue }
-            }
-            b.relay(h.oid, head, base, raw.view_of()[head.body..end])
-            let _ = done.insert(h.oid)
-        }
-    }
-    let v = bgit.vault.open(repo.objects_dir())?
-    defer bgit.vault.close(move v)
-    let r = bgit.vault.Reader.new()
-    for w in wanted {
-        if !done.insert(w) { continue }
-        let kind = r.load(v, bgit.Id.of(w))?
-        b.add(w, match kind {
-            bgit.vault.COMMIT => .Commit,
-            bgit.vault.TREE => .Tree,
-            bgit.vault.TAG => .Tag,
-            _ => .Blob,
-        }, r.data)
-    }
-    let _ = b.finish()
-    b
 }
 
 priv fn listing(data: [u8]) -> Vec<(u32, str, bgit.Id)> {

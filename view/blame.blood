@@ -1,4 +1,4 @@
-namespace bgit.cli.blame
+namespace bgit.view.blame
 
 priv struct Ask {
     long: bool
@@ -23,6 +23,8 @@ priv struct Credit {
     committed: bgit.when.Moment
     subject: Vec<u8>
     edge: bool
+    far: Vec<u8> = []
+    far_too: Vec<u8> = []
     before: Option<bgit.Id>
 }
 
@@ -33,7 +35,7 @@ priv fn named(name: str) -> u8 fails { bgit.Refusal } {
     way
 }
 
-priv fn read(said: bgit.cli.words.Read, text: str) -> Ask fails { bgit.Refusal } {
+priv fn read(said: bgit.view.words.Read, text: str) -> Ask fails { bgit.Refusal } {
     let way = bgit.lines.way_of(bgit.config.get(text, "diff", "algorithm") ?? "") ?? bgit.lines.MYERS
     if said.has("--minimal") {
         if way != bgit.lines.MYERS && way != bgit.lines.MINIMAL { fail bad("bgit blame does not know --minimal together with patience or histogram; use git for this one") }
@@ -80,11 +82,14 @@ priv fn range(text: str, lines: u64) -> (u64, u64) fails { bgit.Refusal } {
     (from - 1, std.num.min(to, lines))
 }
 
+priv fn zone_of(raw: [u8], p: bgit.pretty.Person) -> Vec<u8> { if p.dated { kept(raw[p.far.a..p.far.b]) } else { kept("(unknown)") } }
+
 priv fn credit(h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, people: bgit.mailmap.Mailmap, n: u32, root: bool) -> Credit needs { std.sys.Fs } fails { bgit.Refusal } {
     h.read(v, mut r, n)?
     let raw = r.data.clone()
     let p = bgit.pretty.parts(raw)?
     if bgit.pretty.unreadable(p, raw) { fail bgit.Refusal { code: "unsupported", message: "${h.id(v, n).hex()} is written in an encoding bgit does not read; use git for this one" } }
+    if p.author.late || p.committer.late { fail bgit.Refusal { code: "unsupported", message: "${h.id(v, n).hex()} has a date too large to hold, where git blame stops or shows another; use git for this one" } }
     if bgit.when.impossible(p.author.when, .Iso) { fail bgit.Refusal { code: "unsupported", message: "${h.id(v, n).hex()} has a date from before 1970 in its own time zone, where git stops" } }
     if p.latin != 0 {
         raw = bgit.pretty.from_latin(raw, p.latin)
@@ -117,7 +122,7 @@ priv fn credit(h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.R
     if line.len() == 0 { line.push_str("(${id.hex()})") }
     Credit {
         id, name, mail, when: p.author.when, committer: who, committer_mail: where_to, committed: p.committer.when, subject: line,
-        edge: !root && h.parents(n) == 0, before: .None,
+        edge: !root && h.parents(n) == 0, before: .None, far: zone_of(raw, p.author), far_too: zone_of(raw, p.committer),
     }
 }
 
@@ -167,8 +172,29 @@ priv fn had_returns(v: bgit.vault.Vault, repo: git.Repo, path: str) -> bool need
     std.bytes.find(r.data, 0, r.data.len(), "\r\n") < r.data.len()
 }
 
-pub fn run(at: bgit.cli.look.Where, said: bgit.cli.words.Read) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+priv fn part(mut out: Vec<u8>) needs { std.sys.Stdio } fails { bgit.Refusal } {
+    if out.len() < 4096 { return }
+    bgit.out.put(out)?
+    out.clear()
+}
+
+priv fn placed(repo: git.Repo, file: str) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    if !file.starts_with("/") { return bgit.view.look.clean(repo.prefix, file) }
+    let whole = std.path.normalize(file)
+    if repo.root.is_empty() || !whole.starts_with("${repo.root}/") {
+        let name = std.path.parent(whole) ?? "/"
+        let folder = std.path.resolve(name) catch { std.sys.IoError { .. } => name.clone() }
+        if repo.root.is_empty() || !"$folder/".starts_with("${repo.root}/") { fail bad("$file is outside this repository") }
+        let cut = whole.len()
+        while cut > 0 && whole.byte(cut - 1) != '/' { cut -= 1 }
+        whole = "$folder/${whole[cut..whole.len()]}"
+    }
+    whole[repo.root.len() + 1..whole.len()].clone()
+}
+
+pub fn run(at: bgit.view.look.Where, said: bgit.view.words.Read) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let a = read(said, at.set.text)?
+    bgit.shape.sound(at.repo.objects_dir(), at.set.text)?
     let v = bgit.vault.open(at.repo.objects_dir())?
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
@@ -184,18 +210,20 @@ pub fn run(at: bgit.cli.look.Where, said: bgit.cli.words.Read) -> u8 needs { std
         file = said.words[0].clone()
     } else {
         let last = said.words[1].clone()
-        let swapped = bgit.cli.look.known(at.repo, v, mut r, last)?
+        let swapped = bgit.view.look.known(at.repo, v, mut r, last)?
         file = if swapped { said.words[0].clone() } else { last.clone() }
         rev = if swapped { last.clone() } else { said.words[0].clone() }
-        if !swapped { bgit.cli.look.unclear(last)? }
+        if !swapped { bgit.view.look.unclear(last)? }
     }
     if rev.is_empty() && at.repo.root.is_empty() && !bgit.config.yes(at.set.text, "core", "bare", false) { fail bgit.Refusal { code: "unsupported", message: "there is no folder of files here, as inside .git or with only GIT_DIR set; name a version, or run this among the files" } }
-    if !rev.is_empty() && !rev.contains("..") { bgit.cli.look.sure(at.repo, v, rev)? }
-    let path = bgit.cli.look.clean(at.repo.prefix, file)
-    let id = bgit.cli.look.version(at.repo, v, mut r, if rev.is_empty() { "HEAD" } else { rev })?
+    if !rev.is_empty() && !rev.contains("..") { bgit.view.look.sure(at.repo, v, rev)? }
+    let path = placed(at.repo, file)?
+    let id = bgit.view.look.version(at.repo, v, mut r, if rev.is_empty() { "HEAD" } else { rev })?
     let n = h.number(v, bgit.names.peel(v, mut r, id, bgit.vault.COMMIT)?)
     h.load(v, mut r, n)?
     let fresh = rev.is_empty() && !at.repo.root.is_empty()
+    if fresh && bgit.blame.sort_at(h, v, mut r, n, path)? == 4 { fail bgit.Refusal { code: "not-found", message: "'$path' is a folder in HEAD" } }
+    if fresh { let _ = bgit.index.read(at.repo.git_dir)? }
     let origin = path.clone()
     if fresh && bgit.blame.sort_at(h, v, mut r, n, path)? == 0 { origin = came_from(v, mut r, at.repo, h.tree(n), path)? }
     let saved: Vec<u8> = []
@@ -207,14 +235,19 @@ pub fn run(at: bgit.cli.look.Where, said: bgit.cli.words.Read) -> u8 needs { std
     }
     let text: Vec<u8> = saved.clone()
     let sort: u32 = 8
-    let attrs = bgit.attrs.Attrs.under(at.repo.root, bgit.attrs.habits(at.repo))
+    let habits = bgit.attrs.habits(at.repo)
+    habits.careful = true
+    let attrs = bgit.attrs.Attrs.under(at.repo.root, habits)
+    bgit.view.look.steady(at.repo, habits)?
     let kind = attrs.of(path)
+    if kind.odd { fail bgit.attrs.oddly(path) }
     if kind.outside { fail bgit.Refusal { code: "unsupported", message: "$path has a diff driver that changes what is shown, which bgit does not run; use git blame" } }
     if fresh {
         text.clear()
         let full = "${at.repo.root}/$path"
         let link = try { std.sys.Fs.lstat(full)?.kind is .Symlink } catch { std.sys.IoError { .. } => fail bgit.Refusal { code: "not-found", message: "there is no file '$path'" } }
         sort = if link { 10 } else { 8 }
+        if !link && kind.coded { fail bgit.Refusal { code: "unsupported", message: "$path is kept in another encoding, which bgit does not turn over; use git blame" } }
         bgit.disk.read(mut text, full, link)?
         if !link && !text.view_of().eq(saved) {
             if kind.filter || kind.coded { fail bgit.Refusal { code: "unsupported", message: "$path goes through a Git filter or re-encoding, which bgit does not run; use git blame" } }
@@ -259,8 +292,8 @@ pub fn run(at: bgit.cli.look.Where, said: bgit.cli.words.Read) -> u8 needs { std
     let long_name: u64 = 0
     let moved = a.names
     let none = Credit {
-        id: bgit.NONE, name: kept("Not Committed Yet"), mail: kept("not.committed.yet"), when: bgit.when.Moment { time: bgit.cli.look.now(), zone: bgit.cli.look.zone() }, committer: kept("Not Committed Yet"),
-        committer_mail: kept("not.committed.yet"), committed: bgit.when.Moment { time: bgit.cli.look.now(), zone: bgit.cli.look.zone() }, subject: kept("Version of $file from $file"), edge: false, before: .None,
+        id: bgit.NONE, name: kept("Not Committed Yet"), mail: kept("not.committed.yet"), when: bgit.when.Moment { time: bgit.view.look.now(), zone: bgit.view.look.zone() }, committer: kept("Not Committed Yet"),
+        committer_mail: kept("not.committed.yet"), committed: bgit.when.Moment { time: bgit.view.look.now(), zone: bgit.view.look.zone() }, subject: kept("Version of $file from $file"), edge: false, before: .None,
     }
     for g in given {
         if g.path != path { moved = true }
@@ -280,7 +313,7 @@ pub fn run(at: bgit.cli.look.Where, said: bgit.cli.words.Read) -> u8 needs { std
     let edges = false
     credits.for_each { _k, c => if c.edge { edges = true } }
     let shown = if a.long { 40 } else { std.num.min(if edges { digits + 1 } else { digits }, 40) }
-    let out: Vec<u8> = Vec.with_capacity(text.len() * 3)
+    let out: Vec<u8> = Vec.with_capacity(8192)
     let told: Set<u32> = Set.new()
     for g in given {
         let c: Credit = if g.commit is .Some(k) { credits.lookup(k) ?? none.clone() } else { none.clone() }
@@ -303,13 +336,13 @@ pub fn run(at: bgit.cli.look.Where, said: bgit.cli.words.Read) -> u8 needs { std
                     out.push_str("\nauthor-mail <")
                     out.push_bytes(c.mail)
                     out.push_str(">\nauthor-time ${c.when.time}\nauthor-tz ")
-                    bgit.when.zone_text(mut out, c.when.zone)
+                    if c.far.len() > 0 { out.push_bytes(c.far) } else { bgit.when.zone_text(mut out, c.when.zone) }
                     out.push_str("\ncommitter ")
                     out.push_bytes(c.committer)
                     out.push_str("\ncommitter-mail <")
                     out.push_bytes(c.committer_mail)
                     out.push_str(">\ncommitter-time ${c.committed.time}\ncommitter-tz ")
-                    bgit.when.zone_text(mut out, c.committed.zone)
+                    if c.far_too.len() > 0 { out.push_bytes(c.far_too) } else { bgit.when.zone_text(mut out, c.committed.zone) }
                     out.push_str("\nsummary ")
                     out.push_bytes(c.subject)
                     out.push('\n')
@@ -327,6 +360,7 @@ pub fn run(at: bgit.cli.look.Where, said: bgit.cli.words.Read) -> u8 needs { std
                 let row = text.view_range(starts[g.seg.line + i].to_u64(), starts[g.seg.line + i + 1].to_u64())
                 out.push_bytes(row)
                 if row.len() == 0 || row[row.len() - 1] != '\n' { out.push('\n') }
+                part(mut out)?
             }
             continue
         }
@@ -365,8 +399,9 @@ pub fn run(at: bgit.cli.look.Where, said: bgit.cli.words.Read) -> u8 needs { std
             let row = text.view_range(starts[k - 1].to_u64(), starts[k].to_u64())
             out.push_bytes(row)
             if row.len() == 0 || row[row.len() - 1] != '\n' { out.push('\n') }
+            part(mut out)?
         }
     }
-    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    bgit.out.put(out)?
     0
 }

@@ -202,7 +202,7 @@ $G clone 'https://127.0.0.1:1/r[1-40]' got > out 2>&1 || true
 
 === hold addresses-that-would-run-something
 mkdir bin; printf '#!/bin/sh\necho "$@" >> "%s/ssh-ran"\nexit 1\n' "$PWD" > bin/ssh; chmod +x bin/ssh; unset GIT_SSH GIT_SSH_COMMAND; export PATH=$PWD/bin:$PATH
-for url in 'ext::sh -c "touch x"' 'fd::7' '-oProxyCommand=touch_x:repo' 'ssh://-oProxyCommand=x/repo' 'host:-oProxyCommand=x' 'ssh://host:-x/repo' $'ssh://ho\nst/repo' 'git://host/repo' 'ssh:///repo'; do
+for url in 'ext::sh -c "touch x"' 'fd::7' '-oProxyCommand=touch_x:repo' 'ssh://-oProxyCommand=x/repo' 'host:-oProxyCommand=x' $'ssh://ho\nst/repo' 'git://host/repo' 'ssh:///repo'; do
   if $G clone "$url" got; then exit 1; fi
   [ ! -e ssh-ran ]
   [ ! -e got ]

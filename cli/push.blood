@@ -1,0 +1,1044 @@
+namespace bgit.cli.push
+
+priv const WAITING: u8 = 0
+priv const SAME: u8 = 1
+priv const BEHIND: u8 = 2
+priv const TAKEN: u8 = 3
+priv const UNSEEN: u8 = 4
+priv const FORCE: u8 = 5
+priv const STALE: u8 = 6
+priv const RENEWED: u8 = 7
+priv const NODELETE: u8 = 8
+priv const REFUSED: u8 = 9
+priv const SILENT: u8 = 10
+priv const TOGETHER: u8 = 11
+pub const GOOD: u8 = 12
+
+pub struct Note {
+    pub name: str
+    pub old: Option<bgit.Id>
+    pub new: Option<bgit.Id>
+    pub forced: bool
+}
+
+pub struct Aim {
+    pub name: str
+    pub old: bgit.Id
+    pub new: bgit.Id
+    pub from: str
+    pub set: bool
+    pub forced: bool
+    pub state: u8
+    pub why: str
+    pub over: bool
+    pub notes: Vec<Note>
+}
+
+pub struct Lease {
+    pub name: str
+    pub want: Option<bgit.Id>
+}
+
+pub struct Plan {
+    pub specs: Vec<bgit.refspec.Rule> = []
+    pub every: bool = false
+    pub mirror: bool = false
+    pub prune: bool = false
+    pub force: bool = false
+    pub follow: bool = false
+    pub track: bool = false
+    pub atomic: bool = false
+    pub dry: bool = false
+    pub quiet: bool = false
+    pub verbose: bool = false
+    pub very: bool = false
+    pub porcelain: bool = false
+    pub mute: bool = false
+    pub loud: bool = false
+    pub thin: bool = true
+    pub hook: bool = true
+    pub family: str = ""
+    pub program: str = ""
+    pub options: Vec<str> = []
+    pub leases: Vec<Lease> = []
+    pub lease_rest: bool = false
+    pub includes: bool = false
+    pub sign: str = "no"
+}
+
+pub struct Sent {
+    pub code: u8
+    pub aims: Vec<Aim>
+    pub words: Vec<u8>
+    pub stopped: bool
+}
+
+pub fn is_behind(a: Aim) -> bool { a.state == BEHIND || a.state == UNSEEN || a.state == STALE || a.state == RENEWED }
+
+pub fn no_reason(a: Aim) -> Option<str> { if a.state == REFUSED { .Some(a.why.clone()) } else { .None } }
+
+priv fn fatal(message: str) -> bgit.Refusal { bgit.cli.pipe.fatal(message) }
+
+priv fn no(message: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: message.clone() } }
+
+priv fn advised(settings: str, key: str) -> bool needs { std.sys.Env } { bgit.config.truth(std.sys.Env.var("GIT_ADVICE") ?? "1") != .Some(false) && bgit.config.yes(settings, "advice", key, true) }
+
+priv fn aim(name: str, old: bgit.Id) -> Aim { Aim { name: name.clone(), old, new: bgit.NONE, from: "", set: false, forced: false, state: WAITING, why: "", over: false, notes: [] } }
+
+priv fn settled(repo: git.Repo, name: str) -> str needs { std.sys.Fs } {
+    let at = name.clone()
+    for _ in 0u64..5u64 {
+        let told = bgit.disk.maybe("${if at == "HEAD" { repo.git_dir } else { repo.common_dir }}/$at") ?? ""
+        if !told.starts_with("ref: ") { break }
+        at = told[5..told.len()].trim().clone()
+    }
+    at
+}
+
+priv fn unclear(settings: str, src: str, dst: str, kind: u8) needs { std.sys.Env, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: The destination you provided is not a full refname (i.e.,\nstarting with \"refs/\"). We tried to guess what you meant by:\n\n- Looking for a ref that matches '$dst' on the remote side.\n- Checking if the <src> being pushed ('$src')\n  is a ref in \"refs/{heads,tags}/\". If so we add a corresponding\n  refs/{heads,tags}/ prefix on the remote side.\n\nNeither worked, so we gave up. You must fully qualify the ref.")
+    if !advised(settings, "pushunqualifiedrefname") { return }
+    let say = match kind {
+        bgit.vault.COMMIT => ("commit", "create a new branch", "heads"),
+        bgit.vault.TAG => ("tag", "create a new tag", "tags"),
+        bgit.vault.TREE => ("tree", "tag a new tree", "tags"),
+        _ => ("blob", "tag a new blob", "tags"),
+    }
+    bgit.cli.deal.hint(settings, "The <src> part of the refspec is a ${say.0} object.\nDid you mean to ${say.1} by pushing to\n'$src:refs/${say.2}/$dst'?")
+}
+
+priv struct Yard {
+    repo: git.Repo
+    settings: str
+    mine: Vec<bgit.names.Ref>
+    names: Vec<str>
+}
+
+priv fn explicit(y: Yard, v: bgit.vault.Vault, mut r: bgit.vault.Reader, spec: bgit.refspec.Rule, mut aims: Vec<Aim>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    let src = ""
+    let id = bgit.NONE
+    if !spec.from.is_empty() {
+        let h = bgit.refspec.hits(spec.from, y.names)
+        if h.many > 1 {
+            std.sys.Stdio.eprintln("error: src refspec ${spec.from} matches more than one")
+            return false
+        }
+        if h.many == 1 {
+            src = y.names[h.at].clone()
+            id = y.mine[h.at].id
+        } else {
+            let got: Option<bgit.Id> = try bgit.names.parse(y.repo, v, mut r, spec.from)
+            let .Some(one) = got else {
+                std.sys.Stdio.eprintln("error: src refspec ${spec.from} does not match any")
+                return false
+            }
+            src = spec.from.clone()
+            id = one
+        }
+    }
+    let dst = spec.to.clone()
+    if dst.is_empty() {
+        dst = settled(y.repo, src)
+        if dst != src && !dst.starts_with("refs/heads/") { fail fatal("$src cannot be resolved to branch") }
+        if src != "HEAD" && !y.names.contains(src) { fail fatal("$src cannot be resolved to branch") }
+    }
+    let there: Vec<str> = []
+    for a in aims { there.push(a.name.clone()) }
+    let h = bgit.refspec.hits(dst, there)
+    let k: u64 = 0
+    if h.many > 1 {
+        std.sys.Stdio.eprintln("error: dst refspec $dst matches more than one")
+        return false
+    }
+    if h.many == 1 { k = h.at } else {
+        let whole = ""
+        if dst.starts_with("refs/") { whole = dst.clone() } else if id.is_none() {
+            std.sys.Stdio.eprintln("error: unable to delete '$dst': remote ref does not exist")
+            return false
+        } else {
+            let real = settled(y.repo, src)
+            if real.starts_with("refs/heads/") { whole = "refs/heads/$dst" } else if real.starts_with("refs/tags/") { whole = "refs/tags/$dst" } else {
+                unclear(y.settings, src, dst, r.load(v, id)?)
+                return false
+            }
+        }
+        k = aims.len()
+        aims.push(aim(whole, bgit.NONE))
+    }
+    if aims[k].set {
+        std.sys.Stdio.eprintln("error: dst ref ${aims[k].name} receives from more than one src")
+        return false
+    }
+    aims[k].set = true
+    aims[k].new = id
+    aims[k].from = if id.is_none() { "(delete)" } else { src }
+    aims[k].forced = spec.forced
+    true
+}
+
+priv fn here(y: Yard, v: bgit.vault.Vault, mut r: bgit.vault.Reader, name: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    let h = bgit.refspec.hits(name, y.names)
+    if h.many == 1 { return true }
+    if (name.contains("^") || name.contains("~")) && y.names.any({ n => n.starts_with("refs/replace/") }) && std.sys.Env.var("GIT_NO_REPLACE_OBJECTS").is_none() { fail no("this repository has replaced versions (git replace), which bgit does not follow in $name; use git for this one") }
+    let got: Option<bgit.Id> = if h.many > 1 { .None } else { try bgit.names.parse(y.repo, v, mut r, name) }
+    if got.is_some() { return true }
+    std.sys.Stdio.eprintln("error: src refspec $name ${if h.many > 1 { "matches more than one" } else { "does not match any" }}")
+    false
+}
+
+priv struct Fit {
+    name: str
+    forced: bool
+    matching: bool
+}
+
+priv fn fit(specs: Vec<bgit.refspec.Rule>, name: str, mirror: bool, back: bool) -> Option<Fit> {
+    let plain: Option<bool> = .None
+    for s in specs {
+        if s.barred { continue }
+        if s.matching {
+            if plain.is_none() || s.forced { plain = .Some(s.forced) }
+            continue
+        }
+        if !s.glob { continue }
+        let to = if s.to.is_empty() { s.from.clone() } else { s.to.clone() }
+        let got = if back { bgit.refspec.swap(to, s.from, name) } else { bgit.refspec.swap(s.from, to, name) }
+        if got is .Some(one) { return .Some(Fit { name: one, forced: s.forced, matching: false }) }
+    }
+    let .Some(forced) = plain else { return .None }
+    if !mirror && !name.starts_with("refs/heads/") { return .None }
+    .Some(Fit { name: name.clone(), forced, matching: true })
+}
+
+priv fn spread(y: Yard, p: Plan, mut aims: Vec<Aim>) {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..aims.len() { at.insert(aims[i].name.clone(), i) }
+    for one in y.mine {
+        let .Some(f) = fit(p.specs, one.name, p.mirror, false) else { continue }
+        let k: u64 = 0
+        if at.lookup(f.name) is .Some(i) {
+            if aims[i].set { continue }
+            k = i
+        } else {
+            if f.matching && !(p.every || p.mirror) { continue }
+            k = aims.len()
+            at.insert(f.name.clone(), k)
+            aims.push(aim(f.name, bgit.NONE))
+        }
+        aims[k].set = true
+        aims[k].new = one.id
+        aims[k].from = one.name.clone()
+        aims[k].forced = f.forced
+    }
+}
+
+priv fn pruned(y: Yard, p: Plan, mut aims: Vec<Aim>) {
+    for i in 0..aims.len() {
+        if aims[i].set { continue }
+        let gone = p.mirror
+        if p.prune { if fit(p.specs, aims[i].name, p.mirror, true) is .Some(f) { if !y.names.contains(f.name) { gone = true } } }
+        if !gone { continue }
+        aims[i].set = true
+        aims[i].from = "(delete)"
+    }
+}
+
+priv fn with_tags(y: Yard, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut aims: Vec<Aim>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let h = bgit.history.History.new()
+    h.shallow(v, y.repo.common_dir)?
+    let tips: Vec<bgit.Id> = []
+    for a in aims {
+        let id = if a.set { a.new } else { a.old }
+        if id.is_none() || !v.has(id) { continue }
+        if bgit.names.tip(v, mut r, id, a.name)? is .Some(c) { if !tips.contains(c) { tips.push(c) } }
+    }
+    let there: Set<str> = Set.new()
+    for a in aims { let _ = there.insert(a.name.clone()) }
+    for t in y.mine {
+        if !t.name.starts_with("refs/tags/") || there.contains(t.name) || r.load(v, t.id)? != bgit.vault.TAG { continue }
+        let .Some(end) = bgit.names.tip(v, mut r, t.id, t.name)? else { continue }
+        for tip in tips {
+            if bgit.choose.reaches(mut h, v, mut r, tip, end)? {
+                aims.push(Aim { new: t.id, from: t.name.clone(), set: true, ..aim(t.name, bgit.NONE) })
+                break
+            }
+        }
+    }
+}
+
+priv fn leased(y: Yard, p: Plan, m: bgit.remote.Remote, v: bgit.vault.Vault, mut r: bgit.vault.Reader, a: Aim) -> Option<(bgit.Id, bool)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let track = p.lease_rest
+    for l in p.leases {
+        if bgit.refspec.rank(l.name, a.name) == 0 { continue }
+        if l.want is .Some(id) { return .Some((id, true)) }
+        track = true
+        break
+    }
+    if !track { return .None }
+    let to = bgit.refspec.placed(m.fetch, a.name) ?? ""
+    if to.is_empty() { return .Some((bgit.NONE, true)) }
+    let seen = bgit.names.read(y.repo, bgit.refspec.local(to))? ?? bgit.NONE
+    if !p.includes || seen.is_none() { return .Some((seen, true)) }
+    let past: Set<bgit.Id> = Set.new()
+    if bgit.names.read(y.repo, a.name)?.is_none() { return .Some((seen, false)) }
+    bgit.names.recorded(y.repo, a.name, mut past)
+    let h = bgit.history.History.new()
+    h.shallow(v, y.repo.common_dir)?
+    for id in past.items_view() {
+        if id == seen { return .Some((seen, true)) }
+        if id.is_none() || !v.has(id) || !v.has(seen) { continue }
+        let on: Option<bool> = try bgit.choose.reaches(mut h, v, mut r, id, seen)
+        if on == .Some(true) { return .Some((seen, true)) }
+    }
+    .Some((seen, false))
+}
+
+priv fn judged(y: Yard, p: Plan, m: bgit.remote.Remote, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut aims: Vec<Aim>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let h = bgit.history.History.new()
+    h.shallow(v, y.repo.common_dir)?
+    for i in 0..aims.len() {
+        let a = Aim { notes: [], ..aim(aims[i].name, aims[i].old) }
+        if !aims[i].set { continue }
+        a.new = aims[i].new
+        if !a.new.is_none() && a.old == a.new {
+            aims[i].state = SAME
+            continue
+        }
+        let force = p.force || aims[i].forced
+        let why = WAITING
+        if leased(y, p, m, v, mut r, a)? is .Some(want) { if want.0 != a.old { why = STALE } else if !want.1 { why = RENEWED } else { force = true } }
+        if why == WAITING && !a.new.is_none() && !a.old.is_none() {
+            if a.name.starts_with("refs/tags/") { why = TAKEN } else if !v.has(a.old) { why = UNSEEN } else {
+                let was = bgit.names.tip(v, mut r, a.old, a.name)?
+                let now = bgit.names.tip(v, mut r, a.new, a.name)?
+                if was is .Some(x) && now is .Some(z) { if !bgit.choose.reaches(mut h, v, mut r, z, x)? { why = BEHIND } } else { why = FORCE }
+            }
+        }
+        if !force { aims[i].state = why } else if why != WAITING { aims[i].over = true }
+    }
+}
+
+priv fn commands(o: bgit.fetch.Offer, p: Plan, aims: Vec<Aim>, cuts: Vec<bgit.Id>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for id in cuts { bgit.wire.push(mut out, "shallow ${id.hex()}") }
+    let first = true
+    for a in aims {
+        if !a.set || a.state != WAITING { continue }
+        let line: Vec<u8> = []
+        line.push_str("${a.old.hex()} ${a.new.hex()} ${a.name}")
+        if first {
+            line.push(0)
+            line.push_str(if o.has("report-status-v2") { " report-status-v2" } else { " report-status" })
+            if o.has("side-band-64k") { line.push_str(" side-band-64k") }
+            if o.has("quiet") && !p.loud { line.push_str(" quiet") }
+            if p.atomic { line.push_str(" atomic") }
+            if p.options.len() > 0 { line.push_str(" push-options") }
+            if o.value("object-format").is_some() { line.push_str(" object-format=sha1") }
+            line.push_str(" agent=bgit/${bgit.VERSION}")
+        }
+        first = false
+        bgit.wire.push(mut out, line)
+    }
+    bgit.wire.flush(mut out)
+    if p.options.len() > 0 {
+        for one in p.options { bgit.wire.push(mut out, one) }
+        bgit.wire.flush(mut out)
+    }
+    out
+}
+
+priv fn load(y: Yard, v: bgit.vault.Vault, mut r: bgit.vault.Reader, o: bgit.fetch.Offer, aims: Vec<Aim>, thin: bool, show: bool) -> bgit.bundle.Press needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let tips: Vec<bgit.Id> = []
+    for a in aims { if a.set && a.state == WAITING && !a.new.is_none() { tips.push(a.new) } }
+    if tips.len() == 0 { return bgit.bundle.press(v, [], thin) }
+    let there: Vec<bgit.Id> = []
+    for x in o.refs { there.push(x.1) }
+    for id in o.also { there.push(id) }
+    let h = bgit.history.History.new()
+    h.shallow(v, y.repo.common_dir)?
+    if o.cut.len() > 0 { h.cut(v, o.cut) }
+    let list: Result<Vec<bgit.bundle.Row>, bgit.Refusal> = try bgit.bundle.lacking(mut h, v, mut r, tips, there)
+    if list is .Ok(all) { return bgit.cli.pour.pressed(v, all.clone(), thin, show, bgit.receive.STRAIGHT) }
+    let ours: Set<bgit.Id> = Set.new()
+    for one in y.mine { let _ = ours.insert(one.id) }
+    let sure = there.filter { id => ours.contains(id) }
+    let again = bgit.history.History.new()
+    again.shallow(v, y.repo.common_dir)?
+    if o.cut.len() > 0 { again.cut(v, o.cut) }
+    bgit.cli.pour.pressed(v, bgit.bundle.lacking(mut again, v, mut r, tips, sure)?, thin, show, bgit.receive.STRAIGHT)
+}
+
+priv fn written(mut road: bgit.cli.pipe.Road, v: bgit.vault.Vault, mut p: bgit.bundle.Press, show: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let m = bgit.cli.meter.start("Writing objects", p.count)
+    let sent: u64 = 0
+    while p.next(v)? is .Some(some) {
+        let from: u64 = 0
+        let was = m.done
+        while from < some.len() {
+            let to = std.num.min(from + 262_144, some.len())
+            road.send(some.view_of()[from..to])
+            sent += to - from
+            let now = was + (p.done - was) * to / some.len()
+            from = to
+            if show && p.count > 0 { for n in m.done + 1..now + 1 { m.show(n, sent) } }
+        }
+    }
+    if !show { return }
+    if p.count > 0 {
+        m.weighed = true
+        m.end("done")
+    }
+    bgit.cli.pour.summed(p, bgit.receive.STRAIGHT)
+}
+
+priv fn report(mut road: bgit.cli.pipe.Road, banded: bool, mute: bool, mut words: Vec<u8>) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
+    let held: Vec<u8> = []
+    let plain: Vec<u8> = []
+    let voice = road.voice()?
+    let out: Vec<str> = []
+    if banded { road.aside() }
+    while true {
+        match road.line()? {
+            .Data { from, to } => {
+                if !banded {
+                    out.push(std.text.from_utf8_lossy(bgit.wire.chomp(road.buf.view_range(from, to))))
+                    continue
+                }
+                if from == to { continue }
+                let data = road.buf.view_range(from + 1, to)
+                match road.buf.byte(from) {
+                    1 => plain.push_bytes(data),
+                    2 => {
+                        words.push_bytes(data)
+                        let said = bgit.cli.deal.relayed(mut held, data, false, voice)
+                        if said.len() > 0 && !mute { std.sys.Stdio.write_err_bytes(said) ?? () }
+                    },
+                    _ => fail fatal("remote error: ${std.text.from_utf8_lossy(bgit.wire.clean(bgit.wire.chomp(data)))}"),
+                }
+            },
+            _ => break,
+        }
+    }
+    let said = bgit.cli.deal.relayed(mut held, [], true, voice)
+    if said.len() > 0 && !mute { std.sys.Stdio.write_err_bytes(said) ?? () }
+    let at: u64 = 0
+    while banded {
+        match bgit.wire.next(plain, mut at)? {
+            .Data { from, to } => {
+                road.tell("<", plain[from..to])
+                out.push(std.text.from_utf8_lossy(bgit.wire.chomp(plain[from..to])))
+            },
+            .End => break,
+            _ => road.tell("<", "0000"),
+        }
+    }
+    out
+}
+
+priv fn read_report(lines: Vec<str>, mut aims: Vec<Aim>) -> bool needs { std.sys.Stdio } {
+    let good = true
+    let last: Option<u64> = .None
+    let begun = false
+    let fresh = false
+    for a in mut aims { if a.set && a.state == WAITING { a.state = SILENT } }
+    for l in lines {
+        if !begun {
+            begun = true
+            if l.starts_with("unpack ") {
+                if l != "unpack ok" {
+                    std.sys.Stdio.eprintln("error: remote unpack failed: ${std.text.from_utf8_lossy(bgit.wire.clean(l[7..l.len()]))}")
+                    good = false
+                }
+                continue
+            }
+        }
+        let cut = l.find(" ") ?? l.len()
+        let word: str = l[0..cut].clone()
+        let rest: str = if cut < l.len() { l[cut + 1..l.len()].clone() } else { "" }
+        if word == "option" {
+            let .Some(i) = last else { continue }
+            let mid = rest.find(" ") ?? rest.len()
+            let key: str = rest[0..mid].clone()
+            let value: str = if mid < rest.len() { rest[mid + 1..rest.len()].clone() } else { "" }
+            if fresh { aims[i].notes.push(Note { name: "", old: .None, new: .None, forced: false }) }
+            fresh = false
+            let n = aims[i].notes.len() - 1
+            match key {
+                "refname" => aims[i].notes[n].name = value,
+                "old-oid" => aims[i].notes[n].old = bgit.Id.from_hex(value),
+                "new-oid" => aims[i].notes[n].new = bgit.Id.from_hex(value),
+                "forced-update" => aims[i].notes[n].forced = true,
+                _ => {},
+            }
+            continue
+        }
+        let end = if word == "ng" { rest.find(" ") ?? rest.len() } else { rest.len() }
+        let name: str = rest[0..end].clone()
+        last = .None
+        for i in 0..aims.len() { if aims[i].name == name && (aims[i].state == SILENT || aims[i].state == GOOD) { last = .Some(i) } }
+        let .Some(i) = last else {
+            if word == "ok" || word == "ng" { std.sys.Stdio.eprintln("warning: remote reported status on unexpected ref: ${std.text.from_utf8_lossy(bgit.wire.clean(name))}") }
+            continue
+        }
+        fresh = true
+        if word == "ok" { aims[i].state = GOOD } else if word == "ng" {
+            aims[i].state = REFUSED
+            aims[i].why = if end < rest.len() { rest[end + 1..rest.len()].clone() } else { "failed" }
+        }
+    }
+    good && !aims.any({ a => a.set && (a.state == REFUSED || a.state == SILENT) })
+}
+
+priv struct Told {
+    flag: str
+    summary: str
+    why: str
+}
+
+priv fn shortened(v: bgit.vault.Vault, id: bgit.Id) -> str needs { std.sys.Fs } { if v.has(id) { bgit.cli.fetch.short(v, id) } else { id.hex()[0..v.short()].clone() } }
+
+priv fn told(v: bgit.vault.Vault, a: Aim, n: Option<Note>) -> Told needs { std.sys.Fs } {
+    let old = if n is .Some(x) { x.old ?? a.old } else { a.old }
+    let new = if n is .Some(x) { x.new ?? a.new } else { a.new }
+    let name = if n is .Some(x) { if x.name.is_empty() { a.name.clone() } else { x.name.clone() } } else { a.name.clone() }
+    let over = if n is .Some(x) { x.forced || (a.over && x.old.is_none()) } else { a.over }
+    match a.state {
+        SAME => Told { flag: "=", summary: "[up to date]", why: "" },
+        BEHIND => Told { flag: "!", summary: "[rejected]", why: "non-fast-forward" },
+        TAKEN => Told { flag: "!", summary: "[rejected]", why: "already exists" },
+        UNSEEN => Told { flag: "!", summary: "[rejected]", why: "fetch first" },
+        FORCE => Told { flag: "!", summary: "[rejected]", why: "needs force" },
+        STALE => Told { flag: "!", summary: "[rejected]", why: "stale info" },
+        RENEWED => Told { flag: "!", summary: "[rejected]", why: "remote ref updated since checkout" },
+        NODELETE => Told { flag: "!", summary: "[rejected]", why: "remote does not support deleting refs" },
+        TOGETHER => Told { flag: "!", summary: "[rejected]", why: "atomic push failed" },
+        REFUSED => Told { flag: "!", summary: "[remote rejected]", why: a.why.clone() },
+        SILENT => Told { flag: "!", summary: "[remote failure]", why: "remote failed to report status" },
+        _ => {
+            if new.is_none() { return Told { flag: "-", summary: "[deleted]", why: "" } }
+            if old.is_none() { return Told { flag: "*", summary: if name.starts_with("refs/tags/") { "[new tag]" } else if name.starts_with("refs/heads/") { "[new branch]" } else { "[new reference]" }, why: "" } }
+            if over { Told { flag: "+", summary: "${shortened(v, old)}...${shortened(v, new)}", why: "forced update" } } else { Told { flag: " ", summary: "${shortened(v, old)}..${shortened(v, new)}", why: "" } }
+        },
+    }
+}
+
+priv fn table(settings: str, v: bgit.vault.Vault, p: Plan, url: str, aims: Vec<Aim>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    let wide = v.short()
+    for a in aims { for id in [a.old, a.new] { if !id.is_none() && v.has(id) { wide = std.num.max(wide, v.digits(id, v.short())) } } }
+    wide = 2 * wide + 3
+    let red = bgit.cli.deal.paint(settings, "transport", "rejected", "red")
+    let out = ""
+    for turn in 0u64..3u64 {
+        for a in aims {
+            if !a.set { continue }
+            let now: u64 = if a.state == SAME { 0 } else if a.state == GOOD { 1 } else { 2 }
+            if now != turn || (turn == 0 && !p.verbose && !p.porcelain) { continue }
+            let rounds = if a.state == GOOD && a.notes.len() > 0 { a.notes.len() } else { 1u64 }
+            for k in 0..rounds {
+                let n: Option<Note> = if a.state == GOOD && a.notes.len() > 0 { .Some(Note { name: a.notes[k].name.clone(), old: a.notes[k].old, new: a.notes[k].new, forced: a.notes[k].forced }) } else { .None }
+                let t = told(v, a, n)
+                let to = if n is .Some(x) { if x.name.is_empty() { a.name.clone() } else { x.name.clone() } } else { a.name.clone() }
+                let from = if a.new.is_none() && (a.state == GOOD || a.state == REFUSED || a.state == SILENT || a.state == NODELETE) { "" } else { a.from.clone() }
+                let why = if t.why.is_empty() { "" } else { " (${t.why})" }
+                if p.porcelain {
+                    out.push("${t.flag}\t$from:$to\t${t.summary}$why\n")
+                    continue
+                }
+                let on = if t.flag == "!" { red.clone() } else { "" }
+                out.push(" $on${t.flag} ${t.summary}")
+                for _ in t.summary.len()..wide { out.push(" ") }
+                out.push("${if on.is_empty() { "" } else { "\x1b[m" }} ${if from.is_empty() { "" } else { "${bgit.refspec.brief(from)} -> " }}${bgit.refspec.brief(to)}$why\n")
+            }
+        }
+    }
+    if out.is_empty() { return }
+    let whole = "To ${bgit.remote.plain_url(url)}\n$out"
+    if p.porcelain { bgit.out.put(whole)? } else { std.sys.Stdio.write_err_bytes(bgit.wire.clean(whole)) ?? () }
+}
+
+priv const NOTE: str = "See the 'Note about fast-forwards' in 'git push --help' for details."
+
+priv fn advise(repo: git.Repo, settings: str, aims: Vec<Aim>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if !advised(settings, "pushupdaterejected") { return }
+    let head = "refs/heads/${bgit.names.branch(repo) ?? ""}"
+    if aims.any({ a => a.state == BEHIND && a.name == head }) {
+        if advised(settings, "pushnonffcurrent") { bgit.cli.deal.hint(settings, "Updates were rejected because the tip of your current branch is behind\nits remote counterpart. If you want to integrate the remote changes,\nuse 'git pull' before pushing again.\n$NOTE") }
+    } else if aims.any({ a => a.state == BEHIND }) {
+        if advised(settings, "pushnonffmatching") { bgit.cli.deal.hint(settings, "Updates were rejected because a pushed branch tip is behind its remote\ncounterpart. If you want to integrate the remote changes, use 'git pull'\nbefore pushing again.\n$NOTE") }
+    } else if aims.any({ a => a.state == TAKEN }) {
+        if advised(settings, "pushalreadyexists") { bgit.cli.deal.hint(settings, "Updates were rejected because the tag already exists in the remote.") }
+    } else if aims.any({ a => a.state == UNSEEN }) {
+        if advised(settings, "pushfetchfirst") { bgit.cli.deal.hint(settings, "Updates were rejected because the remote contains work that you do not\nhave locally. This is usually caused by another repository pushing to\nthe same ref. If you want to integrate the remote changes, use\n'git pull' before pushing again.\n$NOTE") }
+    } else if aims.any({ a => a.state == FORCE }) {
+        if advised(settings, "pushneedsforce") { bgit.cli.deal.hint(settings, "You cannot update a remote ref that points at a non-commit object,\nor update a remote ref to make it point at a non-commit object,\nwithout using the '--force' option.") }
+    } else if aims.any({ a => a.state == RENEWED }) {
+        if advised(settings, "pushrefneedsupdate") { bgit.cli.deal.hint(settings, "Updates were rejected because the tip of the remote-tracking branch has\nbeen updated since the last checkout. If you want to integrate the\nremote changes, use 'git pull' before pushing again.\n$NOTE") }
+    }
+}
+
+pub fn follow(repo: git.Repo, remote: str, pairs: Vec<(str, str)>, quiet: bool, fetching: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let settings = bgit.config.all(repo)
+    let rebase = bgit.cli.switch.rebasing(settings, remote)?
+    let edits: Vec<bgit.config.Edit> = []
+    for one in pairs {
+        edits.push(.Put { head: "branch", sub: one.0.clone(), key: "remote", value: remote.clone() })
+        edits.push(.Renew { head: "branch", sub: one.0.clone(), key: "merge", value: one.1.clone() })
+        if rebase { edits.push(.Put { head: "branch", sub: one.0.clone(), key: "rebase", value: "true" }) }
+    }
+    if edits.len() == 0 { return }
+    let l = bgit.config.claim(repo)?
+    defer l.drop()
+    let _ = bgit.config.land(l, bgit.config.drafted(l, edits)?)?
+    if quiet || fetching { return }
+    for one in pairs { bgit.out.put("branch '${one.0}' set up to track '$remote/${bgit.refspec.brief(one.1)}'${if rebase { " by rebasing" } else { "" }}.\n")? }
+}
+
+priv fn failed(settings: str, url: str) needs { std.sys.Env, std.sys.Stdio } {
+    let on = bgit.cli.deal.paint(settings, "push", "error", "red")
+    let text = "${on}error: failed to push some refs to '${std.text.from_utf8_lossy(bgit.wire.clean(bgit.remote.plain_url(url)))}'\n${if on.is_empty() { "" } else { "\x1b[m" }}"
+    std.sys.Stdio.write_err_bytes(text) ?? ()
+}
+
+priv fn cleared(repo: git.Repo, m: bgit.remote.Remote, url: str, aims: Vec<Aim>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal } {
+    let lines = ""
+    for a in aims {
+        if !a.set || a.state == SAME || a.state == BEHIND || a.state == STALE || a.state == RENEWED { continue }
+        lines.push("${a.from} ${a.new.hex()} ${a.name} ${a.old.hex()}\n")
+    }
+    bgit.cli.hook.fed(repo, "pre-push", [m.name.clone(), url.clone()], lines)?
+}
+
+priv fn noted(repo: git.Repo, m: bgit.remote.Remote, settings: str, p: Plan, aims: Vec<Aim>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let owner = if m.known { m.name.clone() } else { bgit.remote.owner(settings, m.name) ?? "" }
+    if owner.is_empty() { return }
+    let rules = bgit.remote.rules(settings, owner, "fetch")?
+    let steps: Vec<bgit.cli.settle.Step> = []
+    let seen: Set<str> = Set.new()
+    for a in aims {
+        if !a.set || (a.state != GOOD && a.state != SAME) { continue }
+        let rows: Vec<(str, bgit.Id)> = []
+        if a.notes.len() == 0 { rows.push((a.name.clone(), a.new)) }
+        for n in a.notes { rows.push((if n.name.is_empty() { a.name.clone() } else { n.name.clone() }, n.new ?? a.new)) }
+        for row in rows {
+            let to = bgit.refspec.local(bgit.refspec.placed(rules, row.0) ?? "")
+            if to.is_empty() || !bgit.refs.sound(to) || !seen.insert(to.clone()) { continue }
+            if p.verbose { std.sys.Stdio.eprintln("updating local tracking ref '$to'") }
+            let old = bgit.names.read(repo, to)?
+            let new: Option<bgit.Id> = if row.1.is_none() { .None } else { .Some(row.1) }
+            if old != new { steps.push(bgit.cli.settle.Step { name: to, old, new, about: "update by push" }) }
+        }
+    }
+    let wrong = bgit.cli.settle.move_refs(repo, steps, bgit.cli.commit.teller(repo)?, false)?
+    for i in 0..wrong.len() {
+        if wrong[i].is_empty() { continue }
+        let name = steps[i].name.clone()
+        let other = if wrong[i].starts_with(bgit.cli.settle.CROWDED) { wrong[i][bgit.cli.settle.CROWDED.len()..wrong[i].len()].clone() } else { "" }
+        std.sys.Stdio.eprintln("error: update_ref failed for ref '$name': ${if other.is_empty() { wrong[i].clone() } else { "cannot lock ref '$name': '$other' exists; cannot create '$name'" }}")
+    }
+}
+
+priv fn upstreams(repo: git.Repo, m: bgit.remote.Remote, p: Plan, aims: Vec<Aim>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let pairs: Vec<(str, str)> = []
+    for a in aims {
+        if !a.set || (a.state != GOOD && a.state != SAME) || a.new.is_none() { continue }
+        let mine = settled(repo, a.from)
+        if !mine.starts_with("refs/heads/") || !a.name.starts_with("refs/heads/") { continue }
+        if p.dry {
+            bgit.out.put("Would set upstream of '${mine[11..mine.len()]}' to '${a.name[11..a.name.len()]}' of '${m.name}'\n")?
+            continue
+        }
+        pairs.push((mine[11..mine.len()].clone(), a.name.clone()))
+    }
+    follow(repo, m.name, pairs, p.quiet, false)?
+}
+
+pub fn to_one(repo: git.Repo, m: bgit.remote.Remote, url: str, p: Plan) -> Sent needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let settings = bgit.config.all(repo)
+    let way = bgit.cli.pipe.way(url)?
+    bgit.cli.pipe.allowed(settings, way)?
+    bgit.cli.pipe.secrets(settings, url)?
+    if bgit.config.get(settings, "remote.${m.name}", "vcs").is_some() { fail no("remote.${m.name}.vcs names a remote helper, which bgit does not run; use git for this one") }
+    if p.verbose { std.sys.Stdio.eprintln("Pushing to ${bgit.remote.plain_url(url)}") }
+    let hail = bgit.cli.pipe.Hail {
+        who: "push",
+        settings: settings.clone(), service: "git-receive-pack", remote: if m.known { m.name.clone() } else { "" },
+        program: if p.program.is_empty() { bgit.config.get(settings, "remote.${m.name}", "receivepack") ?? "" } else { p.program.clone() },
+        cwd: if repo.root.is_empty() { repo.git_dir.clone() } else { repo.root.clone() }, family: p.family.clone(), version: bgit.cli.pipe.push_version(settings)?, url: url.clone(),
+    }
+    let least = bgit.config.abbrev(settings)?
+    let v = bgit.vault.open(repo.objects_dir())?
+    v.asked = least
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let y = Yard { repo: repo.clone(), settings: settings.clone(), mine: bgit.names.all(repo, "refs/")?, names: [] }
+    y.mine.sort_by { a, b => a.name.cmp(b.name) }
+    for one in y.mine { y.names.push(one.name.clone()) }
+    let out = Sent { code: 0, aims: [], words: [], stopped: false }
+    let all_here = true
+    for s in p.specs { if !s.glob && !s.matching && !s.barred && !s.from.is_empty() { if !here(y, v, mut r, s.from)? { all_here = false } } }
+    if !all_here {
+        failed(settings, url)
+        out.code = 1
+        return out
+    }
+    let road = bgit.cli.pipe.open(way, hail)?
+    road.loud = p.very
+    let left = false
+    defer if left { let _ = bgit.cli.pipe.Road.done(move road) } else { bgit.cli.pipe.Road.shut_down(move road) }
+    let o = road.greet()?
+    for x in o.refs { out.aims.push(aim(x.0, x.1)) }
+    let good = true
+    for s in p.specs { if !s.glob && !s.matching && !s.barred { if !explicit(y, v, mut r, s, mut out.aims)? { good = false } } }
+    if !good {
+        bgit.cli.deal.leave(mut road, o)
+        left = true
+        failed(settings, url)
+        out.code = 1
+        return out
+    }
+    spread(y, p, mut out.aims)
+    if p.prune || p.mirror { pruned(y, p, mut out.aims) }
+    if p.follow { with_tags(y, v, mut r, mut out.aims)? }
+    out.aims = out.aims.filter { a => !bgit.refspec.barred(p.specs, a.name) }
+    if out.aims.len() == 0 {
+        std.sys.Stdio.eprintln("No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.")
+        road.hush()
+        let _ = road.finished()
+        failed(settings, url)
+        out.code = 1
+        return out
+    }
+    judged(y, p, m, v, mut r, mut out.aims)?
+    if p.hook && !cleared(repo, m, url, out.aims)? {
+        bgit.cli.deal.leave(mut road, o)
+        left = true
+        out.stopped = true
+        if !p.mute { failed(settings, url) }
+        out.code = 1
+        return out
+    }
+    if !o.has("delete-refs") { for a in mut out.aims { if a.set && a.state == WAITING && a.new.is_none() { a.state = NODELETE } } }
+    if p.sign != "no" && !p.dry && out.aims.any({ a => a.set && a.state == WAITING }) {
+        if o.value("push-cert").is_some() { fail no("bgit does not sign a push; use git for this one") }
+        if p.sign == "yes" { fail fatal("the receiving end does not support --signed push") }
+        std.sys.Stdio.eprintln("warning: not sending a push certificate since the receiving end does not support --signed push")
+    }
+    if p.atomic && !p.dry && !o.has("atomic") && out.aims.any({ a => a.set && a.state == WAITING }) { fail fatal("the receiving end does not support --atomic push") }
+    if p.options.len() > 0 && !o.has("push-options") { fail fatal("the receiving end does not support push options") }
+    if p.atomic {
+        let first: Option<u64> = .None
+        for i in 0..out.aims.len() { if first.is_none() && out.aims[i].set && out.aims[i].state >= BEHIND { first = .Some(i) } }
+        if first is .Some(i) {
+            if !p.mute { std.sys.Stdio.eprintln("error: atomic push failed for ref ${out.aims[i].name}. status: ${number(out.aims[i].state)}") }
+            for a in mut out.aims { if a.set && a.state == WAITING { a.state = TOGETHER } }
+        }
+    }
+    let sending = out.aims.any({ a => a.set && a.state == WAITING })
+    let unpacked = true
+    let sound = true
+    if sending && p.dry { for a in mut out.aims { if a.set && a.state == WAITING { a.state = GOOD } } } else if sending {
+        let cuts = bgit.history.cuts(repo.common_dir)?
+        let pack = load(y, v, mut r, o, out.aims, p.thin && !o.has("no-thin"), p.loud) catch {
+            bgit.Refusal { code, message } => {
+                if (code == "missing" || code == "damaged") && bgit.cli.fetch.partial(repo, settings, "")? { fail no("this repository is a partial copy, and what is to be sent is not all here; use git for this one") }
+                fail bgit.Refusal { code, message }
+            },
+        }
+        road.say(commands(o, p, out.aims, cuts))
+        if out.aims.any({ a => a.set && a.state == WAITING && !a.new.is_none() }) { written(mut road, v, mut pack, p.loud)? }
+        road.hush()
+        let lines = report(mut road, o.has("side-band-64k"), p.mute, mut out.words)?
+        unpacked = read_report(lines, mut out.aims)
+        sound = lines.len() > 0 && !lines.any({ l => l.starts_with("unpack ") && l != "unpack ok" })
+        if !road.finished() { unpacked = false }
+    }
+    if !sending || p.dry { bgit.cli.deal.leave(mut road, o) }
+    left = true
+    let wrong = !unpacked || out.aims.any({ a => a.set && a.state != GOOD && a.state != SAME })
+    let told: Result<(), bgit.Refusal> = .Ok(())
+    if (!p.quiet || wrong) && !p.mute { told = try table(settings, v, p, url, out.aims) }
+    if !p.dry { noted(repo, m, settings, p, out.aims)? }
+    if p.track { upstreams(repo, m, p, out.aims)? }
+    told?
+    if p.porcelain && sound { bgit.out.put("Done\n")? } else if p.porcelain {} else if !p.quiet && !wrong && !out.aims.any({ a => a.set && a.state != SAME }) { std.sys.Stdio.eprintln("Everything up-to-date") }
+    if wrong {
+        out.code = 1
+        if p.mute { return out }
+        failed(settings, url)
+        advise(repo, settings, out.aims)
+    }
+    out
+}
+
+priv fn number(state: u8) -> u64 {
+    match state {
+        BEHIND => 2,
+        TAKEN => 3,
+        NODELETE => 4,
+        FORCE => 6,
+        STALE => 7,
+        RENEWED => 9,
+        _ => 5,
+    }
+}
+
+priv fn upstream_missing(settings: str, remote: str, branch: str) -> bgit.Refusal {
+    let _ = settings
+    fatal("The current branch $branch has no upstream branch.\nTo push the current branch and set the remote as upstream, use\n\n    git push --set-upstream $remote $branch\n\nTo have this happen automatically for branches without a tracking\nupstream, see 'push.autoSetupRemote' in 'git help config'.\n")
+}
+
+priv fn usual(repo: git.Repo, settings: str, m: bgit.remote.Remote, mut track: bool) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    let mode = bgit.config.get(settings, "push", "default") ?? "simple"
+    if mode == "matching" { return ":" }
+    if mode == "nothing" { fail fatal("You didn't specify any refspecs to push, and push.default is \"nothing\".") }
+    let b = bgit.names.branch(repo) ?? ""
+    if b.is_empty() { fail fatal("You are not currently on a branch.\nTo push the history leading to the current (detached HEAD)\nstate now, use\n\n    git push ${m.name} HEAD:<name-of-remote-branch>\n") }
+    let own = "refs/heads/$b"
+    let apart = bgit.remote.home(settings, b).name != m.name
+    if mode == "current" || (mode == "simple" && apart) {
+        if bgit.config.yes(settings, "push", "autosetupremote", false) && bgit.config.every(settings, "branch.$b", "merge").len() == 0 { track = true }
+        return "$own:$own"
+    }
+    if apart { fail fatal("You are pushing to remote '${m.name}', which is not the upstream of\nyour current branch '$b', without telling me what to push\nto update which remote branch.") }
+    let merges = bgit.config.every(settings, "branch.$b", "merge")
+    if merges.len() == 0 || bgit.config.get(settings, "branch.$b", "remote").is_none() {
+        if bgit.config.yes(settings, "push", "autosetupremote", false) {
+            track = true
+            return "$own:$own"
+        }
+        fail upstream_missing(settings, m.name, b)
+    }
+    if merges.len() != 1 { fail fatal("The current branch $b has multiple upstream branches, refusing to push.") }
+    if mode == "simple" && merges[0] != own {
+        let short = if merges[0].starts_with("refs/heads/") { merges[0][11..merges[0].len()].clone() } else { merges[0].clone() }
+        fail fatal("The upstream branch of your current branch does not match\nthe name of your current branch.  To push to the upstream branch\non the remote, use\n\n    git push ${m.name} HEAD:$short\n\nTo push to the branch of the same name on the remote, use\n\n    git push ${m.name} HEAD\n\nTo avoid automatically configuring an upstream branch when its name\nwon't match the local branch, see option 'simple' of branch.autoSetupMerge\nin 'git help config'.\n")
+    }
+    "$own:${merges[0]}"
+}
+
+priv fn spelled(repo: git.Repo, settings: str, m: bgit.remote.Remote, words: Vec<str>, gone: bool) -> Vec<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Vec<str> = []
+    let mine: Vec<str> = []
+    for one in bgit.names.all(repo, "refs/")? { mine.push(one.name.clone()) }
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if w == "tag" {
+            if i >= words.len() { fail fatal("tag shorthand without <tag>") }
+            out.push(if gone { ":refs/tags/${words[i]}" } else { "refs/tags/${words[i]}" })
+            i += 1
+            continue
+        }
+        if gone {
+            if w.contains(":") || w.is_empty() { fail fatal("--delete only accepts plain target ref names") }
+            out.push(":$w")
+            continue
+        }
+        if w.contains(":") {
+            out.push(w)
+            continue
+        }
+        let h = bgit.refspec.hits(w, mine)
+        if h.many == 1 && !w.is_empty() {
+            let whole = mine[h.at].clone()
+            if m.push.len() > 0 {
+                let to: Option<str> = .None
+                for r in m.push {
+                    if r.barred || r.matching || to.is_some() { continue }
+                    if bgit.refspec.swap(r.from, if r.to.is_empty() { r.from.clone() } else { r.to.clone() }, whole) is .Some(one) { to = .Some("${if r.forced { "+" } else { "" }}$whole:$one") }
+                }
+                if to is .Some(one) {
+                    out.push(one)
+                    continue
+                }
+            }
+            let mode = bgit.config.get(settings, "push", "default") ?? ""
+            if (mode == "upstream" || mode == "tracking") && whole.starts_with("refs/heads/") {
+                let b: str = whole[11..whole.len()].clone()
+                let merges = bgit.config.every(settings, "branch.$b", "merge")
+                if merges.len() == 1 && bgit.config.get(settings, "branch.$b", "remote").is_some() {
+                    out.push("$w:${merges[0]}")
+                    continue
+                }
+            }
+        }
+        out.push(w)
+    }
+    out
+}
+
+priv fn leases(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, said: bgit.view.words.Read, mut p: Plan) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    for one in said.flags {
+        if one.0 == "--no-force-with-lease" {
+            p.leases.clear()
+            p.lease_rest = false
+        }
+        if one.0 != "--force-with-lease" { continue }
+        if one.1.is_empty() {
+            p.lease_rest = true
+            continue
+        }
+        let cut = one.1.find(":") ?? one.1.len()
+        let name: str = one.1[0..cut].clone()
+        if cut == one.1.len() {
+            p.leases.push(Lease { name, want: .None })
+            continue
+        }
+        let text: str = one.1[cut + 1..one.1.len()].clone()
+        if text.is_empty() {
+            p.leases.push(Lease { name, want: .Some(bgit.NONE) })
+            continue
+        }
+        let got: Option<bgit.Id> = try bgit.names.parse(repo, v, mut r, text)
+        let .Some(id) = got else { fail bgit.Refusal { code: "usage", message: "cannot parse expected object name '$text'" } }
+        p.leases.push(Lease { name, want: .Some(id) })
+    }
+}
+
+pub fn alone(repo: git.Repo, settings: str, said: bgit.view.words.Read) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    let how = "no"
+    if bgit.config.get(settings, "submodule", "recurse") is .Some(v) { how = if bgit.config.truth(v) == .Some(true) { "on-demand" } else { "no" } }
+    if bgit.config.get(settings, "push", "recursesubmodules") is .Some(v) { how = std.text.lower(v) }
+    for one in said.flags {
+        if one.0 == "--recurse-submodules" { how = std.text.lower(one.1) }
+        if one.0 == "--no-recurse-submodules" { how = "no" }
+    }
+    if ["check", "on-demand", "only"].any({ w => w == how }) {
+        if bgit.cli.fetch.has_modules(repo)? || bgit.index.read(repo.git_dir)?.entries.any({ e => e.mode == bgit.index.LINK }) { fail no("this repository has submodules, and bgit does not look after them in a push; add --no-recurse-submodules, or use git for this one") }
+    } else if bgit.config.truth(how) != .Some(false) { fail fatal("bad recurse-submodules argument: $how") }
+    let sign = std.text.lower(bgit.config.get(settings, "push", "gpgsign") ?? "no")
+    for one in said.flags {
+        if one.0 == "--signed" { sign = if one.1.is_empty() { "yes" } else { std.text.lower(one.1) } }
+        if one.0 == "--no-signed" { sign = "no" }
+    }
+    if sign != "if-asked" && bgit.config.truth(sign).is_none() { fail fatal("bad signed argument: $sign") }
+    if bgit.config.yes(settings, "push", "negotiate", false) { fail no("push.negotiate is set, which bgit does not follow; use git for this one") }
+    if sign == "if-asked" { sign } else if bgit.config.truth(sign) == .Some(true) { "yes" } else { "no" }
+}
+
+pub fn far(repo: git.Repo, settings: str, name: str) -> bgit.remote.Remote needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    let slash = name.find("/") ?? 0
+    if slash > 0 && slash + 1 < name.len() && !name.contains(":") && !bgit.remote.names(settings).contains(name) && !(std.sys.Fs.exists(name) ?? false) {
+        let lead: str = name[0..slash].clone()
+        if bgit.remote.names(settings).contains(lead) {
+            std.sys.Stdio.eprintln("fatal: '$name' is not a valid push target")
+            if advised(settings, "pushrepolookslikeref") { bgit.cli.deal.hint(settings, "Did you mean to use: git push $lead ${name[slash + 1..name.len()]}?\nDisable this message with \"git config set advice.pushRepoLooksLikeRef false\"") }
+            fail bgit.Refusal { code: "told", message: "" }
+        }
+    }
+    let home = bgit.remote.push_home(settings, bgit.names.branch(repo) ?? "")
+    let asked = if name.is_empty() { home.name.clone() } else { name.clone() }
+    if asked.is_empty() { fail fatal("bad repository ''") }
+    let .Some(m) = bgit.remote.find(repo, settings, asked, !name.is_empty() || home.said)? else {
+        fail fatal("No configured push destination.\nEither specify the URL from the command-line or configure a remote repository using\n\n    git remote add <name> <url>\n\nand then push using the remote name\n\n    git push <name>\n\nTo push to multiple remotes at once, configure a remote group using\n\n    git config remotes.<groupname> \"<remote1> <remote2>\"\n\nand then push using the group name\n\n    git push <groupname>\n")
+    }
+    m
+}
+
+pub fn plan(repo: git.Repo, settings: str, said: bgit.view.words.Read, loud: bool) -> Plan needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let p = Plan {
+        every: bgit.cli.fetch.switched(said, "--all", "--no-all") ?? false, mirror: bgit.cli.fetch.switched(said, "--mirror", "--no-mirror") ?? false, prune: bgit.cli.fetch.switched(said, "--prune", "--no-prune") ?? false,
+        force: bgit.cli.fetch.switched(said, "-f", "--no-force") ?? false, follow: bgit.cli.fetch.switched(said, "--follow-tags", "--no-follow-tags") ?? bgit.config.yes(settings, "push", "followtags", false),
+        track: said.has("-u"), atomic: bgit.cli.fetch.switched(said, "--atomic", "--no-atomic") ?? false, dry: said.has("-n"), quiet: bgit.cli.fetch.level(said) < 0, verbose: bgit.cli.fetch.level(said) > 0, very: bgit.cli.fetch.level(said) > 1, porcelain: said.has("--porcelain"),
+        thin: bgit.cli.fetch.switched(said, "--thin", "--no-thin") ?? true, loud: bgit.cli.fetch.switched(said, "--progress", "--no-progress") ?? (loud && !said.has("-q")), hook: bgit.cli.fetch.switched(said, "--verify", "--no-verify") ?? true,
+        family: if said.has("-4") { "-4" } else if said.has("-6") { "-6" } else { "" }, program: bgit.cli.fetch.latest(said, "--receive-pack", "") ?? "",
+        options: bgit.cli.fetch.every(said, "-o", ""), includes: bgit.cli.fetch.switched(said, "--force-if-includes", "--no-force-if-includes") ?? bgit.config.yes(settings, "push", "useforceifincludes", false),
+    }
+    if p.options.len() == 0 { p.options = bgit.remote.listed(settings, "push", "pushoption") }
+    for l in bgit.config.entries(settings) { if l.section == "push" && l.key == "pushoption" && l.bare { fail fatal("missing value for 'push.pushoption'") } }
+    for one in p.options { if one.contains("\n") { fail fatal("push options must not have new line characters") } }
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    leases(repo, v, mut r, said, mut p)?
+    p
+}
+
+pub fn specs(words: Vec<str>) -> Vec<bgit.refspec.Rule> fails { bgit.Refusal } {
+    let out: Vec<bgit.refspec.Rule> = []
+    for one in words {
+        let .Some(s) = bgit.refspec.read(one, false) else {
+            if one.len() > 1000 { fail no("a refspec is ${one.len()} characters long, which bgit does not take; use git for this one") }
+            fail fatal("invalid refspec '$one'")
+        }
+        out.push(s)
+    }
+    out
+}
+
+pub fn ready(repo: git.Repo, settings: str, m: bgit.remote.Remote, words: Vec<str>, gone: bool, tags: bool, mut p: Plan) needs { std.sys.Fs } fails { bgit.Refusal } {
+    for l in bgit.config.entries(settings) { if l.section == "branch." { fail bgit.Refusal { code: "unsupported", message: "${l.section}.${l.key} is set, which Git does not accept" } } }
+    let mode = bgit.config.get(settings, "push", "default") ?? "simple"
+    if !["nothing", "matching", "simple", "upstream", "tracking", "current"].any({ w => w == mode }) { fail bgit.Refusal { code: "unsupported", message: "push.default is '$mode', which Git does not accept" } }
+    if m.mirror && !p.every && !tags {
+        p.mirror = true
+        p.force = true
+    }
+    if p.mirror { p.force = true }
+    if p.every && words.len() > 0 { fail fatal("--all can't be combined with refspecs") }
+    if p.mirror && words.len() > 0 { fail fatal("--mirror can't be combined with refspecs") }
+    let list = spelled(repo, settings, m, words, gone)?
+    if tags { list.push("refs/tags/*") }
+    if list.len() == 0 && !p.every && !p.mirror {
+        if m.push.len() > 0 {
+            p.specs = m.push.clone()
+            return
+        }
+        list.push(usual(repo, settings, m, mut p.track)?)
+    }
+    if list.len() == 0 { list.push(":") }
+    p.specs = specs(list)?
+}
+
+pub fn run(at: bgit.view.look.Where, args: [str], loud: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = at.repo
+    let said = bgit.view.words.read("push", args)?
+    let settings = bgit.config.all(repo)
+    let words = said.words.clone()
+    let gone = said.has("-d")
+    let tags = bgit.cli.fetch.switched(said, "--tags", "--no-tags") ?? false
+    let p = plan(repo, settings, said, loud)?
+    let chosen: Vec<str> = []
+    for one in [(gone, "--delete"), (p.every, "--all/--branches"), (tags, "--tags"), (p.mirror, "--mirror")] { if one.0 { chosen.push(one.1.clone()) } }
+    if chosen.len() > 1 {
+        let two = if tags && !gone && !p.mirror { ("--tags", "--all/--branches") } else { (chosen[0].clone(), chosen[1].clone()) }
+        if chosen.len() > 2 { fail no("bgit push does not take ${std.text.join(chosen, " ")} together") }
+        fail fatal("options '${two.0}' and '${two.1}' cannot be used together")
+    }
+    if gone && words.len() < 2 { fail fatal("--delete doesn't make sense without any refs") }
+    p.sign = alone(repo, settings, said)?
+    let asked = if words.len() > 0 { words[0].clone() } else { bgit.cli.fetch.latest(said, "--repo", "") ?? "" }
+    if words.len() > 0 && words[0].is_empty() { fail fatal("bad repository ''") }
+    let names: Vec<str> = if asked.is_empty() { [""] } else { bgit.remote.group(settings, asked) ?? [asked] }
+    if names.len() > 1 && p.atomic { fail fatal("--atomic can only be used when pushing to one remote") }
+    let rest: Vec<str> = if words.len() > 1 { words.slice(1, words.len()) } else { [] }
+    let code: u8 = 0
+    let jobs: Vec<(bgit.remote.Remote, Plan)> = []
+    for name in names {
+        let m = far(repo, settings, name)?
+        let own = p.clone()
+        ready(repo, settings, m, rest, gone, tags, mut own)?
+        for url in m.pushes { bgit.cli.pipe.allowed(settings, bgit.cli.pipe.way(url)?)? }
+        jobs.push((m, own))
+    }
+    for job in jobs {
+        if jobs.len() > 1 && !p.quiet { std.sys.Stdio.eprintln("Pushing to ${job.0.name}") }
+        for url in job.0.pushes {
+            if jobs.len() == 1 {
+                if to_one(repo, job.0, url, job.1)?.code != 0 { code = 1 }
+                continue
+            }
+            let good = try { to_one(repo, job.0, url, job.1)?.code == 0 } catch {
+                bgit.Refusal { code: how, message } => {
+                    if how != "fatal" { fail bgit.Refusal { code: how, message } }
+                    std.sys.Stdio.eprintln("fatal: ${std.text.from_utf8_lossy(bgit.wire.clean(message))}")
+                    false
+                },
+                _ => ?,
+            }
+            if !good { code = 1 }
+        }
+    }
+    code
+}

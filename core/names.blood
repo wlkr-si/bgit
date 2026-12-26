@@ -9,6 +9,7 @@ pub struct Ref {
 
 pub fn unknown(text: str) -> bgit.Refusal {
     if text.len() > 2 && (text.starts_with(":/") || text.starts_with("^:/")) { return bgit.Refusal { code: "unsupported", message: "bgit does not look a commit up by its message, as in $text; use git for this one" } }
+    if text.contains("^@") || text.contains("^-") || text.contains("^{/") || text.contains("@{-") || text.contains("@{push}") { return bgit.Refusal { code: "unsupported", message: "'$text' names a version in a way bgit does not know; use git for this one" } }
     bgit.Refusal { code: "not-found", message: "nothing here is called '$text'" }
 }
 
@@ -78,7 +79,7 @@ priv fn shadowed(repo: git.Repo, short: str) needs { std.sys.Fs } fails { bgit.R
     let st = std.sys.Fs.lstat("${repo.git_dir}/$short") catch { std.sys.IoError { .. } => return }
     if st.kind is .Dir || st.len > 4096 { return }
     let told = bgit.disk.text("${repo.git_dir}/$short")? ?? ""
-    if told.starts_with("ref:") || (told.len() >= 40 && all_hex(told[0..std.text.floor_char_boundary(told, 40)])) { fail unread("$short is also a file in .git that names a version, which bgit does not follow; use git for this one") }
+    if told.starts_with("ref:") || (told.len() >= 40 && bgit.refspec.all_hex(told[0..std.text.floor_char_boundary(told, 40)])) { fail unread("$short is also a file in .git that names a version, which bgit does not follow; use git for this one") }
 }
 
 pub fn full(repo: git.Repo, short: str) -> Option<str> needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -133,6 +134,12 @@ pub fn spellable(repo: git.Repo) needs { std.sys.Fs } fails { bgit.Refusal } {
 
 pub fn parsed(repo: git.Repo) needs { std.sys.Fs } fails { bgit.Refusal } {
     spellable(repo)?
+    let sick = broken(repo)?
+    if sick.len() > 0 { fail bgit.Refusal { code: "damaged", message: "${sick[0]} is broken, and Git fetches nothing while it is; nothing was changed" } }
+}
+
+pub fn broken(repo: git.Repo) -> Vec<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Vec<str> = []
     let left: Vec<str> = [bgit.join(repo.common_dir, "refs")]
     if repo.git_dir != repo.common_dir { left.push(bgit.join(repo.git_dir, "refs")) }
     while left.len() > 0 {
@@ -146,9 +153,11 @@ pub fn parsed(repo: git.Repo) needs { std.sys.Fs } fails { bgit.Refusal } {
             if e.name.starts_with(".") || e.name.ends_with(".lock") { continue }
             let text = bgit.disk.text(path)? ?? ""
             let told: str = text.trim().clone()
-            if !told.starts_with("ref: ") && bgit.Id.from_hex(told) is .None { fail bgit.Refusal { code: "damaged", message: "$path is broken, and Git fetches nothing while it is; nothing was changed" } }
+            if !told.starts_with("ref: ") && bgit.Id.from_hex(told) is .None { out.push(path[(path.rfind("/refs/") ?? 0) + 1..path.len()].clone()) }
         }
     }
+    out.sort()
+    out
 }
 
 pub fn all(repo: git.Repo, prefix: str) -> Vec<Ref> needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -169,12 +178,6 @@ pub fn all(repo: git.Repo, prefix: str) -> Vec<Ref> needs { std.sys.Fs } fails {
         out.push(Ref { name: r.name.clone(), id })
     }
     out
-}
-
-priv fn all_hex(text: str) -> bool {
-    let b: [u8] = text
-    for c in b { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false } }
-    true
 }
 
 pub fn target(data: [u8]) -> Option<(bgit.Id, u8)> {
@@ -255,75 +258,17 @@ pub fn inside(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, path
     .Some((mode, at))
 }
 
-pub struct Rule {
-    pub from: str
-    pub to: str
-    pub forced: bool
-    pub barred: bool
-    pub blank: bool
-}
-
-priv fn named(text: str) -> bool {
-    let star = text.find("*") ?? text.len()
-    let plain: str = if star < text.len() { "${text[0..star]}x${text[star + 1..text.len()]}" } else { text.clone() }
-    let from_top = "refs/$plain"
-    if !git.refs.is_safe_ref_name(from_top) || plain.contains("@{") { return false }
-    !plain.split("/").any({ part => part.ends_with(".lock") })
-}
-
-priv fn rule(spec: str) -> Option<Rule> {
-    let forced = spec.starts_with("+")
-    let barred = spec.starts_with("^")
-    let plain: str = if forced || barred { spec[1..spec.len()].clone() } else { spec.clone() }
-    let cut = plain.len()
-    for i in 0..plain.len() { if plain.byte(i) == ':' { cut = i } }
-    let from: str = plain[0..cut].clone()
-    let to: str = if cut < plain.len() { plain[cut + 1..plain.len()].clone() } else { "" }
-    if from == "@" { from = "HEAD" }
-    if barred { return if cut == plain.len() && named(from) && !(from.len() == 40 && all_hex(from)) { .Some(Rule { from, to, forced, barred, blank: false }) } else { .None } }
-    if from.contains("*") != to.contains("*") { return .None }
-    if (!from.is_empty() && !named(from)) || (!to.is_empty() && !named(to)) { return .None }
-    .Some(Rule { from, blank: cut < plain.len() && to.is_empty(), to, forced, barred })
-}
-
-pub fn rules(text: str, remote: str) -> Vec<Rule> fails { bgit.Refusal } {
-    let out: Vec<Rule> = []
+pub fn rules(text: str, remote: str) -> Vec<bgit.refspec.Rule> fails { bgit.Refusal } {
+    let out: Vec<bgit.refspec.Rule> = []
     for spec in bgit.config.every(text, "remote.$remote", "fetch") {
-        let .Some(one) = rule(spec) else { fail unread("the fetch setting of $remote is one bgit does not know, $spec, so nothing was changed; use git for this one") }
+        let .Some(one) = bgit.refspec.read(spec, true) else { fail unread("the fetch setting of $remote is one bgit does not know, $spec, so nothing was changed; use git for this one") }
         out.push(one)
     }
     out
 }
 
-pub fn swap(from: str, to: str, name: str) -> Option<str> {
-    let star = from.find("*") ?? from.len()
-    if star == from.len() { return if name == from { .Some(to.clone()) } else { .None } }
-    let tail: view str = from[star + 1..from.len()]
-    if name.len() + 1 < from.len() || !name.starts_with(from[0..star]) || !name.ends_with(tail) { return .None }
-    let spot = to.find("*") ?? to.len()
-    .Some("${to[0..spot]}${name[star..name.len() - tail.len()]}${to[std.num.min(spot + 1, to.len())..to.len()]}")
-}
-
-priv fn barred(all: Vec<Rule>, name: str) -> bool { all.any({ r => r.barred && swap(r.from, r.to, name).is_some() }) }
-
-priv fn banned(all: Vec<Rule>, name: str) -> bool {
-    all.any({ r =>
-        let back: Option<str> = if r.barred { .None } else if r.from.contains("*") { swap(if r.to.is_empty() { r.from.clone() } else { r.to.clone() }, r.from, name) } else if name == r.from { .Some(r.from.clone()) } else { .None }
-        if back is .Some(one) { barred(all, one) } else { false }
-    })
-}
-
-priv fn placed(all: Vec<Rule>, name: str) -> Option<str> {
-    if banned(all, name) { return .None }
-    for r in all {
-        if r.barred || (r.to.is_empty() && !r.blank) { continue }
-        if swap(r.from, r.to, name) is .Some(to) { return .Some(to) }
-    }
-    .None
-}
-
 pub fn copy(text: str, remote: str, name: str) -> Option<str> fails { bgit.Refusal } {
-    let .Some(to) = placed(rules(text, remote)?, name) else { return .None }
+    let .Some(to) = bgit.refspec.placed(rules(text, remote)?, name) else { return .None }
     if to.is_empty() { return .None }
     if !to.starts_with("refs/remotes/") && !to.starts_with("refs/heads/") { fail unread("the fetch setting of $remote keeps $name as $to, which bgit does not follow, so nothing was changed; use git for this one") }
     .Some(to)
@@ -336,10 +281,10 @@ pub fn sources(text: str, whole: str) -> Vec<(str, str)> fails { bgit.Refusal } 
         if line.key != "fetch" || !line.section.starts_with("remote.") || !seen.insert(line.section.clone()) { continue }
         let remote: str = line.section[7..line.section.len()].clone()
         let all = rules(text, remote)?
-        if banned(all, whole) { continue }
+        if bgit.refspec.banned(all, whole) { continue }
         for r in all {
             if r.barred || r.to.is_empty() { continue }
-            let .Some(from) = swap(r.to, r.from, whole) else { continue }
+            let .Some(from) = bgit.refspec.swap(r.to, r.from, whole) else { continue }
             out.push((remote.clone(), from))
             break
         }
@@ -359,20 +304,13 @@ priv fn doubtful(text: str) -> str {
         let remote = l.section.starts_with("remote.")
         if l.section == "branch." || l.section == "remote." || l.section.starts_with("remote./") { return "a section called ${l.section}" }
         if l.bare && ((branch && ["remote", "merge", "pushremote"].any({ key => key == l.key })) || (remote && ["url", "pushurl", "fetch", "push", "tagopt", "followremotehead"].any({ key => key == l.key })) || (l.section.starts_with("url.") && (l.key == "insteadof" || l.key == "pushinsteadof")) || (l.section == "remote" && l.key == "pushdefault")) { return "${l.section}.${l.key} has no value" }
-        if remote && l.key == "fetch" && rule(l.value).is_none() { return "${l.section}.fetch is ${l.value}" }
-        if remote && l.key == "push" && !pushes_fine(l.value) { return "${l.section}.push is ${l.value}" }
+        if remote && l.key == "fetch" && bgit.refspec.read(l.value, true).is_none() { return "${l.section}.fetch is ${l.value}" }
+        if remote && l.key == "push" && bgit.refspec.read(l.value, false).is_none() { return "${l.section}.push is ${l.value}" }
         if remote && ["mirror", "skipdefaultupdate", "skipfetchall", "prune", "prunetags"].any({ key => key == l.key }) && !l.bare && bgit.config.truth(l.value).is_none() { return "${l.section}.${l.key} is ${l.value}" }
     }
     let secrets = bgit.config.get(text, "transfer", "credentialsinurl") ?? "allow"
     if secrets != "allow" && secrets != "warn" { return "transfer.credentialsInUrl is $secrets" }
     ""
-}
-
-priv fn pushes_fine(spec: str) -> bool {
-    let plain: str = if spec.starts_with("+") { spec[1..spec.len()].clone() } else { spec.clone() }
-    if plain == ":" { return true }
-    let .Some(one) = rule(spec) else { return false }
-    !one.from.is_empty() && (!plain.contains(":") || !one.to.is_empty())
 }
 
 pub fn upstream(repo: git.Repo, branch: str) -> Upstream needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
@@ -387,9 +325,9 @@ pub fn upstream(repo: git.Repo, branch: str) -> Upstream needs { std.sys.Fs, std
     if bgit.config.every(text, "remote.$remote", "url").len() == 0 {
         for old in ["remotes", "branches"] { if !remote.contains("/") && remote != "." && remote != ".." && bgit.disk.there("${repo.common_dir}/$old/$remote")? { return .Unsure { why: "$remote is described in .git/$old" } } }
     }
-    if placed(rules(text, remote)?, merge) is .Some(name) { return if name.is_empty() { .Unsure { why: "remote.$remote.fetch keeps $merge nowhere" } } else { .Known { name } } }
+    if bgit.refspec.placed(rules(text, remote)?, merge) is .Some(name) { return if name.is_empty() { .Unsure { why: "remote.$remote.fetch keeps $merge nowhere" } } else { .Known { name } } }
     if remote != "." { return .Unset }
-    if merge.contains("@") || merge.starts_with("-") || merge == "HEAD" || !named(merge) || !bgit.config.yes(text, "core", "warnambiguousrefs", true) { return .Unsure { why: "branch.$branch.merge is $merge" } }
+    if merge.contains("@") || merge.starts_with("-") || merge == "HEAD" || !bgit.refspec.named(merge) || !bgit.config.yes(text, "core", "warnambiguousrefs", true) { return .Unsure { why: "branch.$branch.merge is $merge" } }
     .Known { name: only(repo, merge)? ?? merge }
 }
 
@@ -435,7 +373,7 @@ pub fn pushes(repo: git.Repo, branch: str, up: str) -> bool needs { std.sys.Fs, 
     if ["nothing", "upstream", "tracking", "simple"].any({ one => one == how }) { return true }
     if how != "current" && how != "matching" { fail unread("push.default is $how, which Git does not accept") }
     if bgit.config.every(text, "remote.$to", "url").len() == 0 { fail unread("bgit cannot tell where $branch would be pushed; use git for this one") }
-    let .Some(there) = placed(rules(text, to)?, "refs/heads/$branch") else { return true }
+    let .Some(there) = bgit.refspec.placed(rules(text, to)?, "refs/heads/$branch") else { return true }
     there == up
 }
 
@@ -472,7 +410,7 @@ pub fn recorded(repo: git.Repo, name: str, mut out: Set<bgit.Id>) needs { std.sy
     }
 }
 
-priv fn logged(repo: git.Repo, name: str, back: u64) -> Option<bgit.Id> needs { std.sys.Fs } {
+priv fn logged(repo: git.Repo, name: str, back: u64) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
     let text = try { bgit.disk.bytes("${repo.git_dir}/logs/$name")? } catch {
         std.sys.IoError { .. } => try { bgit.disk.bytes("${repo.common_dir}/logs/$name")? } catch { std.sys.IoError { .. } => return .None }
     }
@@ -482,10 +420,16 @@ priv fn logged(repo: git.Repo, name: str, back: u64) -> Option<bgit.Id> needs { 
         starts.push(at)
         at = std.bytes.find_byte(text, at, text.len(), '\n') + 1
     }
-    if back >= starts.len() { return .None }
-    let s = starts[starts.len() - 1 - back]
+    if back > starts.len() || starts.len() == 0 { return .None }
+    let s = starts[starts.len() - std.num.max(back, 1)]
     if s + 81 > text.len() { return .None }
-    bgit.Id.from_hex(text.view_range(s + 41, s + 81))
+    if back == 0 { return bgit.Id.from_hex(text.view_range(s + 41, s + 81)) }
+    let .Some(old) = bgit.Id.from_hex(text.view_range(s, s + 40)) else { return .None }
+    if back > 1 {
+        let next = starts[starts.len() - back + 1]
+        if next + 40 > text.len() || bgit.Id.from_hex(text.view_range(next, next + 40)) != bgit.Id.from_hex(text.view_range(s + 41, s + 81)) { fail unread("the record of where $name has been has a gap, which Git warns about and bgit does not; use git for this one") }
+    }
+    if old.is_none() { .None } else { .Some(old) }
 }
 
 pub fn at_time(repo: git.Repo, short: str, at: i64) -> (bgit.Id, Option<bgit.when.Moment>) needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -543,12 +487,12 @@ priv fn base(repo: git.Repo, v: bgit.vault.Vault, text: str) -> bgit.Id needs { 
             return id
         }
         let back = std.num.parse_u64(inner) catch { _ => fail unknown(text) }
-        let .Some(id) = logged(repo, whole, back) else { fail unknown(text) }
+        let .Some(id) = logged(repo, whole, back)? else { fail unknown(text) }
         return id
     }
-    if text.len() == 40 && all_hex(text) && bgit.Id.from_hex(text) is .Some(id) { return id }
+    if text.len() == 40 && bgit.refspec.all_hex(text) && bgit.Id.from_hex(text) is .Some(id) { return id }
     if full(repo, text)? is .Some(name) && read(repo, name)? is .Some(id) { return id }
-    if text.len() >= 4 && text.len() < 40 && all_hex(text) {
+    if text.len() >= 4 && text.len() < 40 && bgit.refspec.all_hex(text) {
         let hits = v.starting(text)
         if hits.len() == 1 { return hits[0] }
         if hits.len() > 1 {
@@ -566,7 +510,7 @@ priv fn base(repo: git.Repo, v: bgit.vault.Vault, text: str) -> bgit.Id needs { 
     while cut > 0 && text.byte(cut - 1) != '-' { cut -= 1 }
     if cut >= 2 && cut + 4 < text.len() && text.byte(cut) == 'g' {
         let tail: str = text[cut + 1..text.len()].clone()
-        if all_hex(tail) {
+        if bgit.refspec.all_hex(tail) {
             let hits = v.starting(tail)
             if hits.len() == 1 { return hits[0] }
         }
@@ -582,12 +526,25 @@ pub fn loose(repo: git.Repo, v: bgit.vault.Vault, text: str) -> bool needs { std
     let tail: str = head[stop..head.len()].clone()
     let name: str = head[0..stop].clone()
     if !tail.is_empty() && !tail.starts_with("^{tree}") && !tail.starts_with("^{}") && !tail.starts_with("^{object}") { return false }
-    if name.len() < 4 || name.len() >= 40 || !all_hex(name) { return false }
+    if name.len() < 4 || name.len() >= 40 || !bgit.refspec.all_hex(name) { return false }
     if full(repo, name)? is .Some(known) && read(repo, known)?.is_some() { return false }
     v.starting(name).len() > 1
 }
 
+pub fn indexed(text: str) -> bool { text.len() > 1 && text.byte(0) == ':' && text.byte(1) != '/' }
+
+pub fn staged(repo: git.Repo, text: str) -> bgit.Id needs { std.sys.Fs } fails { bgit.Refusal } {
+    let numbered = text.len() > 3 && text.byte(1) >= '0' && text.byte(1) <= '3' && text.byte(2) == ':'
+    let stage: u32 = if numbered { (text.byte(1) - '0').to_u32() } else { 0 }
+    let path: str = text[(if numbered { 3u64 } else { 1 })..text.len()].clone()
+    if path.starts_with("./") || path.starts_with("../") { path = std.path.normalize("${repo.prefix}$path") }
+    let x = bgit.index.read(repo.git_dir)?
+    for i in 0..x.entries.len() { if x.entries[i].stage() == stage && x.path(i).eq(path) { return x.entries[i].id } }
+    fail bgit.Refusal { code: "not-found", message: "'$path' is not ready to be committed${if stage > 0 { " as version $stage of a conflict" } else { "" }}; put -- before file names" }
+}
+
 pub fn parse(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, text: str) -> bgit.Id needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    if indexed(text) { fail unread("'$text' names what is ready to be committed, which bgit takes only in show; use git for this one") }
     let colon = text.find(":") ?? text.len()
     if colon < text.len() && colon > 0 {
         let whole = parse(repo, v, mut r, text[0..colon])?

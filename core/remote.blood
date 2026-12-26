@@ -1,0 +1,124 @@
+namespace bgit.remote
+
+pub struct Remote {
+    pub name: str
+    pub known: bool
+    pub urls: Vec<str>
+    pub pushes: Vec<str>
+    pub fetch: Vec<bgit.refspec.Rule>
+    pub push: Vec<bgit.refspec.Rule>
+    pub mirror: bool
+}
+
+priv fn fatal(message: str) -> bgit.Refusal { bgit.Refusal { code: "fatal", message: message.clone() } }
+
+pub fn rewritten(t: Vec<bgit.config.Line>, url: str, key: str) -> Option<str> {
+    let best: u64 = 0
+    let out: Option<str> = .None
+    for l in t {
+        if l.key != key || !l.section.starts_with("url.") || l.value.len() <= best || !url.starts_with(l.value) { continue }
+        best = l.value.len()
+        out = .Some("${l.section[4..l.section.len()]}${url[best..url.len()]}")
+    }
+    out
+}
+
+pub fn listed(text: str, section: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in bgit.config.every(text, section, key) { if one.is_empty() { out.clear() } else { out.push(one.clone()) } }
+    out
+}
+
+pub fn names(text: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for l in bgit.config.entries(text) {
+        if !l.section.starts_with("remote.") { continue }
+        let name: str = l.section[7..l.section.len()].clone()
+        if seen.insert(name.clone()) { out.push(name) }
+    }
+    out
+}
+
+pub fn group(text: str, name: str) -> Option<Vec<str>> {
+    let all = bgit.config.every(text, "remotes", std.text.lower(name))
+    if all.len() == 0 { return .None }
+    let out: Vec<str> = []
+    for one in all { for word in one.replace("\t", " ").replace("\n", " ").split(" ") { if !word.is_empty() { out.push(word.clone()) } } }
+    .Some(out)
+}
+
+pub struct Home {
+    pub name: str
+    pub said: bool
+}
+
+pub fn home(text: str, branch: str) -> Home {
+    if !branch.is_empty() && bgit.config.get(text, "branch.$branch", "remote") is .Some(own) { return Home { name: own, said: true } }
+    let all = names(text)
+    Home { name: if all.len() == 1 { all[0].clone() } else { "origin" }, said: false }
+}
+
+pub fn push_home(text: str, branch: str) -> Home {
+    if !branch.is_empty() && bgit.config.get(text, "branch.$branch", "pushremote") is .Some(own) { return Home { name: own, said: true } }
+    if bgit.config.get(text, "remote", "pushdefault") is .Some(own) { return Home { name: own, said: true } }
+    home(text, branch)
+}
+
+pub fn rules(text: str, name: str, key: str) -> Vec<bgit.refspec.Rule> fails { bgit.Refusal } {
+    let out: Vec<bgit.refspec.Rule> = []
+    for spec in bgit.config.every(text, "remote.$name", key) {
+        let .Some(one) = bgit.refspec.read(spec, key == "fetch") else { fail fatal("invalid refspec '$spec'") }
+        out.push(one)
+    }
+    out
+}
+
+pub fn find(repo: git.Repo, text: str, name: str, given: bool) -> Option<Remote> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let t = bgit.config.entries(text)
+    let section = "remote.$name"
+    for l in t { if l.section == section && l.bare && ["url", "pushurl", "fetch", "push", "tagopt", "receivepack", "uploadpack", "proxy", "vcs"].any({ k => k == l.key }) { fail fatal("missing value for '${l.section}.${l.key}'") } }
+    for l in t { if l.section.starts_with("url.") && l.bare { fail fatal("missing value for '${l.section}.${l.key}'") } }
+    let written = listed(text, section, "url")
+    let known = written.len() > 0
+    if !known && !name.contains("/") && name != "." && name != ".." && !name.is_empty() {
+        for old in ["remotes", "branches"] {
+            if bgit.disk.there("${repo.common_dir}/$old/$name")? { fail bgit.Refusal { code: "unsupported", message: "$name is described in .git/$old, an old way that bgit does not read; use git for this one" } }
+        }
+    }
+    let others = listed(text, section, "pushurl")
+    if !known {
+        if !given && others.len() == 0 { return .None }
+        written.push(name.clone())
+    }
+    let r = Remote { name: name.clone(), known, urls: [], pushes: [], fetch: rules(text, name, "fetch")?, push: rules(text, name, "push")?, mirror: bgit.config.yes(text, section, "mirror", false) }
+    for one in written {
+        if others.len() == 0 && rewritten(t, one, "pushinsteadof") is .Some(to) { r.pushes.push(to) }
+        r.urls.push(rewritten(t, one, "insteadof") ?? one.clone())
+    }
+    for one in others { r.pushes.push(rewritten(t, one, "insteadof") ?? one.clone()) }
+    if r.pushes.len() == 0 { r.pushes = r.urls.clone() }
+    .Some(r)
+}
+
+pub fn owner(text: str, url: str) -> Option<str> {
+    let t = bgit.config.entries(text)
+    for name in names(text) {
+        for one in listed(text, "remote.$name", "url") { if one == url || (rewritten(t, one, "insteadof") ?? one) == url { return .Some(name.clone()) } }
+    }
+    .None
+}
+
+pub fn plain_url(url: str) -> str {
+    let from: u64 = if url.contains("://") { (url.find("://") ?? 0) + 3 } else { 0 }
+    let slash = url.find_from("/", from) ?? url.len()
+    let at = url.find_from("@", from) ?? url.len()
+    if at < slash && (from > 0 || (url.find_from(":", at) ?? url.len()) < url.len()) { "${url[0..from]}${url[at + 1..url.len()]}" } else { url.clone() }
+}
+
+pub fn stem_url(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    if end > 4 && url[end - 4..end] == ".git" { end -= 4 }
+    "${url[0..end]}"
+}

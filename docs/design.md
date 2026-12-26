@@ -1,6 +1,6 @@
 # How bgit works
 
-bgit is a library in `core/` and a command in `cli/`. `reader/` is a second, smaller command. Everything is Blood. It never runs `git`. It starts other programs only where Git does too: `ssh`, `curl`, your editor, your pager and your hooks.
+bgit is a library in `core/`, six reading commands in `view/` and the full command in `cli/`. `reader/` is a second, smaller command. Everything is Blood. It never runs `git`. It starts other programs only where Git does too: `ssh`, `curl`, your credential helpers, your editor, your pager and your hooks.
 
 ## Reading
 
@@ -16,20 +16,30 @@ bgit is a library in `core/` and a command in `cli/`. `reader/` is a second, sma
 
 **Status visits each folder once.** Folders are shared between workers. Each one lists the folder, checks the files Git tracks there and looks for new ones, and reads ignore files only when it meets a name Git does not know.
 
-**A reading command takes only what a table says.** `cli/words` lists every flag of `log`, `show`, `diff`, `blame`, `status` and `rev-list`: the values it takes, whether the value may be the next word, whether it may come twice, and which flags exclude each other. The rest is refused before a repository is opened, and so is an empty value. A flag or a pair goes into the table once it has been compared with Git. A name that is neither a version nor clearly a file is refused too, since it may be a way of naming a version that bgit does not know.
+**A reading command takes only what a table says.** `view/words` lists every flag of `log`, `show`, `diff`, `blame`, `status` and `rev-list`: the values it takes, whether the value may be the next word, whether it may come twice, and which flags exclude each other. The rest is refused before a repository is opened, and so is an empty value. A flag or a pair goes into the table once it has been compared with Git. A name that is neither a version nor clearly a file is refused too, since it may be a way of naming a version that bgit does not know.
 
-**Settings are checked first.** Git stops at a setting it does not accept, such as `push.default=bad`. `settings` lists what each may hold, and these commands and `branch` refuse the same ones before they print anything.
+**Settings are checked first, against one table.** `settings` lists every setting of Git 2.56 and every `GIT_` variable in its program, and says for each whether it is followed, has no effect on these commands or is refused, for which output, and what it may hold. A setting of one of Git's own sections that is not listed is refused. Git stops at a value it does not accept, such as `push.default=bad`, and so do these commands and `branch`, before they print anything. A setting that belongs to another program is left alone. The lists were made by running Git with and without each one. Any command can ask with `settings.checked(text, scopes)`: `text` is what `config.all` gives, and `scopes` are the words in the third column that apply to this run, with `always` among them. **"nothing" was proved for the six reading commands only.** A command that writes adds a row for each setting that matters to it, with its own scope, before it relies on the table.
+
+**A warning is output too.** Where Git warns, bgit prints the same words or refuses. Lines in `.gitattributes` that Git complains about are looked for before anything is printed, which means reading the index and every folder's attributes for commands that show changes. Where Git would write in another language, bgit refuses what is translated.
+
+**Every byte leaves one way.** `out` writes to standard output and turns the first failure into an ending: 128 and a message for a full disk (255 for a single file from `show`, as in Git), and the same signal as Git for a closed pipe. The commands that write ignore a closed pipe, so it never stops one between two changes. In a reading command a failure is never 1, because 1 means that `diff` found a difference.
+
+**Helper files are looked at first.** `shape` checks a commit-graph and a multi-pack-index before a reading command uses the pack. Git complains about a damaged one, so bgit refuses it. A piece that a partial clone does not hold is a refusal too, since Git would fetch it.
+
+**The pager is started directly.** `pager` waits until there is something to show, then starts the program Git would start, with a shell only when its command needs one, and hands it standard output. An interrupt closes the pipe and waits for the pager before bgit ends. A pager that only the settings of a repository name is refused.
 
 **What a branch follows has three answers.** `names.upstream` follows Git's rules for `branch.X.remote`, `branch.X.merge`, the fetch settings, their exclusions and a remote of `.`. It says that nothing is set, which name it is, or that it cannot be certain. In the last case `status` and `branch -v` stop, and `branch -d` keeps the branch.
 
 ## A program that only reads
 
-`tools/check` also builds `build/bgit-read`: the six reading commands with help and version, from the same code, in its own package `reader/`.
+`tools/check` also builds `build/bgit-read`: the six reading commands with help and version, from the same code, in its own package `reader/`. It is built from `core/` and `view/` alone, so it lists no network rights.
 
 - Blood hands the file system to a program as a service. This one gets it through a layer in which every call that writes, makes, renames, links, locks, flushes, dates or removes fails, and a file can be opened only for reading.
-- Four calls go past that service, and each is declared by name: `lstat` for who owns a file, `ioctl` for how wide the terminal is, `chdir` for `-C`, and `execve`, with which it starts itself again for `-c`, `--git-dir` and `--work-tree`.
+- Seven calls go past that service, and each is declared by name: `lstat` for who owns a file, `ioctl` for how wide the terminal is, `chdir` for `-C`, and `pipe`, `dup2`, `close` and `fcntl` to connect the pager. It never starts itself again: `-c`, `--git-dir` and `--work-tree` are laid over the environment.
 - What it cannot reach is not in the file. `nm -D` on Linux lists what it was linked with: no rename, unlink, mkdir, link, fsync, chmod, lock or socket. `ftruncate` is there, brought in by the standard library, and no file is ever open for writing.
 - It starts one other program, the pager, on a terminal, as Git does. The pager is chosen by the person's own settings and can do anything. `--no-pager` leaves it out.
+- Its name stands in one place, `NAME` in `reader/main.blood`: help, version and every refusal take it from there.
+- `version` names the build: the first 12 digits of the SHA-256 of the program itself, which `sha256sum` shows too.
 
 ## Comparing text
 
@@ -61,12 +71,27 @@ The guess is then proved. The first section starts at a known place, so its chai
 - More than 100 new files go into one pack instead of 100 small files.
 - Every incoming file is unpacked and compared with its name before the first old one goes.
 - A rename takes the locks of both names, `HEAD`, `packed-refs` and the settings before it writes any of them, and puts everything back if the disk fails partway.
-- The whole command line is checked against one table (`cli/words`) before the repository is opened: each flag, whether it takes a value, which exclude each other and how many names. An empty value or name is refused and never taken for none. Only what is typed is read as a pattern, never the folder it is typed in.
+- The whole command line is checked against one table (`view/words`) before the repository is opened: each flag, whether it takes a value, which exclude each other and how many names. An empty value or name is refused and never taken for none. Only what is typed is read as a pattern, never the folder it is typed in.
 - `receive` and `recover` change only the index entries of files that differ between the two versions, and refuse if one of those holds a version that is only staged.
-- `save`, `receive` and `recover` with `--dry-run` take no lock and write nothing under `.git`. `commit --dry-run` takes the lock of the index for a moment, as Git does. `receive --dry-run` looks at what the server sends in a folder of its own that it takes away again.
+- `save`, `receive` and `recover` with `--dry-run` take no lock and write nothing under `.git`. `commit --dry-run` takes the lock of the index for a moment, as Git does. `receive --dry-run` looks at what the server sends in a draft of its own that it takes away again, and moves no name.
 - Which local name follows which remote branch comes from the fetch settings, read in one place, `names`. A setting bgit cannot follow is refused before anything is fetched, pruned or deleted.
-- A clone that fails takes away only the files on its list, and stops at a file it needs that something else has put there.
+- A clone that fails or is stopped takes away only the files on its list, and stops at a file it needs that something else has put there. What it made is flushed before it says it is done.
 - A version that holds a file name such as `../x` or `.git/config`, or two names your disk cannot tell apart, is refused before anything is written.
+
+## Another repository
+
+`clone`, `fetch`, `pull`, `push`, `send` and `receive` are one road with different ends.
+
+- **One place says what an address means.** `remote` reads the settings of a remote, `url.X.insteadOf` and the old forms, and `pipe` turns the result into ssh, http, https, a folder or a refusal, by the rules of `protocol.allow`. An address that would be taken for an option is refused.
+- **One place says what a refspec means.** `refspec` reads, matches, turns round and shortens them. What to fetch, what to push, what to prune, what `@{u}` is and what a clone writes all come from it.
+- **`pipe` is the road.** It starts the program or makes the request, asks a credential helper or `GIT_ASKPASS` when the other side wants a name, and never asks at the terminal. A password goes to `curl` on its standard input, not on its command line. https goes through `curl`, plain http through Blood's own client. What arrives over http is read as it comes and never held whole.
+- **`deal` speaks the protocol,** versions 0, 1 and 2. `haggle` picks which commits to name, in Git's order for `consecutive`, `skipping` and `noop`, and stops where Git stops, so a fetch of a few commits takes one or two questions however long the history is.
+- **What arrives goes to a draft on the disk** and is indexed there. Nothing moves until every new name leads to a whole history, checked as far back as what was here before. A fetch that is stopped leaves the names as they were.
+- **`settle` moves the names,** each with the value it had when it was read, through `refs.reserve`. One name that cannot move does not hold up the others unless `--atomic` says so, as in Git.
+- **`bundle` makes the pack,** for a push and for the server. It reuses the stored form of a piece and its delta where the other side has the base or will get it, keeps chains of deltas from closing in a ring, and hands the pack out in batches, so a push holds a few megabytes of it and not all.
+- **What may be left out is decided once.** The other side has a piece only if a commit it named leads to it, and a folder counts as sent only when all of it was. The section below says why.
+- **A shallow edge belongs to both sides.** The commits a server closes or opens are taken from its answer and written through the lock of `shallow` with the pack that goes with them. A server that opens a commit which is not here is an error, as in Git.
+- `GIT_TRACE_PACKET` and `GIT_TRACE_PACKFILE` show the talk in Git's own form.
 
 ## The server and the backup
 
@@ -89,9 +114,15 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `lock` `mark` `refs` | Git's locks, what this run made, moving branches |
 | `turn` `sparse` `plant` | The plan for a change of the working folder, which files a sparse checkout has, writing them |
 | `stow` `stage` `tree` `guard` `ledger` | Writing pieces, staging, trees, holding a new pack, what a clone made |
-| `fetch` `unpack` `bundle` | The wire, indexing what arrives, packing what leaves |
+| `remote` `refspec` `haggle` | What an address and a refspec mean, which commits to name |
+| `wire` `fetch` `unpack` `bundle` | The wire, asking, indexing what arrives, packing what leaves |
 | `delta` `tidy` `chart` | Delta compression, `gc`, the commit-graph |
 | `upload` `receive` `rules` `house` `snapshot` `fsck` | The server, what a repository allows, the backup, what is wrong with a piece |
 | `shelf` | What is flushed, and storing what `receive` brings |
-| `folder` `work` `graph` `ask` | `save`, `send`, `receive` and `recover` |
-| `settings` `config` `ident` | What the settings say, which values Git accepts, and whose name goes on a commit |
+| `folder` `work` `graph` | `save`, `send`, `receive` and `recover` |
+| `cli/pipe` `cli/deal` `cli/settle` `cli/meter` `cli/trace` | The road to another repository, the talk on it, moving names, progress, traces |
+| `settings` `config` `tongue` | What the settings say, which values Git accepts, and whether Git would speak another language |
+| `ident` | Whose name goes on a commit |
+| `shape` | Whether the commit-graph and the multi-pack-index are whole |
+| `out` `crew` | Standard output, and many workers writing to it in order |
+| `view/pager` `view/words` `view/guard` | The pager, the options, and what kind of repository this is |

@@ -114,24 +114,20 @@ $G clone -q ssh://x$(cd ../far
 === check init-default-branch
 git config --global init.defaultBranch trunk; $G init -q r; cat r/.git/HEAD; git config --global init.defaultBranch main
 
-=== refuse fetch-all-setting
+=== check fetch-all-setting state
 seed; far; git clone -q --bare ../far ../far2; git remote add two ssh://x$(cd ../far2; pwd); git config fetch.all true
---- then
 $G fetch -q
 
-=== refuse prune-tags
+=== check prune-tags state
 seed; far; git tag old; git config fetch.prune true; git config fetch.pruneTags true
---- then
 $G fetch -q
 
 === check post-hooks
 seed; far; for h in post-checkout post-commit post-merge post-rewrite pre-push; do hook $h "echo $h \"\$@\" >> ../ran"; done; echo x > f1; $G commit -qam a; $G commit -q --amend -m b; $G push -q; $G switch -q -c new; sed "s/[0-9a-f]\{40\}/X/g" ../ran
 
-=== hold clone-post-checkout
-set +e
-seed; far; mkdir ../h; printf "#!/bin/sh\necho post-checkout \$@ >> $PWD/../ran\n" > ../h/post-checkout; chmod +x ../h/post-checkout; git config --global core.hooksPath $(cd ../h; pwd)
-if $G clone -q ssh://x$(cd ../far; pwd) ../w; then exit 1; fi
-[ ! -e ../w ]
+=== check clone-post-checkout state
+seed; far; mkdir ../h; printf "#!/bin/sh\necho post-checkout \$@\n" > ../h/post-checkout; chmod +x ../h/post-checkout; export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=$(cd ../h; pwd)
+$G clone -q ssh://x$(cd ../far; pwd) ../w; echo "rc $?"
 
 === check hook-environment
 seed; far; for h in pre-commit commit-msg prepare-commit-msg post-commit pre-push post-rewrite post-merge; do hook $h "echo \"$h \$* cwd=\$PWD zero=\$0\"; env | grep ^GIT_ | grep -v -e EXEC_PATH -e CEIL -e CONFIG -e SSH | sort"; done; mkdir sub; echo x > f1; cd sub; $G commit -qam a 2>&1; $G commit -q --amend -m b 2>&1; $G push -q 2>&1 | sed "s/[0-9a-f]\{40\}/X/g"
@@ -249,9 +245,8 @@ $G push
 seed; far; git remote rename origin upstream 2>/dev/null; git config --unset branch.main.remote; git config --unset branch.main.merge; other "echo x > f1; git commit -qam two; git push -q"
 $G fetch -q
 
-=== refuse everyday-forms
+=== check everyday-forms state
 seed; far; other "echo x > f1; git commit -qam two; git push -q"; $G fetch -q origin main; echo "fetch origin main $?"
---- then
 $G fetch -q --all
 
 === check lfs-settled

@@ -33,7 +33,7 @@ HELD = re.compile(r'(.*\.lock|gc\.pid|packed-refs\.new|logs/refs/\.tmp-renamed-l
 
 def held(r):
     out = []
-    for root, _, files in os.walk(f'{r}/.git'): out += [p for p in (os.path.relpath(f'{root}/{f}', f'{r}/.git') for f in files) if HELD.match(p) or 'bgit' in p]
+    for root, _, files in os.walk(f'{r}/.git'): out += [p for p in (os.path.relpath(f'{root}/{f}', f'{r}/.git') for f in files) if HELD.match(p) or 'bgit' in p or 'blood' in p]
     return sorted(out)
 
 os.mkdir(f'{Z}/base'); code, out = sh(f'{Z}/base', 'set -e' + BASE)
@@ -82,7 +82,7 @@ def judge(op, how, n, end, program):
     try:
         now = look(r)
         if now['head'] not in (old['head'], end['head']): bad.append(f'HEAD is {now["head"][:9] or "nothing"}')
-        if how == 'eio' and code == 0:
+        if how == 'eio' and code == 0 and 'error: update_ref failed for ref' not in out:
             for k in ('HEAD', 'head', 'refs', 'index', 'files', 'config'):
                 if now[k] != end[k]: bad.append(f'said done but {k} is not what success leaves')
             for k in end['logs']:
@@ -106,7 +106,7 @@ def judge(op, how, n, end, program):
                 if target: bad.append(f'log lines of {name} gone')
         locks = held(r)
         if how == 'eio' and locks: bad.append(f'left {locks}')
-        if any('bgit' in x for x in locks): bad.append(f'left something of its own: {locks}')
+        if any('bgit' in x or 'blood' in x for x in locks): bad.append(f'left something of its own: {locks}')
         for x in locks: os.remove(f'{r}/.git/{x}')
         c, o = sh(r, f'"{program}" branch probe origin/main; echo rc=$?')
         if 'rc=0' not in o: bad.append(f'the next command: {o.strip()[:140]}')

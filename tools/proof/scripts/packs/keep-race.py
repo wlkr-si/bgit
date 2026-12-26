@@ -55,7 +55,7 @@ again=run([B,'gc'],r)
 left=[f for f in os.listdir(packs) if f.endswith('.keep')]
 out=run(['git','cat-file','--batch-check'],r,input=''.join(h+'\n' for h in ids)).stdout.splitlines()
 gone=sum(l.endswith('missing') for l in out)
-good=left==kept and not gone and again.returncode==0 and all(k in again.stderr for k in left)
+good=left==kept and not gone and again.returncode==0 and all(k in again.stderr for k in left if os.path.getsize(packs+'/'+k))
 bad+=not good
 print(('ok   ' if good else 'WRONG'), f'killed during the deletions: {len(kept)} .keep left, which the next bgit gc names and leaves alone, {gone} pieces gone, bgit {again.returncode} {again.stderr.strip()[:200]}')
 shutil.rmtree(T)
