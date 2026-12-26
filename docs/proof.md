@@ -66,6 +66,9 @@ Git 2.56 on Linux and Apple's Git 2.54 on a Mac worked beside bgit, on made-up r
 | A power cut on Linux, by replaying only what each command had flushed, 48 commands | After the repairs, everything said to be done was there, except the last reflog line |
 | The server for an hour with mixed programs, 10 restarts and 6 kills | All 3,943 confirmed versions there |
 | Files, addresses and branches made to do harm | 221 checks safe, none unsafe |
+| 10,000 repositories with one file under `.git` damaged, 29 reading commands on each | 290,000 answers: 1 differed from Git's without a word, and nothing crashed. The version before that work gave 3,212 such answers, 274 of them crashes |
+| The same with one of 31 writing commands on each of 9,903 repositories | In 72 bgit went on where Git stops or warns, or stopped after it had begun; each kind is a file the command does not need, a commit that was made and said so, or an index that was only refreshed |
+| `gc` in 4,653 such repositories | It packed 2,947 and refused 1,706. Every piece that could be read before could be read after, with the same content |
 | 7,500 damaged or odd packs | What Git took, bgit took with the same content or refused. Two that Git refuses were taken, and are now refused |
 
 **Is the output the same?**
@@ -126,7 +129,6 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 - Language: bgit speaks English, as Git does in the C locale. On Linux Git translates its words, relative dates and the names of months and days, and bgit does not, so `%a`, `%A`, `%b`, `%B`, `%h`, `%p` and `%r` in a date can differ too. Apple's Git is always English.
 - `show A...B`, for two versions with no history in common, prints every commit of both. Git prints only the two.
 - With a path, an excluded version and commit dates that run backwards, `log` and `rev-list` can list a commit more or fewer: 4 of 12,800 random ranges.
-- A damaged commit, with a date before 1970 or a broken author line, can be printed with other dates.
 - A file that `.gitattributes` marks `-diff` or `binary` can be shown as renamed where Git does not, when only its line ends changed from CRLF to LF.
 - C# hunk headings can differ on rare characters, such as superscript digits.
 - Color can differ in three rare places: a blank line added at the end of a file can be marked as a mistake, and a hunk heading that starts with a no-break space, or ends in a carriage return and a vertical tab, can be colored a little differently.

@@ -152,18 +152,43 @@ pub fn History.read(h: History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, n
         if r.unpack(v, s)? != bgit.vault.COMMIT { fail bgit.Refusal { code: "damaged", message: "a version is malformed" } }
     } else {
         r.expect(v, h.id(v, n), bgit.vault.COMMIT)?
+        if h.nodes[n.to_u64()].pack == CHART && (h.nodes[n.to_u64()].flags & LOADED) != 0 && !h.agrees(v, n, r.data) { fail torn_graph() }
     }
+}
+
+priv fn History.agrees(h: History, v: bgit.vault.Vault, n: u32, d: [u8]) -> bool {
+    let end = 46 + h.parents(n) * 48
+    if d.len() < end || bgit.Id.from_hex(d[5..45]) != .Some(h.tree(n)) { return false }
+    for k in 0..h.parents(n) {
+        let at = 46 + k * 48
+        if !d[at..at + 7].eq("parent ") || bgit.Id.from_hex(d[at + 7..at + 47]) != .Some(h.id(v, h.parent(n, k))) { return false }
+    }
+    !d[end..d.len()].starts_with("parent ")
 }
 
 pub fn cuts(git_dir: str) -> Vec<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
     let out: Vec<bgit.Id> = []
-    let .Some(text) = bgit.disk.text("$git_dir/shallow")? else { return out }
-    for line in text.lines() { if bgit.Id.from_hex(line) is .Some(id) { out.push(id) } }
+    let path = "$git_dir/shallow"
+    let text = bgit.disk.bytes(path) catch { std.sys.IoError { kind, .. } => {
+        if kind is .NotFound { return out }
+        fail bgit.disk.lost(path, "cannot be read (${kind.message()})")
+    } }
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let .Some(id) = bgit.Id.from_hex(text.view_range(at, end)) else { fail bgit.damaged(path, "says where this history was cut off, and line ${out.len() + 1} is not the name of a version") }
+        out.push(id)
+        at = end + 1
+    }
     out
 }
 
 pub fn History.shallow(mut h: History, v: bgit.vault.Vault, git_dir: str) needs { std.sys.Fs } fails { bgit.Refusal } {
-    if bgit.disk.there("$git_dir/shallow")? { h.cut(v, cuts(git_dir)?) }
+    if bgit.disk.there("$git_dir/shallow")? {
+        let list = cuts(git_dir)?
+        for id in list { if !id.is_none() && v.sort(id)? is .Some(kind) && kind != bgit.vault.COMMIT { fail bgit.damaged("$git_dir/shallow", "names ${id.hex()}, which is not a version") } }
+        h.cut(v, list)
+    }
 }
 
 pub fn History.cut(mut h: History, v: bgit.vault.Vault, ids: [bgit.Id]) {
@@ -178,39 +203,43 @@ pub fn History.cut(mut h: History, v: bgit.vault.Vault, ids: [bgit.Id]) {
 priv fn seconds(line: [u8]) -> i64 {
     let at = line.len()
     while at > 0 && line[at - 1] != '>' { at -= 1 }
-    while at < line.len() && line[at] == ' ' { at += 1 }
+    while at < line.len() && (line[at] == ' ' || line[at] == '\t' || line[at] == '\r') { at += 1 }
     let below = at < line.len() && line[at] == '-'
     if below { at += 1 }
     let n: i64 = 0
-    while at < line.len() && line[at] >= '0' && line[at] <= '9' && n < 1_000_000_000_000_000 {
+    while at < line.len() && line[at] >= '0' && line[at] <= '9' {
+        if n >= 922_337_203_685_477_580 { return std.i64.MAX }
         n = n * 10 + (line[at] - '0').to_i64()
         at += 1
     }
-    if below && n > 0 { 9_999_999_999_999_999 } else { n }
+    if below && n > 0 { std.i64.MAX } else { n }
 }
 
+priv fn malformed(why: str) -> bgit.Refusal { bgit.Refusal { code: "damaged", message: "a version is malformed: $why; git fsck names it" } }
+
 pub fn facts(data: [u8], mut parents: Vec<bgit.Id>) -> Facts fails { bgit.Refusal } {
-    if data.len() < 46 || !data.starts_with("tree ") { fail bgit.Refusal { code: "damaged", message: "a version is malformed" } }
-    let .Some(tree) = bgit.Id.from_hex(data[5..45]) else { fail bgit.Refusal { code: "damaged", message: "a version is malformed" } }
+    if data.len() < 47 || !data.starts_with("tree ") || data[45] != '\n' { fail malformed("it names no folder") }
+    let .Some(tree) = bgit.Id.from_hex(data[5..45]) else { fail malformed("it names no folder") }
+    if tree.is_none() { fail malformed("it names no folder") }
     let at: u64 = 46
     let n: u64 = 0
-    while at + 48 <= data.len() && data[at..at + 7].starts_with("parent ") {
-        let .Some(p) = bgit.Id.from_hex(data[at + 7..at + 47]) else { fail bgit.Refusal { code: "damaged", message: "a version is malformed" } }
+    while at + 8 <= data.len() && std.bytes.load_u64_be(data, at) >> 8 == 0x70_6172_656E_7420 {
+        if at + 48 >= data.len() || data[at + 47] != '\n' { fail malformed("it names no version before it") }
+        let .Some(p) = bgit.Id.from_hex(data[at + 7..at + 47]) else { fail malformed("it names no version before it") }
+        if p == tree { fail malformed("its folder and the version before it have one name") }
         parents.push(p)
         n += 1
         at += 48
     }
-    let time: i64 = 0
-    while at < data.len() {
-        let end = std.bytes.find_byte(data, at, data.len(), '\n')
-        if end == at { break }
-        if data[at..end].starts_with("committer ") {
-            time = seconds(data[at..end])
-            break
-        }
-        at = end + 1
-    }
-    Facts { tree, time, parents: n }
+    Facts { tree, time: dated(data, at), parents: n }
+}
+
+priv fn dated(data: [u8], from: u64) -> i64 {
+    if !data[from..data.len()].starts_with("author") { return 0 }
+    let at = std.bytes.find_byte(data, from, data.len(), '\n') + 1
+    if at >= data.len() || !data[at..data.len()].starts_with("committer") { return 0 }
+    let end = std.bytes.find_byte(data, at, data.len(), '\n')
+    if end == data.len() { 0 } else { seconds(data[at..end]) }
 }
 
 priv fn History.link(mut h: History, v: bgit.vault.Vault, n: u64, parents: [bgit.Id]) {
@@ -565,7 +594,7 @@ priv fn extract_title(d: [u8], whole: bool, mut buf: Vec<u8>) -> Option<u64> {
         if d[at..end].starts_with("encoding ") { return .None }
         at = end + 1
     }
-    if !body { return .None }
+    if !body || std.bytes.find_byte(d, 46, at, 0) < at { return .None }
     while at < d.len() {
         let end = std.bytes.find_byte(d, at, d.len(), '\n')
         if end == d.len() && !whole { return .None }
@@ -584,6 +613,10 @@ priv fn extract_title(d: [u8], whole: bool, mut buf: Vec<u8>) -> Option<u64> {
         }
         let stop = end
         while stop > at && bgit.blank(d[stop - 1]) { stop -= 1 }
+        if std.bytes.find_byte(d, at, end, 0) < end {
+            buf.truncate(start)
+            return .None
+        }
         if stop == at { return .Some(buf.len() - start) }
         if !first { buf.push(' ') }
         first = false

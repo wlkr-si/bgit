@@ -40,7 +40,14 @@ bgit is a library in `core/`, the reading commands in `view/` and the full comma
 
 **Every byte leaves one way.** `out` writes to standard output and turns the first failure into an ending: 128 and a message for a full disk (255 for a single file from `show`, as in Git), and the same signal as Git for a closed pipe. The commands that write ignore a closed pipe, so it never stops one between two changes. In a reading command a failure is never 1, because 1 means that `diff` found a difference.
 
-**Helper files are looked at first.** `shape` checks a commit-graph and a multi-pack-index before a reading command uses the pack. Git complains about a damaged one, so bgit refuses it. A piece that a partial clone does not hold is a refusal too, since Git would fetch it.
+**Everything under `.git` is checked as it is read.** Any of it may be cut short, overwritten or written by something else. A reader looks at a length before it takes the bytes, and has one way to fail: `damaged`, with the name of the file. It never fills in a value of its own, so a name that cannot be read is not the same as no name, and a command says which. A trap on a damaged file is a fault in bgit.
+
+- What an answer rests on is checked before the answer is given: that a list of ids is in order where it was searched, that a pack is the one its index was made for, that the root folder of the last commit is there, that a tag leads to the kind of piece it promises.
+- Where Git stops, bgit stops. Where Git warns and goes on, bgit says the same words or refuses. Where Git goes on with something no Git writes, such as a folder that lists a name twice, bgit refuses. A commit with no author, two authors or a zero byte in it comes out as Git prints it.
+- A check that costs a few instructions is always made. One that would mean reading everything is not: the checksum over the whole index, an unpacked piece against its own name, and the ids inside a commit-graph are left to `git fsck`, as Git leaves them. A loose piece and what a branch or tag names are held against their names.
+- If one copy of a piece is damaged and another is whole, bgit says so and refuses. Git uses the other.
+
+**Helper files are looked at first.** `vault.open` has `shape` check a commit-graph and a multi-pack-index for every command. Git complains about a damaged one, so bgit refuses it. A piece that a partial clone does not hold is a refusal too, since Git would fetch it.
 
 **The pager is started directly.** `pager` waits until there is something to show, then starts the program Git would start, with a shell only when its command needs one, and hands it standard output. An interrupt closes the pipe and waits for the pager before bgit ends. A pager that only the settings of a repository name is refused.
 
@@ -169,7 +176,8 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `cli/host` `cli/pour` `cli/nested` | `upload-pack` and `receive-pack`, sending a pack, submodules |
 | `settings` `config` `tongue` | What the settings say, which values Git accepts, and whether Git would speak another language |
 | `ident` | Whose name goes on a commit |
-| `shape` | Whether the commit-graph and the multi-pack-index are whole |
+| `shape` | What a commit-graph and a multi-pack-index hold, and whether they are whole |
+| `base` `disk` | Ids, refusals and what a damaged file is called, and reading a file that may not be there |
 | `out` `crew` | Standard output, and many workers writing to it in order |
 | `view/pager` `view/words` `view/guard` | The pager, the options, and what kind of repository this is |
 | `view/ask` `view/home` `view/revs` `view/tips` `view/paths` `view/opts` | The asking commands: which there are, where the repository is, names of versions, branches, path patterns, options |
