@@ -68,7 +68,8 @@ tools/install        # builds it and puts it in ~/.local/bin
 
 | | |
 | --- | --- |
-| Look | `log` `show` `diff` `status` `blame` `rev-list` |
+| Look | `log` `show` `diff` `status` `blame` `rev-list` `grep` `shortlog` `describe` `reflog` |
+| Ask | `rev-parse` `for-each-ref` `show-ref` `symbolic-ref` `tag` `ls-files` `ls-tree` `cat-file` `diff-tree` `diff-index` `diff-files` `name-rev` `config` `remote` `ls-remote` `var` `check-ignore` `check-attr` `check-ref-format` `check-mailmap` `count-objects` `whatchanged` |
 | Change | `init` `clone` `add` `commit` `restore` `switch` `checkout` `branch` |
 | Share | `fetch` `pull` `push` |
 | Tidy | `gc` |
@@ -88,7 +89,8 @@ bgit stops at all of these, says so and touches nothing. Use `git` for them.
 
 - **`log --graph`.**
 - **`diff -w` and `-b`,** and every other way to ignore spaces.
-- **`merge`, `rebase`, `stash`, `tag`, `reset`, `cherry-pick`, `revert`, `rm`, `mv`, `remote`, `config`, `reflog`, `worktree`, `submodule`** and every other command that is not in the table above. bgit's own list of commands is `bgit commands`.
+- **`merge`, `rebase`, `stash`, `reset`, `cherry-pick`, `revert`, `rm`, `mv`, `worktree`, `submodule`** and every other command that is not in the table above. bgit's own list of commands is `bgit commands`.
+- **Making a tag, changing a setting, a remote or `HEAD` by hand, and trimming a reflog.** `tag`, `config`, `remote`, `symbolic-ref` and `reflog` only look so far, and `ls-remote` reads only repositories on the same disk.
 - **Looking:** `log --follow`, `log -L`, `log -g`, word diffs, `diff -R`, `diff --no-index`, `blame -w`, `blame -C`, `status --ignored`, and `-m` without `--first-parent`.
 - **Changing:** `add -p` and every other `-p` that asks piece by piece, `checkout -m`, `--recurse-submodules`, and `init --separate-git-dir` and `--shared`.
 - **Sharing:** `pull` when there are commits to merge or replay, `clone --recurse-submodules`, `--filter`, `fetch --update-shallow`, `push --signed`, bundle files and bundle addresses, `git://` addresses, remote helpers such as `ext::`, and servers that only hand out files. In a repository with submodules, `fetch` and `push` ask for `--no-recurse-submodules` where Git would go into them.

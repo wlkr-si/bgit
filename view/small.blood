@@ -56,7 +56,7 @@ pub fn ignored(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, st
     let g = bgit.view.opts.read("check-ignore", args, ["-q --quiet", "-v --verbose", "--stdin", "-z", "-n --non-matching", "--index"], false)?
     let d = bgit.view.ask.opened(["check-ignore"])?
     let h = d.home.clone()
-    if h.repo.root.is_empty() { fail die("this operation must be run in a work tree") }
+    if h.treeless() { fail die("this operation must be run in a work tree") }
     let quiet = g.has("-q")
     let loud = g.has("-v")
     let every = g.has("-n")
@@ -182,9 +182,23 @@ priv fn beyond(h: bgit.view.home.Home, x: bgit.index.Index, said: str, path: [u8
     }
 }
 
-pub fn traits(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+priv fn books_of(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, base: str, mut into: Vec<(Vec<u8>, Vec<u8>)>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    r.expect(v, tree, bgit.vault.TREE)?
+    let data = r.data.clone()
+    let at: u64 = 0
+    while at < data.len() {
+        let row = bgit.compare.row(data, mut at)
+        let id = bgit.Id.at(data, row.end + 1)
+        let name = std.text.from_utf8_lossy(data.view_range(row.name, row.end))
+        if bgit.compare.is_tree(row.mode) { books_of(v, mut r, id, "$base$name/", mut into)? } else if name == ".gitattributes" && (row.mode >> 12) == 8 {
+            r.expect(v, id, bgit.vault.BLOB)?
+            into.push((std.bytes.of_str("$base$name"), r.data.clone()))
+        }
+    }
+}
+
+pub fn traits(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let g = bgit.view.opts.read("check-attr", args, ["-a --all", "--cached", "--stdin", "-z", "--source="], false)?
-    if g.has("--source") { fail usage("bgit check-attr does not know --source yet; use git for this one") }
     let every = g.has("-a")
     let feed = g.has("--stdin")
     let names: Vec<str> = []
@@ -193,7 +207,9 @@ pub fn traits(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std
     if every {
         if dash is .Some(k) && k > 0 { fail usage("bgit check-attr --all takes no attribute names") }
         files = g.words.clone()
-    } else if g.words.len() == 0 { fail usage("say which attribute") } else if feed { names = if dash is .Some(k) { g.words.slice(0, k) } else { g.words.clone() } } else if dash is .Some(k) {
+    } else if g.words.len() == 0 { fail usage("say which attribute") } else if feed && dash == .Some(0) { fail usage("say which attribute") } else if feed { names = if dash is .Some(k) { g.words.slice(0, k) } else { g.words.clone() }
+        if dash is .Some(k) { files = g.words.slice(k, g.words.len()) }
+    } else if dash is .Some(k) {
         if k == 0 { fail usage("say which attribute") }
         names = g.words.slice(0, k)
         files = g.words.slice(k, g.words.len())
@@ -209,11 +225,25 @@ pub fn traits(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std
     }
     let d = bgit.view.ask.opened(["check-attr"])?
     let h = d.home.clone()
+    if !h.repo.root.is_empty() && h.treeless() { fail die("this operation must be run in a work tree") }
     let x = bgit.index.read_at(h.index)?
     let spare: Vec<(Vec<u8>, Vec<u8>)> = []
     let books = false
     for i in 0..x.entries.len() { if x.path(i).ends_with(".gitattributes") { books = true } }
-    if books {
+    let named = g.last("--source") ?? (d.find.set("attr", "tree") ?? "")
+    let planted = false
+    if !named.is_empty() {
+        let v = d.vault()?
+        defer bgit.vault.close(move v)
+        let hit = d.find.find(v, named, .Treeish, false)?
+        if hit is .Some(one) && d.find.deref(v, one.id)? is .Some((at, kind)) && (kind == bgit.vault.COMMIT || kind == bgit.vault.TREE) {
+            planted = true
+            let r = bgit.vault.Reader.new()
+            let top = bgit.names.peel(v, mut r, at, bgit.vault.TREE)?
+            books_of(v, mut r, top, "", mut spare)?
+        } else if g.has("--source") { fail die("${named}: not a valid tree-ish source") }
+    }
+    if books && !planted {
         let v = d.vault()?
         defer bgit.vault.close(move v)
         if g.has("--cached") {
@@ -224,7 +254,7 @@ pub fn traits(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std
             }
         } else { spare = d.spare(v, x)? }
     }
-    let t = bgit.view.traits.open(h, names, g.has("--cached"), spare)?
+    let t = bgit.view.traits.open(h, names, g.has("--cached") || planted, spare)?
     let quote = bgit.config.yes(h.text, "core", "quotepath", true)
     let lines = Lines.new(if g.has("-z") { 0 } else { '\n' })
     let i: u64 = 0
@@ -306,7 +336,14 @@ pub fn formed(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std
     0
 }
 
-pub fn mapped(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+pub fn warned(mut d: bgit.view.ask.Desk, v: bgit.vault.Vault) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    if !d.home.repo.root.is_empty() && d.home.treeless() { fail no("the folder that should hold the files is not there") }
+    let .Some(spec) = d.find.set("mailmap", "blob") else { return }
+    let .Some(hit) = d.find.find(v, spec, .Any, false)? else { return }
+    if d.find.has(v, hit.id)? && d.find.r.load(v, hit.id)? != bgit.vault.BLOB { std.sys.Stdio.eprintln("error: mailmap is not a blob: $spec") }
+}
+
+pub fn mapped(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let g = bgit.view.opts.read("check-mailmap", args, ["--stdin"], false)?
     let d = bgit.view.ask.opened(["check-mailmap"])?
     let feed = g.has("--stdin")
@@ -314,6 +351,7 @@ pub fn mapped(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std
     let v = d.vault()?
     defer bgit.vault.close(move v)
     let m = bgit.mailmap.load(d.home.repo, v, mut d.find.r)
+    warned(mut d, v)?
     for w in g.words { contact(m, std.bytes.of_str(w), mut out) }
     if feed {
         let lines = Lines.new('\n')
@@ -468,7 +506,7 @@ priv fn known(d: bgit.view.ask.Desk, name: str) -> Option<str> needs { std.sys.F
             let p = std.sys.Env.var("GIT_PAGER") ?? (d.find.set("core", "pager") ?? (std.sys.Env.var("PAGER") ?? "less"))
             .Some(if p.is_empty() { "cat" } else { p })
         },
-        "GIT_DEFAULT_BRANCH" => .Some(std.sys.Env.var_non_empty("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME") ?? (d.find.set("init", "defaultbranch") ?? "master")),
+        "GIT_DEFAULT_BRANCH" => if std.sys.Env.var_non_empty("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME") is .Some(name_) && !bgit.view.tips.formed(name_, true, false) { fail no("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME is not a name a branch can have") } else { .Some(std.sys.Env.var_non_empty("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME") ?? (d.find.set("init", "defaultbranch") ?? "master")) },
         "GIT_SHELL_PATH" => .Some("/bin/sh"),
         "GIT_ATTR_SYSTEM" => if std.sys.Env.var("GIT_ATTR_NOSYSTEM").is_some() { .None } else { .Some(bgit.view.setting.attributes()) },
         "GIT_ATTR_GLOBAL" => { let h = bgit.attrs.habits(d.home.repo); if h.below.is_empty() { .None } else { .Some(h.below) } },
@@ -509,7 +547,7 @@ pub fn var(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sy
     }
     for name in VARS {
         let .Some(value) = known(d, name)? else { continue }
-        for line in value.split("\n") { out.push_str("$name=$line\n") }
+        if name == "GIT_CONFIG_SYSTEM" || name == "GIT_CONFIG_GLOBAL" { for line in value.split("\n") { out.push_str("$name=$line\n") } } else { out.push_str("$name=$value\n") }
     }
     0
 }

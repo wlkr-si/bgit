@@ -12,15 +12,26 @@ pub fn symbolic(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, s
     if !bgit.view.tips.formed(name, true, false) || !(bgit.view.tips.safe(name) || !name.starts_with("refs/")) { fail die("No such ref: $name") }
     let deep = !g.flags.any({ f => f.name == "--recurse" && f.off })
     let raw = d.find.store.raw(name)?
-    if raw is .Broken || d.find.store.follow(name)?.state is .Lost { fail die("No such ref: $name") }
+    if raw is .Broken { fail die("No such ref: $name") }
     if !(raw is .Link { .. }) {
         if g.has("-q") { return 1 }
         fail die("ref $name is not a symbolic ref")
     }
-    let to = if deep { d.find.store.follow(name)?.name } else { d.find.store.follow(name)?.link }
+    let to = d.find.store.follow(name)?.link
+    let turns: u64 = 0
+    while deep && bgit.view.tips.formed(to, true, false) && bgit.view.tips.safe(to) && d.find.store.raw(to)? is .Link { to: next } {
+        to = next
+        turns += 1
+        if turns > 4 { fail die("No such ref: $name") }
+    }
     if g.has("--short") { to = bgit.view.parse.short_name(mut d.find, to, false)? }
     out.push_str("$to\n")
     0
+}
+
+pub fn lists(args: [str]) -> bool {
+    if args.any({ a => ["-l", "--list", "-n", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"].any({ one => a == one || a.starts_with("$one=") }) }) { return true }
+    !args.any({ a => !a.starts_with("-") || ["-a", "-s", "-d", "-v", "-f", "-m", "-F", "-u", "-e"].any({ one => a.starts_with(one) }) || ["--annotate", "--sign", "--delete", "--verify", "--force", "--message", "--file", "--local-user", "--edit"].any({ one => a.starts_with(one) }) })
 }
 
 priv struct Mode {
@@ -44,6 +55,10 @@ priv fn put(mut out: Vec<u8>, v: bgit.vault.Vault, mut r: bgit.vault.Reader, m: 
     if v.find(id) is .Some(spot) && bgit.vault.kind_at(v.pack(spot.pack).bytes(), spot.offset) is 1 | 2 | 3 { return }
     if r.load(v, id)? != bgit.vault.TAG { return }
     let end = bgit.names.peel(v, mut r, id, 0)?
+    let last = r.load(v, end)?
+    r.expect(v, id, bgit.vault.TAG)?
+    let wrong = if bgit.names.target(r.data) is .Some(t) { t.0 == end && t.1 != last } else { false }
+    if wrong { fail bgit.view.home.no("a tag says that it names another kind of piece than it does") }
     end.push_hex(mut out, if m.digits is .Some(n) { v.digits(end, if n == 0 { v.short() } else { n }) } else { 40 })
     out.push_str(" $name^{}\n")
 }
@@ -161,7 +176,7 @@ priv fn matched(s: Sift, name: str) -> bool {
     s.words.any({ w => {
         let p: [u8] = w
         let fits = if s.fold { std.text.ascii_lower_str(name).starts_with(std.text.ascii_lower_str(w)) } else { d.starts_with(p) }
-        (fits && (d.len() == p.len() || p.len() == 0 || d[p.len()] == '/' || p[p.len() - 1] == '/')) || bgit.wild.matches(p, d, true, s.fold)
+        p.len() > 0 && (fits && (d.len() == p.len() || p.len() == 0 || d[p.len()] == '/' || p[p.len() - 1] == '/')) || (p.len() > 0 && bgit.wild.matches(p, d, true, s.fold))
     } })
 }
 
@@ -221,6 +236,13 @@ priv fn commit_of(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, id: bgit.Id
     if kind == bgit.vault.COMMIT { .Some(at) } else { .None }
 }
 
+priv fn lost(code: str, message: str) -> bgit.Refusal {
+    let lead = "a saved piece is missing: "
+    if code != "missing" || !message.starts_with(lead) || message.len() < lead.len() + 40 { return bgit.Refusal { code: code.clone(), message: message.clone() } }
+    let id = message[lead.len()..lead.len() + 40].clone()
+    bgit.view.home.stop(128, "error: Could not read $id\nerror: could not parse commit $id\nfatal: failed to check reachability\n")
+}
+
 priv fn sifted(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, s: Sift, list: Vec<bgit.view.tips.Tip>) -> Vec<bgit.view.tips.Tip> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let kept: Vec<bgit.view.tips.Tip> = []
     let history = s.holds.len() > 0 || s.lacks.len() > 0 || s.merged.len() > 0 || s.apart.len() > 0
@@ -261,11 +283,11 @@ priv fn sifted(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, s: Sift, list:
     let good: Vec<bool> = []
     for _ in ids { good.push(true) }
     if s.holds.len() > 0 {
-        let set = over(mut f, v, ids, s.holds)?
+        let set = over(mut f, v, ids, s.holds) catch { bgit.Refusal { code, message } => fail lost(code, message) }
         for i in 0..ids.len() { if !set.contains(ids[i]) { good[i] = false } }
     }
     if s.lacks.len() > 0 {
-        let set = over(mut f, v, ids, s.lacks)?
+        let set = over(mut f, v, ids, s.lacks) catch { bgit.Refusal { code, message } => fail lost(code, message) }
         for i in 0..ids.len() { if set.contains(ids[i]) { good[i] = false } }
     }
     if s.merged.len() > 0 {
@@ -301,12 +323,12 @@ priv fn places(d: bgit.view.ask.Desk) -> Vec<(str, str)> needs { std.sys.Fs } fa
     out
 }
 
-priv const SHARED: [str; 13] = ["--sort=", "--format=", "--color?", "--points-at%", "--contains --with%", "--no-contains --without%", "--merged%", "--no-merged%", "--ignore-case", "--omit-empty", "--count#", "--exclude=", "--stdin"]
+priv const SHARED: [str; 15] = ["--sort=", "--format=", "--color?", "--points-at%", "--contains --with%", "--no-contains --without%", "--merged%", "--no-merged%", "--ignore-case", "--omit-empty", "--count#", "--exclude=", "--stdin", "--include-root-refs", "--start-after="]
 
 priv fn order(k: Key, a: [u8], b: [u8], fold: bool) -> std.Ordering {
     let way = if k.version { bgit.view.format.versions(a, b) } else if k.number {
-        let x = std.num.parse_i64(std.text.from_utf8_lossy(a)) catch { _ => 0 }
-        let y = std.num.parse_i64(std.text.from_utf8_lossy(b)) catch { _ => 0 }
+        let x = std.num.parse_i64(std.text.from_utf8_lossy(a)) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        let y = std.num.parse_i64(std.text.from_utf8_lossy(b)) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
         if x < y { std.Ordering.Less } else if x > y { std.Ordering.Greater } else { std.Ordering.Equal }
     } else if fold {
         let x: Vec<u8> = []
@@ -327,6 +349,7 @@ priv fn dressed(mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, atoms: Vec<bgit.
     if atoms.any({ a => (a.name.ends_with("date") && ((a.arg ?? "").contains("relative") || (a.arg ?? "").contains("human"))) }) { bgit.tongue.plain("dates such as '3 days ago'")? }
     let local = atoms.any({ a => (a.arg ?? "").contains("local") })
     bgit.view.format.Setting {
+        seats: bgit.view.format.Seats {},
         color: if atoms.any({ a => a.name == "color" }) { bgit.view.grep.colored(if tagging { d.home.text.clone() } else { "" }, "", tint)? } else { false }, quote, strict: d.find.warns, people: .None, short: v.short(),
         here: bgit.when.Here { zones: if local { bgit.view.look.zones() } else { [] }, now: d.find.now, zone: bgit.view.look.zone() }, head: d.find.store.follow("HEAD")?.name, places: if atoms.any({ a => a.name == "worktreepath" }) { places(d)? } else { [] }, find: bgit.view.revs.Finder.new(d.home, d.find.now),
     }
@@ -350,10 +373,14 @@ pub fn one(mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, name: str, id: bgit.I
 pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, bgit.view.look.Screen, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let verb = if tagging { "tag" } else { "for-each-ref" }
     let table: Vec<str> = []
-    for one in SHARED { if !(tagging && (one == "--count#" || one == "--exclude=" || one == "--stdin")) { table.push(one.clone()) } }
+    for one in SHARED { if !(tagging && (one == "--count#" || one == "--exclude=" || one == "--stdin" || one == "--include-root-refs" || one == "--start-after=")) { table.push(one.clone()) } }
     for one in if tagging { ["-l --list", "-n?", "--column?", "-i"] } else { ["-s --shell", "-p --perl", "--python", "--tcl"] } { table.push(one.clone()) }
     let g = bgit.view.opts.read(verb, args, table, false)?
-    if g.has("--stdin") { fail usage("bgit for-each-ref does not read patterns from standard input yet; use git for this one") }
+    if g.has("--stdin") && g.words.len() > 0 { fail die("unknown arguments supplied with --stdin") }
+    let past = g.last("--start-after") ?? ""
+    if !past.is_empty() && g.words.len() > 0 { fail die("cannot use --start-after with patterns") }
+    if !past.is_empty() && !past.starts_with("refs/") { fail usage("bgit for-each-ref wants the whole name of a ref for --start-after") }
+    if !past.is_empty() && g.has("--sort") { fail die("cannot use --start-after with custom sort options") }
     if tagging && g.words.len() > 0 && !["-l", "-n", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"].any({ one => g.has(one) }) { fail usage("this program only lists tags; use git to make one") }
     let lines: Option<str> = .None
     for f in g.flags {
@@ -380,6 +407,7 @@ pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.vie
     let format = g.last("--format") ?? (if !tagging { "%(objectname) %(objecttype)\t%(refname)" } else if lines is .Some(n) { "%(align:15)%(refname:strip=2)%(end) %(contents:lines=$n)" } else { "%(refname:strip=2)" })
     let pieces = bgit.view.format.compile(format)?
     if quote > 0 && quote != 'p' { for p in pieces { if p.atom is .Some(a) && a.name == "raw" && a.arg.is_none() { fail die("--format=${a.text} cannot be used with --python, --shell, --tcl") } } }
+    if pieces.any({ p => if p.atom is .Some(a) { a.name == "trailers" || (a.arg ?? "").starts_with("trailers") } else { false } }) { bgit.view.trail.plain(d.find.lines)? }
     let keys: Vec<Key> = []
     let said: Vec<str> = []
     for f in g.flags { if f.name == "--sort" { if f.off { said.clear() } else { said.push(f.value.clone()) } } }
@@ -393,6 +421,11 @@ pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.vie
     for k in keys { atoms.push(k.atom.clone()) }
     let (own, end) = bgit.view.format.weight(atoms)
     let s = Sift { lead: if tagging { "refs/tags/" } else { "refs/" }, words: g.words.clone(), names: if tagging { 't' } else { 0 }, fold: g.has("--ignore-case") || g.has("-i"), points: [], holds: [], lacks: [], merged: [], apart: [], out: [], asked: false }
+    if g.has("--stdin") {
+        let feed = bgit.view.small.Lines.new('\n')
+        while feed.next(mut out)? is .Some(line) { s.words.push(bgit.text_of(line) ?? fail bgit.view.home.no("a pattern on standard input is not UTF-8 text")) }
+        if !past.is_empty() && s.words.len() > 0 { fail die("cannot use --start-after with patterns") }
+    }
     let v = d.vault()?
     defer bgit.vault.close(move v)
     for f in g.flags {
@@ -426,7 +459,14 @@ pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.vie
         }
         if same.starts_with("refs/") && !s.fold { lead = same }
     }
-    let list = sifted(mut d.find, v, s, d.find.store.list(lead)?)?
+    let found = d.find.store.list(lead)?
+    if g.has("--include-root-refs") {
+        let roots = d.find.store.roots()?
+        for one in found { roots.push(one.clone()) }
+        found = move roots
+    }
+    if !past.is_empty() { found.retain { t => std.bytes.cmp(std.bytes.of_str(t.name), std.bytes.of_str(past)) is .Greater } }
+    let list = sifted(mut d.find, v, s, found)?
     let most = g.number("--count") ?? 0
     if keys.len() == 0 && most > 0 { list.truncate(most) }
     let rows: Vec<bgit.view.format.Row> = []

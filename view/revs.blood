@@ -18,6 +18,7 @@ pub struct Finder {
     pub told: bool
     pub now: i64
     pub lines: Vec<bgit.config.Line>
+    pub fits: u64
 }
 
 @derive(Copy, Eq)
@@ -30,7 +31,7 @@ priv fn no(why: str) -> bgit.Refusal { bgit.view.home.no(why) }
 priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
 
 pub fn Finder.new(home: bgit.view.home.Home, now: i64) -> Finder {
-    Finder { store: bgit.view.tips.Store.new(home.repo.git_dir, home.repo.common_dir), r: bgit.vault.Reader.new(), warns: bgit.config.yes(home.text, "core", "warnambiguousrefs", true), quiet: false, mute: false, hexes: true, noticed: false, told: false, now, lines: bgit.config.entries(home.text), home: home.clone() }
+    Finder { store: bgit.view.tips.Store.new(home.repo.git_dir, home.repo.common_dir), r: bgit.vault.Reader.new(), warns: bgit.config.yes(home.text, "core", "warnambiguousrefs", true), quiet: false, mute: false, hexes: true, noticed: false, told: false, now, lines: bgit.config.entries(home.text), fits: 0, home: home.clone() }
 }
 
 pub fn Finder.set(f: Finder, section: str, key: str) -> Option<str> {
@@ -278,9 +279,9 @@ pub fn rows(log: [u8]) -> Vec<Row> {
         while zone > from && log[zone - 1] != ' ' { zone -= 1 }
         let start = std.num.max(zone, from + 1) - 1
         while start > from && log[start - 1] != ' ' { start -= 1 }
-        let time = try { std.num.parse_i64(std.text.from_utf8_lossy(log[start..std.num.max(zone, from + 1) - 1]))? } catch { _ => continue }
+        let time = try { std.num.parse_i64(std.text.from_utf8_lossy(log[start..std.num.max(zone, from + 1) - 1]))? } catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
         let far = std.text.from_utf8_lossy(log[zone..tab])
-        let east = try { std.num.parse_i64(if far.starts_with("+") { far[1..far.len()].clone() } else { far })? } catch { _ => 0 }
+        let east = try { std.num.parse_i64(if far.starts_with("+") { far[1..far.len()].clone() } else { far })? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
         out.push(Row { old, new, time, zone: east, from, to: end, tab })
     }
     out
@@ -303,7 +304,7 @@ priv fn Finder.past(mut f: Finder, name: str, shown: str, when: str) -> Option<b
     let nth: Option<u64> = if digits(when) && when.len() < 9 { .Some(bgit.count(when, 0)) } else { .None }
     let at: i64 = 0
     if nth.is_none() {
-        if digits(when) { at = std.num.parse_i64(when) catch { _ => return .None } } else {
+        if digits(when) { at = std.num.parse_i64(when) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None } } else {
             let .Some(t) = bgit.when.parse(when, f.now) else { fail no("'$when' is not a date bgit reads in full") }
             at = t
         }
@@ -401,6 +402,7 @@ pub fn Finder.basic(mut f: Finder, v: Option<view bgit.vault.Vault>, given: str)
         return .Some(Named { id, name: found })
     }
     let m = f.dwim(name)?
+    f.fits = m.count
     if m.count == 0 { return .None }
     if f.warns && !f.quiet {
         let short = m.count == 1 && name.len() >= 4 && name.len() < 40 && hexed(name) && (if v is .Some(vault) { vault.starting(std.text.ascii_lower_str(name)).len() == 1 } else { false })
@@ -448,6 +450,17 @@ pub fn Finder.fitting(mut f: Finder, v: bgit.vault.Vault, text: str, want: Want)
 }
 
 priv fn Finder.short(mut f: Finder, v: bgit.vault.Vault, text: str, want: Want) -> Option<bgit.Id> needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    let got: Result<Option<bgit.Id>, bgit.Refusal> = try f.brief(v, text, want)
+    match got {
+        .Ok(id) => id,
+        .Err(e) => {
+            if e.message.contains("unknown kind") { fail die("invalid object type") }
+            fail bgit.Refusal { code: e.code.clone(), message: e.message.clone() }
+        },
+    }
+}
+
+priv fn Finder.brief(mut f: Finder, v: bgit.vault.Vault, text: str, want: Want) -> Option<bgit.Id> needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
     if text.len() < 4 || text.len() > 40 || !hexed(text) { return .None }
     let good = f.fitting(v, text, want)?
     if good.len() == 1 { return .Some(good[0]) }
@@ -510,7 +523,18 @@ pub fn tagged(data: [u8]) -> Tagged {
     out
 }
 
-priv fn Finder.parents(mut f: Finder, v: bgit.vault.Vault, id: bgit.Id) -> Option<(bgit.Id, Vec<bgit.Id>)> needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn Finder.parents(mut f: Finder, v: bgit.vault.Vault, id: bgit.Id) -> Option<(bgit.Id, Vec<bgit.Id>)> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } {
+    if !v.has(id) && v.known_find(id) is .Some(at) && bgit.config.yes(f.home.text, "core", "commitgraph", true) {
+        if bgit.config.truth(std.sys.Env.var("GIT_COMMIT_GRAPH_PARANOIA") ?? "") == .Some(true) {
+            std.sys.Stdio.eprintln("error: commit ${id.hex()} exists in commit-graph but not in the object database")
+            return .None
+        }
+        let kin: Vec<u64> = []
+        let _ = v.known_row(at, mut kin)
+        let ids: Vec<bgit.Id> = []
+        for k in kin { ids.push(v.known_id(k)) }
+        return .Some((id, ids))
+    }
     let .Some((at, kind)) = f.deref(v, id)? else { return .None }
     if kind != bgit.vault.COMMIT { return .None }
     let out: Vec<bgit.Id> = []
@@ -519,7 +543,7 @@ priv fn Finder.parents(mut f: Finder, v: bgit.vault.Vault, id: bgit.Id) -> Optio
     .Some((at, out))
 }
 
-pub fn Finder.kin(mut f: Finder, v: bgit.vault.Vault, id: bgit.Id) -> Option<(bgit.Id, Vec<bgit.Id>)> needs { std.sys.Fs } fails { bgit.Refusal } { f.parents(v, id)? }
+pub fn Finder.kin(mut f: Finder, v: bgit.vault.Vault, id: bgit.Id) -> Option<(bgit.Id, Vec<bgit.Id>)> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } { f.parents(v, id)? }
 
 priv fn Finder.worded(mut f: Finder, v: bgit.vault.Vault, from: Vec<bgit.Id>, given: str) -> Option<bgit.Id> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { bgit.Refusal } {
     let text = given.clone()
@@ -606,7 +630,9 @@ pub fn Finder.one(mut f: Finder, v: bgit.vault.Vault, text: str, want: Want) -> 
     if f.basic(.Some(v), text)? is .Some(got) { return .Some(got.id) }
     let k = text.len()
     while k > 0 && text.byte(k - 1) != '-' { k -= 1 }
-    if k > 1 && k + 1 < text.len() && text.byte(k) == 'g' && hexed(text[k + 1..text.len()]) {
+    let j = if k > 1 { k - 1 } else { 0 }
+    while j > 0 && text.byte(j - 1) >= '0' && text.byte(j - 1) <= '9' { j -= 1 }
+    if k > 1 && k + 1 < text.len() && text.byte(k) == 'g' && hexed(text[k + 1..text.len()]) && j > 1 && j < k - 1 && text.byte(j - 1) == '-' && bgit.view.tips.formed(text[0..j - 1].clone(), true, false) {
         let tail: str = text[k + 1..text.len()].clone()
         if f.short(v, tail, .Commit)? is .Some(id) { return .Some(id) }
     }

@@ -118,19 +118,20 @@ pub fn close(move v: Vault) {
 
 pub fn folders(root: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Refusal } {
     let out: Vec<str> = [root.clone()]
-    let i: u64 = 0
-    while i < out.len() {
-        if out.len() > 64 { fail damaged("too many linked repositories") }
-        let here = out[i].clone()
-        i += 1
-        let text = bgit.disk.text("$here/info/alternates")? ?? ""
-        for line in text.lines() {
-            if line.is_empty() || line.starts_with("#") { continue }
-            let to = if line.starts_with("/") { line.clone() } else { std.path.normalize("$here/$line") }
-            if !out.contains(to) { out.push(to) }
-        }
-    }
+    linked(root, mut out)?
     out
+}
+
+priv fn linked(here: str, mut out: Vec<str>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let text = bgit.disk.text("$here/info/alternates")? ?? ""
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let to = if line.starts_with("/") { line.clone() } else { std.path.normalize("$here/$line") }
+        if out.contains(to) { continue }
+        if out.len() > 64 { fail damaged("too many linked repositories") }
+        out.push(to.clone())
+        linked(to, mut out)?
+    }
 }
 
 priv fn open_pack(dir: str, stem: str) -> Option<Pack> needs { std.sys.Fs } {
@@ -152,7 +153,7 @@ priv fn open_pack(dir: str, stem: str) -> Option<Pack> needs { std.sys.Fs } {
             let steady = true
             for i in 1u64..256u64 { if std.bytes.load_u32_be(raw, 8 + i * 4) < std.bytes.load_u32_be(raw, 4 + i * 4) { steady = false } }
             steady && std.bytes.load_u32_be(raw, 0) == 0xFF74_4F63 && std.bytes.load_u32_be(raw, 4) == 2
-                && raw.len() >= 1072 + count * 28 && std.bytes.load_u32_be(body, 0) == 0x5041_434B
+                && raw.len() >= 1072 + count * 28 && std.bytes.load_u32_be(body, 0) == 0x5041_434B && std.bytes.load_u32_be(body, 8).to_u64() == count
         }
     }
     if !good {
@@ -442,6 +443,12 @@ pub fn Vault.named(v: Vault, pack: u64, offset: u64) -> Option<bgit.Id> {
     .Some(v.packs[pack].id(v.packs[pack].nth(i)))
 }
 
+pub fn Vault.called(v: Vault, pack: u64, offset: u64) -> Option<bgit.Id> {
+    if v.packs[pack].sorted() { return v.named(pack, offset) }
+    for k in 0..v.packs[pack].count { if v.packs[pack].offset(k) == offset { return .Some(v.packs[pack].id(k)) } }
+    .None
+}
+
 pub fn Pack.bytes(p: Pack) -> [u8] { p.pack.view_of() }
 
 pub fn Pack.proven(p: Pack) -> Vec<u8> needs { std.tasks.Tasks } fails { bgit.Refusal } {
@@ -483,8 +490,8 @@ pub fn Pack.offset(p: Pack, n: u64) -> u64 {
     let w = std.bytes.load_u32_be(raw, 1032 + p.count * 24 + n * 4).to_u64()
     if (w & 0x8000_0000) == 0 { return w }
     let at = 1032 + p.count * 28 + (w & 0x7FFF_FFFF) * 8
-    if at + 8 > raw.len() { return 0 }
-    std.bytes.load_u64_be(raw, at)
+    if at + 8 > raw.len() { return 0xFFF_FFFF_FFFF }
+    std.num.min(std.bytes.load_u64_be(raw, at), 0xFFF_FFFF_FFFF)
 }
 
 pub fn Pack.find(p: Pack, id: bgit.Id) -> Option<u64> {
@@ -726,12 +733,25 @@ pub fn Reader.unpack(mut r: Reader, v: Vault, spot: Spot) -> u8 needs { std.sys.
     match got {
         .Ok(kind) => kind,
         .Err(e) => {
-            if r.stuck || e.code != "damaged" || r.depth >= 4 { fail e }
+            if r.stuck || (e.code != "damaged" && e.code != "missing") || r.depth >= 4 { fail e }
             let round: Result<u8, bgit.Refusal> = try r.walk(v, spot, true)
-            match round {
-                .Ok(kind) => kind,
-                .Err(_) => fail e,
+            if round is .Ok(kind) { return kind }
+            let links: Vec<u64> = []
+            for one in r.chain { links.push(one.offset) }
+            while links.try_pop() is .Some(at) {
+                if at == spot.offset { break }
+                let .Some(id) = v.called(spot.pack, at) else { continue }
+                let other = Reader.new()
+                other.depth = r.depth + 1
+                other.hops = r.hops + 1
+                let .Some(kind) = other.spare_copy(v, id, spot.pack) else { continue }
+                r.data = std.mem.take(mut other.data)
+                r.keep(key_of(spot.pack, at), kind)
+                let last: Result<u8, bgit.Refusal> = try r.walk(v, spot, true)
+                if last is .Ok(good) { return good }
+                break
             }
+            fail e
         },
     }
 }
@@ -903,6 +923,17 @@ priv fn finished(d: [u8]) -> bool {
 }
 
 pub fn Reader.size(mut r: Reader, v: Vault, id: bgit.Id) -> u64 needs { std.sys.Fs } fails { bgit.Refusal } {
+    let got: Result<u64, bgit.Refusal> = try r.measure(v, id)
+    match got {
+        .Ok(n) => n,
+        .Err(_) => {
+            let _ = r.load(v, id)?
+            r.data.len()
+        },
+    }
+}
+
+priv fn Reader.measure(mut r: Reader, v: Vault, id: bgit.Id) -> u64 needs { std.sys.Fs } fails { bgit.Refusal } {
     if v.find(id) is .Some(spot) {
         let body = v.packs[spot.pack].bytes()
         let h = head(body, spot.offset)?
@@ -996,43 +1027,53 @@ priv fn Reader.loose(mut r: Reader, v: Vault, id: bgit.Id) -> u8 needs { std.sys
     let hex = id.hex()
     let a: view str = hex[0..2]
     let b: view str = hex[2..40]
+    let trouble: Option<bgit.Refusal> = .None
     for dir in v.dirs {
-        let raw = try { bgit.disk.bytes("$dir/$a/$b")? } catch { std.sys.IoError { kind, .. } => {
-            if kind is .NotFound || kind is .NotDir { continue }
-            fail bgit.Refusal { code: "failed", message: "$dir/$a/$b cannot be read (${kind.message()})" }
-        } }
-        r.delta.clear()
-        let opts = std.compress.deflate.Options { max_out: bgit.MAX_READ + 64, size_hint: raw.len() * 3 }
-        let whole: Option<()> = try {
-            let _ = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(raw, opts, mut r.scratch, mut r.delta)?
+        let got: Result<Option<u8>, bgit.Refusal> = try r.loose_in(dir, a, b)
+        match got {
+            .Ok(kind) => if kind is .Some(k) { return k },
+            .Err(e) => if trouble.is_none() { trouble = .Some(bgit.Refusal { code: e.code.clone(), message: e.message.clone() }) },
         }
-        if whole is .None {
-            r.delta.clear()
-            let first = std.compress.deflate.Options { max_out: 32, size_hint: 32 }
-            let seen: Option<()> = try {
-                let _ = std.compress.deflate.inflate_zlib_prefix_with_scratch_into(raw, first, mut r.scratch, mut r.delta)?
-            }
-            if seen is .Some(_) && over(r.delta) { fail bgit.Refusal { code: "too-large", message: "a file of this repository is over the ${bgit.MAX_READ} byte limit" } }
-            fail damaged("a saved piece cannot be unpacked")
-        }
-        let at: u64 = 0
-        let kind = loose_kind(r.delta, mut at)
-        if kind == 0 { fail damaged("a saved piece has an unknown kind") }
-        let size: u64 = 0
-        while at < r.delta.len() && r.delta[at] >= '0' && r.delta[at] <= '9' && size < bgit.MAX_READ {
-            size = size * 10 + (r.delta[at] - '0').to_u64()
-            at += 1
-        }
-        if at >= r.delta.len() || r.delta[at] != 0 || r.delta.len() - at - 1 != size { fail damaged("a saved piece has the wrong size") }
-        r.data.clear()
-        r.data.push_bytes(r.delta.view_range(at + 1, r.delta.len()))
-        return kind
     }
     if hex == EMPTY {
         r.data.clear()
         return TREE
     }
+    if trouble is .Some(e) { fail bgit.Refusal { code: e.code.clone(), message: e.message.clone() } }
     fail bgit.Refusal { code: "missing", message: "a saved piece is missing: $hex${bgit.MEND}" }
+}
+
+priv fn Reader.loose_in(mut r: Reader, dir: str, a: str, b: str) -> Option<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let raw = try { bgit.disk.bytes("$dir/$a/$b")? } catch { std.sys.IoError { kind, .. } => {
+        if kind is .NotFound || kind is .NotDir { return .None }
+        fail bgit.Refusal { code: "failed", message: "$dir/$a/$b cannot be read (${kind.message()})" }
+    } }
+    r.delta.clear()
+    let opts = std.compress.deflate.Options { max_out: bgit.MAX_READ + 64, size_hint: raw.len() * 3 }
+    let whole: Option<()> = try {
+        let _ = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(raw, opts, mut r.scratch, mut r.delta)?
+    }
+    if whole is .None {
+        r.delta.clear()
+        let first = std.compress.deflate.Options { max_out: 32, size_hint: 32 }
+        let seen: Option<()> = try {
+            let _ = std.compress.deflate.inflate_zlib_prefix_with_scratch_into(raw, first, mut r.scratch, mut r.delta)?
+        }
+        if seen is .Some(_) && over(r.delta) { fail bgit.Refusal { code: "too-large", message: "a file of this repository is over the ${bgit.MAX_READ} byte limit" } }
+        fail damaged("a saved piece cannot be unpacked")
+    }
+    let at: u64 = 0
+    let kind = loose_kind(r.delta, mut at)
+    if kind == 0 { fail damaged("a saved piece has an unknown kind") }
+    let size: u64 = 0
+    while at < r.delta.len() && r.delta[at] >= '0' && r.delta[at] <= '9' && size < bgit.MAX_READ {
+        size = size * 10 + (r.delta[at] - '0').to_u64()
+        at += 1
+    }
+    if at >= r.delta.len() || r.delta[at] != 0 || r.delta.len() - at - 1 != size { fail damaged("a saved piece has the wrong size") }
+    r.data.clear()
+    r.data.push_bytes(r.delta.view_range(at + 1, r.delta.len()))
+    .Some(kind)
 }
 
 pub fn Reader.alone(mut r: Reader, v: Vault, id: bgit.Id) needs { std.sys.Fs } fails { bgit.Refusal } {

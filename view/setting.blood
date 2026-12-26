@@ -41,6 +41,7 @@ priv struct Shape {
     scope: bool
     shown: str
     home: str
+    source: str = ""
 }
 
 priv fn placed(s: Shape, l: bgit.config.Row) -> str {
@@ -171,7 +172,7 @@ priv fn Shape.put(s: Shape, mut out: Vec<u8>, l: bgit.config.Row, soft: bool, li
     }
     if s.origin {
         let from = placed(s, l)
-        out.push_str(if from.is_empty() { "command line:" } else { "file:" })
+        out.push_str(if !s.source.is_empty() { s.source.clone() } else if from.is_empty() { "command line:" } else { "file:" })
         if s.nul { out.push_str(from) } else { bgit.patch.push_path(mut out, "", from, true) }
         out.push(end)
     }
@@ -247,7 +248,7 @@ pub fn placed_for(g: bgit.view.opts.Given, writes: bool) -> Placing needs { bgit
     if g.last("-f") is .Some(f) {
         if f == "-" {
             if writes { fail die("writing to stdin is not supported") }
-            fail usage("bgit config does not read standard input yet; use git for this one")
+            return p
         }
         let lead = if home is .Some(h) { h.repo.prefix.clone() } else { "" }
         from = if f.starts_with("/") { f.clone() } else { "$lead$f" }
@@ -280,23 +281,24 @@ pub fn placed_for(g: bgit.view.opts.Given, writes: bool) -> Placing needs { bgit
     p
 }
 
-pub fn run(given: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+pub fn run(given: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     if !reads(given) { fail usage(if given.len() == 0 { "bgit config needs something to look for" } else { "bgit config only reads settings; use git to change them" }) }
     let modern = given[0] == "get" || given[0] == "list"
     let args = if modern { given[1..given.len()] } else { given }
     let g = asked(args)?
-    for one in ["--blob", "--get-urlmatch", "--url", "--append"] { if g.has(one) { fail usage("bgit config does not know $one yet; use git for this one") } }
+    for one in ["--append"] { if g.has(one) { fail usage("bgit config does not know $one yet; use git for this one") } }
     if modern && ["--get", "--get-all", "--get-regexp", "-l", "--get-color", "--get-colorbool"].any({ one => g.has(one) }) { fail usage("bgit config ${given[0]} does not take that option") }
     if !modern && ["--all", "--regexp", "--value", "--show-names"].any({ one => g.has(one) }) { fail usage("that option belongs to bgit config get") }
     let ways: u64 = 0
-    for one in ["--get", "--get-all", "--get-regexp", "-l", "--get-color", "--get-colorbool"] { if g.has(one) { ways += 1 } }
+    for one in ["--get", "--get-all", "--get-regexp", "-l", "--get-color", "--get-colorbool", "--get-urlmatch"] { if g.has(one) { ways += 1 } }
+    if g.has("--url") && (!modern || given[0] != "get") { fail usage("--url belongs to bgit config get") }
+    if modern && g.has("--get-urlmatch") { fail usage("bgit config ${given[0]} does not take that option") }
     if ways > 1 { fail usage("only one action at a time") }
     let places: u64 = 0
-    for one in ["--global", "--system", "--local", "--worktree", "-f"] { if g.has(one) { places += 1 } }
+    for one in ["--global", "--system", "--local", "--worktree", "-f", "--blob"] { if g.has(one) { places += 1 } }
     if places > 1 { fail usage("only one config file at a time") }
     if std.sys.Env.var("GIT_CONFIG").is_some() { fail bgit.view.home.no("GIT_CONFIG is set, which bgit does not follow") }
     let kind = ""
-    let kinds: u64 = 0
     for f in g.flags {
         let one = match f.name {
             "-t" => if f.off { "" } else { f.value.clone() },
@@ -313,11 +315,33 @@ pub fn run(given: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.s
     let p = placing(g)?
     let dir = p.dir.clone()
     let common = p.common.clone()
-    let s = Shape { kind, names: g.has("--show-names"), only: g.has("--name-only"), nul: g.has("-z"), origin: g.has("--show-origin"), scope: g.has("--show-scope"), shown: p.shown.clone(), home: std.path.parent(p.at) ?? "" }
+    let s = Shape { kind: kind.clone(), names: g.has("--show-names"), only: g.has("--name-only"), nul: g.has("-z"), origin: g.has("--show-origin"), scope: g.has("--show-scope"), shown: p.shown.clone(), home: std.path.parent(p.at) ?? "" }
     let deep = g.has("--includes")
     let listing = given[0] == "list" || g.has("-l")
     let from = p.from.clone()
-    let (rows, why) = if from.is_empty() { bgit.config.rows(dir, common) } else {
+    let page: Option<Vec<u8>> = .None
+    if g.last("--blob") is .Some(name_) {
+        let .Some(h) = p.home else { fail die("--blob can only be used inside a git repository") }
+        let d = bgit.view.ask.seated(h.clone(), ["config"])?
+        let v = d.vault()?
+        defer bgit.vault.close(move v)
+        let lost = bgit.view.home.stop(128, "error: unable to resolve config blob '$name_'\nfatal: error processing config file(s)\n")
+        let .Some(hit) = d.find.find(v, name_, .Any, false)? else { fail lost }
+        if !d.find.has(v, hit.id)? || d.find.r.load(v, hit.id)? != bgit.vault.BLOB { fail bgit.view.home.no("'$name_' is not a file") }
+        page = .Some(d.find.r.data.clone())
+        from = name_
+        s.source = "blob:"
+    } else if g.last("-f") == .Some("-") {
+        let text = std.bytes.Bytes.new()
+        while (try { std.sys.Stdio.read_in(mut text)? } catch { std.sys.IoError { .. } => 0 }) > 0 {}
+        page = .Some(text.view_of().to_vec())
+        from = "standard input"
+        s.source = "standard input:"
+    }
+    let (rows, why) = if page is .Some(text) {
+        s.shown = if s.source == "blob:" { from.clone() } else { "" }
+        bgit.config.rows_in(text, if s.source == "blob:" { "blob $from" } else { from.clone() }, deep || s.source != "blob:", dir)
+    } else if from.is_empty() { bgit.config.rows(dir, common) } else {
         let at = p.at.clone()
         if listing && bgit.view.home.seen(at).is_none() && from != "/dev/null" { fail die("unable to read config file '$from': No such file or directory") }
         s.shown = from.clone()
@@ -325,8 +349,15 @@ pub fn run(given: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.s
     }
     if !why.is_empty() { fail bgit.view.home.no("the settings cannot be read the way Git would read them: $why") }
     if g.flags.any({ f => f.name == "--includes" && f.off }) && from.is_empty() { fail usage("bgit config does not know --no-includes here yet; use git for this one") }
+    if g.has("--get-urlmatch") || g.has("--url") { return matched(g, mut s, rows, mut out)? }
     if g.has("--get-color") { return colour(g, rows, mut out)? }
     if g.has("--get-colorbool") { return truth(g, rows, mut out)? }
+    if g.has("--fixed-value") && listing { fail usage("--fixed-value only applies with 'value-pattern'") }
+    if modern && given[0] == "get" && g.words.len() == 1 && g.words[0].is_empty() && kind == "color" && g.last("--default") is .Some(d) {
+        let .Some(code) = bgit.pretty.paint(d) else { fail bgit.view.home.no("'$d' is not a colour bgit reads") }
+        out.push_str(code)
+        return 0
+    }
     if listing {
         if g.has("--fixed-value") { fail bgit.view.home.stop(129, "error: --fixed-value only applies with 'value-pattern'\n") }
         if g.words.len() > 0 { fail usage("listing the settings takes no names") }
@@ -340,6 +371,10 @@ pub fn run(given: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.s
     let many = g.has("--get-all") || g.has("--all") || g.has("--get-regexp")
     let wild = g.has("--get-regexp") || g.has("--regexp")
     if g.words.len() == 0 || g.words.len() > (if modern { 1 } else { 2 }) { fail usage("bgit config needs the name of one setting") }
+    if !modern && g.words.len() == 1 && ways == 0 && g.words[0].contains("=") {
+        let cut = g.words[0].find("=") ?? 0
+        if (g.words[0].find(".") ?? cut) < cut { fail bgit.view.home.stop(129, "error: missing value to set to the variable '${g.words[0]}'\nhint: did you mean \"git config set ${g.words[0][0..cut]} ${g.words[0][cut + 1..g.words[0].len()]}\"?\n") }
+    }
     if g.has("--get-regexp") { s.names = true }
     let trial: Option<bgit.view.pattern.Pattern> = .None
     let not = false
@@ -385,6 +420,48 @@ pub fn run(given: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.s
     }
     if many { for i in hits { s.put(mut out, rows[i], false, false)? } } else { s.put(mut out, rows[hits[hits.len() - 1]], false, false)? }
     0
+}
+
+priv fn matched(g: bgit.view.opts.Given, mut s: Shape, rows: Vec<bgit.config.Row>, mut out: Vec<u8>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
+    let modern = g.has("--url")
+    if g.words.len() != (if modern { 1 } else { 2 }) { fail usage("bgit config needs the name of a setting and one address") }
+    if modern {
+        if g.has("--all") || g.has("--regexp") || g.has("--value") { fail die("--url= cannot be used with --all, --regexp or --value") }
+        if g.has("--default") { fail die("--default= cannot be used with --all or --url=") }
+    } else if s.origin || s.only || g.has("--default") || g.has("--fixed-value") { fail usage("bgit config --get-urlmatch does not take that option") }
+    let to = bgit.view.urls.read(if modern { g.last("--url") ?? "" } else { g.words[1].clone() }, false)?
+    let want = std.text.ascii_lower_str(g.words[0])
+    let cut = want.find(".") ?? want.len()
+    let head: str = want[0..cut].clone()
+    let sole: str = if cut < want.len() { want[cut + 1..want.len()].clone() } else { "" }
+    let best: Map<str, (u64, u64, u64, bool)> = Map.new()
+    for i in 0..rows.len() {
+        let l = rows[i]
+        if !sole.is_empty() && l.key != sole { continue }
+        let rank = (0u64, 0u64, false)
+        if l.section != head {
+            if !l.section.starts_with("$head.") { continue }
+            let own: str = l.section[head.len() + 1..l.section.len()].clone()
+            let key = bgit.view.urls.read(own, true) catch { bgit.Refusal { .. } => continue }
+            let .Some(one) = bgit.view.urls.fits(key, to) else { continue }
+            rank = one
+        }
+        if best.lookup(l.key) is .Some(was) {
+            let less = if rank.0 != was.1 { rank.0 < was.1 } else if rank.1 != was.2 { rank.1 < was.2 } else { !rank.2 && was.3 }
+            if less { continue }
+        }
+        best.insert(l.key.clone(), (i, rank.0, rank.1, rank.2))
+    }
+    let names: Vec<str> = []
+    for k in best.keys_view() { names.push(k.clone()) }
+    names.sort()
+    s.names = sole.is_empty()
+    for k in names {
+        let .Some(one) = best.lookup(k) else { continue }
+        let l = rows[one.0]
+        s.put(mut out, bgit.config.Row { section: head.clone(), key: k.clone(), value: l.value.clone(), bare: l.bare, from: l.from.clone(), scope: l.scope.clone(), line: l.line }, false, false)?
+    }
+    if names.len() == 0 { 1 } else { 0 }
 }
 
 priv fn colour(g: bgit.view.opts.Given, rows: Vec<bgit.config.Row>, mut out: Vec<u8>) -> u8 fails { bgit.Refusal } {

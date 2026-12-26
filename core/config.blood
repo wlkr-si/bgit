@@ -226,13 +226,30 @@ pub fn parsed(raw: [u8], strict: bool) -> (Vec<Line>, bool) {
     (out, s.bad == 0)
 }
 
+priv fn mentions(text: [u8], key: [u8]) -> bool {
+    if key.len() == 0 { return true }
+    let first = std.text.ascii_lower(key[0])
+    let i: u64 = 0
+    while i + key.len() <= text.len() {
+        if std.text.ascii_lower(text[i]) == first {
+            let k: u64 = 1
+            while k < key.len() && std.text.ascii_lower(text[i + k]) == std.text.ascii_lower(key[k]) { k += 1 }
+            if k == key.len() { return true }
+        }
+        i += 1
+    }
+    false
+}
+
 pub fn get(text: str, section: str, key: str) -> Option<str> {
+    if !mentions(text, key) { return .None }
     let found: Option<str> = .None
     for l in entries(text) { if l.section == section && l.key == key { found = .Some(l.value.clone()) } }
     found
 }
 
 pub fn every(text: str, section: str, key: str) -> Vec<str> {
+    if !mentions(text, key) { return [] }
     let out: Vec<str> = []
     for l in entries(text) { if l.section == section && l.key == key { out.push(if l.bare { "" } else { l.value.clone() }) } }
     out
@@ -338,7 +355,7 @@ priv fn Reading.matches(mut r: Reading, cond: str, from: str) -> bool needs { st
         let fold = cond.starts_with("gitdir/i:")
         let want: str = cond[(if fold { 9u64 } else { 7 })..cond.len()].clone()
         if r.git_dir.is_empty() { return false }
-        if want.starts_with("~/") { want = bgit.join(std.path.resolve(r.home) ?? r.home, want[2..want.len()]) }
+        if want.starts_with("~/") { want = bgit.join(std.path.resolve(r.home) catch { std.sys.IoError { .. } => r.home.clone() }, want[2..want.len()]) }
         if want.starts_with("./") {
             if from.is_empty() {
                 r.stop("relative config include conditionals must come from files")
@@ -353,7 +370,9 @@ priv fn Reading.matches(mut r: Reading, cond: str, from: str) -> bool needs { st
         }
         if want.ends_with("/") { want.push("**") }
         let real = std.path.resolve(r.git_dir) catch { std.sys.IoError { .. } => absolute(r.git_dir) }
-        let plain = told(r.git_dir)
+        let plain = absolute(r.git_dir)
+        let named = std.sys.Env.var("PWD") ?? ""
+        if named.starts_with("/") && (try std.path.resolve(".")) is .Ok(here) && real == "$here/.git" && (try std.path.resolve(named)) is .Ok(there) && there == here { plain = "$named/.git" }
         if fold {
             return bgit.attrs.wild(low(want), low(real)) || bgit.attrs.wild(low(want), low(plain))
         }
@@ -438,9 +457,13 @@ priv fn Reading.file(mut r: Reading, path: str, own: bool, depth: u64, under: bo
             return
         },
     }
-    let s = scan(raw.view_of(), true)
+    r.page(raw.view_of(), path, path, depth, under)
+}
+
+priv fn Reading.page(mut r: Reading, raw: [u8], path: str, shown: str, depth: u64, under: bool) needs { std.sys.Fs, std.sys.Env } {
+    let s = scan(raw, true)
     if s.bad > 0 {
-        r.stop("bad config line ${s.bad} in $path")
+        r.stop("bad config line ${s.bad} in $shown")
         return
     }
     let head: Vec<u8> = []
@@ -455,7 +478,7 @@ priv fn Reading.file(mut r: Reading, path: str, own: bool, depth: u64, under: bo
         }
         if !r.scope.is_empty() {
             r.line = 1
-            for i in 0..item.to { if raw.view_of()[i] == '\n' && i + 1 < item.to { r.line += 1 } }
+            for i in 0..item.to { if raw[i] == '\n' && i + 1 < item.to { r.line += 1 } }
         }
         r.take(head, sub, named, item.key, item.value, item.bare, path, depth, under)
     }
@@ -656,7 +679,7 @@ priv fn Reading.everywhere(mut r: Reading, common: str) needs { std.sys.Fs, std.
         r.shown = bgit.join(common, "config")
         r.file(bgit.join(common, "config"), false, 0, false)
         r.mark("worktree")
-        if worktreed(common) { r.file("${r.git_dir}/config.worktree", false, 0, false) }
+        if mentions(r.out, "worktreeconfig") && worktreed(common) { r.file("${r.git_dir}/config.worktree", false, 0, false) }
     }
     r.mark("command")
     r.line = 0
@@ -677,6 +700,14 @@ pub fn rows(git_dir: str, common: str) -> (Vec<Row>, str) needs { std.sys.Fs, st
     second.everywhere(common)
     let why = if !first.broken.is_empty() { first.broken.clone() } else if !second.broken.is_empty() { second.broken.clone() } else if first.forbidden { "a remote address is in a file included by includeIf" } else { second.unsure.clone() }
     (std.mem.take(mut second.rows), why)
+}
+
+pub fn rows_in(text: [u8], shown: str, deep: bool, git_dir: str) -> (Vec<Row>, str) needs { std.sys.Fs, std.sys.Env } {
+    let r = Reading.new(git_dir, std.sys.home_dir() ?? "", [])
+    r.scope = "command"
+    r.alone = !deep
+    r.page(text, "", shown, 0, false)
+    (std.mem.take(mut r.rows), if r.broken.is_empty() { r.unsure.clone() } else { r.broken.clone() })
 }
 
 pub fn rows_of(path: str, scope: str, deep: bool, git_dir: str) -> (Vec<Row>, str) needs { std.sys.Fs, std.sys.Env } {
@@ -766,7 +797,7 @@ pub fn early_own(git_dir: str) -> str needs { std.sys.Fs, std.sys.Env } { gather
 
 pub fn local(repo: git.Repo) -> str needs { std.sys.Fs } {
     let text = alone(bgit.join(repo.common_dir, "config"))
-    if worktreed(repo.common_dir) { text.push(alone("${repo.git_dir}/config.worktree")) }
+    if yes(text, "extensions", "worktreeconfig", false) { text.push(alone("${repo.git_dir}/config.worktree")) }
     text
 }
 
