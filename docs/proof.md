@@ -134,8 +134,9 @@ Refusals are bgit's own words and exit codes. A few have the wrong words: `resto
 
 **Other versions of Git**
 
-- Apple's Git 2.54 prints one more digit of each id in `blame`, reads `today` in `--since` as this moment, not midnight, and has fewer and older rules for hunk headings.
-- Git 2.43 and earlier (2.34, 2.39 and 2.43 were tried) write `+00:00` where newer ones write `Z` for a time in UTC, in `%aI` and `%cI`, and can give a renamed file one percent more or less. On one public project 5 of the 59 commands in `tools/compare` differed for this. With Git 2.47, 2.53 and 2.55 none did.
+- Git 2.55 and earlier print one more digit of each id in `blame` than 2.56 and bgit do, unless a line shown comes from the first commit. On flask and requests 2 of the 59 commands in `tools/compare` differ for this, and more with Git 2.43 and earlier.
+- Apple's Git 2.54 reads `today` in `--since` as this moment, not midnight, and has fewer and older rules for hunk headings.
+- Git 2.43 and earlier (2.34, 2.39 and 2.43 were tried) write `+00:00` where newer ones write `Z` for a time in UTC, in `%aI` and `%cI`, and can give a renamed file one percent more or less. On one public project 5 of the 59 commands in `tools/compare` differed for this. With Git 2.47, 2.53 and 2.55 none of those five did.
 - Git 2.53 and earlier can show more changed lines with `histogram`.
 - Git 2.98 has another hint in `status` during a merge, and leaves out some tags in a `clone` of a folder with `--single-branch` or `--depth`.
 

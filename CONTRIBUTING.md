@@ -47,7 +47,7 @@ tools/kill                                       # commands killed partway, chec
 tools/faults steps commit                        # one command broken at every single step (Linux)
 ```
 
-- bgit follows Git 2.56. Another `git` can differ in a few places on its own: with Apple's Git 2.54, `blame` shows ids one digit longer, and with Git 2.98 `tools/twins` ends `NOT PROVEN` on a few `status` and `clone` cases. [docs/proof.md](docs/proof.md#known-differences) lists them. If something differs, check `git --version` before the code.
+- bgit follows Git 2.56. Another `git` can differ in a few places on its own: with Git 2.55 and earlier, `blame` often shows ids one digit longer, and with Git 2.98 `tools/twins` ends `NOT PROVEN` on a few `status` and `clone` cases. [docs/proof.md](docs/proof.md#known-differences) lists them. If something differs, check `git --version` before the code.
 - `tools/compare` only reads. Give it any repository with some history. [git/git](https://github.com/git/git) is a good one, with merges, renames and odd files.
 - It compares what is printed to standard output, not exit codes or messages, so check those yourself.
 - `tools/twins` and `tools/kill` make their own throwaway repositories. Run them when your change writes anything: files, the index, objects or branches. If your command is new, give it steps of its own: a file in `tools/proof/twins/`, where `$G` stands for `git` or `bgit`. `tools/twins FILE` runs just yours, and `tools/twins --slow` adds the long cases.
