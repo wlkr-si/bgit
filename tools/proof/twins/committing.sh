@@ -333,3 +333,6 @@ git init -q -b main; echo a > f; git add f; git commit -qm x; git switch -q -t -
 git init -q -b main; echo a > f; git add f
 --- then
 $G commit -C HEAD --dry-run
+
+=== check hints-upstream state
+seed; git branch even; git branch behind; git branch ahead; git branch apart; git branch gone; git switch -q -c up; git commit -q --allow-empty -m up; for b in ahead apart; do git switch -q $b; git commit -q --allow-empty -m $b; done; git switch -q main; for b in even ahead; do git branch -q -u main $b; done; for b in behind apart; do git branch -q -u up $b; done; git config branch.gone.remote .; git config branch.gone.merge refs/heads/nope; for set in a.b=c advice.statusHints=false status.aheadBehind=false; do for b in even behind ahead apart gone; do echo "== $set $b"; $G -c $set switch $b 2>&1; echo n >> f; git add f; $G -c $set status; $G -c $set commit --dry-run; $G -c $set commit --amend --dry-run; GIT_EDITOR=true $G -c $set commit --amend 2>&1; cat .git/COMMIT_EDITMSG; $G -c $set checkout 2>&1; git reset -q --hard HEAD; done; done
