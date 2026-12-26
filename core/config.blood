@@ -906,7 +906,13 @@ priv fn whole(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } 
     out
 }
 
-pub fn save(repo: git.Repo, held: std.os.Fd, path: str, edits: Vec<Edit>) -> bool needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+pub struct Claimed {
+    priv real: str
+    priv lock: str
+    priv inside: bool
+}
+
+pub fn claim(repo: git.Repo, held: std.os.Fd, path: str) -> Claimed needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let real = path.clone()
     let linked = try { std.sys.Fs.lstat(path)?.kind is .Symlink } catch { std.sys.IoError { kind, .. } => if kind is .NotFound { false } else { fail unread(path, "cannot be read (${kind.message()})") } }
     if linked { real = std.path.resolve(path) catch { std.sys.IoError { .. } => fail unread(path, "is a link to nothing") } }
@@ -921,16 +927,26 @@ pub fn save(repo: git.Repo, held: std.os.Fd, path: str, edits: Vec<Edit>) -> boo
             _ => ?,
         }
     }
-    defer if inside { bgit.refs.unlock(held, lock) } else { std.sys.Fs.remove(lock) ?? () }
-    let there = std.sys.Fs.exists(real)?
-    let old = whole(real)?
+    Claimed { real, lock, inside }
+}
+
+pub fn free(held: std.os.Fd, c: Claimed) needs { std.sys.Fs, bgit.mark.Mark } { if c.inside { bgit.refs.unlock(held, c.lock) } else { std.sys.Fs.remove(c.lock) ?? () } }
+
+pub fn drafted(c: Claimed, edits: Vec<Edit>) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+    let old = whole(c.real)?
     let new: Vec<u8> = []
     new.push_bytes(old)
     for edit in edits {
         if edit is .Fill { head, sub, .. } && has_section(old, head, sub) { continue }
         new = edited(new, edit)?
     }
-    if new.view_of().eq(old) { return false }
+    new
+}
+
+pub fn land(c: Claimed, new: [u8]) -> bool needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+    let real = c.real.clone()
+    let there = std.sys.Fs.exists(real)?
+    if whole(real)?.view_of().eq(new) { return false }
     let draft = "$real.bgit-new"
     std.sys.Fs.remove(draft) ?? ()
     if there { let _ = std.sys.Fs.copy_file(real, draft)? }
@@ -948,4 +964,10 @@ pub fn save(repo: git.Repo, held: std.os.Fd, path: str, edits: Vec<Edit>) -> boo
     std.sys.Fs.rename(draft, real)?
     bgit.shelf.sync_dir(std.path.parent(real) ?? "/")?
     true
+}
+
+pub fn save(repo: git.Repo, held: std.os.Fd, path: str, edits: Vec<Edit>) -> bool needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let c = claim(repo, held, path)?
+    defer free(held, c)
+    land(c, drafted(c, edits)?)?
 }

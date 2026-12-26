@@ -25,6 +25,58 @@ pub struct Index {
     pub stamp: u64
     pub cache: Vec<u8>
     pub version: u32
+    pub undo: Vec<Undo> = []
+}
+
+pub struct Undo {
+    pub path: Vec<u8>
+    pub modes: Vec<u32>
+    pub ids: Vec<bgit.Id>
+}
+
+pub fn Index.remember(mut x: Index, path: [u8], e: Entry) {
+    if e.stage() == 0 { return }
+    let i: u64 = 0
+    while i < x.undo.len() && std.bytes.cmp(x.undo[i].path, path) is .Less { i += 1 }
+    if i == x.undo.len() || !x.undo[i].path.view_of().eq(path) { x.undo.insert(i, Undo { path: path.to_vec(), modes: [0, 0, 0], ids: [bgit.NONE, bgit.NONE, bgit.NONE] }) ?? () }
+    x.undo[i].modes[e.stage().to_u64() - 1] = e.mode
+    x.undo[i].ids[e.stage().to_u64() - 1] = e.id
+}
+
+priv fn undos(data: [u8]) -> Vec<Undo> fails { bgit.Refusal } {
+    let out: Vec<Undo> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), 0)
+        let one = Undo { path: data[at..end].to_vec(), modes: [], ids: [] }
+        at = end + 1
+        for _ in 0..3 {
+            let mode: u32 = 0
+            while at < data.len() && data[at] >= '0' && data[at] <= '7' && mode < 0o1000000 {
+                mode = (mode << 3) | (data[at] - '0').to_u32()
+                at += 1
+            }
+            if at >= data.len() || data[at] != 0 { fail torn() }
+            at += 1
+            one.modes.push(mode)
+        }
+        for i in 0..3 {
+            if one.modes[i] == 0 {
+                one.ids.push(bgit.NONE)
+                continue
+            }
+            if at + 20 > data.len() { fail torn() }
+            one.ids.push(bgit.Id.at(data, at))
+            at += 20
+        }
+        out.push(one)
+    }
+    out
+}
+
+priv fn octal(mut out: Vec<u8>, n: u32) {
+    if n > 7 { octal(mut out, n >> 3) }
+    out.push('0' + (n & 7).to_u8())
 }
 
 @inline
@@ -118,6 +170,8 @@ pub fn parse(raw: [u8]) -> Index fails { bgit.Refusal } {
         let name = raw[at..at + 4]
         if name.eq("TREE") {
             x.cache.push_bytes(raw[at + 8..at + 8 + size])
+        } else if name.eq("REUC") {
+            x.undo = undos(raw[at + 8..at + 8 + size])?
         } else if name.eq("link") || name.eq("sdir") {
             fail bgit.Refusal { code: "unsupported", message: "this repository uses a split or sparse index, which bgit cannot read" }
         } else if name[0] < 'A' || name[0] > 'Z' {
@@ -131,6 +185,12 @@ pub fn parse(raw: [u8]) -> Index fails { bgit.Refusal } {
 pub fn Index.find(x: Index, path: [u8]) -> Option<u64> {
     let i = x.floor(path)
     if i < x.entries.len() && x.path(i).eq(path) { .Some(i) } else { .None }
+}
+
+pub fn Index.ours(x: Index, path: [u8]) -> Option<Entry> {
+    let .Some(i) = x.find(path) else { return .None }
+    let next = i + 1 < x.entries.len() && x.entries[i].stage() == 1 && x.entries[i + 1].stage() == 2 && x.path(i + 1).eq(path)
+    .Some(x.entries[if next { i + 1 } else { i }])
 }
 
 pub fn Index.floor(x: Index, path: [u8]) -> u64 {
@@ -196,6 +256,21 @@ pub fn Index.write(x: Index, tree: [u8]) -> Vec<u8> {
         out.push_str("TREE")
         out.push_u32_be(tree.len().to_u32())
         out.push_bytes(tree)
+    }
+    if x.undo.len() > 0 {
+        let body: Vec<u8> = []
+        for one in x.undo {
+            body.push_bytes(one.path)
+            body.push(0)
+            for mode in one.modes {
+                octal(mut body, mode)
+                body.push(0)
+            }
+            for i in 0..3 { if one.modes[i] != 0 { one.ids[i].push_raw(mut body) } }
+        }
+        out.push_str("REUC")
+        out.push_u32_be(body.len().to_u32())
+        out.push_bytes(body)
     }
     let sum = std.crypto.sha1(out)
     out.push_bytes(sum)

@@ -17,71 +17,14 @@ priv struct Ask {
 
 priv fn bad(message: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: message.clone() } }
 
-pub fn apart(args: [str]) -> Vec<str> {
-    let out: Vec<str> = []
-    let rest = false
-    for w in args {
-        if rest || w.len() < 3 || !w.starts_with("-") || w.starts_with("--") {
-            if w == "--" { rest = true }
-            out.push(w.clone())
-            continue
-        }
-        let i: u64 = 1
-        while i < w.len() {
-            out.push("-${w[i..i + 1]}")
-            let c = w.byte(i)
-            i += 1
-            if (c == 'm' || c == 'F' || c == 'b' || c == 'B' || c == 'C') && i < w.len() {
-                out.push(w[i..w.len()].clone())
-                break
-            }
-        }
-    }
-    out
-}
-
 priv fn read(args: [str]) -> Ask fails { bgit.Refusal } {
-    let a = Ask { messages: [], file: "", all: false, amend: false, empty: false, no_words: false, quiet: false, keep_words: false, skip_hooks: false, author: "", date: "", sign_off: false }
-    let i: u64 = 0
-    let args = apart(args)
-    while i < args.len() {
-        let w = args[i].clone()
-        i += 1
-        let value: Option<str> = .None
-        for name in ["-m", "--message", "-F", "--file", "--author", "--date"] {
-            if w == name {
-                if i >= args.len() { fail bad("$w needs a value") }
-                value = .Some(args[i].clone())
-                i += 1
-            }
-        }
-        for name in ["--message=", "--file=", "--author=", "--date="] { if w.starts_with(name) { value = .Some(w[name.len()..w.len()].clone()) } }
-        if value is .Some(text) {
-            if w == "-m" || w.starts_with("--message") {
-                a.messages.push(text)
-            } else if w == "-F" || w.starts_with("--file") {
-                a.file = text
-            } else if w.starts_with("--author") {
-                a.author = text
-            } else {
-                a.date = text
-            }
-            continue
-        }
-        match w {
-            "-a" | "--all" => a.all = true,
-            "--amend" => a.amend = true,
-            "--allow-empty" => a.empty = true,
-            "--allow-empty-message" => a.no_words = true,
-            "-q" | "--quiet" => a.quiet = true,
-            "--no-edit" => a.keep_words = true,
-            "-n" | "--no-verify" => a.skip_hooks = true,
-            "-s" | "--signoff" => a.sign_off = true,
-            _ => fail bad("bgit commit does not know '$w' yet; use git for this one"),
-        }
+    let r = bgit.cli.words.read("commit", args)?
+    let messages: Vec<str> = []
+    for one in r.flags { if one.0 == "-m" { messages.push(one.1.clone()) } }
+    Ask {
+        messages, file: r.value("-F") ?? "", all: r.has("-a"), amend: r.has("--amend"), empty: r.has("--allow-empty"), no_words: r.has("--allow-empty-message"), quiet: r.has("-q"),
+        keep_words: r.has("--no-edit"), skip_hooks: r.has("-n"), author: r.value("--author") ?? "", date: r.value("--date") ?? "", sign_off: r.has("-s"),
     }
-    if a.messages.len() > 0 && a.file != "" { fail bad("options '-m' and '-F' cannot be used together") }
-    a
 }
 
 priv fn setting(repo: git.Repo, section: str, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } { bgit.config.get(bgit.config.all(repo), section, key) }
@@ -350,12 +293,27 @@ pub fn log_ready(repo: git.Repo, name: str) needs { std.sys.Fs, std.sys.Env } fa
     } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "the history of $name cannot be written (${kind.message()}), so nothing was changed" } }
 }
 
+priv fn one_line(about: str) -> str {
+    let out: Vec<u8> = []
+    let gap = false
+    for c in std.bytes.of_str(about) {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            gap = true
+            continue
+        }
+        if gap && out.len() > 0 { out.push(' ') }
+        gap = false
+        out.push(c)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
 pub fn entry(repo: git.Repo, names: [str], old: Option<bgit.Id>, new: bgit.Id, who: str, when: str, about: str) -> bgit.refs.Entry needs { std.sys.Fs, std.sys.Env } {
     let line: Vec<u8> = []
     (old ?? bgit.NONE).push_hex(mut line, 40)
     line.push(' ')
     new.push_hex(mut line, 40)
-    line.push_str(" $who $when\t$about\n")
+    line.push_str(" $who $when\t${one_line(about)}\n")
     let files: Vec<str> = []
     for name in names {
         let path = log_path(repo, name)
@@ -382,7 +340,8 @@ pub fn point(
     log_ready(repo, "HEAD")?
     if branch is .Some(b) {
         log_ready(repo, "refs/heads/$b")?
-        bgit.refs.put_logged(repo, held, "refs/heads/$b", was, new.oid(), entry(repo, ["refs/heads/$b", "HEAD"], old, new, who, when, about))?
+        let names: Vec<str> = if old == .Some(new) { ["HEAD"] } else { ["refs/heads/$b", "HEAD"] }
+        bgit.refs.put_logged(repo, held, "refs/heads/$b", was, new.oid(), entry(repo, names, old, new, who, when, about))?
         bgit.refs.unlock(held, lock)
     } else {
         log_move(repo, "HEAD", old, new, who, when, about)?
@@ -602,7 +561,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     let r = bgit.vault.Reader.new()
     let seen = mark_of("${repo.git_dir}/index")
     let index = if a.all { bgit.index.read_at(lock)? } else { bgit.index.read(repo.git_dir)? }
-    let cache = bgit.tree.Cache.read(index.cache)
+    let cache = if index.entries.len() == 0 { bgit.tree.Cache.new() } else { bgit.tree.Cache.read(index.cache) }
     let d = bgit.cli.add.Desk { index, cache, lock: "" }
     let branch = git.refs.head_branch(repo)?
     for e in d.index.entries { if e.stage() != 0 { fail bgit.Refusal { code: "conflict", message: "some files still have conflicts; fix them, then bgit add them" } } }
@@ -647,7 +606,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
     let nothing = if head.is_none() { d.index.entries.len() == 0 } else { tree == base_tree }
     if nothing && !a.empty && others.len() == 0 && !a.amend {
         if easy { fail bgit.Refusal { code: "conflict", message: "what was to be saved changed while bgit was working, so nothing was saved; run bgit save again" } }
-        let _ = bgit.cli.status.told(at, [], tty, true)?
+        let _ = bgit.cli.status.told(at, [], tty, if a.all { lock } else { "${repo.git_dir}/index" })?
         return 1
     }
     let hollow = parents.len() == 0 && d.index.entries.len() == 0 || parents.len() == 1 && tree == base_tree
@@ -686,7 +645,8 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
             source = "template"
         }
         let left = !a.amend && !source.is_empty() && source != "template"
-        words = if a.keep_words || (left && start != "" && !std.sys.Stdio.is_tty(0)) {
+        if a.keep_words && a.sign_off && start.contains("\n# Conflicts:") { fail unusable("git puts the signed-off line above the list of conflicts in this message, which bgit does not do; use git commit") }
+        words = if a.keep_words || (left && start != "" && !std.sys.Stdio.is_tty(0) && std.sys.Env.var("GIT_EDITOR").is_none()) {
             if left && !a.keep_words { comment_mark(repo)? }
             tidy(start, left && !a.keep_words)
         } else {
@@ -695,7 +655,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
             away = bgit.refs.stand_aside(repo, lock)
             bgit.refs.pause(held)?
         }
-            let said = edited(repo, start, source, draft, given)?
+            let said = edited(repo, if a.sign_off { signed(start, person_or(repo, "COMMITTER", easy)?) } else { start }, source, draft, given)?
             if stopped(watch, mut hit, true)? { fail bgit.Refusal { code: "refused", message: "interrupted, so nothing was committed" } }
             if a.all {
                 back(repo, held, watch, mut hit)?
@@ -708,7 +668,7 @@ pub fn run_as(at: bgit.cli.look.Where, args: [str], tty: bool, easy: bool) -> u8
         }
     }
     let me = person_or(repo, "COMMITTER", easy)?
-    if a.sign_off && !words.trim().is_empty() { words = signed(words, me) }
+    if a.sign_off && !ready && !words.trim().is_empty() { words = signed(words, me) }
     if source == "template" && !a.no_words {
         let untouched = tidy(template, !a.keep_words)
         let after: str = if words.starts_with(untouched) { words[untouched.len()..words.len()].clone() } else { "" }
