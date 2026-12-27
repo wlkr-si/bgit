@@ -54,7 +54,7 @@ Git 2.56 on Linux and Apple's Git 2.54 on a Mac worked beside bgit, on made-up r
 
 | What was tried | What happened |
 | --- | --- |
-| The same steps through both programs in twin repositories, comparing files, index, branches, reflog and output (`tools/twins`) | 1,452 of 1,452 on Linux and 1,427 of 1,427 on a Mac the same, or refused where a refusal is expected |
+| The same steps through both programs in twin repositories, comparing files, index, branches, reflog and output (`tools/twins`) | 1,484 of 1,484 on Linux the same, or refused where a refusal is expected. On a Mac 1,474 of 1,475: `blame` prints one letter less of an id than the older Git there |
 | Commands killed at random (`tools/kill`) | 192 and 224 kills in two runs, nothing lost |
 | Commands given a missing, empty, linked or otherwise odd place, with full repositories beside it: 7,453 runs | No repository or folder harmed that Git would have left alone |
 | Commands that write to the folder stopped partway, or out of disk space: 30,464 cases | No text lost, and the next command could go on |
