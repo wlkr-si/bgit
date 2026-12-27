@@ -17,6 +17,7 @@ pub struct Plan {
     pub gone: Vec<Vec<u8>> = []
     pub edits: Vec<bgit.stage.Edit> = []
     pub whole: bool = false
+    pub near: bool = false
     pub busy: bool = false
     pub dated: Vec<bgit.stage.Seen> = []
     priv solid: Vec<str> = []
@@ -209,15 +210,18 @@ priv fn seen_by(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, gone: 
 
 pub fn between(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: bgit.Id, to: bgit.Id, force: bool) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { planned(repo, v, x, from, to, force, false, false)? }
 
+pub fn nearby(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: bgit.Id, to: bgit.Id) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { planned(repo, v, x, from, to, false, false, false, true)? }
+
 pub fn discarding(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: bgit.Id, to: bgit.Id) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { planned(repo, v, x, from, to, true, true, false)? }
 
 pub fn keeping(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, to: bgit.Id) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { planned(repo, v, x, bgit.NONE, to, false, false, true)? }
 
-priv fn planned(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: bgit.Id, to: bgit.Id, force: bool, guard: bool, alone: bool) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+priv fn planned(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: bgit.Id, to: bgit.Id, force: bool, guard: bool, alone: bool, near: bool = false) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let shared = seen_by(repo, v, x, [])?
     let sparse = bgit.sparse.read(repo)?
     let unborn = x.entries.len() == 0 && !std.sys.Fs.exists(repo.index_path())?
-    let p = Plan { whole: true }
+    let near = near && !sparse.on
+    let p = Plan { whole: true, near }
     let changes = bgit.state.staged(v, x, to)?
     let since: Map<Vec<u8>, (u32, bgit.Id)> = Map.new()
     let removed: Vec<Vec<u8>> = []
@@ -227,12 +231,15 @@ priv fn planned(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: 
             if c.old_mode != 0 && x.find(c.path).is_none() { removed.push(c.path.clone()) }
         }
     }
-    let found = bgit.state.look(repo.root, x, .None, shared)
+    let rows: Vec<u64> = []
+    if near { for c in changes { if x.find(c.path) is .Some(k) { rows.push(k) } } }
+    let part = x.some(rows)
+    let found = bgit.state.look(repo.root, if near { part } else { x }, .None, shared)
     found.sound()?
     let blind: Set<Vec<u8>> = Set.new()
     for one in found.blind { let _ = blind.insert(std.bytes.of_str(one)) }
     let local: Map<Vec<u8>, u8> = Map.new()
-    for l in found.local { local.insert(x.path(l.entry.to_u64()).to_vec(), l.what) }
+    for l in found.local { local.insert((if near { part.path(l.entry.to_u64()) } else { x.path(l.entry.to_u64()) }).to_vec(), l.what) }
     let seen: Map<Vec<u8>, bool> = Map.new()
     let r = bgit.vault.Reader.new()
     let differs: Set<Vec<u8>> = Set.new()
@@ -410,12 +417,15 @@ priv fn planned(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: 
         if !p.blocked.any() { fail no("conflict", "you are in $name, which would become a file; leave it first") }
     }
     if p.blocked.any() && !from.is_none() { let _ = bgit.plant.leaves(v, mut r, from)? }
-    p.dated = bgit.stage.seen(x, found)
+    p.dated = bgit.stage.seen(if near { part } else { x }, found)
     p.busy = since.len() + found.local.len() > 0
+    p.near = near && since.len() == 0
     p.blocked.bare = !bgit.config.yes(bgit.config.all(repo), "advice", "commitbeforemerge", true)
-    let (list, cache) = bgit.plant.leaves(v, mut r, to)?
-    p.list = move list
-    p.cache = .Some(move cache)
+    if !near {
+        let (list, cache) = bgit.plant.leaves(v, mut r, to)?
+        p.list = move list
+        p.cache = .Some(move cache)
+    }
     p.habits = eyes.shared.habits.clone()
     p.habits.books = bgit.plant.books(v, x, p.gone)?
     p
@@ -513,6 +523,14 @@ pub fn Plan.carry(p: Plan, repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.In
         std.sys.Fs.remove_tree("${repo.root}/${text(path)}")?
     }
     bgit.plant.grow(repo.root, v, p.writes, p.habits)?.fresh
+}
+
+pub fn Plan.enter(p: Plan, root: str, v: bgit.vault.Vault, x: bgit.index.Index, move fresh: Vec<bgit.stage.Fresh>, mut cache: bgit.tree.Cache) -> bgit.index.Index needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out = p.entered(root, x, move fresh, mut cache)
+    if !p.near || out.entries.any({ one => one.stage() != 0 || one.promised() }) { return out }
+    let known: Vec<bgit.stow.Item> = []
+    let _ = bgit.tree.build(mut cache, v, out, mut known)?
+    out
 }
 
 pub fn Plan.entered(p: Plan, root: str, x: bgit.index.Index, move fresh: Vec<bgit.stage.Fresh>, mut cache: bgit.tree.Cache) -> bgit.index.Index needs { std.sys.Fs } {

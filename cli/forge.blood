@@ -1,0 +1,101 @@
+namespace bgit.cli.forge
+
+priv const ROOM: u64 = 67_108_864
+
+pub struct Want {
+    pub base: bgit.Id
+    pub theirs: bgit.Id
+    pub before: bgit.Id
+    pub after: bgit.Id
+    pub text: Vec<u8>
+    pub author: str
+    pub committer: str
+    pub who: str
+    pub about: str
+}
+
+pub struct Cast {
+    pub id: bgit.Id
+    pub raw: Vec<u8>
+    pub text: Vec<u8>
+    pub author: str
+    pub base: bgit.Id
+    pub tree: bgit.Id
+    pub notes: Vec<u8>
+}
+
+pub struct Forge {
+    pub at: bgit.Id
+    pub tree: bgit.Id
+    pub made: Vec<Cast> = []
+    pub full: bool = false
+    priv head: bgit.Id
+    priv first: bgit.Id
+    priv kit: bgit.merge.Kit
+    priv walker: bgit.compare.Walker
+    priv links: Vec<bgit.shelf.Link> = []
+    priv steps: Vec<bgit.refs.Step> = []
+    priv room: u64 = ROOM
+    priv loud: u64
+}
+
+pub fn open(repo: git.Repo, set: str, options: Vec<str>, head: bgit.Id, tree: bgit.Id) -> Option<Forge> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    for name in ["prepare-commit-msg", "post-commit"] { if bgit.cli.made.hooked(repo, name) { return .None } }
+    let kit = bgit.cli.weave.kit(repo, set, "", "HEAD", "", options)?
+    if kit.rules.tidy { return .None }
+    .Some(Forge { at: head, tree, head, first: tree, kit, walker: bgit.compare.Walker.new([]), loud: bgit.cli.weave.loudness(set) })
+}
+
+priv fn plain(repo: git.Repo, x: bgit.index.Index, list: Vec<bgit.compare.Change>) -> bool needs { std.sys.Fs } {
+    if list.len() == 0 { return false }
+    for one in list {
+        if one.old_mode == bgit.index.LINK || one.new_mode == bgit.index.LINK { return false }
+        let path = std.text.from_utf8_lossy(one.path)
+        if path == ".gitattributes" || path.ends_with("/.gitattributes") || path == ".gitmodules" { return false }
+        if one.old_mode == 0 && x.find(one.path).is_none() && (try std.sys.Fs.lstat("${repo.root}/$path")).is_ok() { return false }
+    }
+    true
+}
+
+pub fn Forge.add(mut f: Forge, repo: git.Repo, set: str, v: bgit.vault.Vault, x: bgit.index.Index, w: Want) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    if f.full || !plain(repo, x, f.walker.trees(v, w.before, w.after)?) { return false }
+    let had = f.kit.store.items.len()
+    let a = bgit.merge.trees(mut f.kit, v, w.base, f.tree, w.theirs)?
+    if !a.clean || a.tree == f.tree || a.stuck.len() + a.warnings.len() > 0 || a.notes.any({ one => one.kind != "Auto-merging" }) { return false }
+    let raw = bgit.cli.made.raw_of(repo, set, bgit.cli.made.Draft { tree: a.tree, parents: [f.at], author: w.author.clone(), committer: w.committer.clone(), text: w.text.clone() })?
+    f.links.push(bgit.shelf.Link { tree: a.tree, base: f.tree, parents: [f.at] })
+    let id = bgit.Id.hash_of("commit", raw)
+    f.steps.push(bgit.refs.Step { id, who: w.who.clone(), about: w.about.clone() })
+    f.made.push(Cast { id, raw, text: w.text.clone(), author: w.author.clone(), base: f.tree, tree: a.tree, notes: bgit.outcome.notes(a, f.loud) })
+    f.at = id
+    f.tree = a.tree
+    for n in had..f.kit.store.items.len() {
+        let size = f.kit.store.items[n].data.len()
+        f.room = if f.room > size { f.room - size } else { 0 }
+    }
+    f.full = f.room == 0
+    true
+}
+
+pub fn Forge.land(mut f: Forge, repo: git.Repo, set: str, v: bgit.vault.Vault, mut d: bgit.cli.add.Desk) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let steps = f.steps.clone()
+    let .Some(last) = steps.try_pop() else { return false }
+    let items = f.kit.store.under(v, f.links.map { one => one.tree })?
+    for one in f.made { items.push(bgit.stow.Item { kind: bgit.vault.COMMIT, id: one.id, data: one.raw.clone() }) }
+    bgit.stow.keep(repo, items)?
+    let w = bgit.cli.weave.opened(repo, set)?
+    defer bgit.vault.close(move w)
+    let plan = bgit.turn.nearby(repo, w, d.index, f.first, f.tree)?
+    if plan.blocked.any() { return false }
+    bgit.shelf.settle_all(repo, w, items, f.links)?
+    plan.ready(repo, w)?
+    let held = bgit.refs.reserve(repo, last.who, [bgit.refs.Change { name: "HEAD", old: .Some(.Some(f.head)), new: .Some(f.at), about: last.about.clone(), steps }])?
+    errdefer held.drop()
+    let fresh = plan.carry(repo, w, d.index)?
+    d.index = plan.enter(repo.root, w, d.index, move fresh, mut d.cache)?
+    bgit.cli.add.give(repo, mut d, true)?
+    held.land()?
+    bgit.lock.swap("${repo.git_dir}/AUTO_MERGE", "${f.tree.hex()}\n")?
+    if !plan.unlike().is_empty() { std.sys.Stdio.eprintln(plan.unlike()) }
+    true
+}
