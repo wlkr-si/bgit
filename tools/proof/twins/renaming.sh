@@ -271,3 +271,6 @@ git init -q -b main .; echo 1 > d; echo 2 > z; git add .; git commit -qm x; rm d
 
 === check sparse-empty-folder state
 git init -q -b main .; echo 1 > a; git add .; git commit -qm x; git switch -q -c two; mkdir -p d/e k; echo 2 > d/e/y; echo 3 > k/z; git add .; git commit -qm y; git sparse-checkout set --no-cone '/*' '!/d/'; mkdir -p d/e; $G checkout -f main 2>&1; find . -path ./.git -prune -o -print | sort; git switch -q two; mkdir -p d/e; $G switch main 2>&1; find . -path ./.git -prune -o -print | sort
+
+=== check sparse-folder-for-file state
+git init -q -b main .; mkdir d; echo 1 > d/e; echo a > a; git add .; git commit -qm x; git switch -q -c two; git rm -q d/e; mkdir -p d/e; echo t > d/e/y; git add .; git commit -qm y; git switch -q main; git sparse-checkout set --no-cone '/*' '!/d/'; mkdir -p d/e; echo mine > d/e/y; $G switch --discard-changes two 2>&1; echo rc=$?; cat d/e/y; git ls-files -t
