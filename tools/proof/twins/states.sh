@@ -91,12 +91,12 @@ seed; echo a > f; git commit -qam a; echo g > g; git add g; git commit -qm g; ec
 === check revert-conflict-editor state
 seed; echo a > f; git commit -qam a; echo g > g; git add g; git commit -qm g; echo b > f; git commit -qam b; git revert --no-edit HEAD~2 >/dev/null 2>&1; echo r > f; git add f; GIT_EDITOR=true $G commit -q
 
-=== refuse revert-several
+=== step revert-several
 seed; echo a > f; git commit -qam a; echo g > g; git add g; git commit -qm g; echo b > f; git commit -qam b; git revert --no-edit HEAD~1 HEAD~2 >/dev/null 2>&1; echo r > f; git add f
 --- then
 $G commit -qm done
 
-=== refuse revert-several-first
+=== step revert-several-first
 seed; echo a > f; git commit -qam a; echo g > g; git add g; git commit -qm g; echo b > f; git commit -qam b; git revert --no-edit HEAD~2 HEAD~1 >/dev/null 2>&1; echo r > f; git add f
 --- then
 $G commit -qm done
@@ -105,7 +105,7 @@ $G commit -qm done
 { seed; git switch -qc side; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam m; git cherry-pick side >/dev/null 2>&1; echo done > f; git add f; } >/dev/null 2>&1
 $G commit -qm done 2>&1; echo rc=$?
 
-=== refuse rerere
+=== step rerere
 git init -q -b main . ; git config rerere.enabled true; seed; git switch -qc side; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam m; git merge side >/dev/null 2>&1; echo done > f; git add f
 --- then
 $G commit -qm merged
@@ -113,7 +113,7 @@ $G commit -qm merged
 === check rerere-on-nothing-waiting state
 seed; git config rerere.enabled true; echo n > f; $G commit -qam n; rm -f .git/MERGE_RR; rmdir .git/rr-cache 2>/dev/null; true
 
-=== refuse autostash
+=== step autostash
 seed; git switch -qc side; echo s > g; git add g; git commit -qm side; git switch -q main; echo more > h; git add h; git commit -qm h; echo mine >> f; git merge --autostash --no-commit side >/dev/null 2>&1
 --- then
 $G commit -qm merged

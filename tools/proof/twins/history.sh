@@ -11,7 +11,7 @@ export shal=$'\nseed; for i in 1 2 3 4; do echo $i > f; echo $i > n$i; git add .
 export other="seed; far; git init -q --bare -b main ../other; O=\"ssh://x\$(cd ../other; pwd)\"; echo 2 > f; git commit -qam two"
 export said="echo rc=\$?; echo \"origin has: \$(git -C ../far log --format=%s main | tr \"\\n\" \" \") other has: \$(git -C ../other log --format=%s main 2>/dev/null | tr \"\\n\" \" \")\""
 
-=== refuse merge-annotated-tag
+=== step merge-annotated-tag
 seed; git switch -qc side; echo s > s; git add s; git commit -qm side; git tag -a -m note v1; git switch -q main
 echo m > m; git add m; git commit -qm main; git merge -q --no-commit v1 >/dev/null 2>&1
 --- then
@@ -29,7 +29,7 @@ echo 3 > f; git add f
 --- then
 $G commit -q --amend --no-edit
 
-=== refuse amend-extra-header
+=== step amend-extra-header
 seed; t=$(git write-tree); h=$( (printf "tree %s\nauthor J <j@e> 1700000000 +0000\ncommitter T <t@e> 1700000000 +0000\nchange-id zzzz\n\nmsg\n" $t) | git hash-object -t commit -w --stdin); git update-ref refs/heads/main $h
 echo 3 > f; git add f
 --- then
@@ -112,7 +112,7 @@ seed; echo 2 > f; git commit -qam two; git revert -n HEAD; $G commit -qm undo; [
 === check squash-merge
 seed; git switch -qc s; echo 2 > f; git commit -qam two; git switch -q main; git merge -q --squash s >/dev/null 2>&1; $G commit -qm sq; [ $? = 0 ] && echo rc=0 || echo rc=bad; git log --format=%s; ls .git | grep SQUASH
 
-=== refuse merge-tag-after
+=== step merge-tag-after
 seed; git switch -qc side; echo s > s; git add s; git commit -qm side; git tag -a -m note v1; git switch -q main
 echo m > m; git add m; git commit -qm main; git merge -q --no-commit v1 >/dev/null 2>&1
 --- then

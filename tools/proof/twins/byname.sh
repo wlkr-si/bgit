@@ -131,12 +131,12 @@ seed; git switch -qc topic; git branch gone; git branch -q -u gone; git branch -
 --- then
 $G pull -q
 
-=== refuse merge-annotated-tag
+=== step merge-annotated-tag
 seed; git switch -qc side; echo s>s; git add s; git commit -qm side; git tag -a -m note v1; git switch -q main; echo m>m; git add m; git commit -qm main; git merge -q --no-commit v1
 --- then
 $G commit -qm merged
 
-=== refuse merge-tag-conflict
+=== step merge-tag-conflict
 seed; git switch -qc side; echo s>f; git commit -qam side; git tag -a -m note v1; git switch -q main; echo m>f; git commit -qam main; git merge v1; echo both>f; git add f
 --- then
 $G commit -qm merged
@@ -174,12 +174,12 @@ seed; body="tree %s\nauthor J\351 <j@e> 1700000000 +0000\ncommitter T <t@e> 1700
 --- then
 $G commit -q --amend --no-edit
 
-=== refuse amend-extra-header
+=== step amend-extra-header
 seed; body="tree %s\nauthor J <j@e> 1700000000 +0000\ncommitter T <t@e> 1700000000 +0000\nchange-id zzzz\n\nmsg\n"; t=$(git write-tree); h=$(printf "$body" "$t" | git hash-object -t commit -w --stdin); git update-ref refs/heads/main $h; echo 3>f; git add f
 --- then
 $G commit -q --amend --no-edit
 
-=== refuse amend-mergetag
+=== step amend-mergetag
 seed; body="tree %s\nauthor J <j@e> 1700000000 +0000\ncommitter T <t@e> 1700000000 +0000\nmergetag object 0000000000000000000000000000000000000000\n type commit\n tag v1\n\nmsg\n"; t=$(git write-tree); h=$(printf "$body" "$t" | git hash-object -t commit -w --stdin); git update-ref refs/heads/main $h; echo 3>f; git add f
 --- then
 $G commit -q --amend --no-edit
