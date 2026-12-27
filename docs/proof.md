@@ -128,7 +128,6 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 
 - Language: bgit speaks English, as Git does in the C locale. On Linux Git translates its words, relative dates and the names of months and days, and bgit does not, so `%a`, `%A`, `%b`, `%B`, `%h`, `%p` and `%r` in a date can differ too. Apple's Git is always English.
 - With a path, an excluded version and commit dates that run backwards, `log` and `rev-list` can list a commit more or fewer: 4 of 12,800 random ranges.
-- `rev-list --objects` with several excluded versions and commit dates that run backwards can list an object more: 2 of about 40,000 random ranges.
 - With both a split and a sparse index, Git can stop at an index it wrote itself. bgit reads it.
 - Git says on standard error that a sparse index was opened because files lie outside the sparse checkout. bgit says nothing.
 - C# hunk headings can differ on rare characters, such as superscript digits.
