@@ -76,6 +76,19 @@ What Git would lose, bgit refuses. When one side renames a folder into one that 
 
 A driver that runs a program is refused, and so is `-X subtree` without a folder, which asks Git to guess.
 
+## Merging, replaying and putting aside
+
+`merge`, `cherry-pick`, `revert`, `rebase`, `stash` and `reset` each work out a tree, and then one function, `turn`, brings the folder to it. `weave` holds what they share. What they write while they wait for a person (`MERGE_MSG`, `sequencer`, `rebase-merge`) has Git's names and Git's form, so either program can finish what the other began.
+
+- **The whole way is looked at before the first step.** `weave.passable` takes the versions a rebase or a row of picks goes through and asks for every file on the way there, and on the way back, whether bgit can write it. A filter in the middle is refused at the start and not halfway, where `--abort` would meet it too.
+- **What was set aside comes back on every way out.** Until the branch has moved, any failure of a merge or a rebase brings the autostash back and takes away what the command had written about itself.
+- **A stash is looked over whole first.** That its files which Git does not track have a place, that nothing stands where a folder has to go, and that every piece can be written is known before a file, the index or a branch changes. `stash branch` asks this before it makes the branch.
+- **Nothing that is saved nowhere is overwritten.** Git loses files here in a few cases: `stash` where a folder stands in place of a tracked file, also with `-k`, and `stash pop --index` for edits outside a sparse checkout. bgit refuses these. Without `--index` it writes such edits into the folder, as Git does.
+- **A group of fixups ends with its last line,** whether that line made a commit or was dropped because it changed nothing. What was remembered about the group is told to the `post-rewrite` hook and forgotten there, so it cannot reach the next one.
+- **The folder you stand in stays,** also when `stash -u` empties it.
+- **A conflict that is settled is still known.** The index keeps the three versions of a file after `add`, and `rerere forget` works from those.
+- **Many picks are one step on the disk where they can be.** `forge` works out a row of commits in memory and lands them together. It stops before the first one that needs a person or a hook.
+
 ## Indexing a pack from many places at once
 
 A pack is a run of compressed pieces with no list of where each one starts. You find the next piece by unpacking this one, so Git reads a new pack from front to back on one core before it can use the others.
@@ -151,6 +164,7 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `vault` `history` `choose` `same` `names` | Packs, commits, which commits, which paths, what a name means |
 | `compare` `renames` `lines` `patch` `combine` `attrs` `blame` `pretty` | Trees, renamed files, text, patches, merges and what they look like |
 | `merge` `merge_base` `merge_walk` `merge_renames` `merge_mix` `merge_text` `merge_sub` `merge_shift` | Merging: the whole, bases, folders, renames, contents, lines, submodules, subtrees |
+| `weave` `forge` `steps` `replay` | What merging commands share, a row of commits at once, a rebase's list and its steps |
 | `index` `state` `spec` `dress` | The index, the working folder, path patterns, line endings |
 | `lock` `mark` `refs` | Git's locks, what this run made, moving branches |
 | `turn` `sparse` `plant` | The plan for a change of the working folder, which files a sparse checkout has, writing them |
