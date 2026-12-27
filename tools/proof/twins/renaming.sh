@@ -215,10 +215,8 @@ seed; git branch -q topic; git branch -q up; printf '[branch "topic"]\n\tdescrip
 --- then
 $G branch -c topic new
 
-=== refuse layout-crowded
-seed; git branch -q topic; git branch -q up; printf '[branch "topic"] rebase = true\n' >> .git/config
---- then
-$G branch -u up topic
+=== check layout-crowded state
+seed; git branch -q topic; git branch -q up; printf '[branch "topic"] rebase = true\n' >> .git/config; $G branch -u up topic; echo rc=$?; cat .git/config
 
 === check word-dash state
 seed; git branch -q topic; git branch -q other; git update-ref refs/remotes/far/x HEAD; git switch -q topic; git switch -qc cur; git branch -q -u main topic; git branch -q -u topic cur; for a in '-d -' '-D -' '--unset-upstream -' '-d far/x' '-d nope'; do $G branch $a 2>&1; echo "$a rc=$?"; done

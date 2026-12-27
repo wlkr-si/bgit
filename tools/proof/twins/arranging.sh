@@ -1,0 +1,60 @@
+=== setup
+export LC_ALL=C TZ=UTC GIT_AUTHOR_NAME=T GIT_COMMITTER_NAME=T GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_EMAIL=t@example.invalid
+unset GIT_EDITOR GIT_CONFIG_COUNT XDG_CONFIG_HOME
+seed() { git init -q -b main .; mkdir -p d/e; seq 1 20 > f; echo g > d/g; echo h > d/e/h; git add .; git commit -qm base; seq 2 22 > f; echo two > n; git add .; git commit -qm 'second: a change'; }
+show() { git for-each-ref; git status -s; git ls-files -s; cat .git/config; }
+export -f seed show
+
+=== check tag-make state
+seed; $G tag light; $G tag -a -m 'one line' heavy; $G tag -F - told < f; $G tag -f light HEAD~1; $G tag heavy; echo $?; $G tag -d told nosuch; echo $?; $G tag 'bad name'; echo $?; $G tag -l -n1; show
+
+=== check tag-reflog state
+seed; $G tag --create-reflog -m x v1; $G tag -f -m y v1; git reflog show refs/tags/v1; $G tag -d v1; ls .git/logs/refs
+
+=== check rm state
+seed; echo more >> n; $G rm n; echo $?; $G rm --cached n; $G rm -r d; $G rm nosuch; echo $?; $G rm f; ls; show
+
+=== refuse rm-through-link
+seed; mkdir ../out; echo mine > ../out/g; rm -r d; ln -s ../out d
+--- then
+$G rm -f d/g
+
+=== check mv state
+seed; $G mv n d; $G mv d z; $G mv f z/e/h; echo $?; $G mv -f f z/e/h; $G mv -k nosuch z; $G mv z z/e; echo $?; ls -R; show
+
+=== check config state
+seed; printf '# mine\n[a]\n\tk = 1 ; note\n\n[b "X"]\n\tj = 2\n' >> .git/config; $G config a.k 2; $G config set b.X.j 'three  '; $G config --add a.k 4; $G config a.k 5; echo $?; $G config unset --all a.k; $G config rename-section b.X c; $G config set --comment why new.key true; $G config --unset nosuch.key; echo $?; show
+
+=== check remote state
+seed; git clone -q . ../far; $G remote add far ../far; $G remote add far x; echo $?; $G remote update; $G remote rename far near; $G remote set-head near -a; $G remote -v; $G remote set-url --push near ../else; $G remote show -n near; $G remote set-branches --add near main; git branch --track mine near/main; $G remote remove near; echo $?; show
+
+=== check reflog state
+seed; git commit -q --amend -m again; git branch side; $G reflog expire --expire=now --all; git reflog; git commit -q --allow-empty -m x; $G reflog delete HEAD@{0}; git reflog; $G reflog exists refs/heads/side; echo $?; cat .git/logs/HEAD
+
+=== check clean state
+seed; echo '*.o' > .gitignore; touch a.o b d/x.o d/y; mkdir -p loose/deep nest; touch loose/deep/q; git init -q nest; $G clean; echo $?; $G clean -n -d; $G clean -f; $G clean -fd -e b; $G clean -fX; $G clean -fdx; ls -aR . | grep -v '^\./\.git'; $G clean -ffd; ls
+
+=== check worktree state
+seed; $G worktree add ../one; $G worktree add -b two ../two HEAD~1; $G worktree add --detach ../three; $G worktree add ../four main; echo $?; $G worktree lock --reason why ../two; $G worktree list --porcelain; echo x > ../one/x; $G worktree remove ../one; echo $?; $G worktree remove --force ../one; $G worktree move ../three ../moved; $G worktree remove ../two; echo $?; $G worktree unlock ../two; rm -r ../two; $G worktree prune -v; $G worktree list; ls -a .git/worktrees; show
+
+=== check notes state
+seed; $G notes add -m one; $G notes add -m two; echo $?; $G notes append -m more; $G notes add -m old HEAD~1; $G notes copy -f HEAD~1 HEAD; $G notes show; $G notes list; $G notes --ref=side add -m three; $G notes merge -s union side; $G notes remove HEAD~1; $G notes prune -v; git log --format=%s%n%N; git ls-tree -r refs/notes/commits; show
+
+=== check apply state
+seed; git diff HEAD~1 HEAD > ../p; git checkout -q HEAD~1; $G apply --check -v ../p; $G apply --stat --summary ../p; $G apply --index ../p; show; git reset -q --hard; $G apply ../p; $G apply ../p; echo $?; $G apply -R ../p; sed -i.bak 's/^4$/four/' f; rm f.bak; $G apply --reject ../p; echo $?; cat f.rej; git reset -q --hard; $G apply --3way ../p; show
+
+=== check apply-outside state
+seed; mkdir ../out; ln -s ../out link; printf 'diff --git a/link/x b/link/x\nnew file mode 100644\n--- /dev/null\n+++ b/link/x\n@@ -0,0 +1 @@\n+x\n' > ../p; $G apply ../p; echo $?; sed 's,link/x,../y,g' ../p > ../q; $G apply ../q; echo $?; ls ../out ..; show
+
+=== check format-patch state
+seed; echo dot >> f; GIT_AUTHOR_NAME='Jörg "J." Müller' git commit -qam 'Größe, and a subject that goes on for so long that it has to be broken into more than one line of the header
+and on
+
+A body
+--
+Reviewed-by: R <r@example.invalid>'; $G format-patch -o out HEAD~2; $G format-patch -1 -s --stdout; $G format-patch --cover-letter --stdout -v2 --to=a@example.invalid --from='Me <me@example.invalid>' HEAD~2; $G format-patch --attach=xx --stdout -1; $G format-patch --base=HEAD~2 --stdout -1; cat out/*
+
+=== refuse format-patch-binary
+seed; printf 'a\0b' > bin; git add bin; git commit -qm bin
+--- then
+$G format-patch -1

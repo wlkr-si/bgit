@@ -13,10 +13,23 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'proof'))
 import sandbox
 
-PARTS = ('commit', 'switch', 'gc', 'server', 'sync')
-ORDINARY = re.compile(r'(index|config|description|packed-refs|shallow|[A-Z_]+|(info|hooks|logs|refs)/.*|objects/([0-9a-f]{2}/[0-9a-f]{38}|info/.*|pack/pack-[0-9a-f]{40}\.(pack|idx|rev|bitmap|mtimes)))$')
+PARTS = ('commit', 'switch', 'gc', 'arrange', 'server', 'sync')
+ORDINARY = re.compile(r'(index|config|description|packed-refs|shallow|[A-Z_]+|(info|hooks|logs|refs)/.*|worktrees/[^/]+/(index|gitdir|commondir|locked|config\.worktree|[A-Z_]+|(logs|refs)/.*)|objects/([0-9a-f]{2}/[0-9a-f]{38}|info/.*|pack/pack-[0-9a-f]{40}\.(pack|idx|rev|bitmap|mtimes)))$')
 HELD = re.compile(r'(.*\.lock|gc\.pid|packed-refs\.new|logs/refs/\.tmp-renamed-log|objects/pack/pack-[0-9a-f]{40}\.keep)$')
 DRAFTS = re.compile(r'(objects/([0-9a-f]{2}|pack|info)/tmp_\w+|objects/pack/\.tmp-.*|objects/pack/tmp_.*|objects/tmp_objdir-incoming-\w{6}(/.*)?|info/\w+_\w{6}|objects/info/\w+_\w{6})$')
+
+SETTINGS = """[core]
+	repositoryformatversion = 0
+	filemode = true
+	bare = false
+	logallrefupdates = true
+[remote "far"]
+	url = ../nowhere
+	fetch = +refs/heads/*:refs/remotes/far/*
+[branch "main"]
+	remote = far
+	merge = refs/heads/b1
+	description = extra"""
 
 
 class Lost(Exception):
@@ -310,6 +323,105 @@ echo 'my own edit' >> mine; echo more >> staged; git add staged; echo untracked 
         self.fsck(repo)
         return f'gc: {rounds} rounds, 0 of {len(everything)} pieces lost'
 
+    def arrange(self):
+        return self.each(self.arranges)
+
+    def arranged(self, repo):
+        steps = """set -e
+rm -rf ../${PWD##*/}-tree .git/worktrees
+git checkout -qf main; git reset -q --hard "$1"; git clean -fdxq
+git for-each-ref --format='delete %(refname)' refs/tags refs/remotes refs/notes refs/heads | grep -v refs/heads/main$ | git update-ref --stdin
+for i in $(seq 1 40); do echo "create refs/remotes/far/b$i $1"; echo "create refs/tags/t$i $1"; echo "create refs/heads/h$i $1"; done | git update-ref --create-reflog --stdin
+printf '%s\\n' "$2" > .git/config
+git notes add -f -m first "$1"
+for i in $(seq 1 60); do echo "junk $i" > loose$i; done; mkdir heap; for i in $(seq 1 60); do echo "junk $i" > heap/$i; done"""
+        self.run(['bash', '-c', steps, 'arranged', self.start, SETTINGS], repo)
+
+    def refs(self, repo):
+        rows = self.git(repo, 'for-each-ref', '--format=%(refname) %(objectname)').splitlines()
+        return dict(x.rsplit(' ', 1) for x in rows)
+
+    def arranges(self, program, rounds, name):
+        repo = os.path.join(self.box.root, f'arrange-{name}')
+        os.mkdir(repo)
+        self.git(repo, 'init', '-q', '-b', 'main')
+        os.makedirs(os.path.join(repo, 'a', 'b'))
+        for i in range(150):
+            with open(os.path.join(repo, 'a', 'b' if i % 2 else '', f'f{i}'), 'w') as f:
+                f.write(f'line {i}\n' * 40)
+        self.git(repo, 'add', '-A')
+        self.git(repo, 'commit', '-qm', 'one')
+        self.start = self.git(repo, 'rev-parse', 'HEAD')
+        for i in range(150):
+            with open(os.path.join(repo, 'a', 'b' if i % 2 else '', f'f{i}'), 'a') as f:
+                f.write(f'more {i}\n')
+        patch = os.path.join(self.box.root, f'patch-{name}')
+        with open(patch, 'w') as f:
+            f.write(self.git(repo, 'diff', '--full-index') + '\n')
+        tree = f'../arrange-{name}-tree'
+        config = os.path.join(repo, '.git', 'config')
+        cases = [
+            ('tag', ['-f', '-a', '-m', 'made', 't7'], 'refs/tags/t7'), ('tag', ['-d', *[f't{n}' for n in range(1, 30)]], 'refs/tags/'), ('config', ['set', 'far.new', 'value'], ''),
+            ('config', ['rename-section', 'branch.main', 'branch.other'], ''), ('remote', ['rename', 'far', 'near'], 'refs/remotes/'), ('remote', ['remove', 'far'], 'refs/remotes/'),
+            ('notes', ['add', '-f', '-m', 'second'], 'refs/notes/'), ('reflog', ['expire', '--expire=now', '--all'], ''), ('rm', ['-r', 'a'], ''), ('mv', ['a', 'z'], ''), ('clean', ['-fdxq'], ''),
+            ('worktree', ['add', tree, 'h3'], ''), ('worktree', ['remove', '--force', tree], ''), ('apply', ['--index', patch], ''), ('format-patch', ['-1', '-o', 'mails'], ''),
+        ]
+        finished = 0
+        for i in range(rounds * 3):
+            verb, args, prefix = cases[i % len(cases)]
+            self.arranged(repo)
+            if verb == 'worktree' and args[0] == 'remove':
+                self.git(repo, 'worktree', 'add', tree, 'h3')
+            refs, files = self.refs(repo), self.files(repo)
+            with open(config) as f:
+                settings = f.read()
+            code = self.interrupt([verb, *args], repo, .05, program)
+            finished += code == 0
+            where = f'a killed {name} {verb} {" ".join(args)[:60]} in {repo}'
+            now = self.refs(repo)
+            for ref, id in refs.items():
+                if now.get(ref) == id or (prefix and ref.startswith(prefix)):
+                    continue
+                raise Lost(f'{where} moved or lost {ref}')
+            if args[0] == 'rename' and verb == 'remote':
+                for ref, id in refs.items():
+                    if ref.startswith('refs/remotes/far/') and id not in (now.get(ref), now.get(ref.replace('/far/', '/near/'))):
+                        raise Lost(f'{where} lost {ref} under both names')
+            with open(config) as f:
+                text = f.read()
+            self.git(repo, 'config', '--list')
+            if verb not in ('config', 'remote', 'worktree') and text != settings:
+                raise Lost(f'{where} changed the settings')
+            if verb in ('config', 'remote') and text != settings:
+                halves = [x for x in ('far', 'near') if f'[remote "{x}"]' in text and ('url =' not in text or 'fetch =' not in text)]
+                if halves or '[core]' not in text or text.count('[') + text.count('extra') < 3:
+                    raise Lost(f'{where} left half of the settings: {text}')
+            have = self.files(repo)
+            for path, sum in files.items():
+                if have.get(path) == sum or (verb == 'apply' and path.startswith('a/')):
+                    continue
+                if verb == 'mv' and have.get('z' + path[1:]) == sum:
+                    continue
+                if (verb == 'rm' and path.startswith('a/') or verb == 'clean' and not path.startswith('a/')) and path not in have:
+                    continue
+                raise Lost(f'{where} changed or lost {path}')
+            if verb == 'apply':
+                spare = 0
+                for path, sum in have.items():
+                    if path.startswith('a/') and '.tmp_apply_' in path:
+                        spare += 1
+                    elif path.startswith('a/') and sum != files.get(path):
+                        with open(os.path.join(repo, path)) as f:
+                            if program != 'git' and not f.read().endswith(f'more {path.rsplit("f", 1)[1]}\n'):
+                                raise Lost(f'{where} left half of {path}')
+                if spare > 1:
+                    raise Lost(f'{where} left {spare} drafts')
+            if i % len(cases) == len(cases) - 1:
+                self.fsck(repo)
+        self.arranged(repo)
+        self.fsck(repo)
+        return f'arrange: {rounds * 3} rounds of {len({x[0] for x in cases})} commands, {finished} finished, every name, setting and file the old one or the new one'
+
     def serve(self, root, port):
         for _ in range(100):
             p = self.box.spawn([self.box.bgit, 'serve', '--root', root, '--listen', f'127.0.0.1:{port}'], self.box.root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -433,10 +545,10 @@ echo 'my own edit' >> mine; echo more >> staged; git add staged; echo untracked 
 def main():
     ap = argparse.ArgumentParser(
         prog='tools/kill',
-        description='Kill bgit partway through its writes, again and again, on made-up repositories, and let git check that nothing confirmed was lost. commit, switch and gc hold git to the same rules. A lock that a kill leaves is taken away by hand, as Git asks. Run by hand; needs git and Python 3.',
-        epilog='parts: commit (add and commit), switch, gc, server (bgit serve during a push), sync (save, send and receive)',
+        description='Kill bgit partway through its writes, again and again, on made-up repositories, and let git check that nothing confirmed was lost. commit, switch, gc and arrange hold git to the same rules. A lock that a kill leaves is taken away by hand, as Git asks. Run by hand; needs git and Python 3.',
+        epilog='parts: commit (add and commit), switch, gc, arrange (tag, config, remote, notes, reflog, rm, mv, clean, worktree, apply and format-patch), server (bgit serve during a push), sync (save, send and receive)',
     )
-    ap.add_argument('parts', nargs='*', metavar='part', help='what to kill (default: all five)')
+    ap.add_argument('parts', nargs='*', metavar='part', help='what to kill (default: all six)')
     ap.add_argument('--rounds', type=int, default=50, help='rounds of each part (default 50)')
     ap.add_argument('--seed', type=int, help='repeat the files and choices of a run; the moment of each kill still varies')
     ap.add_argument('--git-tidying', action='store_true', help='let git commit start git gc in the background, as it does by default, so that two tidyings can meet')
