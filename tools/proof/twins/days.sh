@@ -33,13 +33,13 @@ u ()
 }
 export -f u
 
-=== refuse merge-autostash
+=== step merge-autostash
 seed; git switch -qc side; echo s > f1; git commit -qam side; git switch -q main; echo m > f2; git commit -qam m; echo precious > f3
   git merge -q --no-commit --autostash side; cat f3
 --- then
 $G commit -qm merged
 
-=== refuse merge-conflict-autostash
+=== step merge-conflict-autostash
 seed; git config merge.autostash true; git switch -qc side; echo s > f1; git commit -qam side; git switch -q main; echo m > f1; git commit -qam m; echo precious > f3
   git merge side >/dev/null 2>&1; echo both > f1; git add f1
 --- then
@@ -219,19 +219,19 @@ seed; git config merge.autostash true; for n in 1 2; do git switch -qc s$n; echo
 --- then
 $G commit -qm merged$n
 
-=== refuse autostash-gone
+=== step autostash-gone
 seed; git config merge.autostash true; git switch -qc s; echo s > f1; git commit -qam s; git switch -q main; git commit -q --allow-empty -m m; echo "precious" > f3; x=$(git hash-object f3)
   git merge -q --no-commit s >/dev/null 2>&1
 --- then
 $G commit -m merged
 
-=== refuse autostash-then-next-merge
+=== step autostash-then-next-merge
 seed; git config merge.autostash true; for n in 1 2; do git switch -qc s$n; echo s$n > f$n; git commit -qam s$n; git switch -q main; git commit -q --allow-empty -m m$n; done; echo "precious one" > f3
   git merge -q --no-commit s1 >/dev/null 2>&1
 --- then
 $G commit -qm merged1
 
-=== refuse rerere
+=== step rerere
 seed; git config rerere.enabled true; git switch -qc side; echo s > f1; git commit -qam side; git switch -q main; echo m > f1; git commit -qam m; git merge side >/dev/null 2>&1; echo right > f1; git add f1
 --- then
 $G commit -qm merged

@@ -101,6 +101,19 @@ What Git would lose, bgit refuses. When one side renames a folder into one that 
 
 A driver that runs a program is refused, and so is `-X subtree` without a folder, which asks Git to guess.
 
+## Merging, replaying and putting aside
+
+`merge`, `cherry-pick`, `revert`, `rebase`, `stash` and `reset` each work out a tree, and then one function, `turn`, brings the folder to it. `weave` holds what they share. What they write while they wait for a person (`MERGE_MSG`, `sequencer`, `rebase-merge`) has Git's names and Git's form, so either program can finish what the other began.
+
+- **The whole way is looked at before the first step.** `weave.passable` takes the versions a rebase or a row of picks goes through and asks for every file on the way there, and on the way back, whether bgit can write it. A filter in the middle is refused at the start and not halfway, where `--abort` would meet it too.
+- **What was set aside comes back on every way out.** Until the branch has moved, any failure of a merge or a rebase brings the autostash back and takes away what the command had written about itself. Edits that do not fit go into the list of stashes. If that list cannot be written, the id of the stash is printed, and never before that is the note of it taken away.
+- **A stash is looked over whole first.** That its files which Git does not track have a place, that nothing stands where a folder has to go, and that every piece can be written is known before a file, the index or a branch changes. `stash branch` asks this before it makes the branch.
+- **Nothing that is saved nowhere is overwritten.** Git loses files here in a few cases: `stash` where a folder stands in place of a tracked file, also with `-k`, and `stash pop --index` for edits outside a sparse checkout. bgit refuses these. Without `--index` it writes such edits into the folder, as Git does.
+- **A group of fixups ends with its last line,** whether that line made a commit or was dropped because it changed nothing. What was remembered about the group is told to the `post-rewrite` hook and forgotten there, so it cannot reach the next one.
+- **The folder you stand in stays,** also when `stash -u` empties it.
+- **A conflict that is settled is still known.** The index keeps the three versions of a file after `add`, and `rerere forget` works from those.
+- **Many picks are one step on the disk where they can be.** `forge` works out a row of commits in memory and lands them together. It stops before the first one that needs a person or a hook.
+
 ## Indexing a pack from many places at once
 
 A pack is a run of compressed pieces with no list of where each one starts. You find the next piece by unpacking this one, so Git reads a new pack from front to back on one core before it can use the others.
@@ -117,6 +130,8 @@ The guess is then proved. The first section starts at a known place, so its chai
 - **What a run made is on a list in memory.** `mark` writes down each lock and draft with its inode as it is made, and forgets it when it has been renamed into place. A command that fails, or that a signal stops, takes away what is on the list and is still the same file. Nothing on the disk says what bgit was doing, and no run looks for what an earlier one left. A run that is killed outright leaves what a killed Git leaves, such as a lock, and the next one names it and stops. `tools/kill` and `tools/faults` hold Git to the same rules beside bgit.
 - **What 0.3.0 and earlier left is left alone.** `bgit.lock`, `bgit-switching` and `bgit-desk-*` in `.git`, and `objects/bgit-scratch`, are no longer read, changed or removed, and stop nothing. They can be deleted once no older bgit runs there.
 - **One function changes the working folder.** `turn.between` takes the old tree, the new tree, the index and the sparse rules, and gives a plan, or Git's own list of the files in the way. Nothing is touched before the whole plan is known. `Plan.ready` reads every piece that is about to be written, `Plan.carry` removes files and writes the new ones in place, as Git does, and `Plan.entered` gives the index that goes with them. `switch`, `checkout`, `restore`, `pull`, `receive` and `recover` all use it. The index is locked first and lands after the files, then the branch, then its settings, then `HEAD`.
+- **What stands where a tracked file was is yours.** A command that goes back, such as `rebase --abort`, `rebase --skip` or the first step of an autostash, stops before a folder that took a file's place and holds what is not saved. Only the commands that are asked to throw away, `reset --hard`, `checkout -f` and `switch --discard-changes`, take it. A file marked assume-unchanged or skip-worktree is compared before it is written over, whatever its mark says.
+- **Branches are compared by their whole name,** `refs/heads/NAME`, in every question whether another folder uses one.
 - A pack of new pieces has a `.keep` beside it until the command that wrote it ends, so a `git repack` at that moment leaves it alone. A killed command leaves the `.keep`, as a killed `git fetch` does; `bgit gc` works around it and names it.
 - What a command changes is on the disk before it prints. `out.put` is the one place that writes a result: a pipe nobody reads ends with Git's 141, a full disk with 128, and a closed output is no error.
 - Of what is stored, bgit removes only what it has just read through in another place. `gc` unpacks every pack whole, checks it against its list and finds each of its pieces in the new pack before the old one goes. `snapshot` removes its oldest copy only if that copy still holds exactly what its list says, enough newer ones have passed the whole check again in the same run, and the newest has been opened again under its own name.
@@ -192,6 +207,7 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `weave` `lanes` `spans` `reach` | Orders and sides of a range, the graph, following lines, every piece of a range |
 | `compare` `renames` `lines` `patch` `combine` `attrs` `blame` `pretty` | Trees, renamed files, text, patches, merges and what they look like |
 | `merge` `merge_base` `merge_walk` `merge_renames` `merge_mix` `merge_text` `merge_sub` `merge_shift` | Merging: the whole, bases, folders, renames, contents, lines, submodules, subtrees |
+| `weave` `forge` `steps` `replay` | What merging commands share, a row of commits at once, a rebase's list and its steps |
 | `index` `state` `spec` `dress` | The index, the working folder, path patterns, line endings |
 | `nested` `columns` | What a submodule gained and lost, names laid out in columns |
 | `lock` `mark` `refs` | Git's locks, what this run made, moving branches |

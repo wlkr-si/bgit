@@ -81,14 +81,14 @@ priv fn early(name: str) -> (str, bool) {
     (name[0..at - 1].clone(), some)
 }
 
-priv fn line_of(repo: git.Repo, name: str) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn line_of(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, name: str, id: bgit.Id) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
     let whole = if bgit.refs.sound(name) { bgit.names.full(repo, name)? ?? "" } else { "" }
     if whole.starts_with("refs/heads/") { return "branch '$name' of ." }
     if whole.starts_with("refs/tags/") { return "tag '$name' of ." }
     if whole.starts_with("refs/remotes/") { return "remote-tracking branch '$name' of ." }
     let (start, some) = early(name)
     if start != name && bgit.refs.sound("refs/heads/$start") && bgit.names.read(repo, "refs/heads/$start")?.is_some() { return "branch '$start'${if some { " (early part)" } else { "" }} of ." }
-    "commit '$name'"
+    if r.load(v, id)? == bgit.vault.TAG { "tag '$name' of ." } else { "commit '$name'" }
 }
 
 priv fn shortlog(repo: git.Repo, v: bgit.vault.Vault, set: str, h: Head, head: Option<bgit.Id>, most: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
@@ -314,10 +314,11 @@ priv fn heads_of(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, 
             if code != "not-found" { fail bgit.Refusal { code, message } }
             fail bgit.cli.switch.stopped("merge: $name - not something we can merge${likely(repo, name)?}")
         } }
+        bgit.cli.switch.doubted(repo, bgit.config.all(repo), real, 1)?
         let at = bgit.names.peel(v, mut r, id, 0)?
         let kind = r.load(v, at)?
         if kind != bgit.vault.COMMIT { fail bgit.cli.switch.stopped("error: $name: expected commit type, but the object dereferences to ${bgit.stow.name_of(kind)} type\nmerge: $name - not something we can merge") }
-        out.push(Head { name: if name.starts_with("@{-") { real } else { name }, id, commit: at, line: line_of(repo, real)? })
+        out.push(Head { name: if name.starts_with("@{-") { real } else { name }, id, commit: at, line: line_of(repo, v, mut r, real, id)? })
     }
     out
 }
@@ -377,7 +378,7 @@ pub struct Auto {
     pub short: str
 }
 
-pub fn put_aside(repo: git.Repo, set: str, name: str) -> Option<Auto> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
+pub fn put_aside(repo: git.Repo, set: str, name: str, p: Option<bgit.cli.replay.Plan> = .None) -> Option<Auto> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
     let .Some(head) = bgit.names.read(repo, "HEAD")? else { return .None }
     let d = bgit.cli.add.take(repo)?
     defer d.leave()
@@ -392,7 +393,9 @@ pub fn put_aside(repo: git.Repo, set: str, name: str) -> Option<Auto> needs { st
     defer bgit.vault.close(move w)
     let plan = bgit.cli.stash.resetting(repo, w, d.index, head)?
     let short = bgit.cli.made.short(w, t.id)
+    if p.is_some() { std.sys.Fs.create_dir(bgit.cli.replay.dir(repo))? }
     if !name.is_empty() { bgit.lock.replace("${repo.git_dir}/$name", "${t.id.hex()}\n")? }
+    if p is .Some(one) { bgit.cli.replay.saved(repo, one)? }
     bgit.cli.stash.acted(repo, w, mut d, plan)?
     .Some(Auto { id: t.id, short })
 }
@@ -409,26 +412,45 @@ priv fn set_aside(repo: git.Repo, set: str, old: bgit.Id) -> Option<Auto> needs 
     auto
 }
 
-pub fn bring_back(repo: git.Repo, set: str, id: bgit.Id, brief: bool = false) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
+priv fn stored(repo: git.Repo, id: bgit.Id) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } {
+    let done: Option<()> = try bgit.cli.stash.listed(repo, id, "autostash")
+    if done.is_none() { std.sys.Stdio.eprintln("error: cannot store ${id.hex()}") }
+    done.is_some()
+}
+
+priv fn unpacked(repo: git.Repo, set: str, id: bgit.Id) -> bgit.cli.stash.Put needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
     let v = bgit.cli.weave.opened(repo, set)?
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
     let e = bgit.cli.stash.read_as(repo, v, mut r, id, id.hex())?
-    let p = bgit.cli.stash.put_back(repo, set, e, bgit.config.yes(set, "stash", "index", false), bgit.cli.stash.Labels { mute: true })?
+    bgit.cli.stash.put_back(repo, set, e, bgit.config.yes(set, "stash", "index", false), bgit.cli.stash.Labels { mute: true })?
+}
+
+pub fn bring_back(repo: git.Repo, set: str, id: bgit.Id) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } {
+    let why = ""
+    let p = unpacked(repo, set, id) catch {
+        bgit.Refusal { code: _, message } => {
+            why = message.clone()
+            bgit.cli.stash.Put { clean: false, code: 128 }
+        },
+        std.sys.IoError { kind, path } => {
+            why = bgit.view.trouble(path, kind)
+            bgit.cli.stash.Put { clean: false, code: 128 }
+        },
+    }
+    if !why.is_empty() { std.sys.Stdio.eprintln("error: $why") }
     if p.clean {
         std.sys.Stdio.eprintln("Applied autostash.")
-        return
+        return true
     }
-    bgit.cli.stash.listed(repo, id, "autostash")?
-    if p.code == 1 { std.sys.Stdio.eprintln("Your local changes are stashed, however applying them\nresulted in conflicts.  You can either resolve the conflicts\nand then discard the stash with \"git stash drop\", or, if you\ndo not want to resolve them now, run \"git reset --hard\" and\napply the local changes later by running \"git stash pop\".") } else if brief { std.sys.Stdio.eprintln("error: could not apply autostash; your changes are safe in the stash") } else {
-        std.sys.Stdio.write_err_bytes(p.words) ?? ()
-        std.sys.Stdio.eprintln("Applying autostash resulted in conflicts.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time.")
-    }
+    if !stored(repo, id) { return why.is_empty() }
+    if p.code == 1 { std.sys.Stdio.eprintln("Your local changes are stashed, however applying them\nresulted in conflicts.  You can either resolve the conflicts\nand then discard the stash with \"git stash drop\", or, if you\ndo not want to resolve them now, run \"git reset --hard\" and\napply the local changes later by running \"git stash pop\".") } else { std.sys.Stdio.eprintln("error: could not apply autostash; your changes are safe in the stash") }
+    why.is_empty()
 }
 
 pub fn bring_back_from(repo: git.Repo, set: str, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
     let .Some(id) = bgit.Id.from_hex(bgit.cli.made.file_of(repo, name)?.trim()) else { return }
-    bring_back(repo, set, id)?
+    let _ = bring_back(repo, set, id)
     bgit.cli.made.gone(repo, name)
 }
 
@@ -473,20 +495,15 @@ pub fn quit(repo: git.Repo) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock
 
 pub fn saved_auto(repo: git.Repo, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let .Some(id) = bgit.Id.from_hex(bgit.cli.made.file_of(repo, name)?.trim()) else { return }
-    bgit.cli.stash.listed(repo, id, "autostash")?
+    let safe = stored(repo, id)
     bgit.cli.made.gone(repo, name)
-    std.sys.Stdio.eprintln("Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time.")
+    if safe { std.sys.Stdio.eprintln("Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time.") }
 }
 
 priv fn aborted(at: bgit.view.look.Where, set: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
-    let auto = bgit.Id.from_hex(bgit.cli.made.file_of(repo, "MERGE_AUTOSTASH")?.trim())
-    if auto.is_some() { bgit.cli.made.gone(repo, "MERGE_AUTOSTASH") }
-    let code = bgit.cli.reset.run(at, ["--merge"]) catch { e => {
-        if auto is .Some(id) { bgit.lock.replace("${repo.git_dir}/MERGE_AUTOSTASH", "${id.hex()}\n")? }
-        fail e
-    } }
-    if auto is .Some(id) { bring_back(repo, set, id)? }
+    let code = bgit.cli.reset.run(at, ["--merge"], true)?
+    bring_back_from(repo, set, "MERGE_AUTOSTASH")?
     code
 }
 
@@ -498,12 +515,12 @@ priv fn forward(repo: git.Repo, set: str, old: bgit.Id, to: bgit.Id, telling: bo
     let r = bgit.vault.Reader.new()
     let d = bgit.cli.add.take(repo)?
     defer d.leave()
-    let plan = bgit.turn.between(repo, v, d.index, bgit.names.peel(v, mut r, old, bgit.vault.TREE)?, bgit.names.peel(v, mut r, to, bgit.vault.TREE)?, false)?
+    let plan = bgit.turn.nearby(repo, v, d.index, bgit.names.peel(v, mut r, old, bgit.vault.TREE)?, bgit.names.peel(v, mut r, to, bgit.vault.TREE)?)?
     if !plan.blocked.any() { plan.ready(repo, v)? }
     if telling { before(repo, old)? }
     if plan.blocked.any() { return plan.blocked.told("merge") }
     let fresh = plan.carry(repo, v, d.index)?
-    d.index = plan.entered(repo.root, d.index, move fresh, mut d.cache)
+    d.index = plan.enter(repo.root, v, d.index, move fresh, mut d.cache)?
     bgit.cli.add.give(repo, mut d, true)?
     if !plan.unlike().is_empty() { std.sys.Stdio.eprintln(plan.unlike()) }
     ""
@@ -527,6 +544,7 @@ priv fn merged(at: bgit.view.look.Where, set: str, mut a: Ask, words: Vec<str>, 
     let repo = at.repo
     let quiet = a.loud < 0
     busy(repo, set, "Merging")?
+    bgit.cli.reset.freshened(repo)?
     if bgit.cli.made.there(repo, "CHERRY_PICK_HEAD")? { fail fatal("You have not concluded your cherry-pick (CHERRY_PICK_HEAD exists).${if bgit.config.yes(set, "advice", "resolveconflict", true) { "\nPlease, commit your changes before you merge." } else { "" }}") }
     if a.squash && a.ff == 0 { fail fatal("options '--squash' and '--no-ff.' cannot be used together") }
     if a.squash && a.commit == .Some(true) { fail fatal("options '--squash' and '--commit.' cannot be used together") }
@@ -595,10 +613,22 @@ priv fn merged(at: bgit.view.look.Where, set: str, mut a: Ask, words: Vec<str>, 
             if !quiet { bgit.out.put("Updating ${bgit.cli.made.short(v, old)}..${bgit.cli.made.short(v, left[0].commit)}\n")? }
         let auto: Option<Auto> = if a.stash { set_aside(repo, set, old)? } else { .None }
         if auto is .Some(one) { bgit.out.put("Created autostash: ${one.short}\n")? }
-        let stuck = forward(repo, set, old, left[0].commit, !a.stash)?
+        let stuck = forward(repo, set, old, left[0].commit, !a.stash) catch {
+            bgit.Refusal { code, message } => {
+                if auto.is_some() { bring_back_from(repo, set, "MERGE_AUTOSTASH")? }
+                fail bgit.Refusal { code, message }
+            },
+            std.sys.IoError { kind, path } => {
+                if auto.is_some() { bring_back_from(repo, set, "MERGE_AUTOSTASH")? }
+                fail std.sys.IoError { kind, path }
+            },
+            _ => ?,
+        }
         if !stuck.is_empty() {
-            if auto.is_some() { bring_back_from(repo, set, "MERGE_AUTOSTASH")? }
-            fail bgit.cli.switch.stopped(stuck)
+            if auto.is_none() { fail bgit.cli.switch.stopped(stuck) }
+            std.sys.Stdio.eprintln(stuck.trim_end())
+            bring_back_from(repo, set, "MERGE_AUTOSTASH")?
+            return 1
         }
         let fast = if a.words.is_some() { "Fast-forward (no commit created; -m option ignored)" } else { "Fast-forward" }
         if !a.squash { moved(repo, old, left[0].commit, "$said: $fast")? }
@@ -607,23 +637,29 @@ priv fn merged(at: bgit.view.look.Where, set: str, mut a: Ask, words: Vec<str>, 
         return 0
     }
     if ff == 2 {
+        if a.ways.len() > 0 { fail bgit.Refusal { code: "unsupported", message: "git merges here in spite of --ff-only, because a strategy is named, and bgit does not; nothing was changed, leave one of the two out" } }
         before(repo, old)?
         if bgit.config.yes(set, "advice", "diverging", true) { bgit.cli.add.advise(set, "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \tgit merge --no-ff\nhint:\nhint: or:\nhint:\nhint: \tgit rebase\nhint:\nhint: Disable this message with \"git config set advice.diverging false\"") }
         fail fatal("Not possible to fast-forward, aborting.")
     }
     let into = if a.into.is_empty() { bgit.names.branch(repo) ?? "HEAD" } else { a.into.clone() }
     let text: Vec<u8> = a.words.clone() ?? []
-    if a.words.is_none() && !a.squash {
+    if (a.words.is_none() || a.log > 0) && !a.squash {
+        let titling = a.words.is_none()
         let lines: Vec<str> = []
         for one in left { lines.push(one.line.clone()) }
-        text.push_str(titled(lines, into, set))
+        if titling { text.push_str(titled(lines, into, set)) }
+        let several = left.filter { one => one.id != one.commit }.len() > 1
+        if titling && several { text.push('\n') }
         for one in left {
             if one.id == one.commit { continue }
             r.expect(v, one.id, bgit.vault.TAG)?
             let cut = std.bytes.find(r.data, 0, r.data.len(), "\n\n")
             let body = if cut < r.data.len() { r.data.view_range(cut + 2, r.data.len()).to_vec() } else { [] }
             if std.bytes.find(body, 0, body.len(), "-----BEGIN ") < body.len() { fail bgit.Refusal { code: "unsupported", message: "${one.name} is a signed tag, whose signature Git describes in the message, which bgit does not; use git for this one" } }
-            text.push('\n')
+            if titling || several { text.push('\n') }
+            if several { text.push_str(bgit.cli.commit.commented(mark, if one.line.ends_with(" of .") { one.line[0..one.line.len() - 5].clone() } else { one.line.clone() })) }
+            titling = true
             text.push_bytes(body)
         }
     }
@@ -682,13 +718,17 @@ priv fn merged(at: bgit.view.look.Where, set: str, mut a: Ask, words: Vec<str>, 
                 bring_back_from(repo, set, "MERGE_AUTOSTASH")?
                 return ended
             },
-            _ => ?,
+            std.sys.IoError { kind, path } => {
+                d.leave()
+                if auto.is_some() { bring_back_from(repo, set, "MERGE_AUTOSTASH")? }
+                fail std.sys.IoError { kind, path }
+            },
         }
         blocked = laid.stopped.clone()
         halted = !blocked.is_empty()
         if halted && how == "octopus" {
             for step in sum.steps {
-                let one = bgit.turn.between(repo, v, d.index, from, step.1, false)?
+                let one = bgit.turn.nearby(repo, v, d.index, from, step.1)?
                 if !one.blocked.any() { continue }
                 sum.notes.truncate(step.0)
                 blocked = "${one.once()}\n"
@@ -799,10 +839,12 @@ priv fn moved(repo: git.Repo, old: bgit.Id, new: bgit.Id, about: str) needs { st
 }
 
 priv fn joined_up(repo: git.Repo, set: str, a: Ask, tree: bgit.Id, from: bgit.Id, old: bgit.Id, heads: Vec<Head>, both: bool, text: Vec<u8>) -> bgit.Id needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let v = bgit.cli.weave.opened(repo, set)?
+    defer bgit.vault.close(move v)
     let parents: Vec<bgit.Id> = if both || heads.len() == 1 { [old] } else { [] }
     for one in heads { parents.push(one.commit) }
     let raw = bgit.cli.made.raw_of(repo, set, bgit.cli.made.Draft {
-        tree, parents: parents.clone(), author: if a.by.is_empty() { bgit.cli.made.person(repo, "AUTHOR")?.line() } else { a.by.clone() }, committer: bgit.cli.made.person(repo, "COMMITTER")?.line(), text: text.clone(), key: bgit.cli.sign.asked(set, a.sign.clone(), a.unsigned),
+        tree, parents: parents.clone(), author: if a.by.is_empty() { bgit.cli.made.person(repo, "AUTHOR")?.line() } else { a.by.clone() }, committer: bgit.cli.made.person(repo, "COMMITTER")?.line(), text: text.clone(), key: bgit.cli.sign.asked(set, a.sign.clone(), a.unsigned), more: bgit.cli.made.tagged(v, heads.map { one => one.id })?,
     })?
     bgit.cli.made.kept(repo, set, raw, tree, from, parents, [])?
 }

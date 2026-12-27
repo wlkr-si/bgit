@@ -70,17 +70,18 @@ tools/install        # builds it and puts it in ~/.local/bin
 | --- | --- |
 | Look | `log` `show` `diff` `status` `blame` `rev-list` `grep` `shortlog` `describe` `reflog` |
 | Ask | `rev-parse` `for-each-ref` `show-ref` `symbolic-ref` `tag` `ls-files` `ls-tree` `cat-file` `diff-tree` `diff-index` `diff-files` `name-rev` `config` `remote` `ls-remote` `var` `check-ignore` `check-attr` `check-ref-format` `check-mailmap` `count-objects` `whatchanged` |
-| Merge | `merge-base` `merge-file` `merge-tree` |
+| Merge | `merge` `rebase` `cherry-pick` `revert` `rerere` `merge-base` `merge-file` `merge-tree` |
 | Change | `init` `clone` `add` `rm` `mv` `commit` `restore` `switch` `checkout` `branch` `clean` |
 | Arrange | `tag` `config` `remote` `worktree` `notes` `reflog` |
 | Patches | `format-patch` `apply` |
 | Share | `fetch` `pull` `push` |
+| Undo | `reset` `stash` |
 | Tidy | `gc` |
 
 For anything else, use `git` in the same folder. The two can take turns on one repository. When bgit meets a command, a flag or a kind of repository it does not know, it says so and changes nothing.
 
 - **`gc` never removes a version.** It packs everything, reachable or not, into one pack, reads the new pack back and only then lets go of the old ones. It also writes the commit-graph file that `git` reads too.
-- **`pull` only brings a branch forward.** bgit does not merge or rebase into a branch. `merge-tree` works out a merge and prints the result and what clashes, and touches neither.
+- **`pull` only brings a branch forward.** To take in a branch that has gone its own way, `fetch` and then `merge` or `rebase`. One begun by `git` can be finished by bgit, and the other way round.
 - **Your hooks run** where Git would run them: around `commit`, `switch`, `pull` and `push`.
 - **`clone`, `fetch`, `pull` and `push`** use your own `ssh`, and `curl` for https. When a server wants a name and a password, bgit asks your credential helpers or `GIT_ASKPASS`, as Git does. It never asks at the terminal. A repository in a folder on this machine, or behind `file://`, is asked through bgit itself, so none of this needs Git to be installed. The other side of a push or a fetch can be bgit too, with `--upload-pack 'bgit upload-pack'` and `--receive-pack 'bgit receive-pack'`.
 
@@ -90,12 +91,13 @@ bgit stops at all of these, says so and touches nothing. Use `git` for them.
 
 **What people meet first**
 
-- **`merge`, `rebase`, `stash`, `reset`, `cherry-pick`, `revert`, `submodule`, `am`, `range-diff`** and every other command that is not in the table above. bgit's own list of commands is `bgit commands`.
+- **`submodule`, `am`, `range-diff`** and every other command that is not in the table above. bgit's own list of commands is `bgit commands`.
 - **Moving `HEAD` by hand.** `symbolic-ref` only looks, and `ls-remote` reads only repositories on the same disk.
 - **Patches:** changes to files that are not text in `format-patch` (`--no-binary` leaves them out), `format-patch --range-diff`, and `apply --3way` with `rerere` on.
 - **Smaller things:** `clean -X` and `clean` with paths where Git would take a whole folder and more than was named, `reflog expire --stale-fix`, a pattern with an open `[` in `config`, and a path called `@` for `worktree`.
 - **Looking:** `status -v`, `--submodule=diff`, `-m`, `rev-list --filter`, and `blame --ignore-rev` where the version it names changed lines that are shown.
 - **Changing:** `add -p` and every other `-p` that asks piece by piece, `checkout -m`, `switch` and `restore` with `--recurse-submodules`, and `init --separate-git-dir` and `--shared`.
+- **Merging and undoing:** `rebase --apply`, `merge -s resolve` and `-s subtree`, a merge of several branches that clash, a signed tag merged without `-m`, `reset -p`, `stash -p`, `stash export` and `import`, and an editor without a terminal unless `GIT_EDITOR` is set.
 - **Sharing:** `pull` when there are commits to merge or replay, `clone --filter` and everything else about a partial copy, `push --signed`, bundle addresses, `git://` addresses, remote helpers such as `ext::`, and servers that only hand out files. `clone --recurse-submodules` works, and `fetch` and `pull` go into submodules as Git does by default. `pull --recurse-submodules` and `push --recurse-submodules=check` or `on-demand` stop.
 - **Signing** when bringing back an old version: with `commit.gpgsign` on, `recover` stops. `commit` and `save` sign through your own `gpg`, `gpgsm` or `ssh-keygen`, as Git does.
 - **Large file storage and other filters,** and `working-tree-encoding`. `clone` is the exception: it writes those files as they are stored and says how many.

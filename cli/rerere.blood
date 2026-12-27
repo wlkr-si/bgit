@@ -290,14 +290,19 @@ pub fn cleared(repo: git.Repo, set: str) needs { std.sys.Fs } fails { bgit.Refus
     bgit.cli.made.gone(repo, "MERGE_RR")
 }
 
-priv fn staged_shape(v: bgit.vault.Vault, mut r: bgit.vault.Reader, x: bgit.index.Index, path: [u8], size: u64) -> Option<Shape> needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn once(x: bgit.index.Index, specs: bgit.spec.Specs, all: bool) -> Vec<bgit.index.Undo> {
+    let out = bgit.index.Index { entries: [], paths: [], stamp: x.stamp, cache: [], version: x.version }
+    for one in x.undo { if all || specs.has(one.path) { out.undo.push(one.clone()) } }
+    for i in 0..x.entries.len() { if x.entries[i].stage() != 0 && (all || specs.has(x.path(i))) { out.remember(x.path(i), x.entries[i]) } }
+    out.undo.filter { one => (one.modes[1] >> 12) == 8 && (one.modes[2] >> 12) == 8 }
+}
+
+priv fn staged_shape(v: bgit.vault.Vault, mut r: bgit.vault.Reader, one: bgit.index.Undo, size: u64) -> Option<Shape> needs { std.sys.Fs } fails { bgit.Refusal } {
     let texts: [Vec<u8>; 3] = [[], [], []]
-    for i in x.floor(path)..x.entries.len() {
-        if !x.path(i).eq(path) { break }
-        let n = x.entries[i].stage().to_u64()
-        if n == 0 { return .None }
-        r.expect(v, x.entries[i].id, bgit.vault.BLOB)?
-        texts[n - 1] = r.data.clone()
+    for n in 0u64..3u64 {
+        if one.modes[n] == 0 { continue }
+        r.expect(v, one.ids[n], bgit.vault.BLOB)?
+        texts[n] = r.data.clone()
     }
     let out: Vec<u8> = []
     let w = bgit.lines.Work.new()
@@ -317,21 +322,31 @@ priv fn unlearned(at: bgit.view.look.Where, set: str, words: Vec<str>) needs { s
     let v = bgit.cli.weave.opened(repo, set)?
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
-    let (both, _) = clashing(x)
-    for path in both {
-        if !specs.has(path) { continue }
+    let known: Map<str, Vec<(bool, bool)>> = Map.new()
+    for clash in once(x, specs, words.len() == 0) {
+        let path = clash.path.clone()
         let name = std.text.from_utf8_lossy(path)
         let size = size_of(repo, path)
-        let .Some(s) = staged_shape(v, mut r, x, path, size)? else {
+        let .Some(s) = staged_shape(v, mut r, clash, size)? else {
             std.sys.Stdio.eprintln("error: could not parse conflict hunks in '$name'")
             continue
         }
         if s.many == 0 { continue }
         let id = std.enc.hex_str(s.sum.finish())
         let dir = book(repo, id)
-        let have = slots(dir)
+        let have = known.lookup(id) ?? slots(dir)
+        known.insert(id.clone(), have.clone())
         let n: i64 = -1
-        for i in 0..have.len() { if n < 0 && have[i].0 && have[i].1 && answered(repo, dir, i.to_i64(), s.text, size)?.is_some() { n = i.to_i64() } }
+        for i in 0..have.len() {
+            if n >= 0 || !have[i].0 || !have[i].1 { continue }
+            let kept = "$dir/${leaf("postimage", i.to_i64())}"
+            if !bgit.disk.there(kept)? {
+                bgit.disk.lay("$dir/${leaf("thisimage", i.to_i64())}", s.text)?
+                std.sys.Stdio.eprintln("error: Could not stat ${if repo.git_dir == "${repo.root}/.git" && kept.starts_with("${repo.root}/") { kept[repo.root.len() + 1..kept.len()].clone() } else { kept }}: No such file or directory")
+                continue
+            }
+            if answered(repo, dir, i.to_i64(), s.text, size)?.is_some() { n = i.to_i64() }
+        }
         if n < 0 {
             std.sys.Stdio.eprintln("error: no remembered resolution for '$name'")
             continue
@@ -387,9 +402,11 @@ pub fn run(at: bgit.view.look.Where, args: [str]) -> u8 needs { std.sys.Fs, std.
             let list = rows(repo)?
             for one in list { names.push(one.path.clone()) }
             if verb == "remaining" {
-                let (both, rest) = clashing(bgit.index.read(repo.git_dir)?)
+                let x = bgit.index.read(repo.git_dir)?
+                let (both, rest) = clashing(x)
                 for path in rest { names.push(path.clone()) }
                 let _ = both.len()
+                names.retain { one => !(x.find(one) is .Some(k) && x.entries[k].stage() == 0) }
                 names.sort_by { a, b => std.bytes.cmp(a, b) }
             }
             let out: Vec<u8> = []

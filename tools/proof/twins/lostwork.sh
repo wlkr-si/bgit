@@ -132,3 +132,27 @@ seed; echo z > z; $G add z; touch .git/index.lock; $G add z; $G status >/dev/nul
 
 === check pull-ff
 seed; git clone -q . ../c; echo 2 > f; git commit -qam 2; cd ../c; echo keep > k; $G pull -q 2>/dev/null || git pull -q; git log --format=%s; cat k f; git status --porcelain
+
+=== check rebase-abort-folder
+seed; echo two > g; git add g; git commit -qm g; git switch -qc side HEAD~; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam main; $G rebase side >/dev/null 2>&1; rm f; mkdir f; echo mine > f/keep; $G rebase --abort; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat f/keep; ls -d .git/rebase-merge
+
+=== check rebase-skip-folder
+seed; echo two > g; git add g; git commit -qm g; git switch -qc side HEAD~; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam main; $G rebase side >/dev/null 2>&1; rm f; mkdir f; echo mine > f/keep; $G rebase --skip; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat f/keep; ls -d .git/rebase-merge
+
+=== check rebase-branch-in-worktree
+seed; echo two > g; git add g; git commit -qm g; git switch -qc side HEAD~; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam main; git worktree add -q ../wt side; $G rebase main side 2>/dev/null; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git log --format=%s side; git branch up HEAD~; git worktree add -q ../up up; git switch -q --detach side; git switch -qc new main; $G rebase -q --update-refs --onto side~ main~2 >/dev/null 2>&1; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git log --format=%s up
+
+=== check merge-abort-stash-locked
+seed; echo two > g; git add g; git commit -qm g; git switch -qc side HEAD~; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam main; echo mine > g; $G merge --autostash side >/dev/null 2>&1; echo more > g; touch .git/refs/stash.lock; $G merge --abort 2>&1 | grep -c "cannot store"; cat g; ls .git/MERGE_HEAD
+
+=== check reset-hard-assume-unchanged
+seed; echo two > g; git add g; git commit -qm g; git switch -qc side HEAD~; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam main; git update-index --assume-unchanged f; echo mine > f; $G reset --hard side; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat f; git log -1 --format=%s
+
+=== check rebase-dropped-commits
+seed; echo two > g; git add g; git commit -qm g; git switch -qc side HEAD~; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam main; git config rebase.missingCommitsCheck error; GIT_SEQUENCE_EDITOR='sed -i /main/d' $G rebase -i HEAD~2 >/dev/null 2>&1; echo rc=$([ $? = 0 ] && echo 0 || echo bad); $G rebase --continue >/dev/null 2>&1; echo rc=$([ $? = 0 ] && echo 0 || echo bad); ls -d .git/rebase-merge; git log --format=%s main
+
+=== check pick-there-and-back-edited
+seed; git switch -qc two; echo 1 > f; git commit -qam one; echo base > f; git commit -qam back; git switch -q main; echo mine > f; $G cherry-pick two~ two >/dev/null 2>&1; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat f; git log --format=%s; git cherry-pick --quit; rm f; $G cherry-pick two~ two >/dev/null 2>&1; echo rc=$([ $? = 0 ] && echo 0 || echo bad); cat f
+
+=== check rebase-abort-branch-moved
+seed; echo two > g; git add g; git commit -qm g; git switch -qc side HEAD~; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam main; $G rebase side >/dev/null 2>&1; git update-ref refs/heads/main side; $G rebase --abort; echo rc=$([ $? = 0 ] && echo 0 || echo bad); git status --short; git log -1 --format=%s main
