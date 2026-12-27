@@ -75,6 +75,10 @@ priv struct Walk {
     ignored: bool
     folders: bool
     empty: bool
+    fold: bool
+    files: Set<str>
+    holds: Set<str>
+    under: str
 }
 
 priv fn Walk.ours(w: Walk, path: str) -> bool needs { std.sys.Fs } {
@@ -82,9 +86,13 @@ priv fn Walk.ours(w: Walk, path: str) -> bool needs { std.sys.Fs } {
     if real is .Some(one) { one == w.own } else { false }
 }
 
-priv fn Walk.tracked(w: Walk, x: bgit.index.Index, path: str) -> u8 {
+priv fn Walk.tracked(w: Walk, x: bgit.index.Index, path: str, folder: bool) -> u8 {
+    if w.fold {
+        let low = std.text.ascii_lower_str(path)
+        return if !folder && w.files.contains(low) { 1 } else if w.holds.contains(low) { 2 } else { 0 }
+    }
     let i = x.floor(path)
-    if i < x.entries.len() && x.path(i).eq(path) { return 1 }
+    if i < x.entries.len() && x.path(i).eq(path) && (!folder || x.entries[i].mode == bgit.index.LINK) { return 1 }
     let under = "$path/"
     let j = x.floor(under)
     if j < x.entries.len() && x.path(j).starts_with(under) { 2 } else { 0 }
@@ -93,7 +101,7 @@ priv fn Walk.tracked(w: Walk, x: bgit.index.Index, path: str) -> u8 {
 priv fn Walk.hollow(mut w: Walk, dir: str) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     for e in w.list(dir)? {
         if e.name == ".git" { continue }
-        if !(e.kind is .Dir) { return false }
+        if !(e.kind is .Dir) || bgit.state.nested("${w.root}/$dir/${e.name}") { return false }
         if !w.hollow("$dir/${e.name}")? { return false }
     }
     true
@@ -114,13 +122,26 @@ priv fn Walk.shown(mut w: Walk, dir: str, shut: bool) -> bool needs { std.sys.Fs
         if e.name == ".git" || e.kind is .Other { continue }
         let path = "$dir/${e.name}"
         if !shut { w.book.enter(dir)? }
-        let own = shut || w.book.shuns(path, e.kind is .Dir)
-        if e.kind is .Dir {
-            if own != w.ignored && !w.ignored { continue }
-            if w.shown(path, own)? { return true }
-        } else if own == w.ignored { return true }
+        if shut || w.book.shuns(path, e.kind is .Dir) { continue }
+        if !(e.kind is .Dir) || bgit.state.nested("${w.root}/$path") || w.shown(path, false)? { return true }
     }
     false
+}
+
+priv fn Walk.barren(mut w: Walk, dir: str) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    let some = false
+    for e in w.list(dir)? {
+        if e.name == ".git" || e.kind is .Other { continue }
+        let path = "$dir/${e.name}"
+        w.book.enter(dir)?
+        let own = w.book.shuns(path, e.kind is .Dir)
+        if e.kind is .Dir {
+            if !w.empty && w.hollow(path)? { continue }
+            if !own && (bgit.state.nested("${w.root}/$path") || !w.barren(path)?) { return false }
+        } else if !own { return false }
+        some = true
+    }
+    some
 }
 
 priv fn Walk.step(mut w: Walk, x: bgit.index.Index, dir: str, shut: bool, outside: bool) needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -128,11 +149,13 @@ priv fn Walk.step(mut w: Walk, x: bgit.index.Index, dir: str, shut: bool, outsid
         if e.name == ".git" || e.kind is .Other { continue }
         let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
         let folder = e.kind is .Dir
-        if folder && !w.which.may(path) && !w.which.has("$path/") && !w.which.has(path) { continue }
-        let known = if outside { 0 } else { w.tracked(x, path) }
-        if known == 1 { continue }
+        let known = if outside { 0 } else { w.tracked(x, path, folder) }
+        if known == 1 || (folder && w.which.grade(path, false) == 0) { continue }
         if !shut { w.book.enter(dir)? }
         let own = shut || w.book.shuns(path, folder)
+        let grade: u8 = if folder { w.which.grade(path, !(own && w.ignored && w.folders)) } else { 0 }
+        if folder && grade == 0 { continue }
+        if folder && own && w.ignored && w.folders && (path.len() + 1 < w.under.len() || (path.len() + 1 == w.under.len() && grade == 2)) { fail bgit.view.home.no("$path is ignored and holds the folder asked about, where Git stops or answers by the depth it was asked from") }
         if !folder {
             if own == w.ignored { w.push(path) }
             continue
@@ -142,30 +165,36 @@ priv fn Walk.step(mut w: Walk, x: bgit.index.Index, dir: str, shut: bool, outsid
             continue
         }
         if own && !w.ignored { continue }
-        if own && w.ignored && w.folders && !w.empty && w.hollow(path)? { continue }
         if bgit.state.nested("${w.root}/$path") && !w.ours(path) {
-            if own == w.ignored { w.push("$path/") }
+            if own == w.ignored && (grade != 2 || own) { w.hold(path) }
             continue
         }
-        if w.folders && w.which.has("$path/") {
-            if own && w.ignored {
-                w.push("$path/")
+        if own && w.folders && !w.empty && w.hollow(path)? { continue }
+        if w.folders && (own || grade != 2) {
+            if own {
+                w.hold(path)
                 continue
             }
             if !w.ignored {
-                if w.shown(path, own)? || (w.empty && w.hollow(path)?) {
-                    w.push("$path/")
-                    continue
-                }
+                if w.empty || w.shown(path, own)? { w.hold(path) }
                 continue
             }
+            if w.barren(path)? { w.hold(path) }
+            if !w.empty { continue }
         }
         w.step(x, path, own, true)?
     }
 }
 
+priv fn Walk.hold(mut w: Walk, dir: str) { w.out.push(std.bytes.of_str("$dir/")) }
+
 pub fn others(h: bgit.view.home.Home, x: bgit.index.Index, book: bgit.view.shun.Book, which: bgit.view.paths.Paths, ignored: bool, folders: bool, empty: bool) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { bgit.Refusal } {
-    let w = Walk { own: h.repo.git_dir.clone(), root: h.repo.root.clone(), book: book.clone(), which: which.clone(), out: [], ignored, folders, empty }
+    let w = Walk { own: h.repo.git_dir.clone(), root: h.repo.root.clone(), book: book.clone(), which: which.clone(), out: [], ignored, folders, empty, fold: bgit.config.yes(h.text, "core", "ignorecase", false), files: Set.new(), holds: Set.new(), under: std.text.from_utf8_lossy(which.lead()) }
+    if w.fold { for i in 0..x.entries.len() {
+        let low = std.text.ascii_lower_str(std.text.from_utf8_lossy(x.path(i)))
+        for k in 0..low.len() { if low.byte(k) == '/' { let _ = w.holds.insert(low[0..k].clone()) } }
+        let _ = w.files.insert(low)
+    } }
     w.step(x, "", false, false)?
     w.out.sort_by({ a, b => std.bytes.cmp(a, b) })
     std.mem.take(mut w.out)
@@ -416,12 +445,12 @@ pub fn list(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.s
             defer bgit.vault.close(move v)
             let traits: Vec<bgit.view.traits.Traits> = []
             if marks { traits.push(bgit.view.traits.open(h, ["text", "eol", "crlf"], false, d.spare(v, x)?)?) }
-            tracked(h, x, mut book, which, l, mut traits, .Some(v), Asked { known, stage, only, gone, changed, ignored, once: g.has("--deduplicate") && !l.tags && !stage }, mut used, mut out)?
-        } else { tracked(h, x, mut book, which, l, mut [], .None, Asked { known, stage, only, gone, changed, ignored, once: g.has("--deduplicate") && !l.tags && !stage }, mut used, mut out)? }
+            tracked(h, x, mut book, which, l, mut traits, .Some(v), Asked { known, stage, only, gone, changed, ignored, once: g.has("--deduplicate") && !l.tags && !stage, strict: g.has("--error-unmatch") }, mut used, mut out)?
+        } else { tracked(h, x, mut book, which, l, mut [], .None, Asked { known, stage, only, gone, changed, ignored, once: g.has("--deduplicate") && !l.tags && !stage, strict: g.has("--error-unmatch") }, mut used, mut out)? }
     }
     if g.has("--error-unmatch") {
         let bad = ""
-        for k in 0..which.items.len() { if !used[k] && !which.items[k].said.is_empty() && !which.items[k].barred { bad.push("error: pathspec '${which.items[k].said}' did not match any file(s) known to git\n") } }
+        for k in 0..which.items.len() { if !used[k] && !which.items[k].said.is_empty() { bad.push("error: pathspec '${which.items[k].said}' did not match any file(s) known to git\n") } }
         if !bad.is_empty() { fail bgit.view.home.stop(1, "${bad}Did you forget to 'git add'?\n") }
     }
     0
@@ -435,6 +464,26 @@ priv struct Asked {
     changed: bool
     ignored: bool
     once: bool
+    strict: bool
+}
+
+priv fn unspent(which: bgit.view.paths.Paths, path: [u8], strict: bool, mut used: Vec<bool>, mut spent: Vec<bool>) -> bool {
+    while spent.len() < which.items.len() { spent.push(false) }
+    if !strict { return true }
+    let good = which.items.len() == 0
+    for n in 0..which.items.len() {
+        if spent[n] || which.items[n].barred { continue }
+        let how = which.items[n].hits(path)
+        if how == 0 { continue }
+        used[n] = true
+        good = true
+        if how == 3 { spent[n] = true }
+    }
+    if good { for n in 0..which.items.len() { if which.items[n].barred && which.items[n].hits(path) > 0 {
+        used[n] = true
+        good = false
+    } } }
+    good
 }
 
 priv fn found(h: bgit.view.home.Home, x: bgit.index.Index, book: bgit.view.shun.Book, which: bgit.view.paths.Paths, ignored: bool, folders: bool, empty: bool, g: bgit.view.opts.Given) -> Vec<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal } {
@@ -460,6 +509,7 @@ priv fn tracked(h: bgit.view.home.Home, x: bgit.index.Index, mut book: bgit.view
     let lead = which.lead()
     let i = if lead.len() == 0 { 0 } else { x.floor(lead) }
     let last: Vec<u8> = []
+    let spent: Vec<bool> = []
     let back = bgit.state.returning(h.text)
     while i < x.entries.len() {
         let k = i
@@ -467,7 +517,7 @@ priv fn tracked(h: bgit.view.home.Home, x: bgit.index.Index, mut book: bgit.view
         let e = x.entries[k]
         let path = x.path(k)
         if lead.len() > 0 && !path.starts_with(lead) { break }
-        if !which.has(path) { continue }
+        if if q.strict { which.items.len() > 0 && !which.items.any({ s => !s.barred && s.hits(path) > 0 }) } else { !which.has(path) } { continue }
         if q.ignored {
             let shut = false
             let at: u64 = 0
@@ -495,8 +545,7 @@ priv fn tracked(h: bgit.view.home.Home, x: bgit.index.Index, mut book: bgit.view
             away = st.is_none()
         }
         let ends = if traits.len() > 0 && v is .Some(vault) { Ends.of(if h.repo.root.is_empty() { h.here.clone() } else { h.repo.root.clone() }, mut traits[0], vault, mut r, path, e.mode, e.id)? } else { Ends {} }
-        if q.known || q.stage {
-            for n in 0..used.len() { if !used[n] && which.items[n].hits(path) > 0 { used[n] = true } }
+        if (q.known || q.stage) && unspent(which, path, q.strict, mut used, mut spent) {
             l.put(mut out, v, mut r, x, k, if e.stage() > 0 { 'M' } else if away { 'S' } else { 'H' }, ends)?
             if q.once {
                 last.clear()
@@ -515,8 +564,7 @@ priv fn tracked(h: bgit.view.home.Home, x: bgit.index.Index, mut book: bgit.view
             missing = st.is_none()
             if !missing && e.stage() > 0 && unlike(h.repo.root, x, k)? { mark = 'M' }
         }
-        if (q.gone && missing) || (q.changed && (missing || mark != 0)) { for n in 0..used.len() { if !used[n] && which.items[n].hits(path) > 0 { used[n] = true } } }
-        if q.gone && missing {
+        if q.gone && missing && unspent(which, path, q.strict, mut used, mut spent) {
             l.put(mut out, v, mut r, x, k, 'R', ends)?
             if q.once {
                 last.clear()
@@ -524,7 +572,7 @@ priv fn tracked(h: bgit.view.home.Home, x: bgit.index.Index, mut book: bgit.view
                 continue
             }
         }
-        if q.changed && (missing || mark != 0) {
+        if q.changed && (missing || mark != 0) && unspent(which, path, q.strict, mut used, mut spent) {
             l.put(mut out, v, mut r, x, k, 'C', ends)?
             if q.once {
                 last.clear()
