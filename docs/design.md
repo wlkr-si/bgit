@@ -12,7 +12,15 @@ bgit is a library in `core/`, the reading commands in `view/` and the full comma
 
 **Paths follow only the branches that matter.** `log -- path` works out the file's id at every commit along a whole branch in parallel, then steps into a merged branch only where the merge changed the path. That gives the simplification Git does, in the same order.
 
-**Blame compares ahead of time.** The versions of a file that differ from their parents are known once its path has been followed, so `blame` makes all of those comparisons in parallel and then hands lines back through history in one pass.
+**An order that needs the whole range is woven first.** `choose` hands commits out as they are met, which is enough for the plain order. `--topo-order`, `--graph`, `--boundary`, `--left-right`, `--cherry-pick`, `--ancestry-path` and the fuller histories go through `weave`: it walks the range, paints each commit with the side it came from and whether it is hidden, simplifies the parents by path, and gives the list in the order asked for. `lanes` draws the graph beside whatever a commit prints, and knows nothing of what that is.
+
+**Blame compares ahead of time.** The versions of a file that differ from their parents are known once its path has been followed, so `blame` makes all of those comparisons in parallel and then hands lines back through history in one pass. With `-M` and `-C` a line can come from another place, so there `hunt` goes commit by commit over all files at once. `log -L` follows its lines the same way back, in `spans`.
+
+**Objects are listed as one walk would meet them.** `rev-list --objects` gives stretches of commits to many workers. Each lists what is new to it, tree before content, and leaves out what an earlier round has shown. The lists are put together in order, and the first mention of a piece wins, so the names and the order are those of a single walk. A folder is set beside the one last seen at the same path, and only the entries that differ are read.
+
+**Two parts and folded folders are one index.** `index.read` puts a split index together from both files, and opens the folders a sparse index keeps whole from their trees, so nothing else has to know. `status` and `diff` ask `state.opened` instead, which leaves those folders shut until something staged lies in one or one is on the disk. bgit writes an index whole, and Git splits or folds it again.
+
+**What a submodule holds is asked once.** `state.messes` says of each whether tracked files changed and whether new ones are there, as deep as they are nested, and heeds `submodule.X.ignore`, `.gitmodules`, `diff.ignoreSubmodules` and `--ignore-submodules` in that order. What cannot be told is a refusal.
 
 **Status visits each folder once.** Folders are shared between workers. Each one lists the folder, checks the files Git tracks there and looks for new ones, and reads ignore files only when it meets a name Git does not know.
 
@@ -108,8 +116,10 @@ The guess is then proved. The first section starts at a known place, so its chai
 | | |
 | --- | --- |
 | `vault` `history` `choose` `same` `names` | Packs, commits, which commits, which paths, what a name means |
+| `weave` `lanes` `spans` `reach` | Orders and sides of a range, the graph, following lines, every piece of a range |
 | `compare` `renames` `lines` `patch` `combine` `attrs` `blame` `pretty` | Trees, renamed files, text, patches, merges and what they look like |
 | `index` `state` `spec` `dress` | The index, the working folder, path patterns, line endings |
+| `nested` `columns` | What a submodule gained and lost, names laid out in columns |
 | `lock` `mark` `refs` | Git's locks, what this run made, moving branches |
 | `turn` `sparse` `plant` | The plan for a change of the working folder, which files a sparse checkout has, writing them |
 | `stow` `stage` `tree` `guard` `ledger` | Writing pieces, staging, trees, holding a new pack, what a clone made |

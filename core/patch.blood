@@ -62,6 +62,8 @@ pub struct Show {
     pub steep: u64 = 30
     pub heaped: bool = false
     pub compact: bool = false
+    pub modules: str = ""
+    pub nested: u8 = 0
     pub sign_new: u8 = '+'
     pub sign_old: u8 = '-'
     pub sign_same: u8 = ' '
@@ -192,7 +194,7 @@ priv fn Press.modules(p: Press, rest: str) -> Map<str, str> needs { std.sys.Fs }
     told
 }
 
-priv fn Press.unseen(mut p: Press, list: [bgit.compare.Change]) -> Set<Vec<u8>> needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn Press.unseen(mut p: Press, list: [bgit.compare.Change], said: str) -> Set<Vec<u8>> needs { std.sys.Fs } fails { bgit.Refusal } {
     let out: Set<Vec<u8>> = Set.new()
     if !list.any({ c => module_only(c) }) { return out }
     let rest = bgit.config.get(p.settings, "diff", "ignoresubmodules") ?? ""
@@ -200,7 +202,7 @@ priv fn Press.unseen(mut p: Press, list: [bgit.compare.Change]) -> Set<Vec<u8>> 
     if p.told is .Some(told) {
         for c in list {
             if !module_only(c) { continue }
-            let how = told.lookup(std.text.from_utf8_lossy(c.path)) ?? rest.clone()
+            let how = if said.is_empty() { told.lookup(std.text.from_utf8_lossy(c.path)) ?? rest.clone() } else { said.clone() }
             if how == "all" {
                 let path: Vec<u8> = []
                 path.push_bytes(c.path)
@@ -298,6 +300,12 @@ priv fn Press.load(mut p: Press, v: bgit.vault.Vault, c: bgit.compare.Change) ne
     fill(mut p.b, mut p.attrs, mut p.walk.r, v, p.root, c.path, c.new_mode, c.new, c.keep)?
 }
 
+priv fn stain(mut to: Vec<u8>) {
+    if to.len() == 0 { return }
+    to.truncate(to.len() - 1)
+    to.push_str("-dirty\n")
+}
+
 priv fn Press.shorten(mut p: Press) {
     let (x, y) = bgit.lines.without_tail(p.a, p.b)
     p.a.truncate(x)
@@ -346,14 +354,16 @@ pub fn Press.changes(mut p: Press, v: bgit.vault.Vault, show: Show, old: bgit.Id
 }
 
 pub fn Press.refine(mut p: Press, v: bgit.vault.Vault, show: Show, mut list: Vec<bgit.compare.Change>) needs { std.sys.Fs } fails { bgit.Refusal } {
-    let unseen = p.unseen(list.view_of())?
+    let unseen = p.unseen(list.view_of(), show.modules)?
     if unseen.len() > 0 { list.retain { c => !(module_only(c) && unseen.contains(c.path)) } }
+    if show.nested == 2 && show.patch && list.any({ c => module_only(c) }) { fail bgit.nested.inner() }
     if show.turned { for c in mut list {
         let (old, old_mode) = (c.old, c.old_mode)
         c.old = c.new
         c.old_mode = c.new_mode
         c.new = old
         c.new_mode = old_mode
+        if c.stained > 0 { c.stained = 3 - c.stained }
         if c.parted {
             let path = std.mem.take(mut c.path)
             c.path = std.mem.take(mut c.old_path)
@@ -530,7 +540,7 @@ pub struct Tally {
     pub still: bool = false
 }
 
-priv fn columns(d: [u8]) -> u64 {
+pub fn columns(d: [u8]) -> u64 {
     let n: u64 = 0
     let plain = true
     for c in d { if c >= 128 { plain = false } }
@@ -635,7 +645,11 @@ pub fn Press.tally(mut p: Press, v: bgit.vault.Vault, c: bgit.compare.Change, sh
         t.gone = p.a.len()
         return t
     }
-    if c.old == c.new && !c.new.is_none() { return t }
+    if c.old == c.new && !c.new.is_none() {
+        if c.moved_on && show.nested != 0 { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(c.path)} is back at an earlier version and holds changes, which Git counts in its own way beside --submodule=log; use git for this one" } }
+        t.hid = c.moved_on
+        return t
+    }
     if show.context == 0 && !show.whole { p.shorten() }
     p.work.way = show.way
     p.work.ease = show.ease
@@ -1108,7 +1122,7 @@ priv fn push_ruled(mut out: Vec<u8>, show: Show, sign: u8, whole: [u8], rule: u3
 }
 
 priv fn drawn(mut out: Vec<u8>, show: Show, sign: u8, body: [u8], rule: u32, last: bool) {
-    if show.color && (show.glare & (if sign == '+' { GLARE_NEW } else if sign == '-' { GLARE_OLD } else { GLARE_SAME })) != 0 {
+    if show.color && glares(show, sign) {
         push_ruled(mut out, show, sign, body, rule, last)
     } else {
         if show.color && sign == '+' { out.push_str(show.tint.new) }
@@ -1133,7 +1147,7 @@ priv fn push_line(mut out: Vec<u8>, mut held: bgit.moved.Held, show: Show, sign:
         drawn(mut out, show, sign, body, rule, last)
     }
     if !whole {
-        if show.color { out.push_str(if sign == '+' && (rule & bgit.attrs.UNFINISHED) != 0 { show.tint.space } else { show.tint.context }) }
+        if show.color { out.push_str(if glares(show, sign) && (rule & bgit.attrs.UNFINISHED) != 0 { show.tint.space } else { show.tint.context }) }
         out.push_str("\\ No newline at end of file")
         if show.color { out.push_str(PLAIN) }
         out.push('\n')
@@ -1359,15 +1373,22 @@ priv fn hunks(mut out: Vec<u8>, mut held: bgit.moved.Held, w: bgit.lines.Work, s
     }
 }
 
-priv fn ruled(said: u32, usual: u32) -> u32 {
-    if said == bgit.attrs.UNSAID { return usual }
-    if (said >> 8) == 0 { return said | (usual & 0xFFFF_FF00) }
-    said
+priv fn ruled(said: u32, usual: u32, mode: u32) -> u32 fails { bgit.Refusal } {
+    let rule = if said == bgit.attrs.UNSAID { usual } else if (said >> 8) == 0 { said | (usual & 0xFFFF_FF00) } else { said }
+    at_odds(rule)?
+    if (mode >> 12) == 10 { rule & (0xFFFF_FFFF ^ bgit.attrs.UNFINISHED) } else { rule }
 }
+
+pub fn at_odds(rule: u32) fails { bgit.Refusal } {
+    if (rule & bgit.attrs.NO_TABS) != 0 && (rule & bgit.attrs.NOT_TABS) != 0 { fail bgit.Refusal { code: "unsupported", message: "tabs in an indent and spaces in one are both called mistakes (core.whitespace or .gitattributes), and Git stops there" } }
+}
+
+priv fn glares(show: Show, sign: u8) -> bool { (show.glare & (if sign == '+' { GLARE_NEW } else if sign == '-' { GLARE_OLD } else { GLARE_SAME })) != 0 }
 
 priv fn bared(path: [u8]) -> [u8] from { path } { if path.len() > 1 && path[0] == '/' { path[1..path.len()] } else { path } }
 
-priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Show, c: bgit.compare.Change) needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Show, c: bgit.compare.Change) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if show.nested != 0 && module_only(c) { return bgit.nested.told(mut out, v, p.root, show, c)? }
     if c.old_mode != 0 && c.new_mode != 0 && (c.old_mode >> 12) != (c.new_mode >> 12) {
         let gone = bgit.compare.Change { path: c.first().to_vec(), old_path: [], old_mode: c.old_mode, new_mode: 0, old: c.old, new: bgit.NONE, score: 0, renamed: false }
         p.one(mut out, v, show, gone)?
@@ -1376,7 +1397,8 @@ priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Sho
         return
     }
     let same = c.old == c.new && !c.old.is_none()
-    if !same { p.load(v, c)? }
+    if !same || c.stained > 0 { p.load(v, c)? }
+    if c.stained == 1 { stain(mut p.b) } else if c.stained == 2 { stain(mut p.a) }
     let old = c.old
     let new = c.new
     if (new.is_none() && c.new_mode != 0) || (old.is_none() && c.old_mode != 0) {
@@ -1426,17 +1448,19 @@ priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Sho
         push_path(mut out, "", to, show.quote)
         close(mut out, show)
     }
-    if same { return }
-    meta(mut out, show, "index ")
-    let digits = if show.whole_ids { 40 } else { show.digits }
-    push_short(mut out, v, old, digits)
-    out.push_str("..")
-    push_short(mut out, v, new, digits)
-    if c.old_mode == c.new_mode {
-        out.push(' ')
-        octal(mut out, c.old_mode)
+    if same && c.stained == 0 { return }
+    if !same {
+        meta(mut out, show, "index ")
+        let digits = if show.whole_ids { 40 } else { show.digits }
+        push_short(mut out, v, old, digits)
+        out.push_str("..")
+        push_short(mut out, v, new, digits)
+        if c.old_mode == c.new_mode {
+            out.push(' ')
+            octal(mut out, c.old_mode)
+        }
+        close(mut out, show)
     }
-    close(mut out, show)
     let kind = p.marked(c.path, if c.new_mode != 0 { c.new_mode } else { c.old_mode })?
     if kind.outside { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(c.path)} has a diff driver that changes what is shown, which bgit does not run; use git for this one" } }
     if unsearched(kind, p.a, show.text) || unsearched(kind, p.b, show.text) {
@@ -1471,7 +1495,7 @@ priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Sho
     meta(mut out, show, "+++ ")
     if c.new_mode == 0 { out.push_str("/dev/null") } else { push_path(mut out, after, now, show.quote) }
     if c.new_mode != 0 && std.bytes.find_byte(now, 0, now.len(), ' ') < now.len() { tabbed(mut out, show) } else { close(mut out, show) }
-    hunks(mut out, mut p.held, p.work, some, p.a, p.b, show, driver, p.wide, ruled(kind.space, show.space))
+    hunks(mut out, mut p.held, p.work, some, p.a, p.b, show, driver, p.wide, ruled(kind.space, show.space, if c.new_mode != 0 { c.new_mode } else { c.old_mode })?)
 }
 
 priv fn flaws(line: [u8], rule: u32) -> str {
@@ -1510,7 +1534,7 @@ priv fn Press.check(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: S
     p.load(v, c)?
     let kind = p.marked(c.path, c.new_mode)?
     if unsearched(kind, p.b) { return }
-    let rule = ruled(kind.space, show.space)
+    let rule = ruled(kind.space, show.space, c.new_mode)?
     p.work.way = bgit.lines.MYERS
     p.work.ease = 0
     bgit.lines.compare(mut p.work, p.a, p.b)
@@ -1584,11 +1608,11 @@ pub fn octal_text(mut out: Vec<u8>, mode: u32) { octal(mut out, mode) }
 
 pub fn short_text(mut out: Vec<u8>, v: bgit.vault.Vault, id: bgit.Id, digits: u64) needs { std.sys.Fs } { push_short(mut out, v, id, digits) }
 
-pub fn Press.patches(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Show, list: [bgit.compare.Change]) needs { std.sys.Fs } fails { bgit.Refusal } {
+pub fn Press.patches(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Show, list: [bgit.compare.Change]) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     for c in list { if show.check { p.check(mut out, v, show, c)? } else { p.one(mut out, v, show, c)? } }
 }
 
-pub fn Press.write(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Show, list: [bgit.compare.Change]) needs { std.sys.Fs } fails { bgit.Refusal } {
+pub fn Press.write(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Show, list: [bgit.compare.Change]) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     if list.len() == 0 {
         if p.emptied && show.mixed() { out.push(if show.nul { 0 } else { '\n' }) }
         return

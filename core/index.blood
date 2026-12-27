@@ -29,6 +29,9 @@ pub struct Index {
     pub undo: Vec<Undo> = []
     pub home: str = ""
     pub clashes: bool = false
+    pub link: Option<Vec<u8>> = .None
+    pub folded: bool = false
+    pub folders: Vec<Vec<u8>> = []
 }
 
 pub struct Undo {
@@ -102,16 +105,172 @@ pub fn Index.new() -> Index { Index { entries: [], paths: [], stamp: 0, cache: [
 
 pub fn torn() -> bgit.Refusal { bgit.damaged("the index", "is damaged, so what is staged cannot be told; moving .git/index away and running git reset makes it anew from the last commit") }
 
-priv fn split() -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: "this repository uses a split or sparse index, which bgit cannot read" } }
-
 pub fn read(git_dir: str) -> Index needs { std.sys.Fs } fails { bgit.Refusal } { read_at("$git_dir/index")? }
 
-pub fn read_at(path: str) -> Index needs { std.sys.Fs } fails { bgit.Refusal } {
+pub fn read_at(path: str, folded: bool = false) -> Index needs { std.sys.Fs } fails { bgit.Refusal } {
     let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { kind, .. } => if kind is .NotFound { return Index.new() } else { fail bgit.disk.lost(path, "cannot be read (${kind.message()})") } }
     let raw = bgit.disk.bytes(path) catch { std.sys.IoError { kind, .. } => fail bgit.disk.lost(path, "cannot be read (${kind.message()})") }
     let x = parse(raw)?
+    let dir = std.path.parent(path) ?? "."
+    if std.mem.take(mut x.link) is .Some(link) {
+        x = joined(dir, x, link)?
+        if !x.steady() { fail torn() }
+    }
+    for i in 0..x.entries.len() { if x.entries[i].mode == FOLDER { x.folders.push(x.path(i).to_vec()) } }
+    if !folded { unfold(dir, mut x)? }
     x.stamp = st.modified.ns.to_u64()
     x
+}
+
+priv fn bits(d: [u8], mut at: u64, most: u64) -> Vec<bool> fails { bgit.Refusal } {
+    if at + 8 > d.len() { fail torn() }
+    let count = std.bytes.load_u32_be(d, at).to_u64()
+    let words = std.bytes.load_u32_be(d, at + 4).to_u64()
+    at += 8
+    if words > d.len() / 8 || at + words * 8 + 4 > d.len() { fail torn() }
+    let out: Vec<bool> = std.Vec.filled(most, false)
+    let end = at + words * 8
+    let bit: u64 = 0
+    while at < end {
+        let head = std.bytes.load_u64_be(d, at)
+        at += 8
+        let run = ((head >> 1) & 0xFFFF_FFFF) * 64
+        if (head & 1) != 0 { for _ in 0..run {
+            if bit >= most { fail torn() }
+            out[bit] = true
+            bit += 1
+        } } else { bit += run }
+        for _ in 0..head >> 33 {
+            if at >= end { fail torn() }
+            let word = std.bytes.load_u64_be(d, at)
+            at += 8
+            while word != 0 {
+                let k = bit + word.trailing_zeros()
+                if k >= most { fail torn() }
+                out[k] = true
+                word = word & (word - 1)
+            }
+            bit += 64
+        }
+    }
+    at += 4
+    if count > most + 64 { fail torn() }
+    out
+}
+
+priv fn Index.take(mut x: Index, e: Entry, path: [u8]) {
+    let one = e
+    one.at = x.paths.len().to_u32()
+    one.len = path.len().to_u32()
+    x.paths.push_bytes(path)
+    if one.stage() != 0 { x.clashes = true }
+    x.entries.push(one)
+}
+
+priv fn joined(dir: str, x: Index, link: Vec<u8>) -> Index needs { std.sys.Fs } fails { bgit.Refusal } {
+    if link.len() < 20 { fail torn() }
+    let id = bgit.Id.at(link, 0)
+    let base = Index.new()
+    let folded = x.folded
+    if !id.is_none() {
+        let path = "$dir/sharedindex.${id.hex()}"
+        let raw = bgit.disk.bytes(path) catch { std.sys.IoError { kind, .. } => fail bgit.disk.lost(path, "cannot be read (${kind.message()})") }
+        base = parse(raw)?
+        if raw.len() < 20 || bgit.Id.at(raw, raw.len() - 20) != id || base.link.is_some() { fail torn() }
+        if base.folded { folded = true }
+    }
+    let n = base.entries.len()
+    let at: u64 = 20
+    let gone: Vec<bool> = std.Vec.filled(n, false)
+    let anew: Vec<bool> = std.Vec.filled(n, false)
+    if link.len() > 20 {
+        gone = bits(link, mut at, n)?
+        anew = bits(link, mut at, n)?
+    }
+    let next: u64 = 0
+    let from: Vec<u64> = std.Vec.filled(n, std.u64.MAX)
+    for i in 0..n { if anew[i] {
+        if next >= x.entries.len() { fail torn() }
+        from[i] = next
+        next += 1
+    } }
+    let out = Index { entries: Vec.with_capacity(n + x.entries.len() - next), paths: Vec.with_capacity(base.paths.len() + x.paths.len()), stamp: 0, cache: x.cache.clone(), version: x.version, undo: x.undo.clone(), home: x.home.clone(), folded }
+    for i in 0..n {
+        if gone[i] { continue }
+        let e = if from[i] == std.u64.MAX { base.entries[i] } else { x.entries[from[i]] }
+        let path = base.path(i)
+        while next < x.entries.len() {
+            let order = std.bytes.cmp(x.path(next), path)
+            if order is .Greater || (order is .Equal && x.entries[next].stage() > e.stage()) { break }
+            let more = x.entries[next]
+            if !(order is .Equal && more.stage() == e.stage()) { out.take(more, x.path(next)) } else { fail torn() }
+            next += 1
+        }
+        if from[i] != std.u64.MAX && x.entries[from[i]].len > 0 && !x.path(from[i]).eq(path) { fail torn() }
+        out.take(e, path)
+    }
+    while next < x.entries.len() {
+        out.take(x.entries[next], x.path(next))
+        next += 1
+    }
+    out
+}
+
+pub const FOLDER: u32 = 0o040000
+
+pub fn unfold(dir: str, mut x: Index) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if !x.entries.any({ e => e.mode == FOLDER }) { return }
+    let far = (bgit.disk.maybe("$dir/commondir") ?? "").trim().clone()
+    let common = if far.is_empty() { dir.clone() } else { bgit.join(dir, far) }
+    let v = bgit.vault.open("$common/objects")?
+    defer bgit.vault.close(move v)
+    let out = Index { entries: Vec.with_capacity(x.entries.len()), paths: Vec.with_capacity(x.paths.len()), stamp: 0, cache: [], version: x.version, undo: x.undo.clone(), home: x.home.clone(), folded: true, folders: x.folders.clone() }
+    let grown: Vec<(Vec<u8>, u64)> = []
+    let w = bgit.compare.Walker.new([])
+    for i in 0..x.entries.len() {
+        let e = x.entries[i]
+        if e.mode != FOLDER {
+            out.take(e, x.path(i))
+            continue
+        }
+        if !e.skipped() || e.stage() != 0 { fail torn() }
+        let path = x.path(i).to_vec()
+        let had = out.entries.len()
+        for c in w.trees(v, bgit.NONE, e.id)? {
+            let whole = path.clone()
+            whole.push_bytes(c.path)
+            if whole.len() > bgit.compare.DEEPEST { fail bgit.compare.too_deep() }
+            out.take(Entry { id: c.new, mtime: 0, ctime: 0, dev: 0, ino: 0, mode: c.new_mode, uid: 0, gid: 0, size: 0, at: 0, len: 0, flags: 0x4000, extra: 0x4000 }, whole)
+        }
+        grown.push((path, out.entries.len() - had))
+    }
+    let at: u64 = 0
+    regrown(x.cache, mut at, [], grown, mut out.cache)
+    x = move out
+}
+
+priv fn regrown(cache: [u8], mut at: u64, path: Vec<u8>, grown: Vec<(Vec<u8>, u64)>, mut out: Vec<u8>) {
+    let .Some(one) = shape(cache, at) else {
+        out.clear()
+        return
+    }
+    let here = path.clone()
+    if one.to > one.from {
+        here.push_bytes(cache[one.from..one.to])
+        here.push('/')
+    }
+    let count = one.count
+    if count >= 0 { for more in grown { if more.0.view_of().starts_with(here) { count += more.1.to_i64() - 1 } } }
+    out.push_bytes(cache[one.from..one.to])
+    out.push(0)
+    out.push_str("$count ${one.kids}\n")
+    if one.count >= 0 { one.id.push_raw(mut out) }
+    at = one.next
+    for _ in 0..one.kids {
+        let had = out.len()
+        regrown(cache, mut at, here, grown, mut out)
+        if out.len() < had || had == 0 { return }
+    }
 }
 
 priv fn settled_at(d: [u8]) -> str {
@@ -178,12 +337,14 @@ pub fn parse(raw: [u8]) -> Index fails { bgit.Refusal } {
     let at: u64 = 12
     let last_at: u64 = 0
     let last_len: u64 = 0
+    let bare = false
+    let folders = false
     for _ in 0..count {
         if at + 64 > end { fail torn() }
         let row = raw[at..at + 64]
         let flags = std.bytes.load_u16_be(row, 60)
         let mode = std.bytes.load_u32_be(row, 24)
-        if mode != 0o100644 && mode != 0o100755 && mode != 0o120000 && mode != LINK { fail if mode == 0o040000 { split() } else { torn() } }
+        if mode != 0o100644 && mode != 0o100755 && mode != 0o120000 && mode != LINK && mode != FOLDER { fail torn() }
         let e = Entry {
             id: bgit.Id.at(row, 40),
             ctime: std.bytes.load_u32_be(row, 0).to_u64() * 1_000_000_000 + std.bytes.load_u32_be(row, 4).to_u64(),
@@ -220,8 +381,9 @@ pub fn parse(raw: [u8]) -> Index fails { bgit.Refusal } {
         if stop == end || raw[stop] != 0 { fail torn() }
         x.paths.push_bytes(raw[from..stop])
         let len = keep + stop - from
-        if len == 0 { fail split() }
-        if std.num.min(len, 0xFFF) != told || raw[stop - 1] == '/' || (raw[from] == '/' && keep == 0) { fail torn() }
+        if len == 0 { bare = true } else if (raw[stop - 1] == '/') != (mode == FOLDER) || (raw[from] == '/' && keep == 0) { fail torn() }
+        if mode == FOLDER { folders = true }
+        if std.num.min(len, 0xFFF) != told { fail torn() }
         if len > bgit.compare.DEEPEST { fail bgit.compare.too_deep() }
         at = if version == 4 { stop + 1 } else { at + ((stop - at + 8) & 0xFFFF_FFFF_FFFF_FFF8) }
         e.len = len.to_u32()
@@ -230,7 +392,6 @@ pub fn parse(raw: [u8]) -> Index fails { bgit.Refusal } {
         if e.stage() != 0 { x.clashes = true }
         x.entries.push(e)
     }
-    if !x.steady() { fail torn() }
     while at + 8 <= end {
         let size = std.bytes.load_u32_be(raw, at + 4).to_u64()
         if at + 8 + size > end { fail torn() }
@@ -242,14 +403,16 @@ pub fn parse(raw: [u8]) -> Index fails { bgit.Refusal } {
             x.undo = undos(raw[at + 8..at + 8 + size])?
         } else if name.eq("UNTR") {
             x.home = settled_at(raw[at + 8..at + 8 + size])
-        } else if name.eq("link") || name.eq("sdir") {
-            fail split()
+        } else if name.eq("link") {
+            x.link = .Some(raw[at + 8..at + 8 + size].to_vec())
+        } else if name.eq("sdir") {
+            x.folded = true
         } else if !name.eq("FSMN") && !name.eq("EOIE") && !name.eq("IEOT") {
             fail bgit.Refusal { code: "unsupported", message: "the index uses a feature bgit does not know" }
         }
         at += 8 + size
     }
-    if at != end { fail torn() }
+    if at != end || (folders && !x.folded) || (x.link.is_none() && (bare || !x.steady())) { fail torn() }
     x
 }
 
