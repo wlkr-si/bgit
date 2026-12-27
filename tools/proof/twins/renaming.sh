@@ -268,3 +268,6 @@ seed; mkdir d; echo 1 > d/x; echo 1 > k; git add .; git commit -qm d; git branch
 
 === check status-where-a-file-was state
 git init -q -b main .; echo 1 > d; echo 2 > z; git add .; git commit -qm x; rm d; mkdir -p d/e; echo 3 > d/b; for at in d d/e; do for c in 'status' 'status -s' 'status --porcelain=v2' 'commit -m x' 'status -z'; do (cd $at; $G $c 2>&1); echo "$at $c rc=$?"; done; done
+
+=== check sparse-empty-folder state
+git init -q -b main .; echo 1 > a; git add .; git commit -qm x; git switch -q -c two; mkdir -p d/e k; echo 2 > d/e/y; echo 3 > k/z; git add .; git commit -qm y; git sparse-checkout set --no-cone '/*' '!/d/'; mkdir -p d/e; $G checkout -f main 2>&1; find . -path ./.git -prune -o -print | sort; git switch -q two; mkdir -p d/e; $G switch main 2>&1; find . -path ./.git -prune -o -print | sort
