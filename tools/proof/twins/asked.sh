@@ -22,6 +22,12 @@ story
 all '-c alias.x="log --oneline -1" x' '-c alias.x=log -c alias.y="x -2" y --oneline' '-c alias.a.command="log --oneline -1" a'
 GIT_CONFIG_PARAMETERS="'alias.p=log --oneline -2'" "$G" p
 
+=== check alias-of-asking-elsewhere state
+story; mkdir s; git config alias.in 'rev-parse --git-dir --show-prefix --is-inside-work-tree'; git config alias.two in; git config alias.st 'status -s'; git config alias.lt 'ls-tree --name-only HEAD'
+git clone -q --bare . ../bare.git; git -C ../bare.git config alias.lt 'ls-tree HEAD'; echo z >> README; git config alias.lg 'log --oneline -1'; top=$(basename "$PWD"); cd ..
+all "--git-dir=$top/.git two" "--git-dir=$top/.git --work-tree=$top two" "-C $top/s two" "-C $top --git-dir=.git two" "--git-dir=$top/.git --work-tree=$top st" "--git-dir=$top/.git lg" '--git-dir=bare.git lt' "--git-dir=bare.git --work-tree=$top lt" "-c alias.d=diff --git-dir=$top/.git --work-tree=$top d -- README" "-c 'alias.rp=rev-parse --git-dir' --git-dir=$top/.git rp"
+export GIT_DIR=$top/.git; all two '-c alias.q=two q'
+
 === refuse alias-shell
 story; git config alias.sh '!echo ran > ran'
 --- then
