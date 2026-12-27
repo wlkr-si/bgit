@@ -4,7 +4,7 @@ One static page. Git and bgit replay the same recorded command, and bgit's line 
 
 ## Change it
 
-`race.json` is a recording of real runs. Nothing on the page is timed or counted by hand. After the recording changes, put its numbers in the page:
+`race.json` is a recording of real runs, and the times under it come from the tables in [docs/proof.md](../docs/proof.md#speed). Nothing on the page is timed by hand. After either changes, put the numbers in the page:
 
 ```sh
 node site/page.mjs

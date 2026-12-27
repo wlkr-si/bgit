@@ -1,63 +1,84 @@
 # bgit
 
-> [!WARNING]
-> **Do not use bgit on work you care about, and do not run it beside other repositories you care about.** A review on 2026-12-25 found that 0.3.0 can still lose work: `restore` run inside a folder with brackets in its name can overwrite a file in another folder, some mistyped `checkout`, `switch` and `branch` commands go ahead where Git refuses, and `snapshot` can delete repositories next to its target. [All of it is listed](docs/proof.md#what-is-wrong-in-030). Every download is withdrawn until it is fixed and checked again.
-
-bgit runs many of Git's commands in the repositories you already have, and splits the big reading jobs between your cores. For the commands and options it knows, it prints what Git 2.56 prints, in English and apart from the [known differences](docs/proof.md#known-differences); for the rest it [stops and says so](#what-it-leaves-out). It does not have every command or flag yet, `merge` and `stash` among them. For those you use `git` in the same folder. It is written in [Blood](https://github.com/anomalyco/blood) and never calls `git`.
+Git's everyday commands, written in [Blood](https://github.com/anomalyco/blood), with the big reading jobs split between your cores. bgit works in the repositories you already have, takes Git's own flags and prints what Git 2.56 prints. When it meets something it does not do, it [stops and says so](#what-it-leaves-out), and you use `git` in the same folder. It never calls `git` itself.
 
 ```sh
-bgit log --stat -- drivers/net        # history, one path at a time
-bgit log -S mutex_lock --oneline      # commits that added or removed some text
-bgit blame HEAD -- MAINTAINERS        # who last changed each line
-bgit diff v6.0 v6.1 --stat            # what changed between two versions
-bgit status                           # what is not committed
-bgit clone git@github.com:you/project
+bgit log --graph --oneline            # history
+bgit blame MAINTAINERS                # who last changed each line
+bgit commit -am "Fix the lock"        # record a change
+bgit rebase main                      # put your commits on top of another branch
+bgit stash                            # put changes aside
+bgit pull                             # fetch, then merge or rebase
 ```
+
+**It is young.** The version before this one, 0.3.0, could lose work: `restore` could overwrite a file in another folder, and some mistyped commands went ahead where Git refuses. It was withdrawn the day it came out, and much of bgit has been rebuilt since. [docs/proof.md](docs/proof.md) says what was wrong, what was checked this time and what nobody has tried. Keep a copy of anything you cannot replace.
+
+## How it compares with Git
+
+Git has its own test suite. We put bgit in front of Git and ran it on Linux with Git 2.56.1. **Of the 32,333 checks that pass with Git, 32,192 pass with bgit in front.** bgit answered 104,155 of the calls itself and handed 13,679, about one in nine, to Git because it does not do them. So the first number says that bgit rarely gives a wrong answer, and the second how much it still leaves to Git. The 141 checks that differ are sorted by cause in the [known differences](docs/proof.md#known-differences).
+
+Every merge of two branches in the histories of Git, Kubernetes and Linux was also done again with both programs: 201,662 merges, none different.
+
+If you find something that differs and is not listed, it is a bug.
 
 ## How much faster
 
-The Linux kernel, 1.5 million commits, on a six-core Intel i5-9500T with Git 2.56 and bgit 0.3.0:
+The Linux kernel, 1.5 million commits, on a six-core Intel i5-9500T with Git 2.56 and bgit 0.4.0:
 
-| | git | bgit | faster |
+| | git | bgit | |
 | --- | ---: | ---: | ---: |
-| `log` | 18.1 s | 3.8 s | 4.7x |
-| `log --oneline` | 13.3 s | 3.8 s | 3.5x |
-| `rev-list --count HEAD` | 11.2 s | 1.9 s | 5.9x |
-| `log --author=torvalds` | 16.2 s | 3.7 s | 4.4x |
-| `log -S mutex_lock v6.0..v6.1` | 5.7 s | 2.1 s | 2.7x |
-| `log -p -2000` | 1.45 s | 0.29 s | 4.9x |
-| `log -- MAINTAINERS` | 6.9 s | 2.3 s | 3.0x |
-| `log -- kernel/sched` | 1.9 s | 2.0 s | 1.0x |
-| `diff v6.0 v6.1` | 4.4 s | 0.66 s | 6.7x |
-| `blame MAINTAINERS` | 44.9 s | 16.8 s | 2.7x |
-| `status` | 150 ms | 69 ms | 2.2x |
-| `log -20` | 5.8 ms | 9.8 ms | 0.6x |
+| `log` | 20.0 s | 4.2 s | 4.7x |
+| `log --oneline` | 14.9 s | 2.5 s | 6.0x |
+| `log --graph --oneline -2000` | 14.8 s | 5.1 s | 2.9x |
+| `log -p -2000` | 1.45 s | 0.30 s | 4.8x |
+| `log -- MAINTAINERS` | 7.6 s | 2.4 s | 3.1x |
+| `diff v6.0 v6.1` | 5.5 s | 1.4 s | 4.0x |
+| `blame MAINTAINERS` | 44.6 s | 18.6 s | 2.4x |
+| `merge-base v5.0 v6.1` | 3.2 s | 0.84 s | 3.8x |
+| `status` | 152 ms | 73 ms | 2.1x |
+| `grep mutex_lock` | 360 ms | 239 ms | 1.5x |
+| `log -- kernel/sched` | 2.2 s | 2.1 s | 1.0x |
+| `log -20` | 5.7 ms | 6.6 ms | 0.9x |
+| `log --oneline -100 -- tools` | 43 ms | 85 ms | 0.5x |
+| `shortlog -sn v6.0..v6.1` | 1.0 s | 1.9 s | 0.5x |
 
-Each is the middle of five runs, with the repository already in memory and no commit-graph file, which is how a new clone arrives. Git's commit-graph file helps both, and on most commands it helps bgit more: with one, `log -- kernel/sched` takes 0.30 s against 1.2 s. [bgit.wlkr.si](https://bgit.wlkr.si) shows 19.0 s and 4.0 s for `log`, because it replays a separate recording, in which each program writes to a file.
+Each is the middle of three runs, with the repository already in memory and no commit-graph file, which is how a new clone arrives.
 
-A command that stops after a few results can be far slower than Git, 45 times in the worst we have found: `log --oneline -100 -- tools` takes 1.8 s against 0.04 s. [Every number is here](docs/proof.md#speed), with where bgit is slower.
+**Git is faster** at the last three: a short `log`, the last hundred commits of one folder, and `shortlog`. A small merge on a disk is slower too, 10 ms against 3 ms with `merge-tree`, because bgit waits until what it wrote is on the disk. On a small repository both take a few milliseconds and there is nothing to win. [Every number is here](docs/proof.md#speed).
 
-Adding the kernel's source, about 98,000 files, to a new repository takes 3.8 s against 24.1 s, with the same result.
-
-On a small repository both take a few milliseconds and there is nothing to win.
-
-`tools/bench REPOSITORY` times both on any repository on your machine.
+`tools/bench REPOSITORY` times both on any repository on your machine. [bgit.wlkr.si](https://bgit.wlkr.si) replays a recording made with 0.3.0, so its times differ.
 
 Git does most of this work on one core. bgit reads the pack through memory, splits the work between cores and prints the answer in order. [docs/design.md](docs/design.md) explains how, including something Git does not do: indexing a pack from many places at once.
 
-## The same answers
+## Check it yourself
 
-bgit prints the same bytes as Git, or a clear refusal: in English, for the commands and options it knows, and apart from the [known differences](docs/proof.md#known-differences). Reviews of `log`, `show`, `diff`, `blame` and `rev-list` compared more than 250,000 commands with Git 2.56 on Linux and Apple's Git 2.54 on a Mac while it was being fixed. If you find one that differs from those, it is a bug.
-
-`tools/compare REPOSITORY` runs 59 commands through `git` and `bgit` and compares every byte. On git/git all 59 are the same. `tools/twins` runs more than 1,400 steps and checks through both and compares the files, the index, the branches and the reflog. `tools/kill` kills commands partway and checks that nothing is lost.
-
-Versions 0.2.0 to 0.3.0 lost work all the same. [docs/proof.md](docs/proof.md) has what was wrong, how it was tested since, where the output still differs and what has not been tried.
+```sh
+tools/compare REPOSITORY     # 59 commands through git and bgit, every byte compared
+tools/twins                  # the same changes through both, then files, index, branches and reflog compared
+tools/kill                   # commands killed partway, checking that nothing is lost
+```
 
 ## Install
 
-There is no download at the moment: every version so far can lose work. If you have one, remove it.
+```sh
+brew install wlkr-si/tap/bgit
+```
 
-To work on bgit you need [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and Clang 16 or later:
+Or, on a Mac with Apple silicon and macOS 15 or later:
+
+```sh
+curl -fsSL https://github.com/wlkr-si/bgit/releases/latest/download/bgit-macos-arm64.tar.gz | tar -xz bgit
+```
+
+On 64-bit Intel or AMD Linux with glibc 2.34 or later, such as Ubuntu 22.04, Debian 12 or Red Hat 9:
+
+```sh
+curl -fsSL https://github.com/wlkr-si/bgit/releases/latest/download/bgit-linux-x86_64.tar.gz | tar -xz bgit
+```
+
+Either `curl` line leaves a single program, `bgit`. Move it somewhere on your `PATH`. The checksums are in `SHA256SUMS.txt` beside each [release](https://github.com/wlkr-si/bgit/releases/latest).
+
+To build it yourself you need [Blood 0.0.21](https://github.com/anomalyco/blood/releases/tag/v0.0.21) and Clang 16 or later:
 
 ```sh
 git clone https://github.com/wlkr-si/bgit && cd bgit
@@ -68,15 +89,14 @@ tools/install        # builds it and puts it in ~/.local/bin
 
 | | |
 | --- | --- |
-| Look | `log` `show` `diff` `status` `blame` `rev-list` `grep` `shortlog` `describe` `reflog` |
-| Ask | `rev-parse` `for-each-ref` `show-ref` `symbolic-ref` `tag` `ls-files` `ls-tree` `cat-file` `diff-tree` `diff-index` `diff-files` `name-rev` `config` `remote` `ls-remote` `var` `check-ignore` `check-attr` `check-ref-format` `check-mailmap` `count-objects` `whatchanged` |
+| Look | `log` `show` `diff` `status` `blame` `grep` `shortlog` `describe` `reflog` |
+| Change | `init` `clone` `add` `rm` `mv` `commit` `restore` `switch` `checkout` `branch` `tag` `clean` |
 | Merge | `merge` `rebase` `cherry-pick` `revert` `rerere` `merge-base` `merge-file` `merge-tree` |
-| Change | `init` `clone` `add` `rm` `mv` `commit` `restore` `switch` `checkout` `branch` `clean` |
-| Arrange | `tag` `config` `remote` `worktree` `notes` `reflog` |
-| Patches | `format-patch` `apply` |
-| Share | `fetch` `pull` `push` |
 | Undo | `reset` `stash` |
-| Tidy | `gc` |
+| Share | `fetch` `pull` `push` `remote` |
+| Arrange | `config` `worktree` `notes` `gc` |
+| Patches | `format-patch` `apply` |
+| For scripts | `rev-list` `rev-parse` `for-each-ref` `show-ref` `symbolic-ref` `ls-files` `ls-tree` `cat-file` `diff-tree` `diff-index` `diff-files` `name-rev` `ls-remote` `verify-tag` `var` `check-ignore` `check-attr` `check-ref-format` `check-mailmap` `count-objects` `whatchanged` |
 
 For anything else, use `git` in the same folder. The two can take turns on one repository. When bgit meets a command, a flag or a kind of repository it does not know, it says so and changes nothing.
 
@@ -91,21 +111,27 @@ bgit stops at all of these, says so and touches nothing. Use `git` for them.
 
 **What people meet first**
 
-- **`submodule`, `am`, `range-diff`** and every other command that is not in the table above. bgit's own list of commands is `bgit commands`.
-- **Moving `HEAD` by hand.** `symbolic-ref` only looks, and `ls-remote` reads only repositories on the same disk.
+- **`diff` while a conflict is open.** `status`, `add`, `merge --continue` and `merge --abort` work.
+- **`add -p`** and every other `-p` that asks piece by piece, in `commit`, `checkout`, `reset` and `stash`.
+- **`submodule`, `bisect`, `am`, `range-diff`, `fsck`** and every other command that is not in the table above. `bgit commands` prints the list.
+- **Large file storage and other filters,** `textconv`, your own diff drivers and `working-tree-encoding`. `clone` is the exception: it writes filtered files as they are stored and says how many.
+- **`ls-remote` of a server.** It reads only repositories on the same disk.
+- **Aliases that run a shell command** or start with an option such as `-c`. Your other aliases work.
+- **Dates in words** such as `--since="last friday"` and `"a week ago"`. `today`, `"3 days ago"` and `"2020-07-01 12:00"` work.
+
+Most of these are [pieces to take on](CONTRIBUTING.md#pieces-to-take-on).
+
+**The rest**
+
+- **Looking:** `status -v`, `log -m`, `-c` and `--remerge-diff`, `--submodule=diff`, `rev-list --filter`, and `blame --ignore-rev` where the version it names changed lines that are shown.
+- **Changing:** `checkout -m`, `switch` and `restore` with `--recurse-submodules`, `init --separate-git-dir` and `--shared`, `clean -X` and `clean` with paths where Git would take a whole folder and more than was named, and moving `HEAD` by hand with `symbolic-ref`.
+- **Merging and undoing:** `rebase --apply`, `merge -s resolve` and `-s subtree`, a merge of several branches that clash, a merge driver that runs a program, a signed tag merged without `-m`, `stash export` and `import`, and an editor without a terminal unless `GIT_EDITOR` is set.
+- **Sharing:** `pull --all`, `clone --filter` and everything else about a partial copy, `push --signed`, bundle addresses, `git://` addresses, remote helpers such as `ext::`, and servers that only hand out files. `clone --recurse-submodules` works, and `fetch` and `pull` go into submodules as Git does by default. `pull --recurse-submodules` and `push --recurse-submodules=check` or `on-demand` stop.
 - **Patches:** changes to files that are not text in `format-patch` (`--no-binary` leaves them out), `format-patch --range-diff`, and `apply --3way` with `rerere` on.
-- **Smaller things:** `clean -X` and `clean` with paths where Git would take a whole folder and more than was named, `reflog expire --stale-fix`, a pattern with an open `[` in `config`, and a path called `@` for `worktree`.
-- **Looking:** `status -v`, `--submodule=diff`, `-m`, `rev-list --filter`, and `blame --ignore-rev` where the version it names changed lines that are shown.
-- **Changing:** `add -p` and every other `-p` that asks piece by piece, `checkout -m`, `switch` and `restore` with `--recurse-submodules`, and `init --separate-git-dir` and `--shared`.
-- **Merging and undoing:** `rebase --apply`, `merge -s resolve` and `-s subtree`, a merge of several branches that clash, a signed tag merged without `-m`, `reset -p`, `stash -p`, `stash export` and `import`, and an editor without a terminal unless `GIT_EDITOR` is set.
-- **Sharing:** `pull --all` from several remotes at once, `clone --filter` and everything else about a partial copy, `push --signed`, bundle addresses, `git://` addresses, remote helpers such as `ext::`, and servers that only hand out files. `clone --recurse-submodules` works, and `fetch` and `pull` go into submodules as Git does by default. `pull --recurse-submodules` and `push --recurse-submodules=check` or `on-demand` stop.
+- **Smaller things:** `reflog expire --stale-fix`, a pattern with an open `[` in `config`, a path called `@` for `worktree`, and `%c`, `%x` and `%X` in a date outside the C locale.
 - **Signing** when bringing back an old version: with `commit.gpgsign` on, `recover` stops. `commit` and `save` sign through your own `gpg`, `gpgsm` or `ssh-keygen`, as Git does.
-- **Large file storage and other filters,** and `working-tree-encoding`. `clone` is the exception: it writes those files as they are stored and says how many.
-- **In the middle of a merge:** `diff` while a conflict is open.
 - **Changing branch over a staged file** that would have to make way for a folder, or the other way round, and in a sparse checkout over a file Git does not know. Git goes on, and what was there is lost.
 - **Patterns Git reads differently from one system to another,** in `--grep`, `--author` and `-G`: `\d`, `\w`, `\s`, `\b`, back references, a backslash inside `[ ]`, `[[:alpha:]]` and the other named groups (`[[:digit:]]` and `[[:xdigit:]]` work on Linux), and letters outside ASCII with `-i`. On a Mac, `-G` also stops at a changed line that is not UTF-8. `[0-9]` and `[A-Za-z_]` work everywhere.
-- **Dates and formats it does not know in full,** such as `--since="last friday"` and `"a week ago"`. `today`, `"3 days ago"` and `"2020-07-01 12:00"` work. `%c`, `%x` and `%X` work only in the C locale.
-- **Aliases that run a shell command** or start with an option such as `-c`. Your other aliases work.
 
 **Kinds of repository**
 
@@ -118,7 +144,7 @@ bgit stops at all of these, says so and touches nothing. Use `git` for them.
 
 **Settings**
 
-- `textconv`, your own diff drivers and external diff programs.
+- External diff programs.
 - `fetch.fsckObjects`, `core.sharedRepository`, `core.splitIndex`, `core.preferSymlinkRefs`, hooks named with `hook.NAME.event`, `push.negotiate`, `fetch.bundleURI`, `uploadpack.packObjectsHook`, `http.sslVersion` and `http.saveCookies`.
 - Settings that change the output in a way bgit does not draw, such as `status.displayCommentPrefix`. bgit names the setting it stopped at.
 - A settings file it cannot read the way Git would. Commands that write or send stop.
@@ -147,8 +173,8 @@ A forced change or a deleted branch keeps the version it replaced. [docs/server.
 
 ## Help
 
-[Open an issue](https://github.com/wlkr-si/bgit/issues) with the command, what `git` printed and what `bgit` printed. bgit is young, and Blood is too: it is before 1.0 and a new release can break the build, so bgit pins one version.
+[Open an issue](https://github.com/wlkr-si/bgit/issues) with the command, what `git` printed and what `bgit` printed. Blood is before 1.0 and a new release can break the build, so bgit pins one version.
 
-Pull requests are welcome. [AGENTS.md](AGENTS.md) has the rules the code follows, for people and agents, and `tools/check` and `tools/compare` are the checks.
+Pull requests are welcome, and [CONTRIBUTING.md](CONTRIBUTING.md) lists pieces to take on. [AGENTS.md](AGENTS.md) has the rules the code follows, for people and agents, and `tools/check` and `tools/compare` are the checks.
 
 MIT. bgit is made by [WLKR.SI](https://wlkr.si) and is not an Anomaly project. It builds on Blood's own `git`, `walk`, `regex` and `http` packages, whose licence is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), as is the one for JGit, whose histogram comparing it follows.

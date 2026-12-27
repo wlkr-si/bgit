@@ -14,9 +14,17 @@ const compared = (git, bgit) => {
 }
 const bar = (side, ms, most) => `<span><svg aria-hidden="true"><rect width="${((ms / most) * 100).toFixed(1)}%" height="6" rx="1"/></svg><em><b>${side}</b>${time(ms, most)}</em></span>`
 
+const measured = ['log', 'diff v6.0 v6.1', 'blame MAINTAINERS', 'log -p -2000', 'merge-base v5.0 v6.1', 'status', 'grep mutex_lock', 'log -20', 'log --oneline -100 -- tools', 'shortlog -sn v6.0..v6.1']
+const proof = readFileSync(here('../docs/proof.md'), 'utf8')
+const speed = proof.slice(proof.indexOf('## Speed'))
+const timed = measured.map((command) => {
+  const row = speed.split('\n').find((line) => line.startsWith(`| \`${command}\` |`))
+  if (!row) throw new Error(`docs/proof.md has no time for ${command}`)
+  const [git, bgit] = row.split('|').slice(2, 4).map((cell) => Number(cell.replace(/[^\d.]/g, '')))
+  return { command, git, bgit }
+})
+
 const [first] = race.runs
-const runs = Math.min(...race.runs.map(({ git, bgit }) => Math.min(git.all_ms.length, bgit.all_ms.length)))
-const count = { 3: 'three', 5: 'five', 7: 'seven' }[runs] ?? runs
 const machine = race.machine.replace(/(\d+) cores, (\d+) threads/, (_, cores, threads) => `${words[cores] ?? cores} cores${threads === cores ? '' : `, ${threads} threads`}`)
 const parts = {
   'git-command': `git ${first.command}`,
@@ -26,8 +34,7 @@ const parts = {
   'git-time': time(first.git.ms, Math.max(first.git.ms, first.bgit.ms)),
   'bgit-time': time(first.bgit.ms, Math.max(first.git.ms, first.bgit.ms)),
   faster: compared(first.git.ms, first.bgit.ms),
-  measured: `The Linux kernel, ${number.format(race.commits)} commits, already in memory${race.commit_graph ? '' : ', with no commit-graph file'}. ${race.draft ? 'A draft, recorded while the machine was busy. These times will change.' : `Each is the middle of ${count} runs.`}`,
-  times: race.runs.map(({ command, git, bgit }) => `\n<li><div class="what"><code>${command}</code>${command === 'add -A' ? ' new repository' : ''}</div><div class="bars">${bar('bgit', bgit.ms, Math.max(git.ms, bgit.ms))}${bar('git', git.ms, Math.max(git.ms, bgit.ms))}</div><span class="than">${compared(git.ms, bgit.ms)}</span></li>`).join('') + '\n',
+  times: timed.map(({ command, git, bgit }) => `\n<li><div class="what"><code>${command}</code></div><div class="bars">${bar('bgit', bgit, Math.max(git, bgit))}${bar('git', git, Math.max(git, bgit))}</div><span class="than">${compared(git, bgit)}</span></li>`).join('') + '\n',
 }
 
 let page = readFileSync(here('index.html'), 'utf8')

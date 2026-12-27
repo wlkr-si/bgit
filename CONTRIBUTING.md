@@ -1,6 +1,6 @@
 # Contributing to bgit
 
-Come in. bgit has plenty left to do, and the [open issues](https://github.com/wlkr-si/bgit/issues) say what, where in the code it goes and how to prove it. Start with a [good first issue](https://github.com/wlkr-si/bgit/labels/good%20first%20issue) if you like. Coding agents are welcome to do the work: point yours at [AGENTS.md](AGENTS.md) and an issue. bgit is made by [WLKR.SI](https://wlkr.si) with [Blood](https://github.com/anomalyco/blood), and is not an Anomaly project.
+Come in. bgit does most of an ordinary day with Git now, and there is plenty left. Take one of the [pieces below](#pieces-to-take-on) or an [open issue](https://github.com/wlkr-si/bgit/issues). Coding agents are welcome to do the work: point yours at [AGENTS.md](AGENTS.md) and a piece. bgit is made by [WLKR.SI](https://wlkr.si) with [Blood](https://github.com/anomalyco/blood), and is not an Anomaly project.
 
 ## The one rule
 
@@ -54,15 +54,52 @@ tools/faults steps commit                        # one command broken at every s
 - `tools/faults` kills (`steps`), interrupts (`signals`) or cuts the power on (`power`) each writing command at every step. It needs Linux and a C compiler, no root; `power` also needs libfuse 3. `tools/faults --help` says what each part does.
 - A speed claim comes from `tools/bench REPOSITORY` on a quiet machine, next to the numbers for `git`.
 
+## Pieces to take on
+
+These are what people run into first. bgit refuses each of them today, so half a piece is welcome as long as the other half still refuses.
+
+**Good first pieces**
+
+| What | Where it goes |
+| --- | --- |
+| `ls-remote` of a server. bgit already asks a server for its branches when it fetches | `view/far.blood`, `cli/talk.blood` |
+| `symbolic-ref HEAD refs/heads/NAME`, then `update-ref` | `view/refs.blood`, `core/refs.blood` |
+| Dates such as `"a week ago"` and `"last friday"` | `core/when.blood` |
+| `status -v` | `view/status.blood` |
+| `log -m` and `-c` | `view/words.blood`, `view/look.blood`, `core/combine.blood` |
+
+**Larger ones**
+
+| What | Where it goes |
+| --- | --- |
+| `diff` while a conflict is open | `view/diff.blood`, `core/combine.blood` |
+| `add -p`, then `-p` in `reset`, `checkout`, `commit` and `stash`. The answers come on standard input, so it works without a terminal | `cli/add.blood`, `core/patch.blood` |
+| `submodule`, starting with `status`, `init` and `update` | `cli/nested.blood`, `core/nested.blood` |
+| `am`, which can use what `apply` and `format-patch` have | `core/mail.blood`, `core/sheet.blood`, `cli/mend.blood` |
+| `bisect` | new |
+| Filters, so that large file storage works | `core/attrs.blood`, `core/stage.blood`, `cli/weave.blood` |
+| `textconv` and external diff programs | `core/patch.blood`, `view/diff.blood` |
+| Aliases that run a shell command | `view/front.blood` |
+| `clone --filter` and fetching a missing piece when it is needed | `cli/clone.blood`, `core/fetch.blood`, `core/vault.blood` |
+
+**Where Git is faster**
+
+| What | git | bgit | Where to look |
+| --- | ---: | ---: | --- |
+| `shortlog -sn v6.0..v6.1` in the Linux kernel | 1.0 s | 1.9 s | `view/short.blood` |
+| `log --oneline -100 -- tools` there | 43 ms | 85 ms | `core/same.blood`, `core/history.blood` |
+
+And one that can mislead a script: `status` should write the file dates it has checked back into the index, as Git does, under the lock of the index and with its hook.
+
 ## Where things are
 
-`core/` is the library, `view/` holds the six reading commands, `cli/` is the full command and `reader/` is a second one that only reads. [docs/design.md](docs/design.md) says how it works and why, and ends with a table of which file does what. A new flag for a reading command goes into the table in `view/words.blood` and into `view/look.blood`, once it and its pairs have been compared with Git. A setting goes into the table in `core/settings.blood`. A new command is listed in `git_command` in `cli/main.blood` and in `cli/guide.blood`.
+`core/` is the library, `view/` holds the commands that read, `cli/` is the full command and `reader/` is a second one that only reads. [docs/design.md](docs/design.md) says how it works and why, and ends with a table of which file does what. A new flag for `log`, `show`, `diff`, `status`, `blame` or `rev-list` goes into the table in `view/words.blood` and into `view/look.blood`, once it and its pairs have been compared with Git. A setting goes into the table in `core/settings.blood`. A new command is listed in `git_command` in `cli/main.blood` and in `cli/guide.blood`.
 
 A few rules the code follows, all in [AGENTS.md](AGENTS.md): pure Blood, never run `git` from the program, no comments and no prompts.
 
 ## Send it
 
-Say on the issue that you are taking it, so two people do not. Then open a pull request with:
+Say which piece you are taking, on its issue or in [a new one](https://github.com/wlkr-si/bgit/issues/new), so two people do not take the same. Then open a pull request with:
 
 - what now works, and what still refuses
 - the commands you ran and what they printed
