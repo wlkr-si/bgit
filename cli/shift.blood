@@ -109,6 +109,7 @@ pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env,
     let taken: Set<str> = Set.new()
     let beyond: Vec<str> = []
     let moving: Map<str, str> = Map.new()
+    let again: Vec<str> = []
     let stuck: Option<u64> = .None
     let why = ""
     let i: u64 = 0
@@ -126,7 +127,7 @@ pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env,
                     beyond.push(s.from.clone())
                     continue
                 }
-                if x.find(s.to).is_some() && !force { bad = "destination exists" }
+                if x.find(s.to).is_some() && !force { bad = "destination exists" } else if taken.contains(s.to) && !force { bad = "multiple sources for the same target" }
                 s.way = .Away
             } else {
                 let all = below(x, s.from)
@@ -194,7 +195,10 @@ pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env,
         if !bgit.look.safe_path(plain(s.to)) { fail bgit.cli.stand.no("Git will not store anything called ${s.to}") }
         for one in more { steps.push(Step { from: one.from.clone(), to: one.to.clone(), way: one.way }) }
         if !(s.way is .Folder | .Hollow) {
-            if moving.contains(s.from) { continue }
+            if moving.contains(s.from) {
+                if s.way is .File && !skips { again.push(s.from.clone()) }
+                continue
+            }
             moving.insert(s.from.clone(), s.to.clone())
         }
         let _ = taken.insert(s.to.clone())
@@ -219,6 +223,14 @@ pub fn run(args: [str]) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env,
         bgit.out.put(said)?
         return 0
     }
+    if again.len() > 0 { for s in good { if s.from == again[0] { fail told(said, "renaming '${s.from}' to '${s.to}' failed: No such file or directory") } } }
+    if sparse && cone { for s in good {
+        if !(s.way is .Away) || !rules.has(s.to) || seen("$root/${s.to}").is_none() { continue }
+        if bgit.cli.drop.over(repo, s.to) { fail bgit.cli.stand.no("${s.to} is beyond a symbolic link, and bgit does not follow one to write a file") }
+        if force { continue }
+        std.sys.Stdio.eprintln("${s.to} already exists, no checkout")
+        fail told(said, "cannot checkout ${s.to}")
+    } }
     carry(mut d, mut k, x, good, mut rules, sparse && cone, outward)?
     bgit.out.put(said)?
     0
@@ -229,6 +241,9 @@ priv fn carry(mut d: bgit.view.ask.Desk, mut k: bgit.cli.add.Desk, x: bgit.index
     let root = repo.root.clone()
     let all: Vec<Step> = []
     for s in good { if !(s.way is .Folder | .Hollow) { all.push(Step { from: s.from.clone(), to: s.to.clone(), way: s.way, link: s.link.clone() }) } }
+    let last: Map<str, u64> = Map.new()
+    for n in 0..all.len() { last.insert(all[n].to.clone(), n) }
+    if outward && last.len() < all.len() { fail bgit.cli.stand.no("two of these would get the same name outside the sparse checkout") }
     let spots: Vec<u64> = []
     for s in all { spots.push(x.find(s.from) ?? { fail bgit.cli.stand.die("bad source, source=${s.from}, destination=${s.to}") }) }
     let order: Vec<u64> = spots.clone()
@@ -245,17 +260,23 @@ priv fn carry(mut d: bgit.view.ask.Desk, mut k: bgit.cli.add.Desk, x: bgit.index
             if bgit.cli.nest.name_of(b, s.from) is .Some(name) { turns.push(.Put { head: "submodule", sub: name, key: "path", value: s.to.clone() }) } else { std.sys.Stdio.eprintln("warning: Could not find section in .gitmodules where path=${s.from}") }
         }
     }
-    if turns.len() > 0 { bgit.config.tried("$root/${bgit.cli.nest.BOOK}", turns)? }
+    let held: Option<bgit.lock.Lock> = .None
+    defer if held is .Some(l) { l.drop() }
+    if turns.len() > 0 {
+        bgit.config.tried("$root/${bgit.cli.nest.BOOK}", turns)?
+        held = .Some(bgit.lock.take("$root/${bgit.cli.nest.BOOK}")?)
+    }
+    for s in all { if !s.link.is_empty() && s.link != "-" && s.link != "?" { bgit.cli.nest.ready("$root/${s.from}", "$root/${s.to}", s.link)? } }
     let edits: Vec<bgit.stage.Edit> = []
-    let targets: Set<str> = Set.new()
-    for s in all { let _ = targets.insert(s.to.clone()) }
     for n in 0..all.len() {
         let e = x.entries[spots[n]]
-        if !targets.contains(all[n].from) { edits.push(.Cut { path: std.bytes.of_str(all[n].from) }) }
+        if !last.contains(all[n].from) { edits.push(.Cut { path: std.bytes.of_str(all[n].from) }) }
+        if (last.get(all[n].to) ?? n) != n { continue }
         edits.push(.Put { fresh: bgit.stage.Fresh { path: std.bytes.of_str(all[n].to), id: e.id, mode: e.mode, st: std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }, extra: e.extra } })
     }
     k.index = bgit.stage.apply(x, move edits, mut k.cache)
     for n in 0..all.len() {
+        if (last.get(all[n].to) ?? n) != n { continue }
         let .Some(at) = k.index.find(all[n].to) else { continue }
         let was = x.entries[spots[n]]
         was.at = k.index.entries[at].at
@@ -292,6 +313,7 @@ priv fn carry(mut d: bgit.view.ask.Desk, mut k: bgit.cli.add.Desk, x: bgit.index
     for s in all { if !s.link.is_empty() && s.link != "-" && s.link != "?" { bgit.cli.nest.rejoin("$root/${s.to}", s.link)? } }
     let grown: Vec<bgit.plant.Leaf> = []
     for n in 0..all.len() {
+        if (last.get(all[n].to) ?? n) != n { continue }
         let .Some(at) = k.index.find(all[n].to) else { continue }
         if all[n].way is .Away {
             if cone && rules.has(all[n].to) {
@@ -324,9 +346,7 @@ priv fn carry(mut d: bgit.view.ask.Desk, mut k: bgit.cli.add.Desk, x: bgit.index
             let fresh = plan.carry(repo, v, k.index)?
             k.index = plan.entered(root, k.index, move fresh, mut k.cache)
         }
-        if turns.len() > 0 {
-            let l = bgit.lock.take("$root/${bgit.cli.nest.BOOK}")?
-            defer l.drop()
+        if held is .Some(l) {
             let _ = bgit.config.land(l, bgit.config.drafted(l, turns)?)?
             if k.index.find(bgit.cli.nest.BOOK).is_some() { bgit.cli.add.put(repo, v, mut k, [std.bytes.of_str(bgit.cli.nest.BOOK)], [], [])? }
         }
