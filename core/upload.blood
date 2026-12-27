@@ -87,7 +87,7 @@ priv fn tips(repo: git.Repo) -> Vec<Tip> needs { std.sys.Fs } fails { bgit.Refus
     out
 }
 
-priv fn agent() -> str { "agent=bgit/${bgit.VERSION}" }
+priv fn agent(rules: bgit.rules.Rules) -> str { "agent=${if rules.agent.is_empty() { "bgit/${bgit.VERSION}" } else { rules.agent }}" }
 
 priv fn fetch_can(rules: bgit.rules.Rules, g: Greeting, head: str) -> str {
     let out = "multi_ack thin-pack side-band side-band-64k ofs-delta shallow deepen-since deepen-not deepen-relative no-progress include-tag multi_ack_detailed"
@@ -100,7 +100,7 @@ priv fn fetch_can(rules: bgit.rules.Rules, g: Greeting, head: str) -> str {
     out
 }
 
-priv fn tail(rules: bgit.rules.Rules, session: str) -> str { "${if rules.session { " session-id=$session" } else { "" }} object-format=sha1 ${agent()}" }
+priv fn tail(rules: bgit.rules.Rules, session: str) -> str { "${if rules.session { " session-id=$session" } else { "" }} object-format=sha1 ${agent(rules)}" }
 
 priv fn push_can(rules: bgit.rules.Rules, session: str) -> str { "report-status report-status-v2 delete-refs side-band-64k quiet${if rules.atomic { " atomic" } else { "" }} ofs-delta${if rules.options { " push-options" } else { "" }}${tail(rules, session)}" }
 
@@ -181,7 +181,7 @@ pub fn advertise_none(rules: bgit.rules.Rules, version: u64) -> Vec<u8> {
 
 priv fn abilities(rules: bgit.rules.Rules, session: str) -> Vec<u8> {
     let out: Vec<u8> = []
-    let lines: Vec<str> = ["version 2", agent(), if rules.unborn == bgit.rules.REFUSE { "ls-refs=unborn" } else { "ls-refs" }, "fetch=shallow wait-for-done${if rules.filters { " filter" } else { "" }}${if rules.by_name { " ref-in-want" } else { "" }}", "server-option", "object-format=sha1"]
+    let lines: Vec<str> = ["version 2", agent(rules), if rules.unborn == bgit.rules.REFUSE { "ls-refs=unborn" } else { "ls-refs" }, "fetch=shallow wait-for-done${if rules.filters { " filter" } else { "" }}${if rules.by_name { " ref-in-want" } else { "" }}", "server-option", "object-format=sha1"]
     if rules.session { lines.push("session-id=$session") }
     if rules.sizes { lines.push(if rules.keeps { "object-info" } else { "object-info=size type" }) }
     for line in lines { bgit.wire.push(mut out, "$line\n") }
@@ -212,13 +212,14 @@ priv struct Ask {
     thin: bool
     filters: bool
     filter: str
+    sieve: Vec<Sieve>
 }
 
 priv fn bad(why: str) -> bgit.Refusal { bgit.Refusal { code: "bad-request", message: why.clone() } }
 
 priv fn stop(why: str) -> bgit.Refusal { bgit.Refusal { code: "said", message: why.clone() } }
 
-priv fn Ask.new() -> Ask { Ask { wants: [], haves: [], cuts: [], names: [], depth: 0, relative: false, since: .None, without: [], done: false, band: 0, no_done: false, acks: NONE, tags: false, wait: false, quiet: false, thin: false, filters: false, filter: "" } }
+priv fn Ask.new() -> Ask { Ask { wants: [], haves: [], cuts: [], names: [], depth: 0, relative: false, since: .None, without: [], done: false, band: 0, no_done: false, acks: NONE, tags: false, wait: false, quiet: false, thin: false, filters: false, filter: "", sieve: [] } }
 
 priv fn Ask.deepens(a: Ask) -> bool { a.depth > 0 || a.since is .Some(_) || a.without.len() > 0 }
 
@@ -255,7 +256,10 @@ priv fn rows(mut ear: bgit.wire.Ear) -> Option<(str, Vec<Vec<u8>>)> needs { std.
         match ear.next()? {
             .End => if some { fail bad("the remote end hung up unexpectedly") } else { return .None },
             .Flush => if some { break } else { return .None },
-            .Other => { inside = true },
+            .Other => {
+                if inside { fail bad("expected flush after $command arguments") }
+                inside = true
+            },
             .Data { from, to } => {
                 some = true
                 let line = bgit.wire.chomp(ear.buf.view_range(from, to))
@@ -303,7 +307,72 @@ priv fn read_new(rules: bgit.rules.Rules, lines: Vec<Vec<u8>>) -> Ask fails { bg
             },
         }
     }
+    if !a.filter.is_empty() { a.sieve = sieve_of(rules, a.filter)? }
     a
+}
+
+priv enum Sieve { Small { least: u64 }, Near { depth: u64 }, Only { kind: u8 } }
+
+priv fn sieve_of(rules: bgit.rules.Rules, text: str) -> Vec<Sieve> fails { bgit.Refusal } {
+    let kind: str = if text.starts_with("combine:") { "combine" } else if text.starts_with("tree:") { "tree" } else if text.starts_with("blob:limit=") { "blob:limit" } else if text.starts_with("object:type=") { "object:type" } else if text.starts_with("sparse:oid=") { "sparse:oid" } else { text.clone() }
+    let rest: str = if kind == "combine" { text[8..text.len()].clone() } else if kind == "tree" { text[5..text.len()].clone() } else if text.contains("=") { text[(text.find("=") ?? 0) + 1..text.len()].clone() } else { "" }
+    let out: Vec<Sieve> = []
+    match kind {
+        "combine" => {
+            if !rules.sifts(kind) { fail stop("filter '$kind' not supported") }
+            for one in rest.split("+") {
+                let part = bgit.wire.decoded(one)
+                let some = sieve_of(rules, part)?
+                for each in move some { out.push(move each) }
+            }
+            return out
+        },
+        "tree" => {
+            let depth: Option<u64> = try std.num.parse_u64(rest)
+            let .Some(n) = depth else { fail bad("expected 'tree:<depth>'") }
+            out.push(.Near { depth: n })
+        },
+        "blob:none" => out.push(.Small { least: 0 }),
+        "blob:limit" => {
+            let most = bgit.rules.number(rest) ?? -1
+            if most < 0 { fail bad("invalid filter-spec '$text'") }
+            out.push(.Small { least: most.to_u64() })
+        },
+        "object:type" => out.push(.Only { kind: match rest { "commit" => bgit.vault.COMMIT, "tree" => bgit.vault.TREE, "blob" => bgit.vault.BLOB, "tag" => bgit.vault.TAG, _ => fail bad("'$rest' for 'object:type=<type>' is not a valid object type") } }),
+        "sparse:oid" => {},
+        _ => fail bad("invalid filter-spec '$text'"),
+    }
+    if !rules.sifts(kind) { fail stop("filter '$kind' not supported") }
+    if kind == "sparse:oid" { fail bgit.Refusal { code: "unsupported", message: "the filter '$text' is not one bgit knows" } }
+    if out[0] is .Near { depth } { if rules.deepest is .Some(most) { if depth > most { fail stop("tree filter allows max depth $most, but got $depth") } } }
+    out
+}
+
+priv fn near(v: bgit.vault.Vault, mut r: bgit.vault.Reader, list: Vec<bgit.bundle.Row>, asked: Set<bgit.Id>, depth: u64) -> Set<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let left: Vec<bgit.Id> = []
+    let known: Set<bgit.Id> = Set.new()
+    for one in list {
+        if one.kind == bgit.vault.COMMIT && depth > 0 {
+            r.expect(v, one.id, bgit.vault.COMMIT)?
+            if r.data.len() > 45 { if bgit.Id.from_hex(r.data[5..45]) is .Some(root) { if known.insert(root) { left.push(root) } } }
+        } else if one.kind == bgit.vault.TREE && asked.contains(one.id) { if known.insert(one.id) { left.push(one.id) } }
+    }
+    for _ in 1..std.num.max(depth, 1) {
+        if left.len() == 0 { break }
+        let next: Vec<bgit.Id> = []
+        for id in left {
+            r.expect(v, id, bgit.vault.TREE)?
+            let at: u64 = 0
+            while at < r.data.len() {
+                let row = bgit.compare.row(r.data, mut at)?
+                let child = bgit.Id.at(r.data, row.end + 1)
+                if (row.mode >> 12) == 14 || !known.insert(child) { continue }
+                if bgit.compare.is_tree(row.mode) { next.push(child) }
+            }
+        }
+        left = move next
+    }
+    known
 }
 
 pub fn ready(repo: git.Repo, rules: bgit.rules.Rules, version: u64, mut ear: bgit.wire.Ear) -> Ready needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
@@ -595,6 +664,7 @@ pub fn old_way(repo: git.Repo, rules: bgit.rules.Rules, mut ear: bgit.wire.Ear, 
         }
     }
     if a.wants.len() == 0 { return .None }
+    if !a.filter.is_empty() { a.sieve = sieve_of(rules, a.filter)? }
     let v = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
@@ -606,6 +676,8 @@ pub fn old_way(repo: git.Repo, rules: bgit.rules.Rules, mut ear: bgit.wire.Ear, 
         bgit.wire.flush(mut m.out)
     }
     let common: Vec<bgit.Id> = []
+    let told: Set<bgit.Id> = Set.new()
+    let many: u64 = 0
     let last = bgit.NONE
     let sight = Sight {}
     let got = false
@@ -641,7 +713,8 @@ pub fn old_way(repo: git.Repo, rules: bgit.rules.Rules, mut ear: bgit.wire.Ear, 
                     got = true
                     last = id
                     common.push(id)
-                    if a.acks == DETAILED { bgit.wire.push(mut m.out, "ACK ${id.hex()} common\n") } else if a.acks == PLAIN { bgit.wire.push(mut m.out, "ACK ${id.hex()} continue\n") } else if common.len() == 1 { bgit.wire.push(mut m.out, "ACK ${id.hex()}\n") }
+                    if fresh(v, mut r, mut told, id) { many += 1 }
+                    if a.acks == DETAILED { bgit.wire.push(mut m.out, "ACK ${id.hex()} common\n") } else if a.acks == PLAIN { bgit.wire.push(mut m.out, "ACK ${id.hex()} continue\n") } else if many == 1 { bgit.wire.push(mut m.out, "ACK ${id.hex()}\n") }
                 } else {
                     other = true
                     if a.acks != NONE && sight.enough(repo, v, mut r, a.wants, common)? {
@@ -657,6 +730,17 @@ pub fn old_way(repo: git.Repo, rules: bgit.rules.Rules, mut ear: bgit.wire.Ear, 
     .Some(given(repo, rules, v, mut r, a, common, move depth)?)
 }
 
+priv fn fresh(v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut told: Set<bgit.Id>, id: bgit.Id) -> bool needs { std.sys.Fs } {
+    if !told.insert(id) { return false }
+    let parents: Vec<bgit.Id> = []
+    let kind: Option<u8> = try r.load(v, id)
+    if kind == .Some(bgit.vault.COMMIT) {
+        let _: Option<bgit.history.Facts> = try bgit.history.facts(r.data, mut parents)
+        for p in parents { let _ = told.insert(p) }
+    }
+    true
+}
+
 priv fn fetched(repo: git.Repo, rules: bgit.rules.Rules, move a: Ask, mut m: bgit.wire.Mouth) -> Option<Order> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let v = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move v)
@@ -668,15 +752,16 @@ priv fn fetched(repo: git.Repo, rules: bgit.rules.Rules, move a: Ask, mut m: bgi
         named.push((name.clone(), id))
         if !a.wants.contains(id) { a.wants.push(id) }
     }
-    if a.wants.len() == 0 { return .None }
+    if a.wants.len() == 0 && !a.wait { return .None }
     for w in a.wants { if !v.has(w) { fail stop("git upload-pack: not our ref ${w.hex()}") } }
     let (depth, notes) = depth_of(repo, v, mut r, a)?
     let common: Vec<bgit.Id> = []
     for one in a.haves { if v.has(one) { common.push(one) } }
-    if !a.done && (a.haves.len() > 0 || a.wait) {
+    if !a.done && a.haves.len() > 0 {
         bgit.wire.push(mut m.out, "acknowledgments\n")
         if common.len() == 0 { bgit.wire.push(mut m.out, "NAK\n") }
-        for one in common { bgit.wire.push(mut m.out, "ACK ${one.hex()}\n") }
+        let told: Set<bgit.Id> = Set.new()
+        for one in common { if fresh(v, mut r, mut told, one) { bgit.wire.push(mut m.out, "ACK ${one.hex()}\n") } }
         if a.wait || common.len() == 0 || !grounded(repo, v, mut r, a.wants, common)? {
             bgit.wire.flush(mut m.out)
             return .None
@@ -708,16 +793,14 @@ priv fn needed(repo: git.Repo, rules: bgit.rules.Rules, v: bgit.vault.Vault, mut
     if depth is .Some(d) {
         h.cut(v, d.edge)
         for p in d.parents { from.push(p) }
-        if a.cuts.len() > 0 {
-            let flat = bgit.history.History.new()
-            let ends = commits(v, mut r, common)
-            let view = bgit.history.History.new()
-            view.shallow(v, repo.common_dir)?
-            view.cut(v, a.cuts)
-            for one in reached(mut view, v, mut r, ends, a.cuts)? { ends.push(one) }
-            flat.cut(v, ends)
-            for one in bgit.bundle.lacking(mut flat, v, mut r, ends, [])? { if one.kind != bgit.vault.COMMIT { let _ = known.insert(one.id) } }
-        }
+        let flat = bgit.history.History.new()
+        let ends = commits(v, mut r, common)
+        let view = bgit.history.History.new()
+        view.shallow(v, repo.common_dir)?
+        view.cut(v, a.cuts)
+        for one in reached(mut view, v, mut r, ends, a.cuts)? { ends.push(one) }
+        flat.cut(v, ends)
+        for one in bgit.bundle.lacking(mut flat, v, mut r, ends, [])? { if one.kind != bgit.vault.COMMIT { let _ = known.insert(one.id) } }
     }
     let list = bgit.bundle.lacking(mut h, v, mut r, from, common)?
     let asked: Set<bgit.Id> = Set.new()
@@ -732,13 +815,19 @@ priv fn needed(repo: git.Repo, rules: bgit.rules.Rules, v: bgit.vault.Vault, mut
     }
     if known.len() > 0 { list.retain { one => !known.contains(one.id) || asked.contains(one.id) } }
     if !a.filter.is_empty() {
-        if a.filter == "blob:none" { list.retain { one => one.kind != bgit.vault.BLOB || asked.contains(one.id) } } else {
-            let most: Option<i64> = if a.filter.starts_with("blob:limit=") { bgit.rules.number(a.filter[11..a.filter.len()].clone()) } else { .None }
-            let .Some(limit) = most else { fail bad("git upload-pack: the filter '${a.filter}' is not supported") }
-            if limit < 0 { fail bad("git upload-pack: invalid filter-spec '${a.filter}'") }
-            let small: Vec<bgit.bundle.Row> = []
-            for one in list { if one.kind != bgit.vault.BLOB || asked.contains(one.id) || r.size(v, one.id)? < limit.to_u64() { small.push(one) } }
-            list = small
+        for sieve in a.sieve {
+            match sieve {
+                .Small { least } => {
+                    let small: Vec<bgit.bundle.Row> = []
+                    for one in list { if one.kind != bgit.vault.BLOB || asked.contains(one.id) || (least > 0 && r.size(v, one.id)? < least) { small.push(one) } }
+                    list = small
+                },
+                .Near { depth } => {
+                    let some = near(v, mut r, list, asked, depth)?
+                    list.retain { one => (one.kind != bgit.vault.BLOB && one.kind != bgit.vault.TREE) || some.contains(one.id) || asked.contains(one.id) }
+                },
+                .Only { kind } => list.retain { one => one.kind == kind || asked.contains(one.id) },
+            }
         }
     }
     if a.tags { add_tags(repo, rules, v, mut r, mut list)? }
