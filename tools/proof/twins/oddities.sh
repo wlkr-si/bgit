@@ -402,7 +402,7 @@ git init -q -b main .
 --- then
 "$G" switch o
 
-=== refuse submodule-in
+=== step submodule-in
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; git init -q ../s; git -C ../s commit -q --allow-empty -m s; git switch -qc o; git -c protocol.file.allow=always submodule add -q ../s sm; git commit -qm sm; git switch -q main
 } >/dev/null 2>&1

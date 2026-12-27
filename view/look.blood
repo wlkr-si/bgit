@@ -19,6 +19,7 @@ pub struct Asked {
     pub fed: bool = false
     priv pending: Vec<bgit.reach.Given> = []
     priv buried: Vec<bgit.reach.Given> = []
+    priv absent: Vec<bgit.Id> = []
     pub short: std.sync.Atomic<u64>
     pub flawed: std.sync.Atomic<u64>
     pub hold: bool = false
@@ -683,6 +684,7 @@ pub fn read_args(verb: str, said: bgit.view.words.Read, tty: bool, set: bgit.set
     q.show.copies = set.copies
     q.show.limit = set.limit
     q.show.space = set.space
+    bgit.patch.at_odds(set.space)?
     q.show.quote = set.quote
     q.show.before = set.before.clone()
     q.show.after = set.after.clone()
@@ -1147,10 +1149,10 @@ priv fn spoken(said: bgit.view.words.Read) -> bgit.view.words.Read needs { std.s
     let files: Vec<str> = said.files.clone()
     flags.push(("--stdin", "in"))
     spots.push(spot)
-    let naming = false
+    let (naming, closed) = (false, false)
     for line in text.lines() {
         if line.is_empty() { break }
-        if naming { files.push(line.clone()) } else if line == "--" { naming = true } else if line.starts_with("-") {
+        if naming { files.push(line.clone()) } else if line == "--" { naming = true } else if line == "--end-of-options" && !closed { closed = true } else if line.starts_with("-") && !closed {
             let one = bgit.view.words.read("rev-list", [line.clone()])?
             if one.flags.len() != 1 || !(one.flags[0].0 == "--not" || one.flags[0].0 == "--exclude" || REFS.any({ w => w == one.flags[0].0 })) { fail usage("'$line' cannot be sent to --stdin") }
             flags.push(one.flags[0].clone())
@@ -1168,10 +1170,22 @@ priv fn spoken(said: bgit.view.words.Read) -> bgit.view.words.Read needs { std.s
     bgit.view.words.Read { flags, spots, words, files, dashed: said.dashed || naming }
 }
 
+priv fn lacking(v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let at = id
+    for _ in 0..64 {
+        if !v.has(at) { return .Some(at) }
+        if r.load(v, at)? != bgit.vault.TAG { return .None }
+        let .Some(goal) = bgit.names.target(r.data) else { return .None }
+        at = goal.0
+    }
+    .None
+}
+
 priv fn Asked.pend(mut q: Asked, v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: bgit.Id, name: str, hide: bool) needs { std.sys.Fs } fails { bgit.Refusal } {
     if !q.objects { return }
     let at = id
     for _ in 0..64 {
+        if q.lost != "error" && !v.has(at) { return }
         let kind = r.load(v, at)?
         if kind == bgit.vault.COMMIT { return }
         let one = bgit.reach.Given { id: at, name: std.bytes.of_str(name) }
@@ -1195,6 +1209,11 @@ priv fn globbed(pattern: str, under: str) -> str {
 
 priv fn Asked.ref(mut q: Asked, v: bgit.vault.Vault, mut r: bgit.vault.Reader, id: Option<bgit.Id>, name: str, hide: bool) needs { std.sys.Fs } fails { bgit.Refusal } {
     let .Some(one) = id else { return }
+    if q.lost != "error" && !hide && lacking(v, mut r, one)? is .Some(gone) {
+        q.pend(v, mut r, one, "", false)?
+        q.absent.push(gone)
+        return
+    }
     q.pend(v, mut r, one, "", hide)?
     let tip = bgit.names.tip(v, mut r, one, name)?
     if hide { q.choice.hide(tip) } else { q.choice.tip(tip) }
@@ -1268,6 +1287,16 @@ pub fn gather(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut
         let text = q.revs[i].clone()
         group(repo, v, mut r, mut q, i, mut turn)?
         let was = q.choice.starts.len()
+        if q.lost != "error" && !turn.hide && !text.starts_with("^") {
+            let id: Option<bgit.Id> = try version(repo, v, mut r, text)
+            if id is .Some(one) && !text.ends_with(":") && lacking(v, mut r, one)? is .Some(gone) {
+                q.pend(v, mut r, one, "", false)?
+                q.absent.push(gone)
+                versions += 1
+                i += 1
+                continue
+            }
+        }
         if q.look.listed && (!text.contains("..") || text.contains(":")) { sure(repo, v, if text.starts_with("^") { text[1..text.len()].clone() } else { text })? }
         let bad = if text == ".." { "nothing here is called '..'" } else { try { add(repo, v, mut r, mut q.choice, text)?; "" } catch { bgit.Refusal { code, message } => {
             if code != "not-found" { fail bgit.Refusal { code, message } }
@@ -1425,6 +1454,7 @@ priv fn write_diff(
         return press.write(mut out, v, q.show, list)?
     }
     if q.show.idle.len() > 0 { fail usage("Git does not show a merge together with -I") }
+    if q.show.gaps { fail usage("bgit does not show a merge with blank lines ignored yet; use git for this one") }
     if q.show.turned || q.show.strip != "" || q.show.harder || q.show.order.len() > 0 || q.show.from != "" || q.show.check || q.show.spread != 0 || q.show.words != bgit.patch.NONE || q.show.text || q.show.whole || q.show.glare != bgit.patch.GLARE_NEW || q.show.sign_new != '+' || q.show.sign_old != '-' || q.show.sign_same != ' ' { fail usage("bgit does not show a merge together with these options yet; use git for this one") }
     if !empty(q.look.kind) { out.push(stop) }
     let trees: Vec<bgit.Id> = []
@@ -1432,7 +1462,10 @@ priv fn write_diff(
         let t = h.tree(p)
         trees.push(if t.is_none() { bgit.names.peel(v, mut r, h.id(v, p), bgit.vault.TREE)? } else { t })
     }
-    let paths = bgit.combine.paths(v, mut press, q.show, h.tree(n), trees)?
+    let exact = q.show.clone()
+    exact.ease = 0
+    exact.gaps = false
+    let paths = bgit.combine.paths(v, mut press, exact, h.tree(n), trees)?
     let apart = false
     if q.show.stat || q.show.numbers || q.show.short_stat || q.show.summary {
         let some = q.show.clone()
@@ -1888,7 +1921,9 @@ priv fn things(v: bgit.vault.Vault, mut h: bgit.history.History, mut r: bgit.vau
         for n in told { ids.push(h.id(v, n)) }
         weight = bgit.reach.weigh(v, ids)
     }
-    let lost: Vec<bgit.Id> = []
+    let lost = std.mem.take(mut q.absent)
+    for n in h.absent { lost.push(h.id(v, n)) }
+    let had: Set<bgit.Id> = Set.new()
     if q.objects {
         let list = std.mem.take(mut q.pending)
         for n in told { list.push(bgit.reach.Given { id: h.tree(n), name: [] }) }
@@ -1910,9 +1945,10 @@ priv fn things(v: bgit.vault.Vault, mut h: bgit.history.History, mut r: bgit.vau
         let wants = bgit.reach.Wants { named: !q.unnamed, weighs: q.usage.is_some(), quiet: q.quiet, lenient: q.lost != "error" }
         let found = bgit.reach.walk(v, list, hidden, mut wants)?
         weight += found.weight
-        lost = found.absent.clone()
+        for id in found.absent { lost.push(id) }
     }
     let out: Vec<u8> = []
+    lost.retain({ id => had.insert(id) })
     if q.lost == "print" { for id in bgit.reach.scattered(lost) {
         out.push('?')
         id.push_hex(mut out, 40)
@@ -1944,6 +1980,7 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
     let h = bgit.history.History.new()
     h.shallow(v, at.repo.common_dir)?
     for id in bgit.history.cuts(at.repo.common_dir)? { let _ = q.look.cut.insert(id) }
+    h.lenient = q.lost != "error"
     q.look.listed = plain
     if q.look.color {
         let framed = !(q.look.kind is .Oneline) && !(q.look.kind is .Custom { format: _, ends: _ })
@@ -2048,6 +2085,7 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
     if counts && (q.count || q.graph || q.steps || q.follow || q.choice.edges || q.choice.paths.len() > 0 || q.choice.since.is_some() || q.choice.until.is_some() || q.choice.along || q.choice.paired != 0 || q.choice.left_only || q.choice.right_only || (q.usage.is_some() && q.formed)) { fail usage(NARROW) }
     if q.objects && q.choice.still != 0 && q.buried.len() > 0 { fail usage(NARROW) }
     if q.objects && q.choice.ranged() && (q.choice.order != bgit.choose.BY_DATE || q.choice.still != 0) { fail usage(NARROW) }
+    if q.choice.still != 0 && q.choice.paths.len() > 0 && (q.choice.whole || q.choice.simpler || q.choice.pulls) { fail usage("bgit does not know --no-walk with a path and a fuller history together yet; use git for this one") }
     if q.lost != "error" && !q.objects { fail usage(NARROW) }
     let round: u64 = if q.count || q.choice.reverse { std.u64.MAX } else { 64 }
     let held: Vec<u32> = []
@@ -2069,6 +2107,7 @@ pub fn log(at: Where, said: bgit.view.words.Read, plain: bool, tty: bool, showin
         }
         if list.len() == 0 && waiting.len() == 0 { break }
         let short = list.len() < round
+        if h.absent.len() > 0 { list.retain { n => !h.absent.contains(n) } }
         let done = false
         if sifts {
             if q.words.len() > 0 { list = sift(v, h, q, list, at.repo.root, false)? }
