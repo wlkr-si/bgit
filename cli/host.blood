@@ -1,0 +1,163 @@
+namespace bgit.cli.host
+
+priv fn fatal(message: str) -> bgit.Refusal { bgit.Refusal { code: "fatal", message: message.clone() } }
+
+priv fn at_path(path: str, strict: bool) -> Option<git.Repo> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let tails: Vec<str> = if strict { [""] } else { ["/.git", "", ".git/.git", ".git"] }
+    for tail in tails {
+        let at = "$path$tail"
+        let st = std.sys.Fs.stat(at) catch { std.sys.IoError { .. } => continue }
+        if st.kind is .File {
+            let told = bgit.disk.maybe(at) ?? ""
+            if !told.starts_with("gitdir: ") { fail fatal("invalid gitfile format: $at") }
+            let to = told[8..told.len()].trim().clone()
+            let real = if to.starts_with("/") { to.clone() } else { "${std.path.parent(at) ?? "."}/$to" }
+            let pointed: Option<git.Repo> = try bgit.house.exact(real)
+            if pointed is .None { fail fatal("not a git repository: $to") }
+            return pointed
+        }
+        let found: Option<git.Repo> = try bgit.house.exact(at)
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+pub fn entered(path: str, strict: bool) -> git.Repo needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let real = if !strict && (path == "~" || path.starts_with("~/")) { "${std.sys.Env.var("HOME") ?? ""}${path[1..path.len()]}" } else { path.clone() }
+    while real.len() > 1 && real.ends_with("/") { real = real[0..real.len() - 1].clone() }
+    let found: Option<git.Repo> = if real.is_empty() { .None } else { at_path(real, strict)? }
+    let .Some(repo) = found else { fail fatal("'$path' does not appear to be a git repository") }
+    repo
+}
+
+priv fn files(repo: git.Repo, text: str) -> str needs { std.sys.Fs } {
+    if !repo.root.is_empty() { return repo.root.clone() }
+    if bgit.config.get(text, "core", "worktree") is .Some(at) { return std.path.resolve(if at.starts_with("/") { at } else { "${repo.common_dir}/$at" }) ?? "" }
+    if bgit.config.yes(text, "core", "bare", !repo.common_dir.ends_with("/.git")) { return "" }
+    std.path.resolve(std.path.parent(repo.common_dir) ?? "") ?? ""
+}
+
+priv fn version() -> u64 needs { std.sys.Env } {
+    let best: u64 = 0
+    for one in (std.sys.Env.var("GIT_PROTOCOL") ?? "").split(":") { if one.starts_with("version=") { best = std.num.max(best, bgit.count(one[8..one.len()].clone(), 0)) } }
+    if best > 2 { 0 } else { best }
+}
+
+priv fn said(why: bgit.Refusal, live: bool) -> bgit.Refusal needs { std.sys.Stdio } {
+    let message = why.message.clone()
+    if live && (why.code == "said" || why.code == "unseen") {
+        let out: Vec<u8> = []
+        bgit.wire.push(mut out, "ERR ${message.replace("git upload-pack: ", "upload-pack: ")}")
+        std.sys.Stdio.write_out(out) ?? ()
+    }
+    match why.code {
+        "unseen" => fatal("error: $message"),
+        "said" | "bad-request" => fatal(if message.starts_with("error: ") { message } else { "fatal: $message" }),
+        _ => bgit.Refusal { code: why.code.clone(), message },
+    }
+}
+
+priv fn sending(repo: git.Repo, rules: bgit.rules.Rules, g: bgit.upload.Greeting, show: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if show || !g.once { bgit.out.put(bgit.upload.advertise(repo, rules, bgit.upload.FETCH, g)?)? }
+    if show { return }
+    let ear = bgit.wire.listening()
+    let m = bgit.wire.Mouth { out: [], live: true }
+    if g.version != 2 {
+        if bgit.upload.old_way(repo, rules, mut ear, mut m, g.once)? is .Some(o) { bgit.cli.pour.out(repo, o)? }
+        return
+    }
+    loop {
+        match bgit.upload.new_way(repo, rules, mut ear, mut m)? {
+            .Over => return,
+            .Said => {},
+            .Give { order } => bgit.cli.pour.out(repo, order)?,
+        }
+        if g.once { return }
+    }
+}
+
+priv fn taking(repo: git.Repo, rules: bgit.rules.Rules, g: bgit.upload.Greeting, show: bool) needs { std.sys.FsSys, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, bgit.receive.Hooks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    if show || !g.once { bgit.out.put(bgit.upload.advertise(repo, rules, bgit.upload.PUSH, g)?)? }
+    if show { return }
+    let ear = bgit.wire.listening()
+    let a = bgit.receive.heard(mut ear)?
+    if a.commands.len() == 0 { return }
+    let w = bgit.receive.prepared(repo, rules, a, mut ear)
+    let aloud = rules.clone()
+    aloud.live = bgit.receive.STRAIGHT
+    for one in mut w.wishes { one.why = followed(repo, aloud, one.dir, one.new) }
+    bgit.receive.over_a_pipe(repo, a, mut w)?
+}
+
+pub fn run(verb: str, args: [str]) -> u8 needs { std.sys.FsSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, bgit.receive.Hooks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let asked = bgit.view.words.read(verb, args)?
+    let fetch = verb == "upload-pack"
+    let repo = entered(asked.words[0], fetch && bgit.cli.fetch.switched(asked, "--strict", "--no-strict") == .Some(true))?
+    bgit.view.trust_source(repo)?
+    bgit.view.guard.format(repo)?
+    let text = bgit.config.all(repo)
+    bgit.config.trouble(text, true)?
+    bgit.settings.served(text, verb)?
+    if fetch && bgit.config.get(bgit.config.outside(), "uploadpack", "packobjectshook").is_some() { fail bgit.Refusal { code: "unsupported", message: "uploadpack.packObjectsHook names a program to make packs with, which bgit does not run; use git for this one" } }
+    let rules = bgit.rules.mine(text, std.sys.home_dir() ?? "", if fetch { "" } else { bgit.cli.commit.teller(repo)? }, if fetch { "" } else { files(repo, text) })?
+    if !fetch && !rules.closed.is_empty() { fail bgit.Refusal { code: "unsupported", message: rules.closed.clone() } }
+    let g = bgit.upload.Greeting { version: version(), session: bgit.mark.run().replace("+", "-"), once: asked.has("--stateless-rpc") || asked.has("--http-backend-info-refs") }
+    let show = asked.has("--http-backend-info-refs")
+    try { if fetch { sending(repo, rules, g, show)? } else { taking(repo, rules, g, show)? } } catch {
+        bgit.Refusal { code, message } => fail said(bgit.Refusal { code, message }, true),
+        _ => ?,
+    }
+    0
+}
+
+priv fn followed(home: git.Repo, rules: bgit.rules.Rules, dir: str, new: Option<git.Oid>) -> str needs { std.sys.FsSys, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } {
+    let .Some(to) = new else {
+        std.sys.Stdio.eprintln("fatal: failed to unpack tree object ${bgit.NONE.hex()}")
+        return STUCK
+    }
+    let ran = bgit.cli.hooked(home, rules, "push-to-checkout", [to.to_hex()], "", ["GIT_DIR=${home.common_dir}/.", "GIT_WORK_TREE=$dir"])
+    if ran.present { return if ran.good { "" } else { "push-to-checkout hook declined" } }
+    try { carried(home, dir, bgit.Id.of(to))? } catch {
+        bgit.Refusal { code, message } => {
+            if code == "said" { return message }
+            std.sys.Stdio.eprintln("error: $message")
+            STUCK
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("error: ${bgit.view.trouble(path, kind)}")
+            STUCK
+        },
+        e => {
+            std.sys.Stdio.eprintln("error: ${bgit.wrong(e).message}")
+            STUCK
+        },
+    }
+}
+
+priv const STUCK: str = "Could not update working tree to new HEAD"
+
+priv fn carried(home: git.Repo, dir: str, to: bgit.Id) -> str needs { std.sys.FsSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let repo = if std.sys.Fs.exists("$dir/.git")? { git.open(dir)? } else { git.Repo { root: dir.clone(), ..home.clone() } }
+    let v = bgit.vault.open(repo.objects_dir())?
+    defer bgit.vault.close(move v)
+    let r = bgit.vault.Reader.new()
+    let d = bgit.cli.add.take(repo)?
+    defer d.leave()
+    let found = bgit.state.look(repo.root, d.index, .None, bgit.state.shared(repo))
+    found.sound()?
+    if found.local.len() > 0 { return "Working directory has unstaged changes" }
+    let head = bgit.names.read(repo, "HEAD")?
+    let from = if head is .Some(id) { bgit.names.peel(v, mut r, id, bgit.vault.TREE)? } else { bgit.NONE }
+    let differs = d.index.entries.any({ e => e.stage() != 0 }) || (if from.is_none() { d.index.entries.len() > 0 } else { bgit.state.staged(v, d.index, from)?.len() > 0 })
+    if differs { return "Working directory has staged changes" }
+    let plan = bgit.turn.between(repo, v, d.index, from, bgit.names.peel(v, mut r, to, bgit.vault.TREE)?, false)?
+    if plan.blocked.any() {
+        std.sys.Stdio.eprintln(plan.once().trim_end())
+        return STUCK
+    }
+    plan.ready(repo, v)?
+    let fresh = plan.carry(repo, v, d.index)?
+    d.index = plan.entered(repo.root, d.index, move fresh, mut d.cache)
+    bgit.cli.add.give(repo, mut d, true)?
+    ""
+}

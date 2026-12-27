@@ -431,14 +431,12 @@ git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > 
 === check prune-tags-without-prune state
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; git tag old; git config fetch.pruneTags true; $G fetch -q; git tag
 
-=== refuse all-with-two
+=== check all-with-two state
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; git clone -q --bare ../far ../far2; git remote add two "ssh://x$(cd ../far2; pwd)"; git config fetch.all true
---- then
 $G fetch -q
 
-=== refuse prune-tags
+=== check prune-tags state
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; git tag old; git config remote.origin.pruneTags true
---- then
 $G fetch -q -p
 
 === refuse symbolic-rename

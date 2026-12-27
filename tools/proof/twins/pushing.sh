@@ -6,19 +6,16 @@ hook() { mkdir -p .git/hooks; printf '#!/bin/sh\n%s\n' "$2" > .git/hooks/$1; chm
 export -f seed hook
 
 
-=== refuse mixed
+=== check mixed state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git fetch -q
---- then
 $G push -q origin +topic:topic main:main
 
-=== refuse mixed-fresh
+=== check mixed-fresh state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic)
---- then
 $G push -q origin +topic:topic main:main
 
-=== refuse mixed-rev
+=== check mixed-rev state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git fetch -q
---- then
 $G push -q origin main +topic
 
 === check lease-stale state 
@@ -27,9 +24,8 @@ seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirna
 === check lease-fresh state 
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git fetch -q; $G push -q --force-with-lease origin main topic; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== refuse lease-force
+=== check lease-force state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic)
---- then
 $G push -q --force-with-lease -f origin main
 
 === check lease-gone state 
@@ -104,9 +100,8 @@ seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirna
 === check push-nothing state 
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.default nothing; echo n>f; git commit -qam n; $G push -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== refuse push-matching
+=== check push-matching state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.default matching; echo n>f; git commit -qam n
---- then
 $G push -q
 
 === check push-noupstream state 
@@ -124,14 +119,12 @@ seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirna
 === check push-u state 
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git switch -qc new; echo n>f; git commit -qam n; $G push -u origin new >/dev/null 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== refuse push-mirrorcfg
+=== check push-mirrorcfg state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config remote.origin.mirror true; git branch extra
---- then
 $G push -q
 
-=== refuse push-remotepush
+=== check push-remotepush state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config remote.origin.push refs/heads/main:refs/heads/review; echo n>f; git commit -qam n
---- then
 $G push -q origin
 
 === check push-detached state 
@@ -140,9 +133,8 @@ seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirna
 === check push-dry state 
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo n>f; git commit -qam n; $G push -q -n origin main; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git branch -rv
 
-=== refuse push-reject-one
+=== check push-reject-one state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git branch third
---- then
 $G push -q origin main third
 
 === check name-of-remote-tag state 

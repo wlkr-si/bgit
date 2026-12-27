@@ -1,9 +1,23 @@
 namespace bgit.cli
 
+@derive(std.Json)
+priv struct Name {
+    place: str
+    name: str
+    old: str
+    new: str
+    changed: bool
+}
+
 priv struct Sent {
     version: git.Oid
+    there: u64
+    places: u64
     changed: bool
     kept: Option<str>
+    names: Vec<Name>
+    stopped: Vec<str>
+    late: Vec<str>
 }
 
 priv struct Taken {
@@ -26,265 +40,138 @@ pub fn address(url: str) -> str fails { bgit.Refusal } {
     if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
 }
 
-pub fn call(move req: http.ClientRequest) -> Vec<u8> needs { http.Client } fails { bgit.Refusal } {
-    let ready = req.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 21_600_000, total_ms: 21_600_000, idle_ms: 60_000 }).with_max_response_bytes(4_294_967_296)
-    let got = try { http.Client.execute(ready)? } catch {
-        http.ClientError.Request { kind, .. } => match kind {
-            http.RequestError.Connect { .. } | http.RequestError.Dns { .. } | http.RequestError.Timeout { .. } =>
-                fail bgit.Refusal { code: "unreachable", message: "the server is not answering; everything saved here is safe, so try again later" },
-            _ => fail bgit.Refusal { code: "unreachable", message: "the connection to the server broke; nothing here changed, so try again" },
-        },
-        http.ClientError.Response { kind, .. } => match kind {
-            http.ResponseError.BodyTooLarge { .. } => fail bgit.Refusal { code: "too-large", message: "the server's answer is over 4 GB, which bgit does not read; use git for this one" },
-            _ => fail bgit.Refusal { code: "failed", message: "the server's answer could not be read" },
-        },
-    }
-    if got.status == 200 { return got.body.clone() }
-    if got.status == 413 { fail bgit.Refusal { code: "too-large", message: "the server takes at most 512 MB in one send, and nothing there changed; save and send in smaller steps" } }
-    let text = (bgit.text_of(got.body) ?? "").trim().clone()
-    let cut = text.find(": ") ?? 0
-    if got.status == 404 { fail bgit.Refusal { code: "not-found", message: if cut > 0 { text[cut + 2..text.len()].clone() } else { "the server has nothing at that address" } } }
-    fail bgit.Refusal { code: "failed", message: "the server answered ${got.status} $text" }
+priv fn empty(branch: str) -> bgit.Refusal { bgit.Refusal { code: "not-found", message: "nothing was brought for $branch: the server has none yet, or your settings leave it out; run bgit send first" } }
+
+priv fn unset() -> bgit.Refusal { bgit.Refusal { code: "not-found", message: "no server is set; run bgit init --server http://HOST:PORT/NAME" } }
+
+priv fn placed(p: bgit.work.Place, verb: str) -> bgit.view.look.Where needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    bgit.view.guard.ready(p.repo, verb, [])?
+    bgit.view.look.Where { repo: p.repo.clone(), base: p.repo.prefix.clone(), set: bgit.settings.read(p.repo)? }
 }
 
-priv fn refs_at(url: str, service: str) -> bgit.ask.There needs { http.Client } fails { bgit.Refusal } {
-    bgit.ask.read_refs(call(http.ClientRequest.get("${address(url)?}/info/refs?service=$service"))?)?
-}
-
-pub fn post(url: str, service: str, move body: Vec<u8>) -> Vec<u8> needs { http.Client } fails { bgit.Refusal } {
-    let to = address(url)?
-    let req = try { http.ClientRequest.post("$to/$service").with_header("Content-Type", "application/x-$service-request")?.with_bytes_body(move body) } catch {
-        _ => fail bgit.Refusal { code: "failed", message: "the request could not be made" },
-    }
-    call(move req)?
-}
-
-priv fn sent_for(repo: git.Repo, head: Option<git.Oid>, url: str, want: git.Oid) -> Vec<u8> needs { http.Client, std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let words: Vec<u8> = []
-    bgit.ask.bands(post(url, bgit.upload.FETCH, bgit.ask.fetch(want, bgit.ask.haves(repo, head)?))?, mut words)?
-}
-
-priv fn bring(repo: git.Repo, head: Option<git.Oid>, url: str, want: git.Oid) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let store = git.object.Store.open(repo)?
-    if store.exists(want) && whole(repo, want) { return }
-    let known: Vec<bgit.Id> = []
-    for r in bgit.upload.refs_of(repo)? { known.push(bgit.Id.of(r.oid)) }
-    let pack = sent_for(repo, head, url, want)?
-    let checked = bgit.shelf.check(repo, pack)?
-    let held = bgit.refs.hold(repo)?
-    defer std.sys.Fs.close_quiet(move held)
-    bgit.refs.begin(held)?
-    bgit.shelf.keep(repo, pack, checked)?
-    bgit.refs.finish(held)?
-    let v = bgit.vault.open(repo.objects_dir())?
-    defer bgit.vault.close(move v)
-    let _ = bgit.fetch.whole(v, repo.common_dir, [bgit.Id.of(want)], known)?
-}
-
-priv fn whole(repo: git.Repo, want: git.Oid) -> bool needs { std.sys.Fs } {
-    for r in bgit.upload.refs_of(repo) ?? [] { if r.oid == want { return true } }
-    false
-}
-
-priv fn server(repo: git.Repo, sending: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
-    let .Some(url) = bgit.work.server_of(repo) else { fail bgit.Refusal { code: "not-found", message: "no server is set; run bgit init --server http://HOST:PORT/NAME" } }
-    reachable(bgit.config.all(repo), url, sending)?
-    url
-}
-
-priv fn reachable(settings: str, url: str, sending: bool) needs { std.sys.Env } fails { bgit.Refusal } { bgit.cli.web.reach(settings, "origin", url, sending, false)? }
-
-priv fn copied(p: bgit.work.Place) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
-    let to = bgit.names.copy(bgit.config.all(p.repo), "origin", p.ref_name())?
-    if to is .Some(name) { if !name.starts_with("refs/remotes/") { fail bgit.Refusal { code: "unsupported", message: "the fetch setting of origin keeps the server's ${p.branch} as $name, which is not a refs/remotes copy, so nothing was changed; use git for this one" } } }
-    to
-}
-
-priv fn note_server(p: bgit.work.Place, copy: Option<str>, at: git.Oid) needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let .Some(name) = copy else { return }
-    let held = bgit.refs.hold(p.repo)?
-    defer std.sys.Fs.close_quiet(move held)
-    let old = bgit.refs.read(p.repo, name)?
-    if old != .Some(at) { bgit.refs.put(p.repo, held, name, old, .Some(at))? }
-}
-
-priv fn called(mut store: git.object.Store, tree: git.Oid, want: git.Oid, under: str, depth: u64) -> Option<str> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    if depth > 100 { return .None }
-    let data = store.read(tree)?.data
-    let at: u64 = 0
-    while at < data.len() {
-        let space = std.bytes.find_byte(data, at, data.len(), ' ')
-        let end = std.bytes.find_byte(data, std.num.min(space, data.len()), data.len(), 0)
-        if end + 21 > data.len() { break }
-        let name = std.text.from_utf8_lossy(data[space + 1..end])
-        let .Some(id) = git.Oid.try_from_bytes(.Sha1, data[end + 1..end + 21]) else { break }
-        if id == want { return .Some("$under$name") }
-        if data[at] == '4' { if called(mut store, id, want, "$under$name/", depth + 1)? is .Some(found) { return .Some(found) } }
-        at = end + 21
-    }
-    .None
-}
-
-priv fn sendable(mut store: git.object.Store, last: str, mine: git.Oid, need: Vec<git.Oid>) needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    for id in need {
-        let big: bool = try {
-            let head = store.read_header(id)?
-            head.kind is .Blob && head.size > bgit.MAX_OBJECT
-        } catch {
-            git.Error.ObjectTooLarge { .. } => true,
-            _ => ?,
-        }
-        if !big { continue }
-        let name = ""
-        let at: Option<git.Oid> = .Some(mine)
-        let seen: u64 = 0
-        while name.is_empty() && seen < 1000 {
-            let .Some(version) = at else { break }
-            let c = bgit.graph.load(mut store, version)?
-            if called(mut store, c.tree, id, "", 0)? is .Some(found) { name = found }
-            at = if c.parents.len() > 0 { .Some(c.parents[0]) } else { .None }
-            seen += 1
-        }
-        let what = if name.is_empty() { "a file in a saved version" } else { "$name in a saved version" }
-        fail bgit.Refusal { code: "too-large", message: "$what is over the ${bgit.MAX_OBJECT} byte limit, so nothing was sent; take it out of the versions not yet sent with git reset --soft $last and git rm --cached on it, leave it out with .gitignore, then bgit save and bgit send" }
-    }
-}
-
-priv fn send(dir: str, force: bool, dry: bool) -> Sent needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn send(dir: str, force: bool, dry: bool) -> Sent needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let p = bgit.work.open(dir)?
-    let copy = copied(p)?
-    let url = server(p.repo, true)?
+    let at = placed(p, "push")?
+    let settings = at.set.text.clone()
     let .Some(mine) = p.head else { fail bgit.Refusal { code: "not-found", message: "nothing is saved here yet; run bgit save first" } }
-    let there = refs_at(url, bgit.upload.PUSH)?
-    let theirs = there.find(p.ref_name())
-    if theirs == .Some(mine) {
-        if !dry { note_server(p, copy, mine)? }
-        return Sent { version: mine, changed: false, kept: .None }
-    }
-    let store = git.object.Store.open(p.repo)?
-    if theirs is .Some(t) && !force {
-        if !store.exists(t) || !bgit.graph.reaches(mut store, mine, t)? {
-            fail bgit.Refusal { code: "behind", message: "the server has a version this folder does not; run bgit receive, or bgit send --force to put yours first and keep theirs" }
+    if bgit.remote.names(settings).len() == 0 { fail unset() }
+    let words: Vec<str> = ["-q"]
+    if force { words.push("--force") }
+    if dry { words.push("--dry-run") }
+    let said = bgit.view.words.read("push", words)?
+    let plan = bgit.cli.push.plan(p.repo, settings, said, false)?
+    plan.mute = true
+    plan.same = p.branch.clone()
+    let table = bgit.cli.push.pushed(p.repo, said, move plan) catch { bgit.Refusal { code, message } => fail in_own_words(code, message), _ => ? }
+    let out = Sent { version: mine, there: 0, places: table.turns.len(), changed: false, kept: .None, names: [], stopped: [], late: [] }
+    for t in table.turns {
+        let place = bgit.remote.plain_url(t.url)
+        let holds = false
+        for a in t.sent.aims {
+            if !a.set { continue }
+            let good = a.state == bgit.cli.push.GOOD
+            let same = a.state == bgit.cli.push.SAME
+            if (good || same) && !a.new.is_none() && a.new == bgit.Id.of(mine) { holds = true }
+            if good { out.changed = true }
+            if good || same { out.names.push(Name { place: place.clone(), name: a.name.clone(), old: a.old.hex(), new: a.new.hex(), changed: good }) }
+            if bgit.cli.push.is_behind(a) { out.late.push(if table.turns.len() > 1 { "${a.name} on $place" } else { a.name.clone() }) } else if !good && !same { out.stopped.push("${a.name} on $place: ${bgit.cli.push.no_reason(a) ?? "it was not taken"}") }
         }
+        if t.sent.stopped { out.stopped.push("the pre-push hook said no to $place") } else if t.sent.code != 0 && out.late.len() == 0 && out.stopped.len() == 0 { out.stopped.push("$place did not take it; what it said is above") }
+        if holds && t.sent.code == 0 { out.there += 1 } else if holds { out.there += 1 }
+        for line in std.text.from_utf8_lossy(bgit.wire.clean(t.sent.words)).lines() { if line.starts_with(KEPT_WORDS) { out.kept = .Some(line[KEPT_WORDS.len()..line.len()].clone()) } }
     }
-    if dry { return Sent { version: mine, changed: true, kept: .None } }
-    let known: Vec<git.Oid> = []
-    for r in there.refs { known.push(r.oid) }
-    let need = bgit.graph.missing(p.repo, [mine], known)?
-    sendable(mut store, if copy is .Some(name) { name[13..name.len()].clone() } else { "the last version sent" }, mine, need)?
-    let pack = bgit.shelf.bundle(p.repo, need, 4)?
-    let words: Vec<u8> = []
-    let answer = bgit.ask.bands(post(url, bgit.upload.PUSH, bgit.ask.send(p.ref_name(), theirs, mine, pack.bytes))?, mut words)?
-    if bgit.ask.verdict(answer, p.ref_name())? is .Some(why) {
-        if why.starts_with("changed since") { fail bgit.Refusal { code: "behind", message: "another machine sent first; run bgit receive, then send again" } }
-        fail bgit.Refusal { code: "failed", message: "the server did not take it: $why" }
-    }
-    note_server(p, copy, mine) catch { bgit.Refusal { code, message } => fail bgit.Refusal { code, message: "the server has it, but that was not noted here: $message" }, _ => ? }
-    let kept: Option<str> = .None
-    for line in std.text.from_utf8_lossy(bgit.wire.clean(words)).lines() { if line.starts_with(KEPT_WORDS) { kept = .Some(line[KEPT_WORDS.len()..line.len()].clone()) } }
-    Sent { version: mine, changed: true, kept }
+    out
 }
 
-priv fn ahead(mut store: git.object.Store, head: Option<git.Oid>, theirs: git.Oid, force: bool) -> bool needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let .Some(mine) = head else { return false }
-    if bgit.graph.reaches(mut store, mine, theirs)? { return true }
-    if !force && !bgit.graph.reaches(mut store, theirs, mine)? {
-        fail bgit.Refusal { code: "diverged", message: "this folder and the server both have new versions; run bgit send --force to put yours first, or bgit receive --force to take theirs. Either way the other is kept" }
-    }
-    false
+priv fn in_own_words(code: str, message: str) -> bgit.Refusal {
+    if code != "fatal" && code != "fatal1" && code != "error" { return bgit.Refusal { code: code.clone(), message: message.clone() } }
+    let first: str = message.trim().split("\n\n")[0].replace("\n", " ")
+    bgit.Refusal { code: "refused", message: first }
 }
 
-priv fn foreseen(p: bgit.work.Place, from: git.Repo, theirs: git.Oid, force: bool) -> Taken needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let store = git.object.Store.open(from)?
-    if ahead(mut store, p.head, theirs, force)? { return Taken { version: p.head ?? theirs, changed: false, ahead: true, kept: .None, changes: [] } }
-    Taken { version: theirs, changed: true, ahead: false, kept: .None, changes: bgit.work.preview(p, from, theirs)? }
+priv fn differs(repo: git.Repo, old: Option<git.Oid>, new: git.Oid) -> Vec<bgit.folder.Change> needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let store = git.object.Store.open(repo)?
+    bgit.folder.compare(bgit.folder.flatten(mut store, old)?, bgit.folder.flatten(mut store, .Some(new))?)
 }
 
-priv fn foresee(p: bgit.work.Place, url: str, theirs: git.Oid, force: bool) -> Taken needs { http.Client, std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
-    let store = git.object.Store.open(p.repo)?
-    if store.exists(theirs) && whole(p.repo, theirs) { return foreseen(p, p.repo, theirs, force)? }
-    let known: Vec<bgit.Id> = []
-    for r in bgit.upload.refs_of(p.repo)? { known.push(bgit.Id.of(r.oid)) }
-    let pack = sent_for(p.repo, p.head, url, theirs)?
-    let at = "${bgit.ledger.spare_room()}/bgit-look-${bgit.mark.leaf(p.repo.git_dir)}"
-    try { std.sys.Fs.create_dir_mode(at, 0o700)? } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "$at, where a dry run looks at what the server sent, cannot be made (${kind.message()})" } }
-    let made: Vec<bgit.ledger.Mark> = [bgit.ledger.mark(at, false)?]
-    defer bgit.ledger.undo(made)
-    bgit.house.lay(at, "[core]\n\trepositoryformatversion = 0\n\tbare = true\n", .None, mut made)?
-    bgit.house.written("$at/objects/info/alternates", "${std.text.join(bgit.vault.folders(p.repo.objects_dir())?, "\n")}\n", false, .None, mut made)?
-    let spare = git.open_bare(at)?
-    let _ = bgit.shelf.check(spare, pack)?
-    let draft = "$at/objects/pack/tmp_pack"
-    std.sys.Fs.write(draft, pack)?
-    made.push(bgit.ledger.mark(draft, false)?)
-    let had = bgit.guard.holding(spare.packs_dir())
-    defer bgit.guard.release(spare.packs_dir(), had)
-    let (_, stem) = bgit.fetch.land(spare, draft)?
-    for tail in ["pack", "rev", "idx"] { made.push(bgit.ledger.mark("$at/objects/pack/$stem.$tail", true)?) }
-    let v = bgit.vault.open(spare.objects_dir())?
-    defer bgit.vault.close(move v)
-    let _ = bgit.fetch.whole(v, p.repo.common_dir, [bgit.Id.of(theirs)], known)?
-    foreseen(p, spare, theirs, force)?
-}
-
-priv fn receive(dir: str, force: bool, dry: bool) -> Taken needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn receive(dir: str, force: bool, dry: bool) -> Taken needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let p = bgit.work.open(dir)?
-    let had = bgit.guard.holding(p.repo.packs_dir())
-    defer bgit.guard.release(p.repo.packs_dir(), had)
-    let copy = copied(p)?
-    let url = server(p.repo, false)?
-    let there = refs_at(url, bgit.upload.FETCH)?
-    let .Some(theirs) = there.find(p.ref_name()) else { fail bgit.Refusal { code: "not-found", message: "the server has no ${p.branch} yet; run bgit send first" } }
-    if p.head == .Some(theirs) {
-        if !dry { note_server(p, copy, theirs)? }
-        return Taken { version: theirs, changed: false, ahead: false, kept: .None, changes: [] }
+    let at = placed(p, "pull")?
+    bgit.work.quiet(p.repo)?
+    let settings = at.set.text.clone()
+    if bgit.remote.names(settings).len() == 0 { fail unset() }
+    let words: Vec<str> = ["-q", "--ff-only"]
+    if dry { words.push("--dry-run") }
+    let said = bgit.view.words.read("pull", words)?
+    let q = bgit.cli.fetch.order(settings, said, "", at.wide, false)?
+    q.careful = if force { 2 } else { 1 }
+    q.mute = true
+    q.same = p.branch.clone()
+    let went: Result<bgit.cli.pull.Moved, bgit.Refusal> = try { .Ok(bgit.cli.pull.brought(at, said, q, "receive", true)?) } catch {
+        bgit.Refusal { code, message } => .Err(if code == "fatal" && message.starts_with("couldn't find remote ref ") { empty(p.branch) } else { in_own_words(code, message) }),
+        _ => ?,
     }
-    if dry { return foresee(p, url, theirs, force)? }
-    bring(p.repo, p.head, url, theirs)?
-    let done = brought_in(dir, p, theirs, force)?
-    note_server(p, copy, theirs) catch { bgit.Refusal { code, message } => fail bgit.Refusal { code, message: "this folder has what the server has, but that was not noted: $message" }, _ => ? }
-    done
-}
-
-priv fn brought_in(dir: str, p: bgit.work.Place, theirs: git.Oid, force: bool) -> Taken needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let d = went?
+    let theirs = d.new.oid()
+    let same = Taken { version: theirs, changed: false, ahead: false, kept: .None, changes: [] }
+    match d.ended {
+        bgit.cli.pull.FAILED => fail bgit.Refusal { code: "conflict", message: "what the server has could not be noted here, so no file and no branch was changed; what stood in the way is above" },
+        bgit.cli.pull.NOTHING => fail empty(p.branch),
+        bgit.cli.pull.LEVEL => return same,
+        bgit.cli.pull.AHEAD => return Taken { version: p.head ?? theirs, ahead: true, ..same },
+        bgit.cli.pull.DONE => return Taken { changed: true, changes: differs(p.repo, p.head, theirs)?, ..same },
+        bgit.cli.pull.WOULD => return Taken { changed: true, changes: bgit.work.preview(p, p.repo, theirs)?, ..same },
+        _ => {},
+    }
+    if !force { fail bgit.Refusal { code: "diverged", message: "this folder and the server both have new versions; run bgit send --force to put yours first, which a bgit server follows by keeping theirs, or bgit receive --force to take theirs, which keeps yours here" } }
+    if dry { return Taken { changed: true, changes: bgit.work.preview(p, p.repo, theirs)?, ..same } }
     let held = bgit.refs.hold(p.repo)?
     defer std.sys.Fs.close_quiet(move held)
     let now = bgit.work.open(dir)?
-    if now.branch != p.branch { fail bgit.Refusal { code: "conflict", message: "the folder moved to ${now.branch} while bgit was working; nothing was changed, so try again" } }
-    let store = git.object.Store.open(now.repo)?
-    if ahead(mut store, now.head, theirs, force)? { return Taken { version: now.head ?? theirs, changed: false, ahead: true, kept: .None, changes: [] } }
-    let before = kept_here(now.repo)?
-    let changes = bgit.work.switch_to(now, held, theirs)?
+    if now.branch != p.branch || now.head != p.head { fail bgit.Refusal { code: "conflict", message: "the folder moved while bgit was working; nothing was changed, so try again" } }
+    let before = kept_here(p.repo)?
+    let moved = bgit.work.switch_to(now, held, theirs)?
     let kept: Option<str> = .None
-    for k in kept_here(now.repo)? { if !before.contains(k) { kept = .Some(k.clone()) } }
-    Taken { version: theirs, changed: true, ahead: false, kept, changes }
+    for k in kept_here(p.repo)? { if !before.contains(k) { kept = .Some(k.clone()) } }
+    Taken { version: theirs, changed: true, ahead: false, kept, changes: moved }
 }
 
-priv fn kept_here(repo: git.Repo) -> Vec<str> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+priv fn kept_here(repo: git.Repo) -> Vec<str> needs { std.sys.Fs } fails { bgit.Refusal } {
     let out: Vec<str> = []
     for r in bgit.upload.refs_of(repo)? { if r.name.starts_with(bgit.refs.KEPT) { out.push(r.name.clone()) } }
     out
 }
 
-priv fn locate(dir: str, name: str, dry: bool) -> git.Oid needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn asked_there(repo: git.Repo, prefixes: Vec<str>) -> (bgit.remote.Remote, bgit.fetch.Offer) needs { std.sys.Clock, bgit.mark.Mark, http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+    let settings = bgit.config.all(repo)
+    let m = bgit.cli.fetch.far(repo, settings, "")?
+    let way = bgit.cli.pipe.way(m.urls[0])?
+    bgit.cli.pipe.allowed(settings, way)?
+    let road = bgit.cli.pipe.open(way, bgit.cli.pipe.Hail { settings, service: "git-upload-pack", remote: m.name.clone(), cwd: if repo.root.is_empty() { repo.git_dir.clone() } else { repo.root.clone() } })?
+    let left = false
+    defer if left { let _ = bgit.cli.pipe.Road.done(move road) } else { bgit.cli.pipe.Road.shut_down(move road) }
+    let o = bgit.cli.deal.offered(mut road, prefixes, [], false, true)?
+    bgit.cli.deal.leave(mut road, o)
+    left = true
+    (m, o)
+}
+
+priv fn locate(dir: str, name: str, dry: bool) -> git.Oid needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let p = bgit.work.open(dir)?
     let store = git.object.Store.open(p.repo)?
     if bgit.work.find(p.repo, mut store, name)? is .Some(id) { return id }
-    let missing = bgit.Refusal { code: "not-found", message: "no version is called $name; see bgit versions and bgit kept" }
-    let .Some(url) = bgit.work.server_of(p.repo) else { fail missing }
-    reachable(bgit.config.all(p.repo), url, false)?
-    for r in refs_at(url, bgit.upload.FETCH)?.refs {
-        if r.name != name && !(name.len() >= 4 && r.oid.to_hex().starts_with(name)) { continue }
-        if dry { fail bgit.Refusal { code: "refused", message: "$name is on the server and not here yet, and a dry run brings nothing in; run git fetch origin ${r.name}, then ask for ${r.oid.short_hex(12)}" } }
-        bring(p.repo, p.head, url, r.oid)?
-        if r.name.starts_with(bgit.refs.KEPT) {
-            let held = bgit.refs.hold(p.repo)?
-            defer std.sys.Fs.close_quiet(move held)
-            if bgit.refs.read(p.repo, r.name)? is .None { bgit.refs.put(p.repo, held, r.name, .None, .Some(r.oid))? }
-        }
+    let missing = bgit.Refusal { code: "not-found", message: "no version is called $name; see bgit log and bgit kept" }
+    if bgit.remote.names(bgit.config.all(p.repo)).len() == 0 { fail missing }
+    let (m, o) = asked_there(p.repo, ["refs/"])?
+    for x in o.refs {
+        if x.0 != name && !(name.len() >= 4 && x.1.hex().starts_with(name)) { continue }
+        if dry { fail bgit.Refusal { code: "refused", message: "$name is on the server and not here yet, and a dry run brings nothing in; run git fetch origin ${x.0}, then ask for ${x.1.hex()[0..12]}" } }
+        let to = if x.0.starts_with(bgit.refs.KEPT) { ":${x.0}" } else { "" }
+        let q = bgit.cli.fetch.Order { about: "recover", specs: bgit.cli.fetch.specs(["${x.0}$to"], 0, false)?, tags: bgit.cli.fetch.NONE, tagged: true, quiet: true, note: false }
+        if bgit.cli.fetch.run_one(p.repo, m, q)?.code != 0 { fail bgit.Refusal { code: "failed", message: "$name could not be brought here" } }
         let fresh = git.object.Store.open(p.repo)?
-        let (to, kind) = bgit.graph.peel(mut fresh, r.oid)?
-        if kind is .Commit { return to }
+        let (end, kind) = bgit.graph.peel(mut fresh, x.1.oid())?
+        if kind is .Commit { return end }
     }
     fail missing
 }

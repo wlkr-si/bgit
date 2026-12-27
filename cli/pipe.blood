@@ -2,104 +2,965 @@ namespace bgit.cli.pipe
 
 pub enum Way { Ssh { host: str, port: str, path: str }, Web { url: str }, Local { path: str } }
 
-priv fn bad(message: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: message.clone() } }
-
-pub fn way(url: str) -> Way fails { bgit.Refusal } {
-    let raw: [u8] = url
-    for c in raw { if c < 32 || c == 127 { fail bad("that address has a character that does not belong in one") } }
-    if url.starts_with("https://") || url.starts_with("http://") { return .Web { url: if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() } } }
-    if url.starts_with("file://") { return .Local { path: url[7..url.len()].clone() } }
-    if url.starts_with("ssh://") {
-        let rest: str = url[6..url.len()].clone()
-        let cut = rest.find("/") ?? rest.len()
-        if cut == rest.len() { fail bad("that address has no path") }
-        let host: str = rest[0..cut].clone()
-        let port = ""
-        let colon = host.find(":") ?? host.len()
-        if colon < host.len() {
-            port = host[colon + 1..host.len()].clone()
-            host = host[0..colon].clone()
-        }
-        if host.is_empty() || host.starts_with("-") || host.ends_with("@") || host.contains("@-") || port.starts_with("-") { fail bad("that address is not safe to use") }
-        let path: str = rest[cut..rest.len()].clone()
-        if path.starts_with("/~") { path = path[1..path.len()].clone() }
-        return .Ssh { host, port, path }
-    }
-    if url.contains("://") { fail bgit.Refusal { code: "unsupported", message: "bgit knows http, https, ssh and folders, not ${url[0..(url.find("://") ?? 0)]}" } }
-    let colon = url.find(":") ?? url.len()
-    let slash = url.find("/") ?? url.len()
-    if colon < slash && url[colon..url.len()].starts_with("::") && !url.starts_with("[") { fail bgit.Refusal { code: "unsupported", message: "bgit does not run remote helpers such as ${url[0..colon]}::" } }
-    if colon < slash {
-        let host: str = url[0..colon].clone()
-        let path: str = url[colon + 1..url.len()].clone()
-        if host.starts_with("-") || path.starts_with("-") || path.is_empty() { fail bad("that address is not safe to use") }
-        return .Ssh { host, port: "", path }
-    }
-    .Local { path: url.clone() }
+pub struct Hail {
+    pub settings: str
+    pub service: str
+    pub program: str = ""
+    pub remote: str = ""
+    pub cwd: str = ""
+    pub family: str = ""
+    pub version: u8 = 2
+    pub url: str = ""
+    pub who: str = "fetch"
 }
 
-priv fn quoted(path: str) -> str { "'${path.replace("'", "'\\''")}'" }
-
-pub fn ssh(repo_ssh: str, host: str, port: str, service: str, path: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
-    let set = std.sys.Env.var("GIT_SSH_COMMAND") ?? repo_ssh
-    let what = "$service ${quoted(path)}"
-    let args: Vec<str> = []
-    if port != "" {
-        args.push("-p")
-        args.push(port.clone())
-    }
-    args.push(host.clone())
-    args.push(what)
-    let cmd = std.sys.command(if set.is_empty() { std.sys.Env.var("GIT_SSH") ?? "ssh" } else { "/bin/sh" })
-    if !set.is_empty() {
-        cmd.args.push("-c")
-        cmd.args.push("$set \"$@\"")
-        cmd.args.push("ssh")
-    }
-    for a in args { cmd.args.push(a.clone()) }
-    try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })? } catch {
-        std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "ssh could not start: ${kind.message()}" }
-    }
+pub linear struct Road {
+    priv tale: bgit.cli.trace.Tale
+    priv side: bool
+    priv packed: bool
+    priv kids: Vec<std.sys.IoChild>
+    priv bodies: Vec<http.BodyHandle>
+    priv waiting: Vec<u8>
+    priv ended: bool
+    priv secure: bool
+    priv base: str
+    priv hail: Hail
+    priv key: Option<bgit.cli.keys.Key>
+    priv user: str
+    priv pass: str
+    priv scratch: str
+    priv gate: str
+    pub web: bool
+    pub loud: bool
+    pub buf: std.bytes.Bytes
+    pub at: u64
+    pub paper: str
+    pub first: Vec<(bgit.Id, str)>
+    mark: u64
 }
 
-pub fn curl(args: [str]) -> std.sys.IoChild needs { std.sys.Process } fails { bgit.Refusal } {
-    let cmd = std.sys.command("curl")
-    for a in ["-sS", "--fail", "--globoff", "--proto", "=https,http", "--proto-redir", "=https,http", "--user-agent", "git/bgit-${bgit.VERSION}"] { cmd.args.push(a.clone()) }
-    for a in args { cmd.args.push(a.clone()) }
-    try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })? } catch {
-        std.sys.IoError { .. } => fail bgit.Refusal { code: "failed", message: "https needs curl, and curl could not start here" }
-    }
+@derive(Copy)
+pub enum Line {
+    Data { from: u64, to: u64 }
+    Flush
+    Delim
+    Final
+    End
 }
+
+pub const UNREAD: str = "Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists."
+
+pub fn secrets(text: str, url: str) needs { std.sys.Stdio } fails { bgit.Refusal } {
+    let how = std.text.lower(bgit.config.get(text, "transfer", "credentialsinurl") ?? "allow")
+    if how == "allow" || !url.contains("://") { return }
+    if how != "warn" && how != "die" { fail fatal("unrecognized value transfer.credentialsInUrl: '$how'") }
+    let from: u64 = (url.find("://") ?? 0) + 3
+    let end = url.find_from("/", from) ?? url.len()
+    let at = url.find_from("@", from) ?? url.len()
+    let colon = url.find_from(":", from) ?? url.len()
+    if at >= end || colon >= at { return }
+    let shown = "URL '${url[0..colon]}:<redacted>${url[at..url.len()]}' uses plaintext credentials"
+    if how == "die" { fail fatal(shown) }
+    std.sys.Stdio.eprintln("warning: $shown")
+}
+
+pub fn fatal(message: str) -> bgit.Refusal { bgit.Refusal { code: "fatal", message: message.clone() } }
+
+pub fn either(a: Option<str>, b: Option<str>) -> Option<str> { if a.is_some() { a.clone() } else { b.clone() } }
+
+priv fn no(message: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: message.clone() } }
 
 priv fn broke() -> bgit.Refusal { bgit.Refusal { code: "unreachable", message: "the connection to the server broke; nothing here changed" } }
 
-pub fn read_some(mut c: std.sys.IoChild, mut into: std.bytes.Bytes) -> u64 fails { bgit.Refusal } { try { c.read_stdout_some(mut into)? } catch { std.sys.IoError { .. } => fail broke() } }
-
-pub fn write_all(mut c: std.sys.IoChild, bytes: [u8]) fails { bgit.Refusal } { try { c.write_all(bytes)? } catch { std.sys.IoError { .. } => fail broke() } }
-
-pub fn finish(move c: std.sys.IoChild) needs { std.sys.Process } fails { bgit.Refusal } {
-    let exit = try { std.sys.IoChild.close_exit(move c)? } catch { std.sys.IoError { .. } => fail broke() }
-    if !(exit is .Code { code: 0 }) { fail bgit.Refusal { code: "unreachable", message: "the server did not give what was asked for; its own words are above" } }
+priv fn decoded(text: str) -> str {
+    if !text.contains("%") { return text.clone() }
+    let d: [u8] = text
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '%' && i + 2 < d.len() && std.enc.hex_nibble(d[i + 1]) is .Some(a) && std.enc.hex_nibble(d[i + 2]) is .Some(b) {
+            let c = a * 16 + b
+            if c != 0 {
+                out.push(c)
+                i += 3
+                continue
+            }
+        }
+        out.push(d[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
 }
 
-pub fn advert(mut c: std.sys.IoChild) -> Vec<u8> fails { bgit.Refusal } {
-    let all: Vec<u8> = []
-    let some = std.bytes.Bytes.new()
-    let at: u64 = 0
-    while true {
-        while at + 4 <= all.len() {
-            let size: u64 = 0
-            for i in 0u64..4u64 {
-                let .Some(d) = std.enc.hex_nibble(all[at + i]) else { fail bgit.Refusal { code: "failed", message: "the server's answer is not Git" } }
-                size = (size << 4) | d.to_u64()
-            }
-            if size == 0 { return all }
-            if at + size > all.len() { break }
-            at += std.num.max(size, 4)
-        }
-        some.clear()
-        if read_some(mut c, mut some)? == 0 { fail bgit.Refusal { code: "unreachable", message: "the server did not answer with a repository" } }
-        all.push_bytes(some.view_of())
+priv fn safe(host: str, port: str, path: str) fails { bgit.Refusal } {
+    if host.starts_with("-") { fail fatal("strange hostname '$host' blocked") }
+    if port.starts_with("-") { fail fatal("strange port '$port' blocked") }
+    if path.starts_with("-") { fail fatal("strange pathname '$path' blocked") }
+}
+
+priv fn split_host(given: str) -> (str, str) {
+    let whole = given.clone()
+    if whole.starts_with("[") && whole.contains("@") && whole.contains("]") {
+        let shut = whole.find("]") ?? 0
+        let at = whole.find("@") ?? 0
+        if at < shut { whole = "${whole[1..at + 1]}[${whole[at + 1..whole.len()]}" }
     }
-    all
+    let at = whole.find("@") ?? whole.len()
+    let lead: str = if at < whole.len() { whole[0..at + 1].clone() } else { "" }
+    let rest: str = whole[lead.len()..whole.len()].clone()
+    if rest.starts_with("[") {
+        let shut = rest.find("]") ?? rest.len()
+        if shut < rest.len() {
+            let inner: str = rest[1..shut].clone()
+            let after: str = rest[shut + 1..rest.len()].clone()
+            if after.starts_with(":") { return ("$lead$inner", after[1..after.len()].clone()) }
+            if after.is_empty() {
+                let many = inner.split(":").len()
+                if many == 2 {
+                    let cut = inner.find(":") ?? 0
+                    return ("$lead${inner[0..cut]}", inner[cut + 1..inner.len()].clone())
+                }
+                return ("$lead$inner", "")
+            }
+        }
+    }
+    let colon = rest.find(":") ?? rest.len()
+    if colon < rest.len() && rest.split(":").len() == 2 {
+        let port: str = rest[colon + 1..rest.len()].clone()
+        let b: [u8] = port
+        if b.all({ c => c >= '0' && c <= '9' }) { return ("$lead${rest[0..colon]}", port) }
+    }
+    ("$lead$rest", "")
+}
+
+pub fn way(url: str) -> Way fails { bgit.Refusal } {
+    let raw: [u8] = url
+    for c in raw { if c < 32 || c == 127 { fail bgit.Refusal { code: "usage", message: "that address has a character that does not belong in one" } } }
+    if url.starts_with("https://") || url.starts_with("http://") { return .Web { url: if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() } } }
+    if url.starts_with("file://") { return .Local { path: decoded(url[7..url.len()].clone()) } }
+    for scheme in ["ssh://", "git+ssh://", "ssh+git://"] {
+        if !url.starts_with(scheme) { continue }
+        let rest = decoded(url[scheme.len()..url.len()].clone())
+        let shut = if rest.contains("[") { rest.find("]") ?? 0 } else { 0 }
+        let cut = rest.find_from("/", shut) ?? rest.len()
+        if cut == rest.len() { fail fatal("no path specified; see 'git help pull' for valid url syntax") }
+        let (host, port) = split_host(rest[0..cut].clone())
+        let path: str = rest[cut..rest.len()].clone()
+        if path.starts_with("/~") { path = path[1..path.len()].clone() }
+        safe(host, port, path)?
+        if host.is_empty() { fail fatal("no path specified; see 'git help pull' for valid url syntax") }
+        return .Ssh { host, port, path }
+    }
+    if url.contains("://") && (url.find("://") ?? 0) < (url.find("/") ?? 0) { fail no("bgit knows http, https, ssh and folders, not ${url[0..(url.find("://") ?? 0)]}") }
+    let shut: u64 = 0
+    let open = url.find("[") ?? url.len()
+    if open == 0 || (open < url.len() && url.byte(open - 1) == '@') { shut = url.find("]") ?? 0 }
+    let colon = url.find_from(":", shut) ?? url.len()
+    let slash = url.find("/") ?? url.len()
+    if colon < url.len() && colon < slash {
+        if url[colon..url.len()].starts_with("::") && shut == 0 { fail no("bgit does not run remote helpers such as ${url[0..colon]}::") }
+        let (host, port) = split_host(url[0..colon].clone())
+        let path: str = url[colon + 1..url.len()].clone()
+        if path.starts_with("/~") { path = path[1..path.len()].clone() }
+        safe(host, port, path)?
+        return .Ssh { host, port, path }
+    }
+    safe("", "", url)?
+    .Local { path: url.clone() }
+}
+
+priv fn quoted(path: str) -> str { "'${path.replace("'", "'\\''").replace("!", "'\\!'")}'" }
+
+priv const OURS: [str; 17] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR", "GIT_INTERNAL_SUPER_PREFIX", "GIT_PROTOCOL",
+]
+
+priv const HOMES: str = "/usr/lib/git-core:/usr/libexec/git-core:/usr/local/libexec/git-core:/opt/homebrew/opt/git/libexec/git-core:/Library/Developer/CommandLineTools/usr/libexec/git-core"
+
+pub fn beside() -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("GIT_EXEC_PATH") ?? ""
+    "PATH=${if own.is_empty() { "" } else { "$own:" }}${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}:$HOMES"
+}
+
+priv fn started(h: Hail, words: Vec<str>, silent: bool) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
+    let cmd = std.sys.command("/usr/bin/env")
+    for name in OURS {
+        cmd.args.push("-u")
+        cmd.args.push(name.clone())
+    }
+    cmd.args.push(beside())
+    if h.version > 0 { cmd.args.push("GIT_PROTOCOL=version=${h.version}") }
+    for w in words { cmd.args.push(w.clone()) }
+    if !h.cwd.is_empty() { cmd.cwd = h.cwd.clone() }
+    let how = std.sys.SpawnOptions { stdin: if silent { std.sys.StdinMode.Null } else { std.sys.StdinMode.Pipe }, stdout: if silent { std.sys.Stream.Null } else { std.sys.Stream.Capture }, stderr: if silent { std.sys.Stream.Null } else { std.sys.Stream.Inherit }, own_group: false, reset_sigpipe: true }
+    try { std.sys.spawn_io(cmd, how)? } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "${words[0]} could not start: ${kind.message()}" } }
+}
+
+priv fn base_name(word: str) -> str {
+    let parts = word.split("/")
+    let last = std.text.lower(parts[parts.len() - 1])
+    if last.ends_with(".exe") { last[0..last.len() - 4].clone() } else { last }
+}
+
+priv fn first_word(line: str) -> str {
+    let trimmed: str = line.trim().clone()
+    if trimmed.starts_with("'") || trimmed.starts_with("\"") {
+        let end = trimmed.find_from(trimmed[0..1], 1) ?? trimmed.len()
+        return trimmed[1..end].clone()
+    }
+    trimmed.split(" ")[0].clone()
+}
+
+priv fn dressed(kind: str, h: Hail, host: str, port: str) -> Vec<str> fails { bgit.Refusal } {
+    let out: Vec<str> = []
+    if kind == "ssh" && h.version > 0 {
+        out.push("-o")
+        out.push("SendEnv=GIT_PROTOCOL")
+    }
+    if kind == "tortoiseplink" { out.push("-batch") }
+    if !h.family.is_empty() {
+        if kind == "simple" { fail fatal("ssh variant 'simple' does not support ${h.family}") }
+        out.push(h.family.clone())
+    }
+    if !port.is_empty() {
+        if kind == "simple" { fail fatal("ssh variant 'simple' does not support setting port") }
+        out.push(if kind == "ssh" { "-p" } else { "-P" })
+        out.push(port.clone())
+    }
+    out.push(host.clone())
+    out
+}
+
+priv fn by_ssh(h: Hail, host: str, port: str, what: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
+    let line = std.sys.Env.var("GIT_SSH_COMMAND") ?? bgit.config.get(h.settings, "core", "sshcommand") ?? ""
+    let program = if line.is_empty() { std.sys.Env.var("GIT_SSH") ?? "ssh" } else { "" }
+    let start: Vec<str> = if line.is_empty() { [program.clone()] } else { ["/bin/sh", "-c", "$line \"$$@\"", line.clone()] }
+    let kind = std.text.lower(std.sys.Env.var("GIT_SSH_VARIANT") ?? bgit.config.get(h.settings, "ssh", "variant") ?? "auto")
+    if !["ssh", "simple", "plink", "putty", "tortoiseplink"].any({ k => k == kind }) {
+        let name = base_name(if line.is_empty() { program.clone() } else { first_word(line) })
+        if name == "ssh" || name == "plink" || name == "tortoiseplink" { kind = name } else {
+            let words = start.clone()
+            words.push("-G")
+            for w in dressed("ssh", h, host, port)? { words.push(w.clone()) }
+            let asked = started(h, words, true)?
+            let exit = std.sys.IoChild.wait(move asked) catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+            kind = if exit is .Code { code: 0 } { "ssh" } else { "simple" }
+        }
+    }
+    for w in dressed(kind, h, host, port)? { start.push(w.clone()) }
+    start.push(what.clone())
+    let calm = Hail { version: if kind == "ssh" { h.version } else { 0 }, cwd: h.cwd.clone(), settings: "", service: "" }
+    started(calm, start, false)?
+}
+
+pub fn myself() -> str needs { std.sys.Process } fails { bgit.Refusal } { try { std.sys.Process.self_path()? } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "bgit cannot find itself (${kind.message()})" } } }
+
+priv const TITLES: [str; 2] = ["# v2 git bundle\n", "# v3 git bundle\n"]
+
+pub fn paper(url: str) -> bool needs { std.sys.Fs } {
+    if url.is_empty() || url.contains("://") { return false }
+    try {
+        if !(std.sys.Fs.stat(url)?.kind is .File) { return false }
+        let fd = std.sys.Fs.open(url, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, 16, mut head)?
+        TITLES.any({ one => head.len() >= one.len() && head.view_range(0, one.len()).eq(one) })
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn Road.leafed(mut r: Road) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    let some = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(r.paper, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, r.mark, 1_048_576, mut some)?
+    } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "${r.paper} cannot be read: ${kind.message()}" } }
+    r.mark += some.len()
+    r.buf.push_bytes(some.view_of())
+    if some.len() == 0 { r.ended = true }
+    some.len() > 0
+}
+
+priv fn Road.titled(mut r: Road) -> bgit.fetch.Offer needs { std.sys.Fs } fails { bgit.Refusal } {
+    let o = bgit.fetch.Offer.new()
+    let rows: Vec<(str, bgit.Id)> = []
+    let title = true
+    loop {
+        let end = std.bytes.find_byte(r.buf.view_of(), r.at, r.buf.len(), '\n')
+        if end >= r.buf.len() {
+            let from = r.at
+            if !r.leafed()? { fail fatal("${r.paper} ends in the middle of its list") }
+            r.at = from
+            continue
+        }
+        let line = std.text.from_utf8_lossy(r.buf.view_range(r.at, end))
+        r.at = end + 1
+        if title {
+            title = false
+            continue
+        }
+        if line.is_empty() { break }
+        if line.starts_with("@") {
+            if line == "@object-format=sha1" { continue }
+            fail bgit.Refusal { code: "unsupported", message: "${r.paper} asks for '${line[1..line.len()]}', which bgit does not read; use git for this one" }
+        }
+        let from = if line.starts_with("-") { 1u64 } else { 0u64 }
+        let .Some(id) = bgit.Id.from_hex(line[from..std.num.min(from + 40, line.len())]) else { fail fatal("unrecognized header: $line") }
+        let rest: str = if line.len() > from + 41 { line[from + 41..line.len()].clone() } else { "" }
+        if from == 1 { r.first.push((id, rest)) } else { rows.push((rest, id)) }
+    }
+    while rows.try_pop() is .Some(one) { if one.0 == "HEAD" || bgit.wire.ref_name(one.0) { o.keep(one.0, one.1)? } }
+    o
+}
+
+pub fn open(road: Way, h: Hail) -> Road needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
+    let program = if h.program.is_empty() { h.service.clone() } else { h.program.clone() }
+    let r = Road { tale: bgit.cli.trace.tale(h.who), side: false, packed: false, kids: [], bodies: Vec.new_linear(), waiting: [], ended: false, secure: false, base: "", hail: h.clone(), key: .None, user: "", pass: "", scratch: "", gate: "", web: false, loud: false, buf: std.bytes.Bytes.new(), at: 0, paper: "", mark: 0, first: [] }
+    errdefer Road.shut_down(move r)
+    match road {
+        .Local { path } => {
+            if h.service == "git-upload-pack" && paper(h.url) {
+                r.paper = path.clone()
+                return move r
+            }
+            let what = "$program ${quoted(path)}"
+            let words: Vec<str> = if h.program.is_empty() { [myself()?, h.service[4..h.service.len()].clone(), path.clone()] } else { ["/bin/sh", "-c", what.clone(), what] }
+            r.kids.push(started(h, words, false)?)
+        },
+        .Ssh { host, port, path } => r.kids.push(by_ssh(h, host, port, "$program ${quoted(path)}")?),
+        .Web { url: given } => {
+            let url = given.clone()
+            r.web = true
+            let lead = (url.find("://") ?? 0) + 3
+            let end = url.find_from("/", lead) ?? url.len()
+            let whole: str = url[lead..end].clone()
+            let at = whole.len()
+            for i in 0..whole.len() { if whole.byte(i) == '@' { at = i } }
+            if at < whole.len() {
+                let who: str = whole[0..at].clone()
+                let colon = who.find(":") ?? who.len()
+                r.user = decoded(who[0..colon].clone())
+                if colon < who.len() { r.pass = decoded(who[colon + 1..who.len()].clone()) }
+                url = "${url[0..lead]}${url[lead + at + 1..url.len()]}"
+            }
+            r.base = url.clone()
+            if r.pass.is_empty() && r.user.is_empty() { r.key = bgit.cli.keys.kept(url) }
+            settled(h.settings, url)?
+            r.secure = curled(h, url)
+        },
+    }
+    move r
+}
+
+pub fn Road.shut_down(move r: Road) needs { std.sys.Process, std.sys.Fs, bgit.mark.Mark, http.Client } {
+    r.tidy()
+    let Road { kids, bodies, .. } = move r
+    for c in move kids {
+        c.close_stdin()
+        let _ = try c.wait_within(1_000_000_000)
+        std.sys.IoChild.abort(move c)
+    }
+    bodies.drain_with { move b => http.BodyHandle.close_quiet(move b) }
+}
+
+priv struct Spot {
+    scheme: str
+    user: str
+    host: str
+    port: str
+    path: str
+}
+
+priv fn spot(url: str) -> Spot {
+    let cut = url.find("://") ?? 0
+    let scheme = std.text.lower(url[0..cut])
+    let from = if cut > 0 { cut + 3 } else { 0 }
+    let end = url.find_from("/", from) ?? url.len()
+    let whole: str = url[from..end].clone()
+    let at = whole.find("@") ?? whole.len()
+    let user: str = if at < whole.len() { whole[0..at].clone() } else { "" }
+    if user.contains(":") { user = user[0..user.find(":") ?? 0].clone() }
+    let (host, port) = split_host(if at < whole.len() { whole[at + 1..whole.len()].clone() } else { whole })
+    let path: str = url[end..url.len()].clone()
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    Spot { user: decoded(user), host: std.text.lower(host), port: if port.is_empty() { if scheme == "https" { "443" } else { "80" } } else { port }, scheme, path }
+}
+
+priv fn fits(rule: str, at: Spot) -> u64 {
+    if !rule.contains("://") { return 0 }
+    let r = spot(rule)
+    if r.scheme != at.scheme || r.port != at.port || (!r.user.is_empty() && r.user != at.user) { return 0 }
+    let a = r.host.split(".")
+    let b = at.host.split(".")
+    if a.len() != b.len() { return 0 }
+    for i in 0..a.len() { if a[i] != "*" && a[i] != b[i] { return 0 } }
+    if !(at.path == r.path || at.path.starts_with("${r.path}/")) { return 0 }
+    1 + r.host.len() * 1_000_000 + r.path.len() * 4 + (if r.user.is_empty() { 0u64 } else { 1u64 })
+}
+
+pub fn settled(settings: str, url: str) needs { std.sys.Env } fails { bgit.Refusal } { bgit.settings.over_http(lines_for(settings, url))? }
+
+priv fn lines_for(settings: str, url: str) -> Vec<bgit.config.Line> {
+    let out: Vec<bgit.config.Line> = []
+    let at = spot(url)
+    for l in bgit.config.entries(settings) { if l.section == "http" || (l.section.starts_with("http.") && fits(l.section[5..l.section.len()], at) > 0) { out.push(bgit.config.Line { section: "http", ..l.clone() }) } }
+    out
+}
+
+pub fn webs(settings: str, url: str, key: str) -> Vec<str> { matching(settings, "http", url, key) }
+
+pub fn matching(settings: str, section: str, url: str, key: str) -> Vec<str> {
+    let at = spot(url)
+    let lead = "$section."
+    let out: Vec<str> = []
+    let best: u64 = 0
+    for l in bgit.config.entries(settings) {
+        if l.key != key { continue }
+        let how: u64 = 0
+        if l.section.starts_with(lead) {
+            how = fits(l.section[lead.len()..l.section.len()], at)
+            if how == 0 { continue }
+        } else if l.section != section { continue }
+        if how < best { continue }
+        best = how
+        out.push(if l.bare { "true" } else { l.value.clone() })
+    }
+    out
+}
+
+pub fn web(settings: str, url: str, key: str) -> Option<str> {
+    let all = webs(settings, url, key)
+    if all.len() == 0 { .None } else { .Some(all[all.len() - 1].clone()) }
+}
+
+priv fn said(name: str) -> bool needs { std.sys.Env } { !(std.sys.Env.var(name) ?? "").is_empty() }
+
+priv const FANCY: [str; 14] = ["lowspeedlimit", "lowspeedtime", "proxy", "sslverify", "sslcainfo", "sslcapath", "sslcert", "sslkey", "pinnedpubkey", "cookiefile", "savecookies", "curloptresolve", "version", "useragent"]
+
+priv fn curled(h: Hail, url: str) -> bool needs { std.sys.Env } {
+    if url.starts_with("https://") { return true }
+    if !h.remote.is_empty() && bgit.config.get(h.settings, "remote.${h.remote}", "proxy").is_some() { return true }
+    if FANCY.any({ key => web(h.settings, url, key).is_some() }) { return true }
+    ["http_proxy", "all_proxy", "ALL_PROXY", "GIT_HTTP_LOW_SPEED_LIMIT"].any({ name => said(name) })
+}
+
+priv fn headers(h: Hail, url: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in webs(h.settings, url, "extraheader") { if one.is_empty() { out.clear() } else { out.push(one.clone()) } }
+    out
+}
+
+priv fn through(h: Hail, url: str) -> Option<str> {
+    let own: Option<str> = if h.remote.is_empty() { .None } else { bgit.config.get(h.settings, "remote.${h.remote}", "proxy") }
+    if own.is_some() { own } else { web(h.settings, url, "proxy") }
+}
+
+priv fn quote(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+priv fn Road.secrets(mut r: Road, url: str) -> str needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
+    let out = if r.key is .Some(k) { "user = ${quote("${k.user}:${k.pass}")}\n" } else { "" }
+    for one in headers(r.hail, url) { out.push("header = ${quote(one)}\n") }
+    let .Some(gate) = through(r.hail, url) else { return out }
+    let at = gate.len()
+    for i in 0..gate.len() { if gate.byte(i) == '@' { at = i } }
+    if at == gate.len() { return out }
+    let lead = if gate.contains("://") { (gate.find("://") ?? 0) + 3 } else { 0 }
+    let who: str = gate[lead..at].clone()
+    let colon = who.find(":") ?? who.len()
+    let bare = "${gate[0..lead]}${gate[at + 1..gate.len()]}"
+    if r.gate.is_empty() {
+        let user = decoded(who[0..colon].clone())
+        if colon < who.len() { r.gate = "$user:${decoded(who[colon + 1..who.len()].clone())}" } else {
+            let .Some(k) = bgit.cli.keys.get(r.hail.settings, if lead == 0 { "http://$bare" } else { bare }, user)? else { fail no("the proxy asks for a password, and no credential helper here has one; bgit never asks at the terminal, so use git for this one") }
+            r.gate = "${k.user}:${k.pass}"
+        }
+    }
+    "${out}proxy = ${quote(bare)}\nproxy-user = ${quote(r.gate)}\n"
+}
+
+priv fn curl_words(h: Hail, url: str) -> Vec<str> needs { std.sys.Env } fails { bgit.Refusal } {
+    let out: Vec<str> = ["curl", "-q", "-sS", "--globoff", "--proto", "=https,http", "--proto-redir", "=https,http", "--compressed"]
+    let gate = through(h, url)
+    let how = std.text.lower(web(h.settings, url, "proxyauthmethod") ?? "anyauth")
+    if gate is .Some(one) && one.contains("@") { out.push(if ["basic", "digest", "negotiate", "ntlm"].any({ w => w == how }) { "--proxy-$how" } else { "--proxy-anyauth" }) }
+    let pairs: Vec<(str, Option<str>)> = [
+        ("--proxy", if gate is .Some(one) && one.contains("@") { .None } else { gate }),
+        ("--cacert", either(std.sys.Env.var("GIT_SSL_CAINFO"), web(h.settings, url, "sslcainfo"))),
+        ("--capath", either(std.sys.Env.var("GIT_SSL_CAPATH"), web(h.settings, url, "sslcapath"))),
+        ("--cert", either(std.sys.Env.var("GIT_SSL_CERT"), web(h.settings, url, "sslcert"))),
+        ("--key", either(std.sys.Env.var("GIT_SSL_KEY"), web(h.settings, url, "sslkey"))),
+        ("--pinnedpubkey", web(h.settings, url, "pinnedpubkey")),
+        ("--cookie", web(h.settings, url, "cookiefile")),
+        ("--user-agent", .Some(std.sys.Env.var("GIT_HTTP_USER_AGENT") ?? web(h.settings, url, "useragent") ?? "git/bgit-${bgit.VERSION}")),
+    ]
+    for one in pairs {
+        if one.1 is .Some(v) {
+            if v.is_empty() && one.0 != "--proxy" { continue }
+            if url.starts_with("http://") && (one.0 == "--cacert" || one.0 == "--capath" || one.0 == "--cert" || one.0 == "--key") { continue }
+            out.push(one.0.clone())
+            out.push(v.clone())
+        }
+    }
+    let slow = either(std.sys.Env.var("GIT_HTTP_LOW_SPEED_LIMIT"), web(h.settings, url, "lowspeedlimit")) ?? "0"
+    let long = either(std.sys.Env.var("GIT_HTTP_LOW_SPEED_TIME"), web(h.settings, url, "lowspeedtime")) ?? "0"
+    if bgit.count(slow, 0) > 0 && bgit.count(long, 0) > 0 { for w in ["--speed-limit", slow.clone(), "--speed-time", long.clone()] { out.push(w.clone()) } }
+    if bgit.config.truth(web(h.settings, url, "sslverify") ?? "true") == .Some(false) || said("GIT_SSL_NO_VERIFY") { out.push("--insecure") }
+    match web(h.settings, url, "version") ?? "" {
+        "HTTP/1.1" => out.push("--http1.1"),
+        "HTTP/2" => out.push("--http2"),
+        _ => {},
+    }
+    for one in webs(h.settings, url, "curloptresolve") {
+        out.push("--resolve")
+        out.push(one.clone())
+    }
+    if !h.family.is_empty() { out.push(h.family.clone()) }
+    if h.version > 0 {
+        out.push("-H")
+        out.push("Git-Protocol: version=${h.version}")
+    }
+    out
+}
+
+priv fn Road.spoken(r: Road) -> str { if r.key is .Some(k) { std.enc.base64_str(std.bytes.of_str("${k.user}:${k.pass}"), .Standard) } else { "" } }
+
+priv fn request(h: Hail, url: str, post: bool, key: str) -> http.ClientRequest needs { std.sys.Env } fails { bgit.Refusal } {
+    try {
+        let q = if post { http.ClientRequest.post(url) } else { http.ClientRequest.get(url) }
+        q = (move q).with_header("User-Agent", std.sys.Env.var("GIT_HTTP_USER_AGENT") ?? "git/bgit-${bgit.VERSION}")?.with_header("Pragma", "no-cache")?
+        if !key.is_empty() { q = (move q).with_header("Authorization", "Basic $key")? }
+        if h.version > 0 { q = (move q).with_header("Git-Protocol", "version=${h.version}")? }
+        for one in headers(h, url) {
+            let cut = one.find(":") ?? one.len()
+            let name: str = one[0..cut].clone()
+            let value: str = if cut < one.len() { one[cut + 1..one.len()].trim().clone() } else { "" }
+            if cut < one.len() { q = (move q).with_added_header(name, value)? }
+        }
+        (move q).with_timeout(http.ClientTimeout { connect_ms: 60_000, headers_ms: 21_600_000, total_ms: 86_400_000, idle_ms: 3_600_000 }).with_max_response_bytes(std.u64.MAX)
+    } catch { _ => fail bgit.Refusal { code: "failed", message: "the request could not be made" } }
+}
+
+priv struct Reply {
+    status: u64
+    kind: str
+    to: str
+}
+
+priv fn away(url: str, e: http.ClientError) -> bgit.Refusal {
+    let why = http.ClientError.describe(e)
+    bgit.Refusal { code: "unreachable", message: "unable to access '$url': $why" }
+}
+
+priv fn Road.ask(mut r: Road, move q: http.ClientRequest) -> Reply needs { http.Client } fails { bgit.Refusal } {
+    let url = q.url.clone()
+    let got = http.Client.open(q) catch { e => fail away(url, e) }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move got)
+    r.bodies.push_linear(move body)
+    r.ended = false
+    Reply { status: status.to_u64(), kind: headers.get("content-type") ?? "", to: headers.get("location") ?? "" }
+}
+
+priv fn Road.close_body(mut r: Road) needs { http.Client } { while (try r.bodies.pop_linear()) is .Ok(b) { http.BodyHandle.close_quiet(move b) } }
+
+priv fn Road.fetched(mut r: Road, url: str) -> Reply needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
+    let words = curl_words(r.hail, url)?
+    for w in ["--location", "--max-redirs", "20", "--write-out", "\n%{http_code} %{num_redirects} %{url_effective} %{content_type}", url.clone()] { words.push(w.clone()) }
+    let secrets = r.secrets(url)?
+    if !secrets.is_empty() { for w in ["-K", "-"] { words.push(w.clone()) } }
+    let c = started(Hail { service: "", settings: "", version: 0 }, words, false)?
+    let _ = try c.write_all(secrets)
+    c.close_stdin()
+    let all = std.bytes.Bytes.new()
+    let read: Result<(), std.sys.IoError> = try { while c.read_stdout_some(mut all)? > 0 {} }
+    let _ = read
+    let exit = std.sys.IoChild.close_exit(move c) catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    if !(exit is .Code { code: 0 }) { fail bgit.Refusal { code: "unreachable", message: "unable to access '$url'; what curl said is above" } }
+    let cut = all.len()
+    while cut > 0 && all.byte(cut - 1) != '\n' { cut -= 1 }
+    let tail: str = std.text.from_utf8_lossy(all.view_range(cut, all.len()))
+    let words_back = tail.split(" ")
+    if cut == 0 || words_back.len() < 3 { fail bgit.Refusal { code: "unreachable", message: "unable to access '$url'" } }
+    all.truncate(cut - 1)
+    r.buf = move all
+    r.at = 0
+    r.ended = true
+    Reply { status: bgit.count(words_back[0], 0), kind: std.text.join(words_back.slice(3, words_back.len()), " "), to: if words_back[1] == "0" { "" } else { words_back[2].clone() } }
+}
+
+priv fn joined(from: str, to: str) -> str {
+    if to.contains("://") { return to.clone() }
+    let lead = (from.find("://") ?? 0) + 3
+    let end = from.find_from("/", lead) ?? from.len()
+    if to.starts_with("/") { return "${from[0..end]}$to" }
+    let last = from.len()
+    while last > end && from.byte(last - 1) != '/' { last -= 1 }
+    "${from[0..last]}$to"
+}
+
+priv fn Road.unlock(mut r: Road) -> bool needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
+    if r.key is .Some(old) {
+        if old.filed {
+            r.key = bgit.cli.keys.get(r.hail.settings, r.base, r.user)?
+            return r.key.is_some()
+        }
+        if old.found { bgit.cli.keys.settle(r.hail.settings, r.base, old, false) }
+        return false
+    }
+    r.key = if !r.pass.is_empty() { .Some(bgit.cli.keys.Key { user: r.user.clone(), pass: r.pass.clone(), found: false }) } else { bgit.cli.keys.get(r.hail.settings, r.base, r.user)? }
+    if r.key.is_none() { fail no("the server at ${bgit.remote.plain_url(r.base)} asks for a name and a password, and no credential helper here has one; bgit never asks at the terminal, so use git for this one") }
+    true
+}
+
+priv fn Road.first(mut r: Road) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
+    r.opened()?
+    if r.key is .Some(k) { if k.found { bgit.cli.keys.settle(r.hail.settings, r.base, k, true) } }
+}
+
+priv fn told(kind: str, raw: [u8]) -> Vec<u8> {
+    let set = ""
+    for one in kind.split(";") {
+        let part = std.text.lower(one.trim())
+        if part.starts_with("charset") {
+            let at = part.find("=") ?? continue
+            if part[7..at].trim().is_empty() { set = part[at + 1..part.len()].trim().replace("\"", "") }
+        }
+    }
+    if set == "utf-16" || set == "utf-16le" || set == "utf-16be" {
+        let big = set != "utf-16le"
+        let i: u64 = 0
+        if raw.len() > 1 && set == "utf-16" && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF)) {
+            big = raw[0] == 0xFE
+            i = 2
+        }
+        let units: Vec<u32> = []
+        while i + 1 < raw.len() {
+            units.push(if big { (raw[i].to_u32() << 8) | raw[i + 1].to_u32() } else { (raw[i + 1].to_u32() << 8) | raw[i].to_u32() })
+            i += 2
+        }
+        let out = ""
+        let k: u64 = 0
+        while k < units.len() {
+            let c = units[k]
+            k += 1
+            if c >= 0xD800 && c < 0xDC00 && k < units.len() && units[k] >= 0xDC00 && units[k] < 0xE000 {
+                c = 0x10000 + ((c - 0xD800) << 10) + (units[k] - 0xDC00)
+                k += 1
+            }
+            if c >= 0xD800 && c < 0xE000 { c = 0xFFFD }
+            std.text.push_scalar(mut out, c)
+        }
+        let done: Vec<u8> = []
+        done.push_str(out)
+        return done
+    }
+    let near = bgit.pretty.charset(std.bytes.of_str(set))
+    if near > 0 { bgit.pretty.from_latin(raw, near) } else { raw.to_vec() }
+}
+
+priv fn Road.grumble(mut r: Road, kind: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, bgit.mark.Mark, http.Client } {
+    if !kind.starts_with("text/plain") { return }
+    while r.buf.len() < 65_536 {
+        let more: Option<bool> = try r.more()
+        if more != .Some(true) { break }
+    }
+    let text = std.text.from_utf8_lossy(bgit.wire.clean(told(kind, r.buf.view_of())))
+    for line in text.trim().lines() { std.sys.Stdio.eprintln("remote: $line") }
+}
+
+priv fn Road.opened(mut r: Road) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
+    if bgit.config.truth(std.sys.Env.var("GIT_SMART_HTTP") ?? "1") == .Some(false) { fail no("GIT_SMART_HTTP is off, and bgit does not read a server's files the old way; use git for this one") }
+    let tail = "/info/refs?service=${r.hail.service}"
+    let shown = bgit.remote.plain_url(r.base)
+    let follow = std.text.lower(web(r.hail.settings, r.base, "followredirects") ?? "initial")
+    let stays = bgit.config.truth(follow) == .Some(false)
+    let url = "${r.base}$tail"
+    let got = Reply { status: 0, kind: "", to: "" }
+    let moved = false
+    if r.secure {
+        got = r.fetched(url)?
+        moved = !got.to.is_empty()
+        if moved { url = got.to.clone() }
+    } else {
+        for _ in 0u64..21u64 {
+            got = r.ask(request(r.hail, url, false, r.spoken())?)?
+            if ![301u64, 302, 303, 307, 308].any({ n => n == got.status }) || got.to.is_empty() || stays { break }
+            r.close_body()
+            url = joined(url, got.to)
+            moved = true
+            if !url.starts_with("http://") {
+                r.secure = true
+                got = r.fetched(url)?
+                if !got.to.is_empty() { url = got.to.clone() }
+                break
+            }
+        }
+    }
+    if moved && stays { fail fatal("unable to access '$shown/': the server sent this to another address, and http.followRedirects is off") }
+    if moved && (got.status == 200 || got.status == 401) {
+        if !url.ends_with(tail) { fail fatal("unable to update url base from redirection:\n  asked for: ${r.base}$tail\n   redirect: ${bgit.remote.plain_url(url)}") }
+        r.base = url[0..url.len() - tail.len()].clone()
+        reached(r.hail.settings, .Web { url: r.base.clone() }, false)?
+        std.sys.Stdio.eprintln(std.text.from_utf8_lossy(bgit.wire.clean("warning: redirecting to ${bgit.remote.plain_url(r.base)}/")))
+    }
+    if got.status == 404 || got.status == 410 { r.grumble(got.kind) }
+    if got.status == 404 || got.status == 410 { fail fatal("repository '$shown/' not found") }
+    if got.status == 401 {
+        r.close_body()
+        if !r.unlock()? { fail fatal("Authentication failed for '$shown/'") }
+        r.buf.clear()
+        r.at = 0
+        r.opened()?
+        return
+    }
+    if got.status != 200 { r.grumble(got.kind) }
+    if got.status != 200 { fail fatal("unable to access '$shown/': The requested URL returned error: ${got.status}") }
+    if got.kind.split(";")[0].trim() != "application/x-${r.hail.service}-advertisement" {
+        if r.hail.service == "git-receive-pack" { fail no("the server at $shown takes no pushes this way; use git for this one") }
+        fail no("the server at $shown only hands out files, the old way, which bgit does not read; use git for this one")
+    }
+}
+
+priv fn Road.set_aside(mut r: Road, body: [u8]) -> str needs { std.sys.Fs, std.sys.Env, bgit.mark.Mark } fails { bgit.Refusal } {
+    r.tidy()
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let path = bgit.mark.draft(dir, "bgit-post-")
+    try {
+        let fd = bgit.mark.Mark.make(path, 0o600)?
+        r.scratch = path.clone()
+        let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, body)
+        std.sys.Fs.close(move fd)?
+        wrote?
+    } catch { std.sys.IoError { kind, .. } => fail bgit.Refusal { code: "failed", message: "$path: ${kind.message()}" } }
+    path
+}
+
+priv fn Road.tidy(mut r: Road) needs { bgit.mark.Mark } {
+    if !r.scratch.is_empty() { bgit.mark.Mark.drop(r.scratch) }
+    r.scratch = ""
+}
+
+priv fn Road.posted(mut r: Road) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
+    let url = "${r.base}/${r.hail.service}"
+    let kind = "application/x-${r.hail.service}"
+    let body: Vec<u8> = std.mem.take(mut r.waiting)
+    while r.kids.try_pop() is .Some(old) { std.sys.IoChild.abort(move old) }
+    r.buf.clear()
+    r.at = 0
+    let room = bgit.count(web(r.hail.settings, r.base, "postbuffer") ?? "", 1_048_576)
+    if r.loud { std.sys.Stdio.eprintln("POST ${r.hail.service} (${if body.len() > room { "chunked" } else { "${body.len()} bytes" }})") }
+    if r.secure {
+        let words = curl_words(r.hail, url)?
+        let secrets = r.secrets(url)?
+        for w in ["--fail", "-X", "POST", "-H", "Content-Type: $kind-request", "-H", "Accept: $kind-result", "-H", "Expect:", "--data-binary", if !secrets.is_empty() { "@${r.set_aside(body)?}" } else { "@-" }, url.clone()] { words.push(w.clone()) }
+        if !secrets.is_empty() { for w in ["-K", "-"] { words.push(w.clone()) } }
+        let c = started(Hail { service: "", settings: "", version: 0 }, words, false)?
+        let _ = try c.write_all(if secrets.is_empty() { body.view_of() } else { secrets })
+        c.close_stdin()
+        r.kids.push(move c)
+        r.ended = false
+        return
+    }
+    let again: Vec<u8> = if r.key.is_none() && body.len() < 4_194_304 { body.clone() } else { [] }
+    let q = try { (move request(r.hail, url, true, r.spoken())?).with_header("Content-Type", "$kind-request")?.with_header("Accept", "$kind-result")?.with_bytes_body(move body) } catch {
+        bgit.Refusal { code, message } => fail bgit.Refusal { code, message },
+        _ => fail bgit.Refusal { code: "failed", message: "the request could not be made" },
+    }
+    let got = r.ask(move q)?
+    if got.status == 401 && again.len() > 0 {
+        r.close_body()
+        let _ = r.unlock()?
+        r.waiting = move again
+        r.posted()?
+        return
+    }
+    if got.status == 401 { fail fatal("Authentication failed for '${bgit.remote.plain_url(r.base)}/'") }
+    if got.status == 413 { fail bgit.Refusal { code: "too-large", message: "the server takes no more than that in one push, and nothing there changed; push in smaller steps" } }
+    if got.status != 200 { fail bgit.Refusal { code: "failed", message: "the server answered ${got.status} to ${r.hail.service}" } }
+}
+
+pub fn Road.tell(r: Road, mark: str, data: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } { r.tale.tell(r.tale.who, mark, data) }
+
+pub fn Road.aside(mut r: Road) { r.side = true }
+
+priv fn Road.heard(mut r: Road, data: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if r.tale.to.is_empty() || (r.packed && data.starts_with([1])) { return }
+    if r.side && data.starts_with("\u{1}PACK") { r.packed = true }
+    r.tale.tell(if r.side { "sideband" } else { r.tale.who.clone() }, "<", data)
+}
+
+pub fn Road.say(mut r: Road, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if !r.paper.is_empty() { return }
+    if !r.tale.to.is_empty() {
+        let at: u64 = 0
+        while true {
+            let from = at
+            match try bgit.wire.next(bytes, mut at) {
+                .Ok(.Data { from: a, to }) => r.tell(">", bytes[a..to]),
+                .Ok(.End) => break,
+                .Ok(_) => r.tell(">", bytes[from..at]),
+                .Err(_) => break,
+            }
+        }
+    }
+    r.send(bytes)
+}
+
+pub fn Road.send(mut r: Road, bytes: [u8]) {
+    if r.web {
+        r.waiting.push_bytes(bytes)
+        return
+    }
+    if r.kids.len() > 0 { let _ = try r.kids[0].write_all(bytes) }
+}
+
+pub fn Road.more(mut r: Road) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
+    if r.web && r.waiting.len() > 0 {
+        r.close_body()
+        r.posted()?
+    }
+    if r.at > 0 && (r.at == r.buf.len() || r.at > 65_536) {
+        r.buf.consume(r.at)
+        r.at = 0
+    }
+    if r.ended { return false }
+    if !r.paper.is_empty() { return r.leafed()? }
+    if r.bodies.len_linear() > 0 {
+        let c = http.Client.read_body(mut r.bodies[0], 262_144) catch { _ => fail broke() }
+        r.buf.push_bytes(c.data)
+        if c.done {
+            r.ended = true
+            r.close_body()
+        }
+        return c.data.len() > 0 || !c.done
+    }
+    let n: u64 = if r.kids.len() > 0 { try { r.kids[0].read_stdout_some(mut r.buf)? } catch { std.sys.IoError { .. } => fail broke() } } else { 0 }
+    if n == 0 {
+        r.ended = true
+        if r.web {
+            match r.kids.try_pop() {
+                .Some(c) => {
+                    let exit = std.sys.IoChild.close_exit(move c) catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+                    if !(exit is .Code { code: 0 }) { fail bgit.Refusal { code: "unreachable", message: "the server did not give what was asked for; what curl said is above" } }
+                },
+                .None => {},
+            }
+        }
+    }
+    n > 0
+}
+
+pub fn Road.line(mut r: Road) -> Line needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
+    while r.buf.len() - r.at < 4 {
+        if !r.more()? {
+            if r.buf.len() == r.at { return .End }
+            fail fatal("the remote end hung up unexpectedly")
+        }
+    }
+    let size: u64 = 0
+    for i in 0u64..4u64 {
+        let .Some(d) = std.enc.hex_nibble(r.buf.byte(r.at + i)) else { fail fatal("protocol error: bad line length character: ${std.text.from_utf8_lossy(bgit.wire.clean(r.buf.view_range(r.at, r.at + 4)))}") }
+        size = (size << 4) | d.to_u64()
+    }
+    if size < 4 {
+        if !r.tale.to.is_empty() { r.heard(["0000", "0001", "0002", "0003"][size]) }
+        r.at += 4
+        return if size == 0 { .Flush } else if size == 1 { .Delim } else { .Final }
+    }
+    while r.buf.len() - r.at < size { if !r.more()? { fail fatal("the remote end hung up unexpectedly") } }
+    let from = r.at + 4
+    r.at += size
+    if !r.tale.to.is_empty() {
+        let copy: Vec<u8> = []
+        copy.push_bytes(r.buf.view_range(from, r.at))
+        r.heard(copy)
+    }
+    .Data { from, to: r.at }
+}
+
+pub fn Road.greet(mut r: Road) -> bgit.fetch.Offer needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, bgit.mark.Mark, http.Client } fails { bgit.Refusal } {
+    if !r.paper.is_empty() { return r.titled()? }
+    let o = bgit.fetch.Offer.new()
+    if r.web { r.first()? }
+    let begun = false
+    while true {
+        match r.line()? {
+            .Data { from, to } => {
+                let text = bgit.wire.chomp(r.buf.view_range(from, to))
+                if r.web { r.tale.tell("git", "<", text) }
+                if text.starts_with("ERR ") { fail fatal("remote error: ${std.text.from_utf8_lossy(bgit.wire.clean(text[4..text.len()]))}") }
+                if !begun && r.web && text.starts_with("# service=") {
+                    let _ = r.line()?
+                    continue
+                }
+                begun = true
+                o.hear(text)?
+            },
+            .End => {
+                if r.web && begun { fail fatal("the remote end hung up unexpectedly") }
+                if begun { fail fatal("the remote end hung up upon initial contact") }
+                fail fatal(UNREAD)
+            },
+            _ => break,
+        }
+    }
+    o
+}
+
+pub fn Road.settings(r: Road) -> str { r.hail.settings.clone() }
+
+pub fn Road.voice(r: Road) -> bgit.cli.deal.Voice needs { std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } { bgit.cli.deal.voice(r.hail.settings, r.hail.url)? }
+
+pub fn Road.finished(mut r: Road) -> bool needs { std.sys.Process } {
+    let good = true
+    while r.kids.try_pop() is .Some(c) {
+        c.close_stdin()
+        let exit = std.sys.IoChild.close_exit(move c) catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+        if !(exit is .Code { code: 0 }) { good = false }
+    }
+    good
+}
+
+pub fn Road.hush(mut r: Road) needs { std.sys.Process } { if !r.web && r.kids.len() > 0 { r.kids[0].close_stdin() } }
+
+pub fn Road.done(move r: Road) -> bool needs { std.sys.Process, std.sys.Fs, bgit.mark.Mark, http.Client } {
+    r.tidy()
+    let Road { kids, bodies, .. } = move r
+    bodies.drain_with { move b => http.BodyHandle.close_quiet(move b) }
+    let good = true
+    for c in move kids {
+        c.close_stdin()
+        let exit = std.sys.IoChild.close_exit(move c) catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+        if !(exit is .Code { code: 0 }) { good = false }
+    }
+    good
+}
+
+pub fn allowed(settings: str, road: Way) needs { std.sys.Env } fails { bgit.Refusal } { reached(settings, road, bgit.config.truth(std.sys.Env.var("GIT_PROTOCOL_FROM_USER") ?? "1") != .Some(false))? }
+
+priv fn reached(settings: str, road: Way, asked: bool) needs { std.sys.Env } fails { bgit.Refusal } {
+    let name = match road {
+        .Ssh { .. } => "ssh",
+        .Local { .. } => "file",
+        .Web { url } => if url.starts_with("https://") { "https" } else { "http" },
+    }
+    let good = false
+    if std.sys.Env.var("GIT_ALLOW_PROTOCOL") is .Some(list) { good = list.split(":").any({ p => p == name }) } else {
+        let how = std.text.lower(bgit.config.get(settings, "protocol.$name", "allow") ?? bgit.config.get(settings, "protocol", "allow") ?? (if name == "file" { "user" } else { "always" }))
+        if how != "always" && how != "never" && how != "user" { fail fatal("unknown value for config 'protocol.$name.allow': $how") }
+        good = how == "always" || (how == "user" && asked)
+    }
+    if !good { fail fatal("transport '$name' not allowed") }
+}
+
+pub fn push_version(settings: str) -> u8 fails { bgit.Refusal } { if version(settings)? == 1 { 1 } else { 0 } }
+
+pub fn version(settings: str) -> u8 fails { bgit.Refusal } {
+    match bgit.config.get(settings, "protocol", "version") ?? "2" {
+        "0" => 0,
+        "1" => 1,
+        "2" => 2,
+        other => fail fatal("unknown value for config 'protocol.version': $other"),
+    }
 }

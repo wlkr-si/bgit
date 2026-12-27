@@ -71,6 +71,7 @@ pub struct Reader {
     priv scratch: std.compress.deflate.InflateScratch
     priv slots: Vec<Slot>
     priv held: u64
+    priv most: u64
     priv sweep: u64
     priv chain: Vec<Link>
     priv delta: Vec<u8>
@@ -89,8 +90,16 @@ priv fn mended(path: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", 
 pub fn Reader.new() -> Reader {
     let slots: Vec<Slot> = Vec.with_capacity(SLOTS)
     for _ in 0..SLOTS { slots.push(Slot {}) }
-    Reader { scratch: std.compress.deflate.InflateScratch.new(), slots, held: 0, sweep: 0, chain: [], delta: [], spare: [], depth: 0, hops: 0, stuck: false, sure: false, data: [] }
+    Reader { scratch: std.compress.deflate.InflateScratch.new(), slots, held: 0, most: HELD_MOST, sweep: 0, chain: [], delta: [], spare: [], depth: 0, hops: 0, stuck: false, sure: false, data: [] }
 }
+
+pub fn Reader.modest(most: u64) -> Reader {
+    let r = Reader.new()
+    r.most = most
+    r
+}
+
+pub fn Vault.ease(v: Vault) { for i in 0..v.packs.len_linear() { let _ = try v.packs[i].pack.advise(.DontNeed) } }
 
 pub fn close(move v: Vault) {
     let Vault { packs, layers, dirs: _, roughly: _, loose, loose_state: _, renewed: _, sifted: _, asked: _ } = move v
@@ -112,12 +121,14 @@ pub fn folders(root: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Refusal 
     let deep: Vec<u64> = [0]
     let i: u64 = 0
     while i < out.len() {
-        if out.len() > 64 || deep[i] > 5 { fail damaged("too many linked repositories") }
         let here = out[i].clone()
         let below = deep[i] + 1
         i += 1
         let list = "$here/info/alternates"
-        for line in (bgit.disk.text(list)? ?? "").split("\n") {
+        let told = bgit.disk.text(list)? ?? ""
+        if told.is_empty() { continue }
+        if out.len() > 64 || below > 6 { fail damaged("too many linked repositories") }
+        for line in told.split("\n") {
             if line.is_empty() || line.starts_with("#") { continue }
             if line.starts_with("\"") { fail bgit.Refusal { code: "unsupported", message: "$list names a folder in quotes, which bgit does not read; use git for this one" } }
             let to = if line.starts_with("/") { line.clone() } else { std.path.normalize("$here/$line") }
@@ -221,7 +232,7 @@ pub fn open(objects: str) -> Vault needs { std.sys.Fs } fails { bgit.Refusal } {
 
 pub fn open_own(objects: str) -> Vault needs { std.sys.Fs } fails { bgit.Refusal } { open_dirs([objects.clone()])? }
 
-priv fn open_dirs(dirs: Vec<str>) -> Vault needs { std.sys.Fs } fails { bgit.Refusal } {
+pub fn open_dirs(dirs: Vec<str>) -> Vault needs { std.sys.Fs } fails { bgit.Refusal } {
     let out = Vault { packs: Vec.new_linear(), layers: Vec.new_linear(), dirs: dirs.clone(), roughly: 0, loose: std.sync.Mutex.new(unlisted()), loose_state: std.Vec.zeroed_atomic_u32(256), renewed: [], sifted: std.Vec.zeroed_atomic_u32(1), asked: 0 }
     let done: Result<(), bgit.Refusal> = try out.filled()
     if done is .Err(e) {
@@ -728,7 +739,7 @@ priv fn Reader.keep(mut r: Reader, key: u64, kind: u8) {
     r.data.clear()
     r.data.push_bytes(r.slots[s].data)
     let turns: u64 = 0
-    while r.held > HELD_MOST && turns < SLOTS {
+    while r.held > r.most && turns < SLOTS {
         turns += 1
         r.sweep = (r.sweep + 1) % SLOTS
         if r.sweep == s { continue }
@@ -959,9 +970,16 @@ pub fn Reader.size(mut r: Reader, v: Vault, id: bgit.Id) -> u64 needs { std.sys.
     r.data.len()
 }
 
-pub fn Reader.heft(mut r: Reader, v: Vault, id: bgit.Id) -> u64 needs { std.sys.Fs } {
-    if id.is_none() { return 0 }
-    if v.find(id) is .Some(_) { return r.size(v, id) catch { bgit.Refusal { .. } => 0 } }
+pub fn Reader.kind(mut r: Reader, v: Vault, id: bgit.Id) -> u8 needs { std.sys.Fs } fails { bgit.Refusal } {
+    let kind: u8 = 0
+    if v.find(id) is .Some(spot) { kind = kind_at(v.packs[spot.pack].bytes(), spot.offset) } else if r.begun(v, id) {
+        let at: u64 = 0
+        kind = loose_kind(r.delta, mut at)
+    }
+    if kind >= COMMIT && kind <= TAG { kind } else { r.load(v, id)? }
+}
+
+priv fn Reader.begun(mut r: Reader, v: Vault, id: bgit.Id) -> bool needs { std.sys.Fs } {
     let hex = id.hex()
     let a: view str = hex[0..2]
     let b: view str = hex[2..40]
@@ -971,21 +989,26 @@ pub fn Reader.heft(mut r: Reader, v: Vault, id: bgit.Id) -> u64 needs { std.sys.
         let start = std.bytes.Bytes.new()
         let got: Option<u64> = try std.sys.Fs.read_at(fd, 0, 4096, mut start)
         std.sys.Fs.close_quiet(move fd)
-        if got is .None { return 0 }
+        if got is .None { return false }
         r.delta.clear()
         let opts = std.compress.deflate.Options { max_out: 32, size_hint: 32 }
         let seen: Option<()> = try { let _ = std.compress.deflate.inflate_zlib_prefix_with_scratch_into(start, opts, mut r.scratch, mut r.delta)? }
-        if seen is .None { return 0 }
-        let at: u64 = 0
-        if loose_kind(r.delta, mut at) == 0 { return 0 }
-        let size: u64 = 0
-        while at < r.delta.len() && r.delta[at] >= '0' && r.delta[at] <= '9' && size < bgit.MAX_READ {
-            size = size * 10 + (r.delta[at] - '0').to_u64()
-            at += 1
-        }
-        return size
+        return seen is .Some(_)
     }
-    0
+    false
+}
+
+pub fn Reader.heft(mut r: Reader, v: Vault, id: bgit.Id) -> u64 needs { std.sys.Fs } {
+    if id.is_none() { return 0 }
+    if v.find(id) is .Some(_) { return r.size(v, id) catch { bgit.Refusal { .. } => 0 } }
+    let at: u64 = 0
+    if !r.begun(v, id) || loose_kind(r.delta, mut at) == 0 { return 0 }
+    let size: u64 = 0
+    while at < r.delta.len() && r.delta[at] >= '0' && r.delta[at] <= '9' && size < bgit.MAX_READ {
+        size = size * 10 + (r.delta[at] - '0').to_u64()
+        at += 1
+    }
+    size
 }
 
 priv fn over(start: [u8]) -> bool {

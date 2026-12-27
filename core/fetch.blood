@@ -6,158 +6,350 @@ pub struct Offer {
     pub head_id: Option<bgit.Id>
     pub can: Vec<str>
     pub peeled: Map<str, bgit.Id>
-    pub part: bool
+    pub cut: Vec<bgit.Id>
+    pub also: Vec<bgit.Id>
+    pub odd: Vec<str>
+    pub version: u8
 }
 
-pub fn told(said: [u8]) -> str {
-    let words = std.text.from_utf8_lossy(bgit.wire.chomp(said)).replace("\r", "\n").replace("\n", "\nremote: ")
-    "the server said: $words"
-}
+priv fn strange() -> bgit.Refusal { bgit.Refusal { code: "failed", message: "the server's answer is not Git" } }
 
-pub fn offer(body: [u8]) -> Offer fails { bgit.Refusal } {
-    let o = Offer { refs: [], head: "", head_id: .None, can: [], peeled: Map.new(), part: false }
-    let seen: Set<str> = Set.new()
-    let at: u64 = 0
-    while true {
-        match bgit.wire.next(body, mut at)? {
-            .End | .Flush => { if at >= body.len() { break } },
-            .Other => fail bgit.Refusal { code: "failed", message: "the server's answer is not Git" },
-            .Data { from, to } => {
-                let line = bgit.wire.chomp(body[from..to])
-                if line.len() > 0 && line[0] == '#' { continue }
-                if line.starts_with("ERR ") { fail bgit.Refusal { code: "failed", message: told(line[4..line.len()]) } }
-                if line.starts_with("version ") { continue }
-                if line.starts_with("shallow ") {
-                    o.part = true
-                    continue
-                }
-                let cut = std.bytes.find_byte(line, 0, line.len(), 0)
-                if cut < line.len() { for word in std.text.from_utf8_lossy(line[cut + 1..line.len()]).split(" ") { if !word.is_empty() { o.can.push(word.clone()) } } }
-                if cut < 42 || line[40] != ' ' { fail bgit.Refusal { code: "failed", message: "the server's answer is not Git" } }
-                let .Some(id) = bgit.Id.from_hex(line[0..40]) else { fail bgit.Refusal { code: "failed", message: "the server's answer is not Git" } }
-                let .Some(name) = bgit.text_of(line[41..cut]) else {
-                    let raw = line[41..cut]
-                    if raw.starts_with("refs/heads/") || raw.starts_with("refs/tags/") { fail bgit.Refusal { code: "unsupported", message: "a branch or tag there has a name that is not UTF-8 text, which bgit cannot read; use git for this one" } }
-                    continue
-                }
-                if name == "HEAD" {
-                    o.head_id = .Some(id)
-                } else if name.ends_with("^{}") {
-                    let tag: str = name[0..name.len() - 3].clone()
-                    o.peeled.insert(move tag, id)
-                } else if bgit.wire.ref_name(name) {
-                    if !seen.insert(name.clone()) { fail bgit.Refusal { code: "failed", message: "the server named one branch or tag twice, so nothing was taken: $name" } }
-                    o.refs.push((name, id))
-                }
-            },
-        }
-    }
-    for w in o.can { if w.starts_with("symref=HEAD:") && bgit.wire.branch_name(w[12..w.len()]) { o.head = w[12..w.len()].clone() } }
-    o
-}
+pub fn Offer.new() -> Offer { Offer { refs: [], head: "", head_id: .None, can: [], peeled: Map.new(), cut: [], also: [], odd: [], version: 0 } }
 
 pub fn Offer.has(o: Offer, word: str) -> bool { o.can.any({ w => w == word }) }
 
-pub fn ask(o: Offer, wants: Vec<bgit.Id>, haves: Vec<bgit.Id>, shallow: [bgit.Id], depth: u64, quiet: bool) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let words = " ofs-delta agent=bgit/${bgit.VERSION}"
-    if o.has("side-band-64k") { words = " side-band-64k$words" }
-    if quiet && o.has("no-progress") { words = " no-progress$words" }
-    if o.has("include-tag") { words = " include-tag$words" }
-    let first = true
-    for w in wants {
-        bgit.wire.push(mut out, "want ${w.hex()}${if first { words } else { "" }}\n")
-        first = false
+pub fn Offer.value(o: Offer, word: str) -> Option<str> {
+    let lead = "$word="
+    for w in o.can { if w.starts_with(lead) { return .Some(w[lead.len()..w.len()].clone()) } }
+    .None
+}
+
+pub fn Offer.feature(o: Offer, command: str, word: str) -> bool { (o.value(command) ?? "").split(" ").any({ w => w == word }) }
+
+pub fn Offer.find(o: Offer, name: str) -> Option<bgit.Id> {
+    for r in o.refs { if r.0 == name { return .Some(r.1) } }
+    .None
+}
+
+pub fn Offer.keep(mut o: Offer, raw: [u8], id: bgit.Id) fails { bgit.Refusal } {
+    let .Some(name) = bgit.text_of(raw) else {
+        if raw.starts_with("refs/heads/") || raw.starts_with("refs/tags/") { fail bgit.Refusal { code: "unsupported", message: "a branch or tag there has a name that is not UTF-8 text, which bgit cannot read; use git for this one" } }
+        return
     }
-    for s in shallow { bgit.wire.push(mut out, "shallow ${s.hex()}\n") }
-    if depth > 0 { bgit.wire.push(mut out, "deepen $depth\n") }
+    if name == ".have" {
+        o.also.push(id)
+    } else if name == "HEAD" {
+        o.head_id = .Some(id)
+    } else if name.ends_with("^{}") {
+        let tag: str = name[0..name.len() - 3].clone()
+        o.peeled.insert(move tag, id)
+    } else if name.len() > 1000 {
+        fail bgit.Refusal { code: "unsupported", message: "a name there is ${name.len()} characters long, which bgit does not take; use git for this one" }
+    } else if bgit.wire.ref_name(name) { o.refs.push((name, id)) } else if o.version == 2 { o.odd.push("ref name") }
+}
+
+priv fn hashes(word: str) fails { bgit.Refusal } { if word.starts_with("object-format=") && word != "object-format=sha1" { fail bgit.Refusal { code: "unsupported", message: "that repository uses ${word[14..word.len()]} names, which bgit does not read; use git for this one" } } }
+
+pub fn Offer.hear(mut o: Offer, line: [u8]) fails { bgit.Refusal } {
+    if line.starts_with("version ") {
+        o.version = if line[8..line.len()].eq("2") { 2 } else { 1 }
+        return
+    }
+    if o.version == 2 {
+        let word = std.text.from_utf8_lossy(line)
+        hashes(word)?
+        o.can.push(word)
+        return
+    }
+    if line.starts_with("shallow ") {
+        if bgit.Id.from_hex(line[8..line.len()]) is .Some(id) { o.cut.push(id) }
+        return
+    }
+    let cut = std.bytes.find_byte(line, 0, line.len(), 0)
+    if cut < line.len() {
+        for word in std.text.from_utf8_lossy(line[cut + 1..line.len()]).split(" ") {
+            if word.is_empty() { continue }
+            hashes(word)?
+            o.can.push(word.clone())
+            if word.starts_with("symref=HEAD:") && bgit.wire.ref_name(word[12..word.len()]) { o.head = word[12..word.len()].clone() }
+        }
+    }
+    if cut < 42 || line[40] != ' ' { fail strange() }
+    let .Some(id) = bgit.Id.from_hex(line[0..40]) else { fail strange() }
+    if id.is_none() { return }
+    o.keep(line[41..cut], id)?
+}
+
+pub fn listing(o: Offer, prefixes: Vec<str>, options: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bgit.wire.push(mut out, "command=ls-refs\n")
+    if o.value("agent").is_some() { bgit.wire.push(mut out, "agent=bgit/${bgit.VERSION}\n") }
+    if o.value("object-format").is_some() { bgit.wire.push(mut out, "object-format=sha1\n") }
+    for one in options { bgit.wire.push(mut out, "server-option=$one\n") }
+    out.push_bytes(b"0001")
+    bgit.wire.push(mut out, "peel\n")
+    bgit.wire.push(mut out, "symrefs\n")
+    if o.feature("ls-refs", "unborn") { bgit.wire.push(mut out, "unborn\n") }
+    if prefixes.len() < 65_536 { for one in prefixes { bgit.wire.push(mut out, "ref-prefix $one\n") } }
     bgit.wire.flush(mut out)
-    for h in haves { bgit.wire.push(mut out, "have ${h.hex()}\n") }
-    bgit.wire.push(mut out, "done\n")
     out
 }
 
-pub struct Funnel {
-    priv left: Vec<u8>
-    priv banded: bool
-    priv raw: bool
-    pub shallow: Vec<bgit.Id>
-    pub words: Vec<u8>
-    pub bytes: u64
+pub fn Offer.listed(mut o: Offer, line: [u8]) fails { bgit.Refusal } {
+    let space = std.bytes.find_byte(line, 0, line.len(), ' ')
+    if space == line.len() { fail strange() }
+    let stop = std.bytes.find_byte(line, space + 1, line.len(), ' ')
+    let name = line[space + 1..stop]
+    let rest = if stop < line.len() { std.text.from_utf8_lossy(line[stop + 1..line.len()]) } else { "" }
+    let id: Option<bgit.Id> = if line[0..space].eq("unborn") { .None } else { bgit.Id.from_hex(line[0..space]) }
+    if id is .None && !line[0..space].eq("unborn") { fail strange() }
+    for word in rest.split(" ") {
+        if word.starts_with("symref-target:") && name.eq("HEAD") {
+            if bgit.wire.ref_name(word[14..word.len()]) { o.head = word[14..word.len()].clone() } else { o.odd.push("symref-target") }
+        }
+        if word.starts_with("peeled:") && bgit.Id.from_hex(word[7..word.len()]) is .Some(real) && bgit.text_of(name) is .Some(tag) { o.peeled.insert(tag, real) }
+    }
+    if id is .Some(x) { o.keep(name, x)? }
 }
 
-pub fn Funnel.new(banded: bool) -> Funnel { Funnel { left: [], banded, raw: false, shallow: [], words: [], bytes: 0 } }
-
-pub fn Funnel.pour(mut f: Funnel, data: [u8], mut pack: Vec<u8>) fails { bgit.Refusal } {
-    if f.raw {
-        pack.push_bytes(data)
-        f.bytes += data.len()
-        return
-    }
-    f.left.push_bytes(data)
-    let at: u64 = 0
-    while at + 4 <= f.left.len() {
-        if !f.banded && f.left.view_range(at, at + 4).eq("PACK") {
-            f.raw = true
-            pack.push_bytes(f.left.view_range(at, f.left.len()))
-            f.bytes += f.left.len() - at
-            f.left.clear()
-            return
-        }
-        let size: u64 = 0
-        for i in 0u64..4u64 {
-            let .Some(d) = std.enc.hex_nibble(f.left[at + i]) else { fail bgit.Refusal { code: "failed", message: "the server's answer is not Git" } }
-            size = (size << 4) | d.to_u64()
-        }
-        if size < 4 {
-            at += 4
-            continue
-        }
-        if at + size > f.left.len() { break }
-        let line = f.left.view_range(at + 4, at + size)
-        at += size
-        if line.len() == 0 { continue }
-        if line.starts_with("NAK") || line.starts_with("ACK ") { continue }
-        if line.starts_with("shallow ") {
-            if bgit.Id.from_hex(line[8..line.len()]) is .Some(id) { f.shallow.push(id) }
-            continue
-        }
-        if line.starts_with("unshallow ") { continue }
-        if line.starts_with("ERR ") { fail bgit.Refusal { code: "failed", message: told(line[4..line.len()]) } }
-        match line[0] {
-            1 => {
-                pack.push_bytes(line[1..line.len()])
-                f.bytes += line.len() - 1
-            },
-            2 => f.words.push_bytes(line[1..line.len()]),
-            3 => fail bgit.Refusal { code: "failed", message: told(line[1..line.len()]) },
-            _ => {},
-        }
-    }
-    f.left.consume(at)
+pub struct Want {
+    pub ids: Vec<bgit.Id>
+    pub cut: Vec<bgit.Id> = []
+    pub depth: u64 = 0
+    pub since: str = ""
+    pub apart: Vec<str> = []
+    pub further: bool = false
+    pub quiet: bool = true
+    pub tags: bool = false
+    pub thin: bool = true
+    pub options: Vec<str> = []
+    pub always: Vec<bgit.Id> = []
+    pub names: Vec<str> = []
+    pub leaps: bool = false
 }
 
-pub fn land(repo: git.Repo, path: str) -> (u64, str) needs { std.sys.Fs, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
-    let read: Result<bgit.unpack.Table, bgit.Refusal> = try bgit.unpack.read(map.view_of())
-    let _ = try std.ReadMap.close(move map)
-    let table = match read {
+pub fn Offer.by_name(o: Offer) -> bool { o.version == 2 && o.feature("fetch", "ref-in-want") }
+
+pub fn Offer.settle(mut o: Offer, name: str, id: bgit.Id) {
+    if name == "HEAD" { o.head_id = .Some(id) }
+    for i in 0..o.refs.len() { if o.refs[i].0 == name { o.refs[i] = (name.clone(), id) } }
+}
+
+pub fn Want.deepens(w: Want) -> bool { w.depth > 0 || !w.since.is_empty() || w.apart.len() > 0 }
+
+pub fn able(o: Offer, w: Want) fails { bgit.Refusal } {
+    let two = o.version == 2
+    let all = if two { o.feature("fetch", "shallow") } else { o.has("shallow") }
+    if (w.deepens() || w.cut.len() > 0) && !all { fail bgit.Refusal { code: "fatal", message: if two { "Server does not support shallow requests" } else { "Server does not support shallow clients" } } }
+    if two { return }
+    if !w.since.is_empty() && !o.has("deepen-since") { fail bgit.Refusal { code: "fatal", message: "Server does not support --shallow-since" } }
+    if w.apart.len() > 0 && !o.has("deepen-not") { fail bgit.Refusal { code: "fatal", message: "Server does not support --shallow-exclude" } }
+    if w.further && !o.has("deepen-relative") { fail bgit.Refusal { code: "fatal", message: "Server does not support --deepen" } }
+}
+
+priv fn limits(w: Want, mut out: Vec<u8>) {
+    for s in w.cut { bgit.wire.push(mut out, "shallow ${s.hex()}\n") }
+    if w.depth > 0 { bgit.wire.push(mut out, "deepen ${w.depth}\n") }
+    if !w.since.is_empty() { bgit.wire.push(mut out, "deepen-since ${w.since}\n") }
+    for one in w.apart { bgit.wire.push(mut out, "deepen-not $one\n") }
+}
+
+pub fn wanting(o: Offer, w: Want) -> Vec<u8> {
+    let words = " ofs-delta agent=bgit/${bgit.VERSION}"
+    if o.value("object-format").is_some() { words = " object-format=sha1$words" }
+    if w.further { words = " deepen-relative$words" }
+    if !w.since.is_empty() { words = " deepen-since$words" }
+    if w.apart.len() > 0 { words = " deepen-not$words" }
+    if o.has("side-band-64k") { words = " side-band-64k$words" }
+    if w.thin && o.has("thin-pack") { words = " thin-pack$words" }
+    if w.quiet && o.has("no-progress") { words = " no-progress$words" }
+    if w.tags && o.has("include-tag") { words = " include-tag$words" }
+    if o.has("multi_ack_detailed") { words = " multi_ack_detailed$words" }
+    let out: Vec<u8> = []
+    for i in 0..w.ids.len() { bgit.wire.push(mut out, "want ${w.ids[i].hex()}${if i == 0 { words } else { "" }}\n") }
+    limits(w, mut out)
+    bgit.wire.flush(mut out)
+    out
+}
+
+pub fn having(ids: [bgit.Id], mut out: Vec<u8>) { for h in ids { bgit.wire.push(mut out, "have ${h.hex()}\n") } }
+
+pub fn fetching(o: Offer, w: Want, haves: Vec<bgit.Id>, done: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bgit.wire.push(mut out, "command=fetch")
+    if o.value("agent").is_some() { bgit.wire.push(mut out, "agent=bgit/${bgit.VERSION}") }
+    if o.value("object-format").is_some() { bgit.wire.push(mut out, "object-format=sha1") }
+    for one in w.options { bgit.wire.push(mut out, "server-option=$one") }
+    out.push_bytes(b"0001")
+    if w.thin { bgit.wire.push(mut out, "thin-pack") }
+    if w.quiet { bgit.wire.push(mut out, "no-progress") }
+    if w.tags { bgit.wire.push(mut out, "include-tag") }
+    bgit.wire.push(mut out, "ofs-delta")
+    if w.further { bgit.wire.push(mut out, "deepen-relative") }
+    limits(w, mut out)
+    for name in w.names { bgit.wire.push(mut out, "want-ref $name\n") }
+    for id in w.ids { bgit.wire.push(mut out, "want ${id.hex()}\n") }
+    having(haves, mut out)
+    if done { bgit.wire.push(mut out, "done\n") }
+    bgit.wire.flush(mut out)
+    out
+}
+
+pub fn draft(repo: git.Repo) -> (str, std.os.Fd) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    let dir = repo.packs_dir()
+    bgit.mark.raise(dir)?
+    for _ in 0u64..100u64 {
+        let path = bgit.mark.draft(dir, "tmp_pack_")
+        let fd = bgit.mark.Mark.make(path, 0o444) catch { e => {
+            if e.kind is .Exists { continue }
+            fail e
+        } }
+        return (path, move fd)
+    }
+    fail std.sys.IoError { kind: .Exists, path: "$dir/tmp_pack" }
+}
+
+priv fn put_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from: u64 = 0
+    while from < bytes.len() { from += std.sys.Fs.write_at(fd, at + from, bytes[from..bytes.len()])? }
+}
+
+priv fn thickened(fd: std.os.Fd, v: bgit.vault.Vault, mut s: bgit.unpack.Scan, need: Vec<bgit.Id>, size: u64) -> [u8; 20] needs { std.sys.Fs } fails { bgit.Refusal, std.sys.IoError } {
+    let r = bgit.vault.Reader.new()
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let at = size - 20
+    for id in need {
+        let kind = r.load(v, id)?
+        let one: Vec<u8> = []
+        bgit.stow.entry(mut one, kind, r.data, 1, mut scratch)
+        put_at(fd, at, one)?
+        s.add(at, bgit.crc.of(one), id, kind)
+        at += one.len()
+    }
+    let many: Vec<u8> = []
+    many.push_u32_be(s.t.offsets.len().to_u32())
+    put_at(fd, 8, many)?
+    let sum = std.crypto.Sha1.new()
+    let from: u64 = 0
+    let some = std.bytes.Bytes.new()
+    while from < at {
+        some.clear()
+        let n = std.sys.Fs.read_at(fd, from, std.num.min(at - from, 4_194_304), mut some)?
+        if n == 0 { break }
+        sum.update(some.view_of())
+        from += n
+    }
+    let end = sum.finish()
+    put_at(fd, at, end)?
+    end
+}
+
+pub struct Read {
+    pub t: bgit.unpack.Table
+    pub old: Vec<bgit.Id>
+}
+
+pub fn table(fd: std.os.Fd, v: bgit.vault.Vault, gauge: bgit.unpack.Gauge) -> Read needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal, std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_fd(fd)?
+    let first: Result<bgit.unpack.Scan, bgit.Refusal> = try bgit.unpack.scan(map.view_of(), map)
+    let s = match move first {
         .Ok(t) => t,
         .Err(e) => {
-            std.sys.Fs.remove(path) ?? ()
+            let _ = try std.ReadMap.close(move map)
             fail e
         },
     }
-    let n = table.ids.len()
-    if n == 0 {
-        std.sys.Fs.remove(path) ?? ()
-        return (0, "")
+    let need: Vec<bgit.Id> = []
+    for id in s.outside() { if v.has(id) { need.push(id) } }
+    if need.len() == 0 {
+        let whole: Result<bgit.unpack.Table, bgit.Refusal> = try (move s).settled(map.view_of(), map, gauge, 0)
+        let _ = try std.ReadMap.close(move map)
+        return Read { t: whole?, old: [] }
     }
-    let (idx, rev) = bgit.unpack.index(table)
-    (n, set_down(repo, path, table.sum.hex(), idx, rev)?)
+    let size = map.view_of().len()
+    let _ = try std.ReadMap.close(move map)
+    let sum = thickened(fd, v, mut s, need, size)?
+    s.t.sum = bgit.Id.at(sum, 0)
+    let again = std.sys.Fs.mmap_ro_fd(fd)?
+    let whole: Result<bgit.unpack.Table, bgit.Refusal> = try (move s).settled(again.view_of(), again, gauge, need.len())
+    let _ = try std.ReadMap.close(move again)
+    Read { t: whole?, old: need }
 }
 
-pub fn set_down(repo: git.Repo, path: str, sum: str, idx: Vec<u8>, rev: Vec<u8>) -> str needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+priv fn scattered(repo: git.Repo, path: str, t: bgit.unpack.Table, old: Vec<bgit.Id>, v: bgit.vault.Vault) needs { std.sys.Fs, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let room = bgit.mark.draft(repo.objects_dir(), "tmp_objdir-incoming-")
+    let stem = "$room/pack/pack-${t.sum.hex()}"
+    defer bgit.mark.Mark.drop(room)
+    bgit.mark.Mark.folder(room, 0o700, .Whole)?
+    std.sys.Fs.create_dir("$room/pack")?
+    let (idx, _) = bgit.unpack.index(t)
+    bgit.mark.Mark.shift(path, "$stem.pack")?
+    let fd = bgit.mark.Mark.make("$stem.idx", 0o444)?
+    let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, idx)
+    std.sys.Fs.close(move fd)?
+    wrote?
+    let fresh = bgit.vault.open_own(room)?
+    defer bgit.vault.close(move fresh)
+    let r = bgit.vault.Reader.new()
+    let items: Vec<bgit.stow.Item> = []
+    for id in t.ids {
+        if old.contains(id) || v.has(id) { continue }
+        let kind = r.load(fresh, id)?
+        items.push(bgit.stow.Item { kind, id, data: r.data.clone() })
+    }
+    bgit.stow.loose(repo, items)?
+}
+
+priv fn laid(dir: str, stem: str, tail: str, bytes: [u8]) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    let path = bgit.mark.draft(dir, "tmp_${tail}_")
+    errdefer bgit.mark.Mark.drop(path)
+    let fd = bgit.mark.Mark.make(path, 0o444)?
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    std.sys.Fs.close(move fd)?
+    wrote?
+    bgit.mark.Mark.shift(path, "$stem.$tail")?
+}
+
+pub struct Landed {
+    pub count: u64
+    pub keep: str
+    pub lent: u64 = 0
+}
+
+pub fn land(repo: git.Repo, path: str, fd: std.os.Fd, v: bgit.vault.Vault, host: str, limit: u64, gauge: bgit.unpack.Gauge) -> Landed needs { std.sys.Fs, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let Read { t, old } = table(fd, v, gauge)?
+    let n = t.ids.len()
+    if n == 0 { return Landed { count: 0, keep: "" } }
+    if n - old.len() < limit {
+        scattered(repo, path, t, old, v)?
+        return Landed { count: n, keep: "", lent: old.len() }
+    }
+    let dir = repo.packs_dir()
+    let stem = "$dir/pack-${t.sum.hex()}"
+    if std.sys.Fs.exists("$stem.idx")? { return Landed { count: n, keep: "", lent: old.len() } }
+    let (idx, rev) = bgit.unpack.index(t)
+    std.sys.Fs.sync(fd, .Ordered)?
+    let keep = "$stem.keep"
+    let held = bgit.mark.Mark.make(keep, 0o600) catch { e => {
+        if e.kind is .Exists { fail bgit.Refusal { code: "busy", message: "$keep is there already; if no other fetch is at work, delete it" } }
+        fail e
+    } }
+    errdefer for tail in ["idx", "rev", "pack", "keep"] { bgit.mark.Mark.drop("$stem.$tail") }
+    let said: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(held, "fetch-pack ${std.sys.Fs.temp_seed(dir).0} on $host\n")
+    std.sys.Fs.close(move held)?
+    said?
+    bgit.mark.Mark.shift(path, "$stem.pack")?
+    laid(dir, stem, "rev", rev)?
+    laid(dir, stem, "idx", idx)?
+    bgit.shelf.durable(dir)?
+    for tail in ["pack", "rev", "idx"] { bgit.mark.Mark.leave("$stem.$tail") }
+    Landed { count: n, keep, lent: old.len() }
+}
+
+pub fn set_down(repo: git.Repo, path: str, sum: str, idx: Vec<u8>, rev: Vec<u8>) -> str needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
     let dir = repo.packs_dir()
     let fd = std.sys.Fs.open(path, .Read)?
     let synced = try std.sys.Fs.sync(fd, .Ordered)
@@ -174,10 +366,15 @@ pub fn set_down(repo: git.Repo, path: str, sum: str, idx: Vec<u8>, rev: Vec<u8>)
 
 priv fn gone(id: bgit.Id) -> bgit.Refusal { bgit.Refusal { code: "damaged", message: "pieces of that history are not here, such as ${id.hex()}, so nothing was moved or written${bgit.MEND}" } }
 
-priv fn there(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, before: Vec<bgit.Id>, mut seen: Set<bgit.Id>, depth: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn unlike(id: bgit.Id) -> bgit.Refusal { bgit.Refusal { code: "damaged", message: "${id.hex()} is not what the piece that leads to it says, or cannot be made out, so nothing was moved or written${bgit.MEND}" } }
+
+priv fn there(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, before: Vec<bgit.Id>, mut whole: Set<bgit.Id>, links: std.sync.Atomic<bool>, depth: u64) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     if depth > 512 { fail bgit.Refusal { code: "unsupported", message: "folders are nested too deeply" } }
-    if before.contains(tree) || seen.contains(tree) { return }
-    try { r.expect(v, tree, bgit.vault.TREE)? } catch { bgit.Refusal { .. } => fail gone(tree) }
+    if before.contains(tree) { return false }
+    if whole.contains(tree) || bgit.bundle.hollow(tree) { return true }
+    let all = true
+    let kind = r.load(v, tree) catch { bgit.Refusal { .. } => fail gone(tree) }
+    if kind != bgit.vault.TREE || bgit.fsck.broken(kind, r.data) { fail unlike(tree) }
     let data: Vec<u8> = []
     data.push_bytes(r.data)
     let old: Vec<Vec<u8>> = []
@@ -192,7 +389,10 @@ priv fn there(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, befo
     let at: u64 = 0
     while at < data.len() {
         let e = bgit.compare.row(data, mut at)?
-        if (e.mode >> 12) == 14 { continue }
+        if (e.mode >> 12) == 14 {
+            links.store(true, std.sync.Ordering.Relaxed)
+            continue
+        }
         let id = bgit.Id.at(data, e.end + 1)
         let known = false
         let under: Vec<bgit.Id> = []
@@ -205,16 +405,23 @@ priv fn there(v: bgit.vault.Vault, mut r: bgit.vault.Reader, tree: bgit.Id, befo
                 reached[i] = next
                 if side is .Equal {
                     let was = bgit.Id.at(old[i], f.end + 1)
-                    if was == id { known = true }
+                    if was == id && f.mode == e.mode { known = true }
                     if bgit.compare.is_tree(f.mode) { under.push(was) }
                     break
                 }
             }
         }
-        if known { continue }
-        if bgit.compare.is_tree(e.mode) { there(v, mut r, id, under, mut seen, depth + 1)? } else if !v.has(id) { fail gone(id) }
+        if known {
+            all = false
+            continue
+        }
+        if bgit.compare.is_tree(e.mode) { if !there(v, mut r, id, under, mut whole, links, depth + 1)? { all = false } } else {
+            let kind = r.kind(v, id) catch { bgit.Refusal { .. } => fail gone(id) }
+            if kind != bgit.vault.BLOB { fail unlike(id) }
+        }
     }
-    let _ = seen.insert(tree)
+    if all { let _ = whole.insert(tree) }
+    all
 }
 
 priv struct Commit {
@@ -223,19 +430,33 @@ priv struct Commit {
 }
 
 pub fn whole(v: bgit.vault.Vault, common: str, tips: Vec<bgit.Id>, old: Vec<bgit.Id>) -> Set<bgit.Id> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let Sure { ids, links: _ } = connected(v, bgit.history.cuts(common)?, tips, old)?
+    ids
+}
+
+pub struct Sure {
+    pub ids: Set<bgit.Id>
+    pub links: bool
+}
+
+pub fn connected(v: bgit.vault.Vault, cuts: Vec<bgit.Id>, tips: Vec<bgit.Id>, old: Vec<bgit.Id>) -> Sure needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     let fresh: Set<bgit.Id> = Set.new()
-    if tips.len() == 0 { return fresh }
+    if tips.len() == 0 { return Sure { ids: fresh, links: false } }
+    let links: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let r = bgit.vault.Reader.new()
     let starts: Vec<bgit.Id> = []
     let work: Vec<Commit> = []
     for tip in tips {
         let at = tip
-        for _ in 0u64..64u64 {
+        let said: u8 = 0
+        while true {
             let kind = r.load(v, at) catch { bgit.Refusal { .. } => fail gone(at) }
+            if (said != 0 && kind != said) || bgit.fsck.broken(kind, r.data) { fail unlike(at) }
             let _ = fresh.insert(at)
             if kind == bgit.vault.TAG {
-                let .Some(t) = bgit.names.target(r.data) else { fail gone(at) }
+                let .Some(t) = bgit.names.target(r.data) else { fail unlike(at) }
                 at = t.0
+                said = t.1
                 continue
             }
             if kind == bgit.vault.COMMIT { starts.push(at) }
@@ -249,12 +470,16 @@ pub fn whole(v: bgit.vault.Vault, common: str, tips: Vec<bgit.Id>, old: Vec<bgit
         if commit is .Some(c) { hide.push(c) }
     }
     let h = bgit.history.History.new()
-    h.shallow(v, common)?
+    if cuts.len() > 0 { h.cut(v, cuts) }
+    h.light = true
     let none = bgit.same.Same.new([], false)
     let found = bgit.choose.between(mut h, v, mut r, starts, hide, false, .None, mut none)?
     for n in found {
+        if work.len() % 512 == 0 { v.ease() }
         let id = h.id(v, n)
-        if !v.has(id) { fail gone(id) }
+        let kind = r.load(v, id) catch { bgit.Refusal { .. } => fail gone(id) }
+        if kind != bgit.vault.COMMIT || bgit.fsck.broken(kind, r.data) { fail unlike(id) }
+        let .Some(tree) = bgit.Id.from_hex(r.data[5..45]) else { fail unlike(id) }
         let _ = fresh.insert(id)
         let before: Vec<bgit.Id> = []
         for k in 0..h.parents(n) {
@@ -262,24 +487,25 @@ pub fn whole(v: bgit.vault.Vault, common: str, tips: Vec<bgit.Id>, old: Vec<bgit
             let tree: Option<bgit.Id> = try bgit.names.peel(v, mut r, up, bgit.vault.TREE)
             if tree is .Some(t) { before.push(t) }
         }
-        let tree = bgit.names.peel(v, mut r, id, bgit.vault.TREE) catch { bgit.Refusal { .. } => fail gone(id) }
         work.push(Commit { tree, before })
     }
+    v.ease()
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-    let parts = std.tasks.run_workers(std.num.clamp(work.len() / 64 + 1, 1, std.tasks.Tasks.width())) { _n =>
-        let reader = bgit.vault.Reader.new()
-        let seen: Set<bgit.Id> = Set.new()
+    let parts = std.tasks.run_workers(std.num.clamp(work.len() / 64 + 1, 1, std.num.min(std.tasks.Tasks.width(), 8))) { _n =>
+        let reader = bgit.vault.Reader.modest(2_097_152)
+        let whole: Set<bgit.Id> = Set.new()
         let trouble: Option<bgit.Refusal> = .None
         while trouble.is_none() {
             let from = next.fetch_add(64, std.sync.Ordering.Relaxed)
             if from >= work.len() { break }
+            v.ease()
             for i in from..std.num.min(from + 64, work.len()) {
                 if trouble.is_some() { break }
-                try { there(v, mut reader, work[i].tree, work[i].before, mut seen, 0)? } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
+                try { let _ = there(v, mut reader, work[i].tree, work[i].before, mut whole, links, 0)? } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
             }
         }
         trouble
     }
     for part in move parts { if part is .Some(t) { fail t } }
-    fresh
+    Sure { ids: fresh, links: links.load(std.sync.Ordering.Relaxed) }
 }

@@ -1,0 +1,149 @@
+namespace bgit.refspec
+
+pub struct Rule {
+    pub from: str
+    pub to: str
+    pub forced: bool
+    pub barred: bool
+    pub blank: bool
+    pub glob: bool
+    pub exact: bool
+    pub matching: bool
+}
+
+priv const LEADS: [str; 5] = ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"]
+
+pub fn all_hex(text: str) -> bool {
+    let b: [u8] = text
+    for c in b { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false } }
+    true
+}
+
+pub fn named(text: str) -> bool {
+    let star = text.find("*") ?? text.len()
+    let plain: str = if star < text.len() { "${text[0..star]}x${text[star + 1..text.len()]}" } else { text.clone() }
+    if plain == "@" { return false }
+    let from_top = "refs/$plain"
+    if !git.refs.is_safe_ref_name(from_top) || plain.contains("@{") { return false }
+    !plain.split("/").any({ part => part.ends_with(".lock") })
+}
+
+pub fn read(spec: str, fetching: bool) -> Option<Rule> {
+    let forced = spec.starts_with("+")
+    let barred = spec.starts_with("^")
+    let plain: str = if forced || barred { spec[1..spec.len()].clone() } else { spec.clone() }
+    let cut = plain.len()
+    for i in 0..plain.len() { if plain.byte(i) == ':' { cut = i } }
+    let two = cut < plain.len()
+    let from: str = plain[0..cut].clone()
+    let to: str = if two { plain[cut + 1..plain.len()].clone() } else { "" }
+    let one = Rule { from, to, forced, barred, blank: two, glob: false, exact: false, matching: false }
+    if two && cut == 0 && one.to.is_empty() && !fetching && !barred {
+        one.matching = true
+        return .Some(one)
+    }
+    one.exact = one.from.len() == 40 && all_hex(one.from)
+    one.glob = one.from.contains("*")
+    if one.from == "@" { one.from = "HEAD" }
+    if barred { return if !two && !one.exact && !one.from.is_empty() && named(one.from) { .Some(one) } else { .None } }
+    if two && one.glob != one.to.contains("*") { return .None }
+    if !two && one.glob && fetching { return .None }
+    if !one.to.is_empty() && !named(one.to) { return .None }
+    if fetching { return if one.from.is_empty() || one.exact || named(one.from) { .Some(one) } else { .None } }
+    if two && one.to.is_empty() { return .None }
+    if (one.glob || !two) && !named(one.from) { return .None }
+    .Some(one)
+}
+
+pub fn swap(from: str, to: str, name: str) -> Option<str> {
+    let star = from.find("*") ?? from.len()
+    if star == from.len() { return if name == from { .Some(to.clone()) } else { .None } }
+    let tail: view str = from[star + 1..from.len()]
+    if name.len() + 1 < from.len() || !name.starts_with(from[0..star]) || !name.ends_with(tail) { return .None }
+    let spot = to.find("*") ?? to.len()
+    .Some("${to[0..spot]}${name[star..name.len() - tail.len()]}${to[std.num.min(spot + 1, to.len())..to.len()]}")
+}
+
+pub fn barred(all: Vec<Rule>, name: str) -> bool { all.any({ r => r.barred && swap(r.from, r.to, name).is_some() }) }
+
+pub fn banned(all: Vec<Rule>, name: str) -> bool {
+    all.any({ r =>
+        let back: Option<str> = if r.barred { .None } else if r.glob { swap(if r.to.is_empty() { r.from.clone() } else { r.to.clone() }, r.from, name) } else if name == r.from { .Some(r.from.clone()) } else { .None }
+        if back is .Some(one) { barred(all, one) } else { false }
+    })
+}
+
+pub fn placed(all: Vec<Rule>, name: str) -> Option<str> {
+    if banned(all, name) { return .None }
+    for r in all {
+        if r.barred || (r.to.is_empty() && !r.blank) { continue }
+        if swap(r.from, r.to, name) is .Some(to) { return .Some(to) }
+    }
+    .None
+}
+
+pub fn rank(short: str, name: str) -> u64 {
+    for i in 0..LEADS.len() { if name.len() == LEADS[i].len() + short.len() && name.starts_with(LEADS[i]) && name.ends_with(short) { return 6 - i } }
+    if name == "refs/remotes/$short/HEAD" { 1 } else { 0 }
+}
+
+pub fn best(short: str, names: Vec<str>) -> Option<u64> {
+    let found: Option<u64> = .None
+    let top: u64 = 0
+    for i in 0..names.len() {
+        let r = rank(short, names[i])
+        if r > top {
+            top = r
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+pub struct Hits {
+    pub many: u64
+    pub at: u64
+}
+
+pub fn hits(short: str, names: Vec<str>) -> Hits {
+    let strong = Hits { many: 0, at: 0 }
+    let weak = Hits { many: 0, at: 0 }
+    for i in 0..names.len() {
+        let name: view str = names[i]
+        if rank(short, name) == 0 { continue }
+        if name.len() != short.len() && name.len() != short.len() + 5 && !name.starts_with("refs/heads/") && !name.starts_with("refs/tags/") {
+            weak.many += 1
+            weak.at = i
+        } else {
+            strong.many += 1
+            strong.at = i
+        }
+    }
+    if strong.many > 0 { strong } else { weak }
+}
+
+pub fn local(name: str) -> str {
+    if name.is_empty() || name.starts_with("refs/") { return name.clone() }
+    for lead in ["heads/", "tags/", "remotes/"] { if name.starts_with(lead) { return "refs/$name" } }
+    "refs/heads/$name"
+}
+
+pub fn prefixes(rules: Vec<Rule>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rules {
+        if r.barred || r.exact || r.matching { continue }
+        if r.glob {
+            out.push(r.from[0..r.from.find("*") ?? r.from.len()].clone())
+            continue
+        }
+        let name = if r.from.is_empty() { "HEAD" } else { r.from.clone() }
+        for lead in LEADS { out.push("$lead$name") }
+        out.push("refs/remotes/$name/HEAD")
+    }
+    out
+}
+
+pub fn brief(name: str) -> str {
+    for lead in ["refs/heads/", "refs/tags/", "refs/remotes/"] { if name.starts_with(lead) { return name[lead.len()..name.len()].clone() } }
+    name.clone()
+}
