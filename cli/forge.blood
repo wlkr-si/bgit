@@ -37,28 +37,42 @@ pub struct Forge {
     priv steps: Vec<bgit.refs.Step> = []
     priv room: u64 = ROOM
     priv loud: u64
+    priv shared: bgit.state.Shared
 }
 
 pub fn open(repo: git.Repo, set: str, options: Vec<str>, head: bgit.Id, tree: bgit.Id) -> Option<Forge> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
     for name in ["prepare-commit-msg", "post-commit"] { if bgit.cli.made.hooked(repo, name) { return .None } }
     let kit = bgit.cli.weave.kit(repo, set, "", "HEAD", "", options)?
     if kit.rules.tidy { return .None }
-    .Some(Forge { at: head, tree, head, first: tree, kit, walker: bgit.compare.Walker.new([]), loud: bgit.cli.weave.loudness(set) })
+    .Some(Forge { at: head, tree, head, first: tree, kit, walker: bgit.compare.Walker.new([]), loud: bgit.cli.weave.loudness(set), shared: bgit.state.shared(repo) })
 }
 
-priv fn plain(repo: git.Repo, x: bgit.index.Index, list: Vec<bgit.compare.Change>) -> bool needs { std.sys.Fs } {
+priv fn plain(repo: git.Repo, x: bgit.index.Index, shared: bgit.state.Shared, list: Vec<bgit.compare.Change>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     if list.len() == 0 { return false }
+    let rows: Vec<u64> = []
     for one in list {
         if one.old_mode == bgit.index.LINK || one.new_mode == bgit.index.LINK { return false }
         let path = std.text.from_utf8_lossy(one.path)
         if path == ".gitattributes" || path.ends_with("/.gitattributes") || path == ".gitmodules" { return false }
-        if one.old_mode == 0 && x.find(one.path).is_none() && (try std.sys.Fs.lstat("${repo.root}/$path")).is_ok() { return false }
+        if x.find(one.path) is .Some(k) {
+            if x.entries[k].assumed() || x.entries[k].skipped() { return false }
+            rows.push(k)
+            continue
+        }
+        if one.old_mode != 0 { continue }
+        if (try std.sys.Fs.lstat("${repo.root}/$path")).is_ok() { return false }
+        for i in 0..path.len() {
+            if path.byte(i) != '/' || x.find(one.path.view_range(0, i)).is_some() { continue }
+            let there: Option<std.sys.Stat> = try std.sys.Fs.lstat("${repo.root}/${path[0..i]}")
+            if there is .Some(st) && !(st.kind is .Dir) { return false }
+        }
     }
-    true
+    let found = bgit.state.look(repo.root, x.some(rows), .None, shared)
+    found.local.len() == 0 && found.blind.len() == 0
 }
 
 pub fn Forge.add(mut f: Forge, repo: git.Repo, set: str, v: bgit.vault.Vault, x: bgit.index.Index, w: Want) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    if f.full || !plain(repo, x, f.walker.trees(v, w.before, w.after)?) { return false }
+    if f.full || !plain(repo, x, f.shared, f.walker.trees(v, w.before, w.after)?) { return false }
     let had = f.kit.store.items.len()
     let a = bgit.merge.trees(mut f.kit, v, w.base, f.tree, w.theirs)?
     if !a.clean || a.tree == f.tree || a.stuck.len() + a.warnings.len() > 0 || a.notes.any({ one => one.kind != "Auto-merging" }) { return false }

@@ -240,7 +240,7 @@ priv fn aimed(repo: git.Repo, set: str, mut a: Ask, words: Vec<str>) -> Aim need
         t.shown = name.clone()
         let whole = "refs/heads/$name"
         if bgit.names.read(repo, whole)? is .Some(id) {
-            if bgit.names.elsewhere(repo, whole)? { fail bgit.Refusal { code: "conflict", message: "$name is checked out in another folder, so it was left alone" } }
+            for one in bgit.names.in_use(repo)? { if one.whole == whole && one.dir != repo.git_dir && !one.later { fail fatal("'$name' is already used by worktree at '${bgit.names.seat(repo, one.dir)? ?? one.dir}'") } }
             t.head = whole
             t.orig = id
         } else {
@@ -572,7 +572,7 @@ priv fn with_refs(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader,
         names.reverse()
         for name in names {
             let elsewhere = ""
-            for one in used { if one.name == name && one.dir != repo.git_dir { fail bgit.Refusal { code: "unsupported", message: "$name is checked out in another folder, which bgit rebase --update-refs does not mark; use git for this one" } } }
+            for one in used { if one.whole == name && one.dir != repo.git_dir { elsewhere = bgit.names.seat(repo, one.dir)? ?? one.dir } }
             if name == head { elsewhere = repo.root.clone() }
             if !elsewhere.is_empty() {
                 out.push(bgit.cli.steps.Step { verb: .Note, line: "$mark Ref $name checked out at '$elsewhere'" })
@@ -606,12 +606,22 @@ priv const SPEECHLESS: str = "there is no terminal for an editor; set GIT_EDITOR
 
 priv const HERE: str = "; the rebase waits at this step, and git rebase --continue or --abort goes on from here"
 
+priv fn spared(set: str, before: Vec<bgit.cli.steps.Step>, after: Vec<bgit.cli.steps.Step>, v: bgit.vault.Vault) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let strict = std.text.lower(bgit.config.get(set, "rebase", "missingcommitscheck") ?? "ignore")
+    let lost = if strict == "warn" || strict == "error" { missing(before, after, v) } else { "" }
+    if lost.is_empty() { return true }
+    tell("Warning: some commits may have been dropped accidentally.\nDropped commits (newer to older):\n${lost}To avoid this message, use \"drop\" to explicitly remove a commit.\n\nUse 'git config rebase.missingCommitsCheck' to change the level of warnings.\nThe possible behaviours are: ignore, warn, error.\n\n$FIX")
+    strict != "error"
+}
+
+priv fn backed(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mark: str) -> Vec<bgit.cli.steps.Step> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } { bgit.cli.steps.read(repo, v, mut r, bgit.cli.commit.cleaned(bgit.cli.replay.said(repo, "git-rebase-todo.backup")?, "strip", mark, false), mark, true).steps.clone() }
+
 priv const FIX: str = "You can fix this with 'git rebase --edit-todo' and then run 'git rebase --continue'.\nOr you can abort the rebase with 'git rebase --abort'."
 
 priv fn put_back(repo: git.Repo, set: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
     let auto = bgit.Id.from_hex(bgit.cli.replay.said(repo, "autostash")?.trim())
     if auto is .Some(id) {
-        bgit.cli.merging.bring_back(repo, set, id, true)?
+        bgit.cli.merging.bring_back(repo, set, id)
         bgit.cli.replay.gone(repo, "autostash")
     }
     bgit.cli.replay.over(repo)
@@ -760,14 +770,11 @@ priv fn made_ready(at: bgit.view.look.Where, set: str, a: Ask, mut t: Aim, mut p
         }
         wrong = got.wrong.clone()
         if wrong.len() == 0 {
-            let lost = if strict == "warn" || strict == "error" { missing(steps, got.steps, w) } else { "" }
+            held_back = !spared(set, steps, got.steps, w)
             steps = got.steps.clone()
             text = bgit.cli.replay.noted(steps, w)
-            if !lost.is_empty() {
-                tell("Warning: some commits may have been dropped accidentally.\nDropped commits (newer to older):\n${lost}To avoid this message, use \"drop\" to explicitly remove a commit.\n\nUse 'git config rebase.missingCommitsCheck' to change the level of warnings.\nThe possible behaviours are: ignore, warn, error.\n\n$FIX")
-                held_back = strict == "error"
-                if held_back { bgit.cli.replay.put(repo, "dropped", "")? }
-            }
+            if held_back { bgit.cli.replay.put(repo, "dropped", "")? }
+            bgit.cli.replay.retold(repo, steps)?
         }
     }
     if wrong.len() == 0 && !held_back && steps.any({ s => s.verb == .Reword || s.verb == .Squash || (s.verb.melds() || s.verb == .Merge) && s.mode == 'c' || s.verb == .Merge && s.id.is_none() }) && !bgit.cli.commit.editable(repo) {
@@ -870,8 +877,8 @@ priv fn acted(at: bgit.view.look.Where, set: str, verb: str) -> u8 needs { std.s
     let p = bgit.cli.replay.recalled(repo)?
     if verb == "--abort" { return aborted(at, set, p)? }
     if verb == "--skip" {
+        discarded(at, set, bgit.names.read(repo, "HEAD")? ?? bgit.NONE, [], "could not discard worktree changes")?
         bgit.cli.rerere.cleared(repo, set)?
-        discarded(at, set, "HEAD", bgit.names.read(repo, "HEAD")? ?? bgit.NONE, [], "could not discard worktree changes")?
         bgit.cli.switch.over_with(repo)
     }
     let v = bgit.cli.weave.opened(repo, set)?
@@ -883,6 +890,10 @@ priv fn acted(at: bgit.view.look.Where, set: str, verb: str) -> u8 needs { std.s
         fail stopped("error: please fix this using 'git rebase --edit-todo'.")
     }
     if bgit.cli.steps.count(got.steps) > 0 { bgit.cli.replay.put(repo, "end", "${bgit.cli.replay.done_count(repo, mark)? + bgit.cli.steps.count(got.steps)}\n")? }
+    if bgit.cli.replay.has(repo, "dropped")? {
+        if !spared(set, backed(repo, v, mut r, mark)?, got.steps, v) { return 1 }
+        bgit.cli.replay.gone(repo, "dropped")
+    }
     let code = caught_up(at, set, mut p, got.steps, v, mut r)?
     if code != 0 { return code }
     if bgit.Id.from_hex(bgit.cli.replay.said(repo, "stopped-sha")?.trim()) is .Some(id) { bgit.cli.replay.recorded(repo, id, next_melds(got.steps))? }
@@ -969,16 +980,15 @@ priv fn caught_up(at: bgit.view.look.Where, set: str, mut p: bgit.cli.replay.Pla
     0
 }
 
-priv fn discarded(at: bgit.view.look.Where, set: str, name: str, to: bgit.Id, changes: Vec<bgit.refs.Change>, trouble: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn discarded(at: bgit.view.look.Where, set: str, to: bgit.Id, changes: Vec<bgit.refs.Change>, trouble: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
-    let _ = name.len()
     let v = bgit.cli.weave.opened(repo, set)?
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
     let head = bgit.names.read(repo, "HEAD")? ?? bgit.NONE
     let d = bgit.cli.add.take(repo)?
     defer d.leave()
-    let plan = bgit.turn.discarding(repo, v, d.index, bgit.names.peel(v, mut r, head, bgit.vault.TREE)?, bgit.names.peel(v, mut r, to, bgit.vault.TREE)?)?
+    let plan = bgit.turn.returning(repo, v, d.index, bgit.names.peel(v, mut r, head, bgit.vault.TREE)?, bgit.names.peel(v, mut r, to, bgit.vault.TREE)?)?
     if plan.blocked.any() { fail bgit.Refusal { code: "fatal", message: "${plan.blocked.told("reset")}fatal: $trouble" } }
     plan.ready(repo, v)?
     let held = bgit.refs.reserve(repo, bgit.cli.commit.teller(repo)?, changes)?
@@ -991,10 +1001,15 @@ priv fn discarded(at: bgit.view.look.Where, set: str, name: str, to: bgit.Id, ch
 
 priv fn aborted(at: bgit.view.look.Where, set: str, p: bgit.cli.replay.Plan) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
-    bgit.cli.rerere.cleared(repo, set)?
     let branch = p.head.starts_with("refs/")
-    if branch && "refs/heads/${bgit.names.branch(repo) ?? ""}" == p.head { bgit.refs.move_all(repo, bgit.cli.commit.teller(repo)?, [bgit.refs.Change { name: "HEAD", new: .Some(p.orig), about: "${bgit.cli.replay.action()} (abort): returning to ${p.head}" }])? }
-    discarded(at, set, p.head, p.orig, [bgit.refs.Change { name: "HEAD", itself: true, aim: if branch { p.head.clone() } else { "" }, new: .Some(p.orig), about: "${bgit.cli.replay.action()} (abort): returning to ${if branch { p.head } else { p.orig.hex() }}" }], "could not move back to ${p.orig.hex()}")?
+    let about = "${bgit.cli.replay.action()} (abort): returning to ${if branch { p.head } else { p.orig.hex() }}"
+    let back = bgit.refs.Change { name: "HEAD", itself: true, aim: if branch { p.head.clone() } else { "" }, new: .Some(p.orig), about: about.clone() }
+    let there = branch && "refs/heads/${bgit.names.branch(repo) ?? ""}" == p.head
+    let first: Vec<bgit.refs.Change> = [if there { bgit.refs.Change { name: "HEAD", new: .Some(p.orig), about: about.clone() } } else { back.clone() }]
+    if branch && !there && bgit.names.read(repo, p.head)? != .Some(p.orig) { first.push(bgit.refs.Change { name: p.head.clone(), new: .Some(p.orig), about: about.clone() }) }
+    discarded(at, set, p.orig, first, "could not move back to ${p.orig.hex()}")?
+    if there { bgit.refs.move_all(repo, bgit.cli.commit.teller(repo)?, [back])? }
+    bgit.cli.rerere.cleared(repo, set)?
     bgit.cli.switch.over_with(repo)
     bgit.cli.made.gone(repo, "REBASE_HEAD")
     put_back(repo, set)?
@@ -1011,21 +1026,29 @@ priv fn revised(at: bgit.view.look.Where, set: str, mark: str) -> u8 needs { std
     let had = bgit.cli.commit.cleaned(bgit.cli.replay.said(repo, "git-rebase-todo")?, "strip", mark, false)
     let old = bgit.cli.steps.read(repo, v, mut r, had, mark, fresh)
     for one in old.wrong { tell(one) }
+    let bad = old.wrong.len() > 0 || bgit.cli.replay.has(repo, "dropped")?
     let strict = std.text.lower(bgit.config.get(set, "rebase", "missingcommitscheck") ?? "ignore")
     let brief = bgit.config.yes(set, "rebase", "abbreviatecommands", false)
     let shown: Vec<str> = if old.wrong.len() > 0 { old.steps.map { s => if s.id.is_none() { "${s.line}\n" } else { "${s.text(v, true, brief)}\n" } } } else { [bgit.cli.steps.written(old.steps, v, true, brief)] }
     let path = "${bgit.cli.replay.dir(repo)}/git-rebase-todo"
     bgit.cli.replay.put(repo, "git-rebase-todo", "${std.text.join(shown, "")}${bgit.cli.steps.help(mark, "", strict == "error", true)}")?
+    if !bad { bgit.cli.replay.put(repo, "git-rebase-todo.backup", "${bgit.cli.steps.written(old.steps, v, false, brief)}${bgit.cli.steps.help(mark, "", strict == "error", true)}")? }
     if !edited(repo, set, path)? {
         bgit.cli.replay.put(repo, "git-rebase-todo", had)?
         return 1
     }
     let text = bgit.cli.commit.cleaned(bgit.disk.text(path)? ?? "", "strip", mark, false)
     let got = bgit.cli.steps.read(repo, v, mut r, text, mark, fresh)
-    bgit.cli.replay.put(repo, "git-rebase-todo", if got.wrong.len() > 0 { std.text.join(got.steps.map { s => if s.id.is_none() { "${s.line}\n" } else { "${s.text(v, false, false)}\n" } }, "") } else { bgit.cli.replay.noted(got.steps, v) })?
     if got.wrong.len() > 0 {
         for one in got.wrong { tell(one) }
         fail stopped(FIX)
     }
+    if !spared(set, if bad { backed(repo, v, mut r, mark)? } else { old.steps }, got.steps, v) {
+        bgit.cli.replay.put(repo, "dropped", "")?
+        return 1
+    }
+    bgit.cli.replay.put(repo, "git-rebase-todo", bgit.cli.replay.noted(got.steps, v))?
+    bgit.cli.replay.retold(repo, got.steps)?
+    bgit.cli.replay.gone(repo, "dropped")
     0
 }

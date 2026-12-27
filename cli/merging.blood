@@ -389,7 +389,6 @@ pub fn put_aside(repo: git.Repo, set: str, name: str) -> Option<Auto> needs { st
     let w = bgit.cli.weave.opened(repo, set)?
     defer bgit.vault.close(move w)
     let plan = bgit.cli.stash.resetting(repo, w, d.index, head)?
-    bgit.cli.stash.all_kept(repo, d.index, plan, [])?
     let short = bgit.cli.made.short(w, t.id)
     if !name.is_empty() { bgit.lock.replace("${repo.git_dir}/$name", "${t.id.hex()}\n")? }
     bgit.cli.stash.acted(repo, w, mut d, plan)?
@@ -408,26 +407,44 @@ priv fn set_aside(repo: git.Repo, set: str, old: bgit.Id) -> Option<Auto> needs 
     auto
 }
 
-pub fn bring_back(repo: git.Repo, set: str, id: bgit.Id, brief: bool = false) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
+priv fn stored(repo: git.Repo, id: bgit.Id) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } {
+    let done: Option<()> = try bgit.cli.stash.listed(repo, id, "autostash")
+    if done.is_none() { std.sys.Stdio.eprintln("error: cannot store ${id.hex()}") }
+    done.is_some()
+}
+
+priv fn unpacked(repo: git.Repo, set: str, id: bgit.Id) -> bgit.cli.stash.Put needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
     let v = bgit.cli.weave.opened(repo, set)?
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
     let e = bgit.cli.stash.read_as(repo, v, mut r, id, id.hex())?
-    let p = bgit.cli.stash.put_back(repo, set, e, bgit.config.yes(set, "stash", "index", false), bgit.cli.stash.Labels { mute: true })?
+    bgit.cli.stash.put_back(repo, set, e, bgit.config.yes(set, "stash", "index", false), bgit.cli.stash.Labels { mute: true })?
+}
+
+pub fn bring_back(repo: git.Repo, set: str, id: bgit.Id) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } {
+    let why = ""
+    let p = unpacked(repo, set, id) catch {
+        bgit.Refusal { code: _, message } => {
+            why = message.clone()
+            bgit.cli.stash.Put { clean: false, code: 128 }
+        },
+        std.sys.IoError { kind, path } => {
+            why = bgit.view.trouble(path, kind)
+            bgit.cli.stash.Put { clean: false, code: 128 }
+        },
+    }
+    if !why.is_empty() { std.sys.Stdio.eprintln("error: $why") }
     if p.clean {
         std.sys.Stdio.eprintln("Applied autostash.")
         return
     }
-    bgit.cli.stash.listed(repo, id, "autostash")?
-    if p.code == 1 { std.sys.Stdio.eprintln("Your local changes are stashed, however applying them\nresulted in conflicts.  You can either resolve the conflicts\nand then discard the stash with \"git stash drop\", or, if you\ndo not want to resolve them now, run \"git reset --hard\" and\napply the local changes later by running \"git stash pop\".") } else if brief { std.sys.Stdio.eprintln("error: could not apply autostash; your changes are safe in the stash") } else {
-        std.sys.Stdio.write_err_bytes(p.words) ?? ()
-        std.sys.Stdio.eprintln("Applying autostash resulted in conflicts.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time.")
-    }
+    if !stored(repo, id) { return }
+    if p.code == 1 { std.sys.Stdio.eprintln("Your local changes are stashed, however applying them\nresulted in conflicts.  You can either resolve the conflicts\nand then discard the stash with \"git stash drop\", or, if you\ndo not want to resolve them now, run \"git reset --hard\" and\napply the local changes later by running \"git stash pop\".") } else { std.sys.Stdio.eprintln("error: could not apply autostash; your changes are safe in the stash") }
 }
 
 pub fn bring_back_from(repo: git.Repo, set: str, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
     let .Some(id) = bgit.Id.from_hex(bgit.cli.made.file_of(repo, name)?.trim()) else { return }
-    bring_back(repo, set, id)?
+    bring_back(repo, set, id)
     bgit.cli.made.gone(repo, name)
 }
 
@@ -472,20 +489,15 @@ pub fn quit(repo: git.Repo) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock
 
 pub fn saved_auto(repo: git.Repo, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let .Some(id) = bgit.Id.from_hex(bgit.cli.made.file_of(repo, name)?.trim()) else { return }
-    bgit.cli.stash.listed(repo, id, "autostash")?
+    let safe = stored(repo, id)
     bgit.cli.made.gone(repo, name)
-    std.sys.Stdio.eprintln("Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time.")
+    if safe { std.sys.Stdio.eprintln("Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time.") }
 }
 
 priv fn aborted(at: bgit.view.look.Where, set: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = at.repo
-    let auto = bgit.Id.from_hex(bgit.cli.made.file_of(repo, "MERGE_AUTOSTASH")?.trim())
-    if auto.is_some() { bgit.cli.made.gone(repo, "MERGE_AUTOSTASH") }
-    let code = bgit.cli.reset.run(at, ["--merge"]) catch { e => {
-        if auto is .Some(id) { bgit.lock.replace("${repo.git_dir}/MERGE_AUTOSTASH", "${id.hex()}\n")? }
-        fail e
-    } }
-    if auto is .Some(id) { bring_back(repo, set, id)? }
+    let code = bgit.cli.reset.run(at, ["--merge"], true)?
+    bring_back_from(repo, set, "MERGE_AUTOSTASH")?
     code
 }
 

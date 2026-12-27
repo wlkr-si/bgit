@@ -32,6 +32,7 @@ pub struct Plan {
     priv habits: bgit.attrs.Habits = bgit.attrs.Habits {}
     priv cache: Option<bgit.tree.Cache> = .None
     priv list: Vec<bgit.plant.Leaf> = []
+    priv marks: Vec<(Vec<u8>, bool)> = []
 }
 
 pub fn nothing() -> Plan { Plan {} }
@@ -94,6 +95,8 @@ priv struct Eyes {
     going: Set<Vec<u8>>
     force: bool
     guard: bool = false
+    spare: bool = false
+    torn: Set<Vec<u8>> = Set.new()
     wary: bool = false
     odd: bool = false
     folded: Option<Set<str>> = .None
@@ -103,6 +106,10 @@ priv fn covered(name: str) -> bgit.Refusal { no("conflict", "$name is not saved 
 
 priv fn crossed(staged: [u8], incoming: [u8]) -> bgit.Refusal {
     no("conflict", "${text(staged)} is staged, and that version puts something else where it sits (${text(incoming)}), so nothing was touched; commit or unstage it first")
+}
+
+priv fn kept(name: str, folder: bool) -> bgit.Refusal {
+    no("conflict", if folder { "the folder $name stands where a tracked file goes back and holds what is not saved in Git, and git would delete it; nothing was changed, move it first" } else { "$name is not saved in Git and stands where a tracked folder goes back, and git would delete it; nothing was changed, move it first" })
 }
 
 priv fn Eyes.ours(e: Eyes, path: [u8]) -> bool { e.x.find(path).is_some() }
@@ -132,7 +139,8 @@ priv fn Eyes.lost(e: Eyes, dir: str, incoming: [u8], depth: u64) -> bool needs {
 }
 
 priv fn Eyes.look(e: Eyes, path: [u8], link: bool, new: bool, mut p: Plan) needs { std.sys.Fs } fails { bgit.Refusal } {
-    let careful = !e.force || (e.guard && new)
+    let torn = e.torn.contains(path.to_vec())
+    let careful = !e.force || (e.guard && (new || torn)) || e.spare
     for i in 0..path.len() {
         if path[i] != '/' { continue }
         let above = path[0..i]
@@ -146,6 +154,7 @@ priv fn Eyes.look(e: Eyes, path: [u8], link: bool, new: bool, mut p: Plan) needs
         }
         if careful && !e.ignored(name) {
             if e.odd && new { fail covered(name) }
+            if e.spare && !new { fail kept(name, false) }
             if !new && (try std.sys.Fs.read_link("${e.repo.root}/$name")).is_ok() { fail no("conflict", "$name is a link where a folder has to go, and git would put the folder in its place, so nothing was touched; move it first") }
             p.blocked.loose.push(name)
             p.whence.push(text(path))
@@ -163,6 +172,7 @@ priv fn Eyes.look(e: Eyes, path: [u8], link: bool, new: bool, mut p: Plan) needs
         }
         if careful && e.lost(name, path, 0)? {
             if e.odd && new { fail covered(name) }
+            if e.spare && !new && !torn { fail kept(name, true) }
             p.blocked.here = p.blocked.here.filter { one => one != name }
             p.blocked.folders.push(name)
         } else { p.way.push(path.to_vec()) }
@@ -215,13 +225,34 @@ pub fn nearby(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: bg
 
 pub fn discarding(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: bgit.Id, to: bgit.Id) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { planned(repo, v, x, from, to, true, true, false, false, false, false)? }
 
+pub fn returning(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: bgit.Id, to: bgit.Id) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { planned(repo, v, x, from, to, true, true, false, false, false, false, true)? }
+
 pub fn sparing(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: bgit.Id, to: bgit.Id) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { planned(repo, v, x, from, to, false, false, true, true, false, false)? }
 
 pub fn keeping(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: bgit.Id, to: bgit.Id) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { planned(repo, v, x, from, to, false, false, true, false, false, false)? }
 
 pub fn unstaging(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, to: bgit.Id) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { planned(repo, v, x, bgit.NONE, to, false, false, false, false, true, false)? }
 
-priv fn planned(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: bgit.Id, to: bgit.Id, force: bool, guard: bool, wary: bool, everywhere: bool, alone: bool, near: bool) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+pub fn veiled(repo: git.Repo, x: bgit.index.Index, shared: bgit.state.Shared, rows: Vec<u64>) -> Vec<(Vec<u8>, u8)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let out: Vec<(Vec<u8>, u8)> = []
+    let some: Vec<u64> = rows.filter { k => x.entries[k].stage() == 0 && x.entries[k].mode != bgit.index.LINK && (x.entries[k].assumed() || x.entries[k].skipped()) }
+    if some.len() == 0 { return out }
+    let bare = x.some(some)
+    for i in 0..bare.entries.len() {
+        bare.entries[i].flags = bare.entries[i].flags & 0x7fff
+        bare.entries[i].extra = bare.entries[i].extra & 0xbfff
+    }
+    let found = bgit.state.look(repo.root, bare, .None, shared)
+    found.sound()?
+    for l in found.local {
+        let path = bare.path(l.entry.to_u64()).to_vec()
+        let lost = l.what == 'D' && vanished("${repo.root}/${text(path)}")
+        out.push((path, if lost { 0u8 } else { l.what }))
+    }
+    out
+}
+
+priv fn planned(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: bgit.Id, to: bgit.Id, force: bool, guard: bool, wary: bool, everywhere: bool, alone: bool, near: bool, spare: bool = false) -> Plan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let shared = seen_by(repo, v, x, [])?
     let sparse = bgit.sparse.read(repo)?
     let unborn = x.entries.len() == 0 && !std.sys.Fs.exists(repo.index_path())?
@@ -245,12 +276,20 @@ priv fn planned(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: 
     for one in found.blind { let _ = blind.insert(std.bytes.of_str(one)) }
     let local: Map<Vec<u8>, u8> = Map.new()
     for l in found.local { local.insert((if near { part.path(l.entry.to_u64()) } else { x.path(l.entry.to_u64()) }).to_vec(), l.what) }
+    let marked: Vec<u64> = []
+    if force && !spare { for k in 0..x.entries.len() { if x.entries[k].assumed() || (x.entries[k].skipped() && !sparse.on) { marked.push(k) } } } else { for c in changes { if x.find(c.path) is .Some(k) && (x.entries[k].assumed() || !sparse.on) { marked.push(k) } } }
+    let veil: Map<Vec<u8>, u8> = Map.new()
+    for one in veiled(repo, x, shared, marked)? {
+        veil.insert(one.0.clone(), one.1)
+        if !force { local.insert(one.0.clone(), if one.1 == 0 { 'D' } else { one.1 }) }
+    }
     let seen: Map<Vec<u8>, bool> = Map.new()
     let r = bgit.vault.Reader.new()
     let differs: Set<Vec<u8>> = Set.new()
     let coming: Vec<(bgit.plant.Leaf, bool)> = []
     let stays: Set<Vec<u8>> = Set.new()
-    let eyes = Eyes { repo: repo.clone(), x: x.clone(), shared, going: Set.new(), force, guard, wary, odd: sparse.on }
+    let eyes = Eyes { repo: repo.clone(), x: x.clone(), shared, going: Set.new(), force, guard, spare, wary, odd: sparse.on }
+    for k in 0..x.entries.len() { if x.entries[k].stage() != 0 { let _ = eyes.torn.insert(x.path(k).to_vec()) } }
     for c in changes {
         let _ = differs.insert(c.path.clone())
         let name = text(c.path)
@@ -258,8 +297,12 @@ priv fn planned(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: 
         if entry is .Some(e) {
             if e.stage() != 0 && !force && !alone { fail no("conflict", "$name still has a conflict; settle it first") }
             if e.promised() && force { fail no("unsupported", "$name is only marked to be added, and this would lose track of it; nothing was touched, add or unstage it first") }
-            let away = e.skipped() && !standing(repo.root, c.path, mut seen)?
-            if (e.skipped() && !away && !sparse.on) || (e.assumed() && !force) { fail no("unsupported", "$name is marked assume-unchanged or skip-worktree, so bgit cannot tell whether it holds your edits; nothing was touched, use git for this one") }
+            if e.skipped() && !sparse.on && c.old_mode != 0 { p.marks.push((c.path.clone(), false)) }
+            if force && (veil.lookup(c.path) ?? 0) != 0 {
+                p.blocked.edited.push(name)
+                if c.old_mode == 0 { let _ = eyes.going.insert(c.path.clone()) }
+                continue
+            }
         }
         let had = entry.is_some()
         if c.old_mode == 0 && (force || alone) { let _ = p.after.insert(name.clone()) }
@@ -363,6 +406,12 @@ priv fn planned(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, from: 
             if x.entries[k].promised() { fail no("unsupported", "${text(x.path(k))} is only marked to be added, and this would lose track of it; nothing was touched, add or unstage it first") }
             coming.push((bgit.plant.Leaf { path: x.path(k).to_vec(), mode: x.entries[k].mode, id: x.entries[k].id }, true))
         }
+        if !spare { for k in marked {
+            let path = x.path(k).to_vec()
+            if !x.entries[k].assumed() || differs.contains(path) || veil.lookup(path).is_none() { continue }
+            p.marks.push((path.clone(), true))
+            coming.push((bgit.plant.Leaf { path, mode: x.entries[k].mode, id: x.entries[k].id }, true))
+        } }
         for k in bgit.state.stale(repo.root, x, found) { if !differs.contains(x.path(k).to_vec()) && x.entries[k].mode != bgit.index.LINK { coming.push((bgit.plant.Leaf { path: x.path(k).to_vec(), mode: x.entries[k].mode, id: x.entries[k].id }, true)) } }
     }
     for one in coming {
@@ -532,6 +581,8 @@ pub fn Plan.carry(p: Plan, repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.In
     bgit.plant.grow(repo.root, v, p.writes, p.habits)?.fresh
 }
 
+pub fn Plan.veil(mut p: Plan, path: Vec<u8>) { p.marks.push((path.clone(), true)) }
+
 pub fn Plan.clears(p: Plan) -> Vec<Vec<u8>> { p.way.clone() }
 
 pub fn Plan.enter(p: Plan, root: str, v: bgit.vault.Vault, x: bgit.index.Index, move fresh: Vec<bgit.stage.Fresh>, mut cache: bgit.tree.Cache) -> bgit.index.Index needs { std.sys.Fs } fails { bgit.Refusal } {
@@ -552,6 +603,11 @@ pub fn Plan.entered(p: Plan, root: str, x: bgit.index.Index, move fresh: Vec<bgi
     for path in p.gone { if !kept.contains(path) { edits.push(.Cut { path: path.clone() }) } }
     for f in move fresh { edits.push(.Put { fresh: f }) }
     let out = bgit.stage.apply(x, move edits, mut cache)
+    for one in p.marks {
+        let .Some(k) = out.find(one.0) else { continue }
+        if out.entries[k].stage() != 0 { continue }
+        if one.1 { out.entries[k].flags = out.entries[k].flags | 0x8000 } else { out.entries[k].extra = out.entries[k].extra | SKIP }
+    }
     let _ = bgit.stage.redate(root, mut out, p.dated)
     if !p.whole { return out }
     out.undo = []
