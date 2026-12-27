@@ -421,7 +421,10 @@ priv fn unstaged_again(v: bgit.vault.Vault, mut d: bgit.cli.add.Desk, tree: bgit
     let words = ""
     let changes = bgit.state.staged(v, d.index, tree)?
     for one in changes {
-        if one.old_mode == 0 { continue }
+        if one.old_mode == 0 {
+            if d.index.find(one.path) is .Some(k) { if d.index.entries[k].skipped() { edits.push(.Put { fresh: bgit.stage.Fresh { path: one.path.clone(), id: one.new, mode: one.new_mode, st: bgit.outcome.blank() } }) } }
+            continue
+        }
         let name = std.text.from_utf8_lossy(one.path)
         if changes.any({ other => other.old_mode == 0 && std.text.from_utf8_lossy(other.path).starts_with("$name/") }) {
             words.push("error: '$name' appears as both a file and as a directory\n")
@@ -443,26 +446,34 @@ priv fn index_with(repo: git.Repo, set: str, v: bgit.vault.Vault, e: Entry, now:
     for one in list { mine.insert(one.path.clone(), (one.mode, one.id)) }
     let edits: Vec<bgit.stage.Edit> = []
     let items: Vec<bgit.stow.Item> = []
+    let wrong = ""
     for one in walk.trees(v, e.base_tree, e.index)? {
         let has = mine.lookup(one.path)
         let was: Option<(u32, bgit.Id)> = if one.old_mode == 0 { .None } else { .Some((one.old_mode, one.old)) }
         let same = if has is .Some(a) { if was is .Some(b) { a.0 == b.0 && a.1 == b.1 } else { false } } else { was.is_none() }
-        let clash = plain("error: ${std.text.from_utf8_lossy(one.path)}: ${if has.is_none() { "does not exist in index" } else if one.old_mode == 0 { "already exists in index" } else if ((has ?? (0u32, bgit.NONE)).0 >> 12) != (one.old_mode >> 12) { "wrong type" } else { "patch does not apply" }}\nerror: conflicts in index. Try without --index.")
+        let clash = "error: ${std.text.from_utf8_lossy(one.path)}: ${if has.is_none() { "does not exist in index" } else if one.old_mode == 0 { "already exists in index" } else if ((has ?? (0u32, bgit.NONE)).0 >> 12) != (one.old_mode >> 12) { "wrong type" } else { "patch does not apply" }}\n"
         if same {
             edits.push(if one.new_mode == 0 { .Cut { path: one.path.clone() } } else { .Put { fresh: bgit.stage.Fresh { path: one.path.clone(), id: one.new, mode: one.new_mode, st: bgit.outcome.blank() } } })
             continue
         }
-        if has.is_none() || one.old_mode == 0 || one.new_mode == 0 || (one.old_mode >> 12) != 8 || (one.new_mode >> 12) != 8 { fail clash }
+        if has.is_none() || one.old_mode == 0 || one.new_mode == 0 || (one.old_mode >> 12) != 8 || (one.new_mode >> 12) != 8 {
+            wrong.push(clash)
+            continue
+        }
         let texts: Vec<Vec<u8>> = []
         for id in [one.old, one.new, (has ?? (0u32, bgit.NONE)).1] {
             k.r.expect(v, id, bgit.vault.BLOB)?
             texts.push(k.r.data.clone())
         }
-        let .Some(data) = bgit.cli.hunks.applied(texts[0], texts[1], texts[2]) else { fail plain("error: patch failed: ${std.text.from_utf8_lossy(one.path)}:${bgit.cli.hunks.first(texts[0], texts[1])}\nerror: ${std.text.from_utf8_lossy(one.path)}: patch does not apply\nerror: conflicts in index. Try without --index.") }
+        let .Some(data) = bgit.cli.hunks.applied(texts[0], texts[1], texts[2]) else {
+            wrong.push("error: patch failed: ${std.text.from_utf8_lossy(one.path)}:${bgit.cli.hunks.first(texts[0], texts[1])}\nerror: ${std.text.from_utf8_lossy(one.path)}: patch does not apply\n")
+            continue
+        }
         let id = bgit.Id.hash_of("blob", data)
         items.push(bgit.stow.Item { kind: bgit.vault.BLOB, id, data })
         edits.push(.Put { fresh: bgit.stage.Fresh { path: one.path.clone(), id, mode: if one.old_mode != one.new_mode { one.new_mode } else { (has ?? (one.new_mode, id)).0 }, st: bgit.outcome.blank() } })
     }
+    if !wrong.is_empty() { fail plain("${wrong}error: conflicts in index. Try without --index.") }
     bgit.stow.keep(repo, items)?
     let x = bgit.stage.apply(bgit.plant.index_of(list, [], mut cache), move edits, mut cache)
     let more: Vec<bgit.stow.Item> = []
@@ -480,7 +491,12 @@ priv fn held_up(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, tree: 
     ""
 }
 
-priv fn fitting(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, e: Entry) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+priv fn fitting(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, e: Entry, index: bool) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let rules = bgit.sparse.read(repo)?
+    if index && rules.on {
+        let walk = bgit.compare.Walker.new([])
+        for one in walk.trees(v, e.index, e.work)? { if !rules.has(one.path) { fail bgit.Refusal { code: "conflict", message: "${std.text.from_utf8_lossy(one.path)} is outside this sparse checkout, and git would put the stash back without saying that its edits are not here; nothing was changed, leave --index out or widen the checkout first" } } }
+    }
     let .Some(tree) = e.loose else { return }
     let r = bgit.vault.Reader.new()
     let (list, _) = bgit.plant.leaves(v, mut r, tree)?
@@ -501,6 +517,27 @@ priv fn fitting(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, e: Ent
     bgit.plant.plain(repo.root, v, writes, habits)?
 }
 
+priv fn loosened(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, e: Entry, mut p: Put) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let .Some(tree) = e.loose else { return }
+    let r = bgit.vault.Reader.new()
+    let (list, _) = bgit.plant.leaves(v, mut r, tree)?
+    let writes: Vec<bgit.plant.Leaf> = []
+    for one in list {
+        let name = std.text.from_utf8_lossy(one.path)
+        if (try std.sys.Fs.lstat("${repo.root}/$name")).is_ok() { p.words.push("$name already exists, no checkout\n") } else { writes.push(bgit.plant.Leaf { path: one.path.clone(), mode: one.mode, id: one.id }) }
+    }
+    let habits = bgit.attrs.habits(repo)
+    habits.books = bgit.plant.books(v, x, [])?
+    bgit.plant.fit(repo, writes, [])?
+    bgit.plant.plain(repo.root, v, writes, habits)?
+    let _ = bgit.plant.grow(repo.root, v, writes, habits)?
+    if writes.len() < list.len() {
+        p.words.push("error: could not restore untracked files from stash\n")
+        p.clean = false
+        p.code = 128
+    }
+}
+
 pub fn put_back(repo: git.Repo, set: str, e: Entry, index: bool, labels: Labels) -> Put needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
     let p = Put {}
     let d = bgit.cli.add.take(repo)?
@@ -515,18 +552,7 @@ pub fn put_back(repo: git.Repo, set: str, e: Entry, index: bool, labels: Labels)
     }
     let v0 = bgit.cli.weave.opened(repo, set)?
     defer bgit.vault.close(move v0)
-    let marked = ""
-    for i in 0..d.index.entries.len() { if d.index.entries[i].promised() { marked.push(" ${std.text.from_utf8_lossy(d.index.path(i))}") } }
-    if !marked.is_empty() {
-        p.words = "error: Your local changes to the following files would be overwritten by merge:\n $marked\n"
-        if index { p.words.push("Index was not unstashed.\n") }
-        d.leave()
-        bgit.cli.rerere.noticed(repo, set, .None, .None, labels.mute)?
-        p.clean = false
-        p.code = 128
-        return p
-    }
-    fitting(repo, v0, d.index, e)?
+    fitting(repo, v0, d.index, e, index)?
     let items: Vec<bgit.stow.Item> = []
     let now = bgit.tree.build(mut d.cache, v0, d.index, mut items)?
     bgit.stow.keep(repo, items)?
@@ -544,6 +570,18 @@ pub fn put_back(repo: git.Repo, set: str, e: Entry, index: bool, labels: Labels)
         },
         _ => ?,
     }) }
+    let marked = ""
+    for i in 0..d.index.entries.len() { if d.index.entries[i].promised() { marked.push(" ${std.text.from_utf8_lossy(d.index.path(i))}") } }
+    if !marked.is_empty() {
+        p.words = "error: Your local changes to the following files would be overwritten by merge:\n $marked\n"
+        if index { p.words.push("Index was not unstashed.\n") }
+        p.clean = false
+        p.code = 128
+        loosened(repo, v, d.index, e, mut p)?
+        d.leave()
+        bgit.cli.rerere.noticed(repo, set, .None, .None, labels.mute)?
+        return p
+    }
     if staged.is_some() {
         let r = bgit.vault.Reader.new()
         if head.is_none() || bgit.names.peel(v, mut r, head, bgit.vault.TREE)? != now { fail bgit.Refusal { code: "unsupported", message: UNSTAGED.clone() } }
@@ -555,6 +593,18 @@ pub fn put_back(repo: git.Repo, set: str, e: Entry, index: bool, labels: Labels)
     let laid = bgit.cli.weave.ready(repo, set, v, d.index, mut k, now, a, e.work != e.base_tree)?
     if staged.is_some() { reset_told(repo, head)? }
     let touched = laid.stopped.is_empty()
+    let sunk: Vec<bgit.plant.Leaf> = []
+    let rules = bgit.sparse.read(repo)?
+    if touched && a.clean && staged.is_none() && rules.on {
+        let w = bgit.cli.weave.opened(repo, set)?
+        defer bgit.vault.close(move w)
+        let walk = bgit.compare.Walker.new([])
+        for one in walk.trees(w, now, a.tree)? { if one.new_mode != 0 && !rules.has(one.path) && (try std.sys.Fs.lstat("${repo.root}/${std.text.from_utf8_lossy(one.path)}")).is_err() { sunk.push(bgit.plant.Leaf { path: one.path.clone(), mode: one.new_mode, id: one.new }) } }
+        let habits = bgit.attrs.habits(repo)
+        habits.books = bgit.plant.books(w, d.index, [])?
+        bgit.plant.fit(repo, sunk, [])?
+        bgit.plant.plain(repo.root, w, sunk, habits)?
+    }
     if touched { laid.carry(repo, set, mut d)? }
     if !touched {
         p.words.push(laid.stopped)
@@ -573,30 +623,17 @@ pub fn put_back(repo: git.Repo, set: str, e: Entry, index: bool, labels: Labels)
                 p.words.push("error: Entry '$stuck' not uptodate. Cannot merge.\n")
                 p.clean = false
                 p.code = 128
-            } else if staged is .Some(tree) { d.index = bgit.outcome.matched(repo, w, d.index, mut d.cache, tree, .None, false)? } else { p.words.push(unstaged_again(w, mut d, now)?) }
+            } else if staged is .Some(tree) { d.index = bgit.outcome.matched(repo, w, d.index, mut d.cache, tree, .None, false)? } else {
+                p.words.push(unstaged_again(w, mut d, now)?)
+                let habits = bgit.attrs.habits(repo)
+                habits.books = bgit.plant.books(w, d.index, [])?
+                if sunk.len() > 0 { let _ = bgit.plant.grow(repo.root, w, sunk, habits)? }
+            }
             let _ = bgit.cli.reset.refreshed(repo, w, mut d.index)?
         }
     }
     if !p.clean && index { p.words.push("Index was not unstashed.\n") }
-    if e.loose is .Some(tree) {
-        let r = bgit.vault.Reader.new()
-        let (list, _) = bgit.plant.leaves(v, mut r, tree)?
-        let writes: Vec<bgit.plant.Leaf> = []
-        for one in list {
-            let name = std.text.from_utf8_lossy(one.path)
-            if (try std.sys.Fs.lstat("${repo.root}/$name")).is_ok() { p.words.push("$name already exists, no checkout\n") } else { writes.push(bgit.plant.Leaf { path: one.path.clone(), mode: one.mode, id: one.id }) }
-        }
-        let habits = bgit.attrs.habits(repo)
-        habits.books = bgit.plant.books(v, d.index, [])?
-        bgit.plant.fit(repo, writes, [])?
-        bgit.plant.plain(repo.root, v, writes, habits)?
-        let _ = bgit.plant.grow(repo.root, v, writes, habits)?
-        if writes.len() < list.len() {
-            p.words.push("error: could not restore untracked files from stash\n")
-            p.clean = false
-            p.code = 128
-        }
-    }
+    loosened(repo, v, d.index, e, mut p)?
     if touched { bgit.cli.add.give(repo, mut d, true)? }
     if touched && !laid.unlike().is_empty() { p.words.push("${laid.unlike()}\n") }
     if !touched {
@@ -711,6 +748,7 @@ priv fn push(at: bgit.view.look.Where, said: bgit.view.words.Read, words: str, i
     }
     let plan = if how.specs is .Some(specs) { undoing(repo, w, d.index, head, specs, after, how.loose || how.every)? } else { wiping(repo, w, d.index, head, after)? }
     all_kept(repo, d.index, plan, t.loose)?
+    if keep { for path in t.loose { for i in 0..path.len() { if path[i] == '/' && d.index.find(path[0..i]).is_some() { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(path[0..i])} is staged as a file and is a folder here, where git stops halfway; nothing was changed, use git for this one" } } } } }
     if keep { all_kept(repo, d.index, if how.specs is .Some(specs) { undoing(repo, w, d.index, head, specs, .None, true)? } else { wiping(repo, w, d.index, head, .None)? }, t.loose)? }
     listed(repo, t.id, t.words)?
     let refused = swept(repo, t.loose, !some)?
@@ -898,7 +936,8 @@ pub fn run(at: bgit.view.look.Where, args: [str], tty: bool) -> u8 needs { std.s
             }
             let x = bgit.index.read(repo.git_dir)?
             let now = if bgit.names.read(repo, "HEAD")? is .Some(id) { bgit.names.peel(v, mut r, id, bgit.vault.TREE)? } else { bgit.vault.NO_FILES }
-            fitting(repo, v, x, e)?
+            fitting(repo, v, x, e, true)?
+            for i in 0..x.entries.len() { if x.entries[i].promised() { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(x.path(i))} is only marked to be added, and git stops halfway there; nothing was changed, add or unstage it first" } } }
             bgit.cli.weave.passable(repo, v, now, now, e.base_tree, [(e.base_tree, e.work)])?
             let code = bgit.cli.switch.run(at, ["-b", rest[0].clone(), e.base.hex()], true)?
             if code != 0 { return code }

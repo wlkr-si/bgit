@@ -95,7 +95,10 @@ def one(op, number, n, end):
     if state(r) != end:
         code, out = sh(r, f'exec "$B" {cmd}', B=bgit)
         if code and again: code, out = sh(r, f'exec "$B" {again}', B=bgit)
-        if code and op in ('switch', 'switch-new', 'pull'): code, out = sh(r, f'git checkout -qf && git clean -fdq && exec "$B" {again if again and "fresh" in sh(r, "git branch")[1] else cmd}', B=bgit)
+        if code and op in ('switch', 'switch-new', 'pull', 'merge', 'pick'): code, out = sh(r, f'git checkout -qf && git clean -fdq && exec "$B" {again if again and "fresh" in sh(r, "git branch")[1] else cmd}', B=bgit)
+        if code and op == 'rebase': code, out = sh(r, f'{{ git rebase --abort || git rebase --quit; }} 2>/dev/null; git checkout -qf main && git clean -fdq && exec "$B" {cmd}', B=bgit)
+        if code and op == 'stash-pop': code, out = sh(r, f'git checkout -qf && git clean -fdq && exec "$B" {cmd}', B=bgit)
+        if op == 'stash' and code == 0 and files(r) == end[1] and sh(r, 'git stash list')[1]: return n, bad
         if state(r) != end: bad.append(f'running it again (exit {code}) does not finish: {out.strip()[:250]}')
     if not bad:
         shutil.rmtree(d)

@@ -107,7 +107,7 @@ def walked(op, how, n, end, program):
         if o.strip(): bad.append(f'fsck {o.strip()[:140]}')
         where, verb = WALKS[op]
         if now['refs'] != end['refs'] or os.path.exists(f'{r}/.git/{where}'):
-            c, o = sh(r, f'if [ -e .git/sequencer ] && [ ! -e .git/sequencer/todo ] || [ -e .git/rebase-merge ] && [ ! -s .git/rebase-merge/orig-head ]; then "{program}" {verb} --quit; elif [ -e .git/{where} ]; then "{program}" {verb} --abort || {{ git reset -q --hard && git clean -fdq && "{program}" {verb} --abort; }}; fi; echo rc=$?')
+            c, o = sh(r, f'if [ -e .git/sequencer ] && ! [ -s .git/sequencer/todo -a -s .git/sequencer/head ] || [ -e .git/rebase-merge ] && ! [ -s .git/rebase-merge/orig-head -a -s .git/rebase-merge/head-name -a -s .git/rebase-merge/onto ]; then "{program}" {verb} --quit; elif [ -e .git/{where} ]; then "{program}" {verb} --abort || {{ git reset -q --hard && git clean -fdq && "{program}" {verb} --abort; }}; fi; echo rc=$?')
             back = look(r)
             if not o.strip().endswith('rc=0'): bad.append(f'no way back: {o.strip()[:200]}')
             if back['HEAD'] != old['HEAD'] or back['refs'].get('refs/heads/main') not in (old['head'], end['head']): bad.append(f'after the way back HEAD is {back["HEAD"]} at {back["head"][:9]}')
