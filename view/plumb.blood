@@ -33,12 +33,13 @@ priv struct Job {
     look: bgit.pretty.Look
     which: bgit.view.paths.Paths
     habits: bgit.attrs.Habits
+    short: std.sync.Atomic<u64>
 }
 
 priv fn split(verb: str, args: [str]) -> Job fails { bgit.Refusal } {
     let j = Job {
         verb: verb.clone(), deep: false, trees: false, root: false, each: false, joined: false, dense: false, feed: false, bare: false, loud: false, cached: false, stage: 2,
-        said: bgit.view.words.Read { flags: [], spots: [], words: [], files: [], dashed: false }, show: bgit.patch.Show.new(), verdict: false, quiet: false, silent: false, always: false, turned: false, form: [], base: false, deaf: '-', mutes: false, look: bgit.pretty.Look.new(), which: bgit.view.paths.Paths { items: [], barred: false }, habits: bgit.attrs.Habits {},
+        said: bgit.view.words.Read { flags: [], spots: [], words: [], files: [], dashed: false }, show: bgit.patch.Show.new(), verdict: false, quiet: false, silent: false, always: false, turned: false, form: [], base: false, deaf: '-', mutes: false, look: bgit.pretty.Look.new(), which: bgit.view.paths.Paths { items: [], barred: false }, habits: bgit.attrs.Habits {}, short: std.sync.Atomic.new(0),
     }
     let rest: Vec<str> = []
     let short = false
@@ -111,6 +112,7 @@ priv fn Job.ready(mut j: Job, mut d: bgit.view.ask.Desk, v: bgit.vault.Vault) ne
     j.show.usual = j.show.digits
     if j.show.width == 0 { j.show.width = 80 }
     if !j.said.has("-M") { j.show.renames = false }
+    j.show.modules = if j.deaf == '-' { bgit.state.OWN } else { "none" }
     j.verdict = q.verdict
     j.quiet = q.quiet
     if j.silent && j.show.any() { fail usage("bgit ${j.verb} does not take -s with another kind of output") }
@@ -221,7 +223,7 @@ priv fn Job.within(j: Job, v: bgit.vault.Vault, mut r: bgit.vault.Reader, old: b
     path.truncate(had)
 }
 
-priv fn Job.pair(j: Job, v: bgit.vault.Vault, mut r: bgit.vault.Reader, root: str, old: bgit.Id, new: bgit.Id) -> Vec<bgit.compare.Change> needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn Job.pair(j: Job, v: bgit.vault.Vault, mut r: bgit.vault.Reader, root: str, old: bgit.Id, new: bgit.Id) -> Vec<bgit.compare.Change> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     let out: Vec<bgit.compare.Change> = []
     if old == new { return out }
     let plain = j.deep && !j.trees && j.which.items.len() == 0 && !j.show.patch
@@ -236,8 +238,7 @@ priv fn Job.pair(j: Job, v: bgit.vault.Vault, mut r: bgit.vault.Reader, root: st
     if j.mutes && out.any({ c => linked(c) }) { fail no("a setting says which submodule changes to leave out, which bgit ${j.verb} does not follow") }
     if j.turned { for c in mut out { c = bgit.compare.Change { path: c.path.clone(), old_path: [], old_mode: c.new_mode, new_mode: c.old_mode, old: c.new, new: c.old, score: 0, renamed: false } } }
     if j.show.renames || j.show.picky() {
-        let press = bgit.patch.Press.under([], root, j.habits)
-        press.refine(v, j.show, mut out)?
+        j.refine(v, root, mut out)?
         out.retain { c => !(c.renamed && c.path.view_of().eq(c.old_path) && c.old == c.new && c.old_mode == c.new_mode) }
     }
     out
@@ -318,6 +319,7 @@ priv fn Job.commit(j: Job, mut out: Vec<u8>, v: bgit.vault.Vault, mut r: bgit.va
     if trees.len() > 1 && j.joined {
         let press = bgit.patch.Press.under([], s.root, j.habits)
         let list = bgit.combine.paths(v, mut press, j.show, tree, trees)?
+        j.lacks(press.short)
         list.retain { one => j.which.has(one.path) }
         s.many = !j.quiet && !j.silent
         j.head(mut out, v, mut r, mut s, id, false)?
@@ -467,79 +469,40 @@ pub fn trees(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.
             if j.commit(mut out, v, mut r, mut d.find, mut s, list[0], given)? { any = true }
         }
     }
+    j.told()?
     if j.verdict && any { 1 } else { 0 }
 }
 
-priv struct Seen {
-    what: u8
-    mode: u32
-    head: bgit.Id = bgit.NONE
+priv fn Job.way(j: Job) -> bgit.view.drift.Way { bgit.view.drift.Way { verb: j.verb.clone(), deaf: j.deaf, each: j.each, cached: j.cached, counts: j.show.patch || j.show.stat || j.show.numbers || j.show.short_stat, reads: true } }
+
+priv fn Job.lacks(j: Job, short: u64) {
+    let had = j.short.load(std.sync.Ordering.Relaxed)
+    if short > had { j.short.store(short, std.sync.Ordering.Relaxed) }
 }
 
-priv fn Job.dirty(j: Job, h: bgit.view.home.Home, x: bgit.index.Index, v: bgit.vault.Vault) -> Map<u32, Seen> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal } {
-    let out: Map<u32, Seen> = Map.new()
-    let shared = bgit.state.shared_in(h.repo, h.text)
-    shared.habits.careful = true
-    let f = bgit.state.look(h.repo.root, x, .None, shared)
-    f.sound()?
-    let attrs: Option<bgit.attrs.Attrs> = .None
-    for one in f.local {
-        let own = x.entries[one.entry.to_u64()]
-        if one.what == 'M' && one.mode == own.mode && (own.mode >> 12) == 8 {
-            let rules = attrs ?? bgit.attrs.Attrs.under(h.repo.root, shared.habits)
-            let kind = rules.of(x.path(one.entry.to_u64()))
-            attrs = .Some(move rules)
-            if kind.filter || kind.coded {
-                let name = std.text.from_utf8_lossy(x.path(one.entry.to_u64()))
-                let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${h.repo.root}/$name")
-                let same = if st is .Some(now) { bgit.state.undated(own, now) } else { false }
-                if same {
-                    if own.mtime / 1_000_000_000 < x.stamp / 1_000_000_000 { continue }
-                    fail no("$name goes through a Git filter or re-encoding and was written in the same second as the index, so bgit cannot tell whether it changed")
-                }
-            }
-        }
-        let link = x.entries[one.entry.to_u64()].mode == bgit.index.LINK
-        if link && j.deaf == 'a' { continue }
-        let head = if link && one.mode == bgit.index.LINK { bgit.state.head_of("${h.repo.root}/${std.text.from_utf8_lossy(x.path(one.entry.to_u64()))}") ?? bgit.NONE } else { bgit.NONE }
-        out.insert(one.entry, Seen { what: one.what, mode: one.mode, head })
+priv fn Job.refine(j: Job, v: bgit.vault.Vault, root: str, mut list: Vec<bgit.compare.Change>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if !j.show.renames && !j.show.picky() { return }
+    if j.show.renames && list.any({ c => c.old_mode == 0 }) && list.any({ c => c.new_mode == 0 }) {
+        let own = j.habits.clone()
+        own.driven = ""
+        let names: Vec<Vec<u8>> = []
+        for c in list { names.push(c.path.clone()) }
+        bgit.attrs.vet(root, mut own, names, false)?
     }
-    let spoilt: Vec<str> = []
-    if j.deaf != 'a' && j.deaf != 'd' {
-        let said = if j.deaf == 'n' { "none" } else if j.deaf == 'u' { "untracked" } else { "" }
-        for one in bgit.state.messes(h.repo, x, said, "untracked", if j.deaf == 'n' { .Normal } else { .None })? { if !one.muted { spoilt.push(std.text.from_utf8_lossy(x.path(one.entry))) } }
-    }
-    if spoilt.len() > 0 && (j.show.patch || j.show.stat || j.show.numbers || j.show.short_stat) { fail no("a submodule holds changes of its own, which bgit ${j.verb} does not show as a patch") }
-    for name in spoilt {
-        let i = x.floor(name)
-        if out.contains(i.to_u32()) { continue }
-        out.insert(i.to_u32(), Seen { what: 'M', mode: bgit.index.LINK, head: x.entries[i].id })
-    }
-    for one in f.fresh {
-        let e = x.entries[one.0.to_u64()]
-        let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${h.repo.root}/${std.text.from_utf8_lossy(x.path(one.0.to_u64()))}")
-        let .Some(now) = st else { continue }
-        if !bgit.state.undated(e, now) { out.insert(one.0, Seen { what: 'S', mode: e.mode }) }
-    }
-    out
+    let press = bgit.patch.Press.under([], root, j.habits)
+    press.refine(v, j.show, mut list)?
+    j.lacks(press.short)
 }
 
-priv fn made(path: [u8], om: u32, old: bgit.Id, nm: u32, new: bgit.Id) -> bgit.compare.Change { bgit.compare.Change { path: path.to_vec(), old_path: [], old_mode: om, new_mode: nm, old, new, score: 0, renamed: false } }
+priv fn Job.told(j: Job) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bgit.Refusal } { if !j.quiet { bgit.renames.told(j.short.load(std.sync.Ordering.Relaxed))? } }
 
-priv fn standing(h: bgit.view.home.Home, path: [u8]) -> u32 needs { std.sys.Fs } {
-    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${h.repo.root}/${std.text.from_utf8_lossy(path)}")
-    let .Some(one) = st else { return 0 }
-    if one.kind is .Dir { 0 } else { bgit.state.mode_of(one) }
-}
-
-priv fn Job.finish(mut j: Job, h: bgit.view.home.Home, v: bgit.vault.Vault, mut list: Vec<bgit.compare.Change>, idle: Set<Vec<u8>>, clash: Set<Vec<u8>>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+priv fn Job.shown(mut j: Job, h: bgit.view.home.Home, v: bgit.vault.Vault, mut list: Vec<bgit.compare.Change>, idle: Set<Vec<u8>>, clash: Set<Vec<u8>>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let raw = j.show.raw || j.show.names || j.show.states
     let rest = j.show.patch || j.show.stat || j.show.numbers || j.show.short_stat || j.show.summary
     if clash.len() > 0 && rest && !j.quiet && !j.silent { fail no("a file has a conflict that is not settled, which bgit ${j.verb} does not show as a patch") }
     if j.show.renames || j.show.picky() {
         if clash.len() > 0 || idle.len() > 0 { fail no("some files are in a state where Git follows renames and filters in its own way") }
-        let press = bgit.patch.Press.under([], h.repo.root, j.habits)
-        press.refine(v, j.show, mut list)?
+        j.refine(v, h.repo.root, mut list)?
     }
     if j.deaf == 'a' { list.retain { c => !linked(c) } }
     if j.mutes && list.any({ c => linked(c) }) { fail no("a setting says which submodule changes to leave out, which bgit ${j.verb} does not follow") }
@@ -592,8 +555,8 @@ priv fn Job.finish(mut j: Job, h: bgit.view.home.Home, v: bgit.vault.Vault, mut 
         j.show.states = false
     }
     let some: Vec<bgit.compare.Change> = []
-    for c in list { if !idle.contains(c.path) { some.push(c.clone()) } }
     let attrs = bgit.attrs.Attrs.under(h.repo.root, j.habits)
+    for c in list { if !idle.contains(c.path) && (c.renamed || !bgit.view.diff.restored(h.repo.root, c, mut attrs)?) { some.push(c.clone()) } }
     let r = bgit.vault.Reader.new()
     for c in list {
         let kind = attrs.of(c.path)
@@ -615,6 +578,12 @@ priv fn Job.finish(mut j: Job, h: bgit.view.home.Home, v: bgit.vault.Vault, mut 
     if j.verdict && any { 1 } else { 0 }
 }
 
+priv fn Job.finish(mut j: Job, h: bgit.view.home.Home, v: bgit.vault.Vault, mut list: Vec<bgit.compare.Change>, idle: Set<Vec<u8>>, clash: Set<Vec<u8>>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let code = j.shown(h, v, mut list, idle, clash)?
+    j.told()?
+    code
+}
+
 pub fn files(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let j = split("diff-files", args)?
     let d = bgit.view.ask.opened(["diff-files", "patch"])?
@@ -632,7 +601,7 @@ pub fn files(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.
     for w in j.said.files { words.push(w.clone()) }
     j.which = bgit.view.paths.make(h, words, false)?
     let x = bgit.index.read_at(h.index)?
-    let seen = j.dirty(h, x, v)?
+    let bgit.view.drift.Local { seen, .. } = bgit.view.drift.local(h, v, x, j.way())?
     let list: Vec<bgit.compare.Change> = []
     let idle: Set<Vec<u8>> = Set.new()
     let clash: Set<Vec<u8>> = Set.new()
@@ -649,22 +618,22 @@ pub fn files(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.
                 i += 1
             }
             if !j.which.has(path) { continue }
-            let now = standing(h, path)
+            let now = bgit.view.drift.standing(h, path)
             let _ = clash.insert(path.to_vec())
-            let mark = made(path, 0, bgit.NONE, now, bgit.NONE)
+            let mark = bgit.view.drift.made(path, 0, bgit.NONE, now, bgit.NONE)
             mark.keep = true
             list.push(mark)
-            if own is .Some(o) { list.push(made(path, o.mode, o.id, now, bgit.NONE)) }
+            if own is .Some(o) { list.push(bgit.view.drift.made(path, o.mode, o.id, now, bgit.NONE)) }
             continue
         }
         let .Some(s) = seen.get_view(at.to_u32()) else { continue }
         if !j.which.has(path) { continue }
         match s.what {
-            'D' => { list.push(made(path, e.mode, e.id, 0, bgit.NONE)) },
-            'A' => list.push(made(path, 0, bgit.NONE, s.mode, bgit.NONE)),
+            'D' => { list.push(bgit.view.drift.made(path, e.mode, e.id, 0, bgit.NONE)) },
+            'A' => list.push(bgit.view.drift.made(path, 0, bgit.NONE, s.mode, bgit.NONE)),
             _ => {
                 if s.what == 'S' { let _ = idle.insert(path.to_vec()) }
-                let one = made(path, e.mode, e.id, s.mode, s.head)
+                let one = bgit.view.drift.made(path, e.mode, e.id, s.mode, s.head)
                 one.moved_on = s.mode == bgit.index.LINK && s.head != e.id
                 list.push(one)
             },
@@ -717,63 +686,8 @@ pub fn index(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.
     for w in j.said.files { words.push(w.clone()) }
     j.which = bgit.view.paths.make(h, words, false)?
     let x = bgit.index.read_at(h.index)?
-    let clash: Set<Vec<u8>> = Set.new()
-    let idle: Set<Vec<u8>> = Set.new()
-    for i in 0..x.entries.len() { if x.entries[i].stage() > 0 { let _ = clash.insert(x.path(i).to_vec()) } }
     if j.show.patch && nameless(v, mut r, tree)? { fail die("unable to read ${bgit.NONE.hex()}") }
-    let clean = bgit.index.Index { entries: x.entries.filter { e => e.stage() == 0 }, paths: x.paths.clone(), stamp: x.stamp, cache: if clash.len() == 0 { x.cache.clone() } else { [] }, version: x.version }
-    let staged: Map<Vec<u8>, bgit.compare.Change> = Map.new()
-    let order: Vec<Vec<u8>> = []
-    for c in bgit.state.staged(v, clean, tree)? {
-        order.push(c.path.clone())
-        staged.insert(c.path.clone(), c.clone())
-    }
-    let list: Vec<bgit.compare.Change> = []
-    for i in 0..clean.entries.len() { if clean.entries[i].promised() && !staged.contains(clean.path(i).to_vec()) {
-        let e = clean.entries[i]
-        order.push(clean.path(i).to_vec())
-        staged.insert(clean.path(i).to_vec(), made(clean.path(i), 0, bgit.NONE, e.mode, e.id))
-    } }
-    if !j.cached {
-        let seen = j.dirty(h, clean, v)?
-        for i in 0..clean.entries.len() {
-            let .Some(s) = seen.get_view(i.to_u32()) else { continue }
-            let e = clean.entries[i]
-            let path = clean.path(i).to_vec()
-            let (om, oi) = if staged.get_view(path) is .Some(c) { (c.old_mode, c.old) } else { (e.mode, e.id) }
-            if !staged.contains(path) { order.push(path.clone()) }
-            if s.what == 'D' {
-                if j.each {
-                    if !staged.contains(path) { staged.insert(path.clone(), made(path, 0, bgit.NONE, 0, bgit.NONE)) }
-                } else { staged.insert(path.clone(), if om == 0 { made(path, 0, bgit.NONE, 0, bgit.NONE) } else { made(path, om, oi, 0, bgit.NONE) }) }
-                continue
-            }
-            if s.what == 'S' && om == e.mode && oi == e.id { let _ = idle.insert(path.clone()) }
-            let one = made(path, om, oi, s.mode, s.head)
-            one.moved_on = s.mode == bgit.index.LINK && s.head != e.id
-            staged.insert(path.clone(), one)
-        }
-    }
-    order.sort_by({ a, b => std.bytes.cmp(a, b) })
-    for path in order {
-        if !j.which.has(path) { continue }
-        let .Some(one) = staged.lookup(path) else { continue }
-        if clash.contains(path) {
-            if j.cached {
-                one.new_mode = 0
-                one.new = bgit.NONE
-                one.keep = true
-            } else {
-                let now = standing(h, path)
-                if one.old_mode == 0 { fail no("a file with a conflict is not in that version, which bgit diff-index does not show") }
-                if now == 0 && j.each { continue }
-                one.new_mode = now
-                one.new = bgit.NONE
-            }
-        } else if one.old_mode == 0 && one.new_mode == 0 { continue }
-        list.push(one)
-    }
-    if clash.items_view().any({ p => !staged.contains(p) }) { fail no("a file with a conflict is not in that version, which bgit diff-index does not show") }
+    let bgit.view.drift.Drift { list, idle, clash, .. } = bgit.view.drift.since(h, v, x, tree, j.which, j.way())?
     if !j.cached {
         if clash.len() > 0 && (j.show.stat || j.show.numbers || j.show.short_stat) { fail no("a file has a conflict that is not settled, which bgit diff-index does not count") }
         clash.clear()
