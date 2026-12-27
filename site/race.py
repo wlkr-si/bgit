@@ -435,7 +435,7 @@ def main():
     result = {
         "machine": machine(),
         "git": git(repo, "--version").split()[-1],
-        "bgit": "%s (%s)" % (subprocess.run([bgit, "--version"], stdout=subprocess.PIPE, check=True).stdout.decode().split()[-1], args.commit[:7]),
+        "bgit": "%s (%s)" % (subprocess.run([bgit, "--version"], stdout=subprocess.PIPE, check=True).stdout.decode().split()[1].rstrip(","), args.commit[:7]),
         "commits": int(git(repo, "rev-list", "--count", "HEAD")),
         "recorded": time.strftime("%Y-%m-%d"),
         "script": "site/race.py",

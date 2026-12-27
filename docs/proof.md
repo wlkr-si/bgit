@@ -5,7 +5,7 @@ This page is for deciding whether to trust bgit with your work: what was checked
 - **0.3.0 and everything before it can lose work.** They were announced as safe, and they were not. If you have one, replace it. [What was wrong](#what-was-wrong-before) is at the end.
 - 0.4.0 has had more and harder checks, and the last review found no way in which it loses work. The reviews before 0.3.0 said the same, so read this page before you believe it, and keep a copy of anything you cannot replace.
 - No outside person has reviewed bgit. The author and the reviewers were AI models. The reviewers of 0.4.0 came from other companies than the author, and none had made the repairs it checked.
-- The numbers here are from Linux, taken on 2026-12-27 at commit `a3fad6b`, unless a line says otherwise.
+- Git's suite, the tools and the times are from Linux, taken on 2026-12-27 with the program of commit `0dda5eb`, unless a line says otherwise. The last review and what it tried were at `a3fad6b`, before its two findings were repaired and `diff` learned to answer while a conflict is open. Those changes went through the tools and the suite, and nobody has reviewed them.
 
 ## Git's own test suite
 
@@ -14,12 +14,12 @@ Git 2.56.1 comes with its own tests. We put bgit in front of Git and ran them: e
 | | |
 | --- | ---: |
 | Checks that pass with Git alone | 32,333 |
-| Of those, pass with bgit in front | 32,192 |
-| Differ | 141 |
-| Calls bgit answered itself | 104,155 |
-| Calls bgit refused and Git did | 13,679 |
+| Of those, pass with bgit in front | 32,191 |
+| Differ | 142 |
+| Calls bgit answered itself | 104,207 |
+| Calls bgit refused and Git did | 13,625 |
 
-Read the numbers together. A check also passes when bgit hands part of it to Git, so 32,192 is not the number bgit passes alone. The 141 are sorted by cause in the [known differences](#known-differences).
+Read the numbers together. A check also passes when bgit hands part of it to Git, so 32,191 is not the number bgit passes alone. The 142 are sorted by cause in the [known differences](#known-differences).
 
 ## How it was tested
 
@@ -29,8 +29,8 @@ Read the numbers together. A check also passes when bgit hands part of it to Git
 | --- | --- |
 | Four people for six weeks, some with bgit, some with Git and one changing at every step, through a folder, ssh, Git's web server and bgit's own: 960 steps | The same as with Git alone. `git fsck` clean after every step |
 | A clone, a day of ordinary work and `gc` in git, curl, redis, neovim and vim | No errors, `git fsck` clean, 80 of 80 readings the same |
-| The same changes through both programs in twin repositories, comparing files, index, branches, reflog and output (`tools/twins`) | 1,514 of 1,514 the same, or refused where a refusal is expected |
-| Commands killed at random (`tools/kill`) | 294 kills, nothing lost |
+| The same changes through both programs in twin repositories, comparing files, index, branches, reflog and output (`tools/twins`) | 1,516 of 1,516 the same, or refused where a refusal is expected |
+| Commands killed at random (`tools/kill`) | 298 kills, nothing lost |
 | 2,427 pulls in 17 kinds of state, with 45 sets of options and 53 settings | None different, 74 refused |
 | 1,000 pulls stopped at a random moment, 620 of them while still at work | Nothing lost |
 | Pulls in long random rounds, 20,328 steps | No edit lost. 8 steps differed, in rare cases listed below |
@@ -42,8 +42,11 @@ The pulls, the merges and the server were checked on the builds in which those p
 
 **Is the output the same?**
 
-- `tools/compare` runs 59 commands through both and compares every byte: 59 of 59 the same on a clone of bgit.
+- `tools/compare` runs 59 commands through both and compares every byte: 59 of 59 the same on a clone of Git's own repository.
+- `diff`, `diff-files` and `diff-index` in 4,000 made-up conflicts, 96,000 command lines: 84,834 the same, 11,164 refused, 2 different, both Git's warning about line endings with `core.autocrlf`. Tried before everything was joined.
 - The five large projects above were read with 16 commands each, all the same.
+
+**On a Mac** with Apple's Git 2.54, the same build gave 57 of 59 in `tools/compare`, 1,513 of 1,514 in `tools/twins`, and nothing lost in 386 kills. The three that differ are `blame`, where [Git before 2.56 prints one more digit](#known-differences) of each id. Git's suite was not run there.
 
 You can run `tools/compare`, `tools/twins` and `tools/kill` yourself. [CONTRIBUTING.md](../CONTRIBUTING.md#prove-it) says how.
 
@@ -72,13 +75,14 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 
 **One of them can mislead a script:** `status` does not write the dates of files it has checked back into the index. A file that was only touched is still named by `diff-files` after a `status`. Use `git status` where a script counts on that.
 
-**The 141 checks of Git's suite that differ**
+**The 142 checks of Git's suite that differ**
 
 | Why | |
 | --- | --- |
 | bgit refuses it, and the check notices though Git is asked next | Serving from a partial copy, `remote-object-info`, a program that makes the packs, signed pushes, a server that hands out only files behind a password, the filter `sparse:oid`, `rev-list` in a partial copy with folders missing, `reftable` and SHA-256 at the other end, hooks named in the settings, `:!FILE` with `rev-list --stdin` |
 | Another answer, listed below | The list of untracked files in the index, the dates in `status`, addresses for parts of a clone, tidying after a push or a fetch, what `gc` leaves behind, damaged or missing pieces, how tightly a pack is made, a sparse index, files behind a filter, submodules in a fetch |
 | How the suite was run | Three checks: two stop the process they started, which is not bgit, and one runs `init` with bgit and then with Git, and each writes its own text into `info/exclude` |
+| It comes and goes | One check of `mergetool`, where `reset --hard` follows a changed `core.autocrlf` within the same second. In other runs it passes |
 
 **What is printed**
 
@@ -155,47 +159,50 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 
 ## Speed
 
-The Linux kernel, 1,531,081 commits, already in memory, with no commit-graph file. The machine is an Intel i5-9500T (2019) with six cores and Git 2.56.0, with nothing else at work. git and bgit took turns and each number is the middle of three runs. `tools/bench` prints most of this table.
+The Linux kernel, 1,531,081 commits, already in memory, with no commit-graph file. The machine is an Intel i5-9500T (2019) with six cores and Git 2.56.0, with nothing else at work. git and bgit took turns and each number is the middle of five runs. `tools/bench` prints most of this table. Everything else on the machine used 0.03 of a core meanwhile.
 
 | | git | bgit | |
 | --- | ---: | ---: | ---: |
-| `log` | 19,971 ms | 4,205 ms | 4.7x |
-| `log --oneline` | 14,912 ms | 2,467 ms | 6.0x |
-| `log --graph --oneline -2000` | 14,752 ms | 5,074 ms | 2.9x |
-| `log --stat -2000` | 1,082 ms | 283 ms | 3.8x |
-| `log -p -2000` | 1,451 ms | 301 ms | 4.8x |
-| `log --oneline -- MAINTAINERS` | 7,604 ms | 2,437 ms | 3.1x |
-| `log --oneline -- kernel/sched` | 2,152 ms | 2,090 ms | 1.0x |
-| `log --oneline --author=torvalds` | 18,047 ms | 4,082 ms | 4.4x |
-| `log --oneline -S mutex_lock v6.0..v6.1` | 8,005 ms | 4,333 ms | 1.8x |
-| `rev-list --count HEAD` | 12,890 ms | 2,142 ms | 6.0x |
-| `diff --stat v6.0 v6.1` | 3,776 ms | 1,359 ms | 2.8x |
-| `diff v6.0 v6.1` | 5,543 ms | 1,393 ms | 4.0x |
-| `blame MAINTAINERS` | 44,640 ms | 18,582 ms | 2.4x |
-| `merge-base v5.0 v6.1` | 3,207 ms | 845 ms | 3.8x |
-| `status` | 152 ms | 73 ms | 2.1x |
-| `grep mutex_lock` | 360 ms | 239 ms | 1.5x |
-| `grep -w kfree` | 362 ms | 244 ms | 1.5x |
-| `describe` | 482 ms | 382 ms | 1.3x |
-| `show HEAD` | 111 ms | 100 ms | 1.1x |
+| `log` | 19,907 ms | 4,217 ms | 4.7x |
+| `log --oneline` | 14,902 ms | 2,466 ms | 6.0x |
+| `log --graph --oneline -2000` | 14,661 ms | 5,107 ms | 2.9x |
+| `log --stat -2000` | 1,080 ms | 290 ms | 3.7x |
+| `log -p -2000` | 1,446 ms | 302 ms | 4.8x |
+| `log --oneline -- MAINTAINERS` | 7,572 ms | 2,476 ms | 3.1x |
+| `log --oneline -- kernel/sched` | 2,164 ms | 2,170 ms | 1.0x |
+| `log --oneline --author=torvalds` | 17,989 ms | 4,123 ms | 4.4x |
+| `log --oneline -S mutex_lock v6.0..v6.1` | 8,059 ms | 4,449 ms | 1.8x |
+| `rev-list --count HEAD` | 12,901 ms | 2,135 ms | 6.0x |
+| `diff --stat v6.0 v6.1` | 3,794 ms | 1,379 ms | 2.8x |
+| `diff v6.0 v6.1` | 5,605 ms | 1,407 ms | 4.0x |
+| `blame MAINTAINERS` | 45,318 ms | 18,739 ms | 2.4x |
+| `merge-base v5.0 v6.1` | 3,195 ms | 841 ms | 3.8x |
+| `status` | 150 ms | 74 ms | 2.0x |
+| `grep mutex_lock` | 373 ms | 246 ms | 1.5x |
+| `grep -w kfree` | 374 ms | 249 ms | 1.5x |
+| `describe` | 483 ms | 383 ms | 1.3x |
+| `add -A` of the kernel's source in a new repository, 98,370 files | 24,135 ms | 3,853 ms | 6.3x |
+| `shortlog -sn v6.0..v6.1` | 1,050 ms | 900 ms | 1.2x |
+| `show HEAD` | 115 ms | 105 ms | 1.1x |
 
 `diff v6.0 v6.1` took 0.66 s with 0.3.0 and takes 1.4 s now, and `log -S` 2.1 s then and 4.3 s now. Git's own times were also higher this time, by about a quarter and two fifths, so not all of it is bgit.
 
 The merges above, with four jobs at once and both programs writing to memory: 266 s against 119 s for Git's 21,588, 258 s against 151 s for the 67,373 of Kubernetes, and 714 s against 515 s for the 112,701 of Linux.
 
+[bgit.wlkr.si](https://bgit.wlkr.si) replays a recording of the same program on the same machine, five runs each, written to a file in memory instead of thrown away. There `log` took 20.6 s with git and 4.4 s with bgit.
+
 ### Where bgit is slower
 
 | | git | bgit | |
 | --- | ---: | ---: | ---: |
-| `log -20` | 5.7 ms | 6.6 ms | 0.9x |
-| `log --oneline -100 -- tools` | 42.5 ms | 84.6 ms | 0.5x |
-| `shortlog -sn v6.0..v6.1` | 1,040 ms | 1,895 ms | 0.5x |
-| `merge-tree` of a small merge, on a disk | 3 ms | 10 ms | 0.3x |
-| 150 merges of Linux commits picked at random, in one run | 11.3 s | 15.0 s | 0.8x |
+| `log -20` | 5.7 ms | 7.5 ms | 0.8x |
+| `log --oneline -100 -- tools` | 42.5 ms | 84.7 ms | 0.5x |
+| `merge-tree` of a small merge, on a disk | 3.7 ms | 11.8 ms | 0.3x |
+| 150 merges of Linux commits picked at random, in one run, with a commit-graph, middle of three | 10.0 s | 17.5 s | 0.6x |
 
 A small merge is slower because bgit waits until what it wrote is on the disk, and Git does not. Small commits can be slower for the same reason: with 0.3.0 `commit -a` of one file in the kernel took 143 ms against 115. Other commands that stop after a few results were up to 45 times slower than Git in 0.3.0. The worst of them is the second line here, twice as slow now. The rest have not been timed again.
 
-The tables for 0.2.3 and 0.3.0, with a commit-graph, on sixteen threads and for `add`, are in [this page as it was](https://github.com/wlkr-si/bgit/blob/9f380f1/docs/proof.md#speed).
+The tables for 0.2.3 and 0.3.0, with a commit-graph and on sixteen threads, are in [this page as it was](https://github.com/wlkr-si/bgit/blob/9f380f1/docs/proof.md#speed).
 
 ## What was wrong before
 

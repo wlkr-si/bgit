@@ -15,7 +15,7 @@ bgit pull                             # fetch, then merge or rebase
 
 ## How it compares with Git
 
-Git has its own test suite. We put bgit in front of Git and ran it on Linux with Git 2.56.1. **Of the 32,333 checks that pass with Git, 32,192 pass with bgit in front.** bgit answered 104,155 of the calls itself and handed 13,679, about one in nine, to Git because it does not do them. So the first number says that bgit rarely gives a wrong answer, and the second how much it still leaves to Git. The 141 checks that differ are sorted by cause in the [known differences](docs/proof.md#known-differences).
+Git has its own test suite. We put bgit in front of Git and ran it on Linux with Git 2.56.1. **Of the 32,333 checks that pass with Git, 32,191 pass with bgit in front.** bgit answered 104,207 of the calls itself and handed 13,625, about one in nine, to Git because it does not do them. So the first number says that bgit rarely gives a wrong answer, and the second how much it still leaves to Git. The 142 checks that differ are sorted by cause in the [known differences](docs/proof.md#known-differences).
 
 Every merge of two branches in the histories of Git, Kubernetes and Linux was also done again with both programs: 201,662 merges, none different.
 
@@ -27,26 +27,27 @@ The Linux kernel, 1.5 million commits, on a six-core Intel i5-9500T with Git 2.5
 
 | | git | bgit | |
 | --- | ---: | ---: | ---: |
-| `log` | 20.0 s | 4.2 s | 4.7x |
+| `log` | 19.9 s | 4.2 s | 4.7x |
 | `log --oneline` | 14.9 s | 2.5 s | 6.0x |
-| `log --graph --oneline -2000` | 14.8 s | 5.1 s | 2.9x |
+| `log --graph --oneline -2000` | 14.7 s | 5.1 s | 2.9x |
 | `log -p -2000` | 1.45 s | 0.30 s | 4.8x |
-| `log -- MAINTAINERS` | 7.6 s | 2.4 s | 3.1x |
-| `diff v6.0 v6.1` | 5.5 s | 1.4 s | 4.0x |
-| `blame MAINTAINERS` | 44.6 s | 18.6 s | 2.4x |
+| `log -- MAINTAINERS` | 7.6 s | 2.5 s | 3.1x |
+| `diff v6.0 v6.1` | 5.6 s | 1.4 s | 4.0x |
+| `blame MAINTAINERS` | 45.3 s | 18.7 s | 2.4x |
+| `add -A`, the kernel's source in a new repository | 24.1 s | 3.9 s | 6.3x |
 | `merge-base v5.0 v6.1` | 3.2 s | 0.84 s | 3.8x |
-| `status` | 152 ms | 73 ms | 2.1x |
-| `grep mutex_lock` | 360 ms | 239 ms | 1.5x |
-| `log -- kernel/sched` | 2.2 s | 2.1 s | 1.0x |
-| `log -20` | 5.7 ms | 6.6 ms | 0.9x |
+| `status` | 150 ms | 74 ms | 2.0x |
+| `grep mutex_lock` | 373 ms | 246 ms | 1.5x |
+| `shortlog -sn v6.0..v6.1` | 1.05 s | 0.90 s | 1.2x |
+| `log -- kernel/sched` | 2.2 s | 2.2 s | 1.0x |
+| `log -20` | 5.7 ms | 7.5 ms | 0.8x |
 | `log --oneline -100 -- tools` | 43 ms | 85 ms | 0.5x |
-| `shortlog -sn v6.0..v6.1` | 1.0 s | 1.9 s | 0.5x |
 
-Each is the middle of three runs, with the repository already in memory and no commit-graph file, which is how a new clone arrives.
+Each is the middle of five runs, with the repository already in memory and no commit-graph file, which is how a new clone arrives.
 
-**Git is faster** at the last three: a short `log`, the last hundred commits of one folder, and `shortlog`. A small merge on a disk is slower too, 10 ms against 3 ms with `merge-tree`, because bgit waits until what it wrote is on the disk. On a small repository both take a few milliseconds and there is nothing to win. [Every number is here](docs/proof.md#speed).
+**Git is faster** at the last two: a short `log`, and the last hundred commits of one folder. A small merge on a disk is slower too, 12 ms against 4 ms with `merge-tree`, because bgit waits until what it wrote is on the disk. On a small repository both take a few milliseconds and there is nothing to win. [Every number is here](docs/proof.md#speed).
 
-`tools/bench REPOSITORY` times both on any repository on your machine. [bgit.wlkr.si](https://bgit.wlkr.si) replays a recording made with 0.3.0, so its times differ.
+`tools/bench REPOSITORY` times both on any repository on your machine. [bgit.wlkr.si](https://bgit.wlkr.si) replays a recording of the same program, written to a file, so its times differ a little.
 
 Git does most of this work on one core. bgit reads the pack through memory, splits the work between cores and prints the answer in order. [docs/design.md](docs/design.md) explains how, including something Git does not do: indexing a pack from many places at once.
 

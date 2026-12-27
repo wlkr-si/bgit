@@ -14,7 +14,7 @@ const compared = (git, bgit) => {
 }
 const bar = (side, ms, most) => `<span><svg aria-hidden="true"><rect width="${((ms / most) * 100).toFixed(1)}%" height="6" rx="1"/></svg><em><b>${side}</b>${time(ms, most)}</em></span>`
 
-const measured = ['log', 'diff v6.0 v6.1', 'blame MAINTAINERS', 'log -p -2000', 'merge-base v5.0 v6.1', 'status', 'grep mutex_lock', 'log -20', 'log --oneline -100 -- tools', 'shortlog -sn v6.0..v6.1']
+const measured = ['log', 'diff v6.0 v6.1', 'blame MAINTAINERS', 'log -p -2000', 'merge-base v5.0 v6.1', 'status', 'grep mutex_lock', 'shortlog -sn v6.0..v6.1', 'log -20', 'log --oneline -100 -- tools']
 const proof = readFileSync(here('../docs/proof.md'), 'utf8')
 const speed = proof.slice(proof.indexOf('## Speed'))
 const timed = measured.map((command) => {
