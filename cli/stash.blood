@@ -173,7 +173,25 @@ pub fn listed(repo: git.Repo, id: bgit.Id, words: str) needs { std.sys.Fs, std.s
     bgit.refs.move_all(repo, bgit.cli.commit.teller(repo)?, [bgit.refs.Change { name: REF, new: .Some(id), about: words.clone(), logged: true }])?
 }
 
-priv fn swept(repo: git.Repo, loose: Vec<Vec<u8>>, staying: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn bare(repo: git.Repo, x: bgit.index.Index, seeing: bgit.state.Shared, dir: str, every: bool, mut out: Vec<str>, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > 200 { return false }
+    let list = try { std.sys.Fs.list_lossless("${repo.root}/$dir")? } catch { std.sys.IoError { .. } => return false }
+    if list.invalid.len() > 0 { return false }
+    let std.os.DirListing { entries, invalid: _ } = move list
+    let only = true
+    for one in entries {
+        let path = if dir.is_empty() { one.name.clone() } else { "$dir/${one.name}" }
+        let kept = !(one.kind is .Dir) || one.name == ".git" || x.find(path).is_some() || bgit.state.nested("${repo.root}/$path") || !bare(repo, x, seeing, path, every, mut out, depth + 1)
+        if !kept {
+            let i = x.floor("$path/")
+            kept = (i < x.entries.len() && x.path(i).starts_with("$path/")) || (!every && bgit.state.shut_out(repo.root, seeing, path).is_some())
+        }
+        if kept { only = false } else { out.push(path) }
+    }
+    only
+}
+
+priv fn swept(repo: git.Repo, x: bgit.index.Index, loose: Vec<Vec<u8>>, whole: bool, every: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let told = ""
     let dirs: Set<str> = Set.new()
     for one in loose {
@@ -183,11 +201,11 @@ priv fn swept(repo: git.Repo, loose: Vec<Vec<u8>>, staying: bool) -> str needs {
         while !up.is_empty() && up != "." && dirs.insert(up.clone()) { up = std.path.parent(up) ?? "" }
     }
     let order: Vec<str> = []
-    for one in dirs.items_view() { order.push(one.clone()) }
+    if whole { let _ = bare(repo, x, bgit.state.shared(repo), "", every, mut order, 0) } else { for one in dirs.items_view() { order.push(one.clone()) } }
     order.sort_by { a, b => b.len().cmp(a.len()) }
     for one in order {
         if !bgit.plant.hollow("${repo.root}/$one", 0) { continue }
-        if staying && repo.prefix == "$one/" { told = "Refusing to remove current working directory\n" } else { std.sys.Fs.remove("${repo.root}/$one") ?? () }
+        if whole && repo.prefix == "$one/" { told = "Refusing to remove current working directory\n" } else { std.sys.Fs.remove("${repo.root}/$one") ?? () }
     }
     told
 }
@@ -450,12 +468,13 @@ priv fn index_with(repo: git.Repo, set: str, v: bgit.vault.Vault, e: Entry, now:
         let has = mine.lookup(one.path)
         let was: Option<(u32, bgit.Id)> = if one.old_mode == 0 { .None } else { .Some((one.old_mode, one.old)) }
         let same = if has is .Some(a) { if was is .Some(b) { a.0 == b.0 && a.1 == b.1 } else { false } } else { was.is_none() }
-        let clash = "error: ${std.text.from_utf8_lossy(one.path)}: ${if has.is_none() { "does not exist in index" } else if one.old_mode == 0 { "already exists in index" } else if ((has ?? (0u32, bgit.NONE)).0 >> 12) != (one.old_mode >> 12) { "wrong type" } else { "patch does not apply" }}\n"
+        let clash = "error: ${std.text.from_utf8_lossy(one.path)}: ${if has.is_none() { "does not exist in index" } else if one.old_mode == 0 { "already exists in index" } else if one.new_mode == 0 && (one.old_mode >> 12) == 8 && ((has ?? (0u32, bgit.NONE)).0 >> 12) == 8 { "patch does not apply" } else if ((has ?? (0u32, bgit.NONE)).0 >> 12) != (one.old_mode >> 12) { "wrong type" } else { "patch does not apply" }}\n"
         if same {
             edits.push(if one.new_mode == 0 { .Cut { path: one.path.clone() } } else { .Put { fresh: bgit.stage.Fresh { path: one.path.clone(), id: one.new, mode: one.new_mode, st: bgit.outcome.blank() } } })
             continue
         }
         if has.is_none() || one.old_mode == 0 || one.new_mode == 0 || (one.old_mode >> 12) != 8 || (one.new_mode >> 12) != 8 {
+            if one.new_mode == 0 && clash.ends_with("patch does not apply\n") { wrong.push("error: patch failed: ${std.text.from_utf8_lossy(one.path)}:1\n") }
             wrong.push(clash)
             continue
         }
@@ -750,7 +769,7 @@ priv fn push(at: bgit.view.look.Where, said: bgit.view.words.Read, words: str, i
     if keep { for path in t.loose { for i in 0..path.len() { if path[i] == '/' && d.index.find(path[0..i]).is_some() { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(path[0..i])} is staged as a file and is a folder here, where git stops halfway; nothing was changed, use git for this one" } } } } }
     if keep { all_kept(repo, d.index, if how.specs is .Some(specs) { undoing(repo, w, d.index, head, specs, .None, true)? } else { wiping(repo, w, d.index, head, .None)? }, t.loose)? }
     listed(repo, t.id, t.words)?
-    let refused = swept(repo, t.loose, !some)?
+    let refused = swept(repo, d.index, t.loose, !some && (how.loose || how.every), how.every)?
     acted(repo, w, mut d, plan)?
     if !some { reset_told(repo, head)? }
     if !lost.is_empty() { std.sys.Stdio.write_err_bytes(lost) ?? () }
