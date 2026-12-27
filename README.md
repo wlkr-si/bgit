@@ -71,7 +71,9 @@ tools/install        # builds it and puts it in ~/.local/bin
 | Look | `log` `show` `diff` `status` `blame` `rev-list` `grep` `shortlog` `describe` `reflog` |
 | Ask | `rev-parse` `for-each-ref` `show-ref` `symbolic-ref` `tag` `ls-files` `ls-tree` `cat-file` `diff-tree` `diff-index` `diff-files` `name-rev` `config` `remote` `ls-remote` `var` `check-ignore` `check-attr` `check-ref-format` `check-mailmap` `count-objects` `whatchanged` |
 | Merge | `merge-base` `merge-file` `merge-tree` |
-| Change | `init` `clone` `add` `commit` `restore` `switch` `checkout` `branch` |
+| Change | `init` `clone` `add` `rm` `mv` `commit` `restore` `switch` `checkout` `branch` `clean` |
+| Arrange | `tag` `config` `remote` `worktree` `notes` `reflog` |
+| Patches | `format-patch` `apply` |
 | Share | `fetch` `pull` `push` |
 | Tidy | `gc` |
 
@@ -90,8 +92,10 @@ bgit stops at all of these, says so and touches nothing. Use `git` for them.
 
 - **`log --graph`.**
 - **`diff -w` and `-b`,** and every other way to ignore spaces.
-- **`merge`, `rebase`, `stash`, `reset`, `cherry-pick`, `revert`, `rm`, `mv`, `worktree`, `submodule`** and every other command that is not in the table above. bgit's own list of commands is `bgit commands`.
-- **Making a tag, changing a setting, a remote or `HEAD` by hand, and trimming a reflog.** `tag`, `config`, `remote`, `symbolic-ref` and `reflog` only look so far, and `ls-remote` reads only repositories on the same disk.
+- **`merge`, `rebase`, `stash`, `reset`, `cherry-pick`, `revert`, `submodule`, `am`, `range-diff`** and every other command that is not in the table above. bgit's own list of commands is `bgit commands`.
+- **Moving `HEAD` by hand.** `symbolic-ref` only looks, and `ls-remote` reads only repositories on the same disk.
+- **Patches:** changes to files that are not text in `format-patch` (`--no-binary` leaves them out), `format-patch --range-diff`, and `apply --3way` with `rerere` on.
+- **Smaller things:** `clean -X` and `clean` with paths where Git would take a whole folder and more than was named, `reflog expire --stale-fix`, a pattern with an open `[` in `config`, and a path called `@` for `worktree`.
 - **Looking:** `log --follow`, `log -L`, `log -g`, word diffs, `diff -R`, `diff --no-index`, `blame -w`, `blame -C`, `status --ignored`, and `-m` without `--first-parent`.
 - **Changing:** `add -p` and every other `-p` that asks piece by piece, `checkout -m`, `switch` and `restore` with `--recurse-submodules`, and `init --separate-git-dir` and `--shared`.
 - **Sharing:** `pull` when there are commits to merge or replay, `clone --filter` and everything else about a partial copy, `push --signed`, bundle addresses, `git://` addresses, remote helpers such as `ext::`, and servers that only hand out files. `clone --recurse-submodules` works, and `fetch` and `pull` go into submodules as Git does by default. `pull --recurse-submodules` and `push --recurse-submodules=check` or `on-demand` stop.

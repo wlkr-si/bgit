@@ -29,7 +29,7 @@ bgit is a library in `core/`, the reading commands in `view/` and the full comma
 - **`view/ask` has the list and hands each name to its file.** `desk` checks the folder, its owner, the settings and the variables once for all of them. `home` finds the repository as Git does, with the same words when there is none.
 - **Names have one reader.** `revs` turns every way of naming a version into an id, with Git's warnings and errors, and `tips` reads branches and tags without listing them all. `paths` reads path patterns with their magic.
 - **Two kinds of ending.** Where Git itself says no, these print Git's own words and end with Git's code. Inside the program that is the code `git N`, which `view/run` prints as it stands. Where bgit does not know, it refuses with its own words and 2 or 3, as everywhere, before it reads standard input or prints anything.
-- **`config`, `remote`, `tag`, `reflog` and `symbolic-ref` have a half that writes.** `setting.reads`, `far.reads`, `refs.lists` and `flog.reads` say which half a command line belongs to. The half that writes is refused here.
+- **`config`, `remote`, `tag`, `reflog` and `symbolic-ref` have a half that writes.** `setting.reads`, `far.reads`, `refs.lists` and `flog.reads` say which half a command line belongs to. `cli/stand` takes the half that writes, and that of `symbolic-ref` is refused.
 - **`grep` runs on every core.** Files, or the pieces of a version, go out to workers and `crew` puts the answers back in order. `pattern` turns Git's three pattern languages into the ones Blood's engine reads, finds the letters a match must hold, and looks only at files that have them. What it cannot translate exactly it refuses. Git drops the first line of its output when it uses threads and shows context, and so does this.
 - **`plumb` compares without tidying.** `diff-files` and `diff-index` go by the times and sizes in the index, as Git does, and list a file whose time has moved even if it holds the same text.
 - **The pager comes only where Git starts one**: for `grep`, `shortlog`, `reflog`, `whatchanged`, a list of tags and a list of settings, and for the rest when `pager.NAME` asks for it.
@@ -123,6 +123,18 @@ The guess is then proved. The first section starts at a known place, so its chai
 - A clone that fails or is stopped takes away the `.git` it made with all that is in it, and the folders it made around it if nothing else is in them. A `.git` that was there and empty is emptied again. Making a folder and writing down that it was made is one step, and after a stop nothing more is made. The clone stops at a file it needs that something else has put there. What it made is flushed before it says it is done.
 - A version that holds a file name such as `../x` or `.git/config`, or two names your disk cannot tell apart, is refused before anything is written.
 
+## Names, settings, folders and patches
+
+`rm`, `mv`, `clean`, `worktree`, `notes`, `apply`, `format-patch`, and the halves of `tag`, `config`, `remote` and `reflog` that write.
+
+- **`cli/stand` hands each name to its file** and holds what they share: opening the repository, taking the index, pathspecs from a file, storing pieces before anything points to them, and ending with Git's own words and code.
+- **What takes away knows everything it will take before it takes the first.** `rm`, `clean`, `tag -d`, `worktree remove`, `reflog expire` and `remote remove` make the whole list first and refuse what Git refuses. None goes through a link out of the folder. A name that points to a folder is taken away as the link it is.
+- **One writer for the text of a settings file.** `pen` finds the place Git would write to and keeps every other byte, comments and carriage returns included. `config` gives it one change, `remote` and `branch` a list that lands at once, all under the lock of the file.
+- **`grove` is the one reader of the other folders of a repository.** Which there are, which is locked or gone, who holds a branch, and what joins a folder to its place under `.git/worktrees`. `sprout` makes one and fills it through `turn`; `plot` does the rest.
+- **Notes are kept in the tree Git would write.** `notes` holds the folders of a notes tree in memory, sixteen ways at each step, opens only the ones it needs, and splits or joins folders where Git does, so the same notes give the same tree. `marry` merges two such trees.
+- **A patch is read whole, tried whole and only then written.** `sheet` reads it, with Git's words and line numbers for a damaged one, and places each piece in the text as Git searches for it. `mend` works out every file in memory against the folder or the index, refuses a path that leads through a link, writes drafts, and only then moves them into place. With `--reject` or a conflict it writes what Git writes. A binary part that is damaged stops the whole patch, where Git writes the files before it and says all is well.
+- **`post` makes every mail before it writes the first file.** `mail` has the rules of the headers: which words are encoded, where a line breaks, and the patch id. The signature is the number of the Git whose output bgit follows.
+
 ## Another repository
 
 `clone`, `fetch`, `pull`, `push`, `send` and `receive` are one road with different ends. `send` is `push` and `receive` is `pull --ff-only`, from the first setting to the last name. They decide nothing of their own: they only say in their own words what the table of the push or the fetch says really happened. Where they promise more than Git, the road itself is asked to be careful: before `receive` moves anything it looks at every path it would replace, ignored files too, and `recover` does the same.
@@ -177,6 +189,10 @@ The guess is then proved. The first section starts at a known place, so its chai
 | `folder` `work` `graph` | `save`, `send`, `receive` and `recover` |
 | `cli/pipe` `cli/deal` `cli/settle` `cli/meter` `cli/trace` | The road to another repository, the talk on it, moving names, progress, traces |
 | `cli/host` `cli/pour` `cli/nested` | `upload-pack` and `receive-pack`, sending a pack, submodules |
+| `pen` `notes` `sheet` `mail` | The text of a settings file, the tree of notes, a patch and where it fits, the headers of a mail |
+| `cli/stand` `cli/tag` `cli/proof` `cli/drop` `cli/nest` `cli/shift` `cli/sweep` `cli/menu` | Which commands are here, `tag`, its signature, `rm`, submodules in the way, `mv`, `clean` and its menu |
+| `cli/setting` `cli/far` `cli/past` `cli/grove` `cli/plot` `cli/sprout` | `config`, `remote`, `reflog`, the folders of a repository, `worktree` and `worktree add` |
+| `cli/margin` `cli/marry` `cli/mend` `cli/post` | `notes` and its merge, `apply`, `format-patch` |
 | `cli/serve` `cli/hand` `cli/kid` | The loop that listens, the process that works on one request, starting and hearing one |
 | `settings` `config` `tongue` | What the settings say, which values Git accepts, and whether Git would speak another language |
 | `ident` | Whose name goes on a commit |

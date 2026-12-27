@@ -166,6 +166,14 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 - With a failing disk or an unreadable `HEAD`, a command can say that nothing was changed after its work was done. Nothing was broken in 7,056 such runs, and none said it had worked when it had not.
 - `branch -m` keeps the branch at every step when it is killed. Git, killed at 7 to 10 of its 25 to 29 steps, leaves it without the branch under either name.
 - `commit` does not start `git maintenance` in the background.
+- `mv -k` of a folder into something that is not a folder leaves it where it is. Git 2.56.1 loses the files and says all is well.
+- `remote rename` that fails because a branch is in the way changes nothing. Git leaves the settings renamed.
+- `worktree add` that fails leaves nothing behind. Git can leave the new branch, a setting or an empty folder. `worktree move` works from inside the folder that moves, where Git breaks the link to it. `worktree repair` leaves a `.git` file that leads to the main repository alone, and Git writes into it.
+- `worktree remove` counts files Git does not know also when `status.showUntrackedFiles` is `no`.
+- `notes` drops a second file of the same name from a notes tree. Git writes the damaged tree again.
+- A patch whose binary part is damaged stops `apply` before anything is written. Git writes the files before the damage and ends with 0.
+- `format-patch` signs with `2.56.1`, the Git it follows, and when two mails get the same file name the later one stays.
+- `format-patch` with a `--commit-list-format` that is none stops before it prints. Git has printed the first lines by then.
 
 **Other versions of Git**
 
