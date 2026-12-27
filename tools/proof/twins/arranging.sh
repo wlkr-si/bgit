@@ -52,7 +52,7 @@ and on
 
 A body
 --
-Reviewed-by: R <r@example.invalid>'; $G format-patch -o out HEAD~2; $G format-patch -1 -s --stdout; $G format-patch --cover-letter --stdout -v2 --to=a@example.invalid --from='Me <me@example.invalid>' HEAD~2; $G format-patch --attach=xx --stdout -1; $G format-patch --base=HEAD~2 --stdout -1; cat out/*
+Reviewed-by: R <r@example.invalid>'; git config format.signature end; $G format-patch -o out HEAD~2; $G format-patch -1 -s --stdout; $G format-patch --cover-letter --stdout -v2 --to=a@example.invalid --from='Me <me@example.invalid>' HEAD~2; $G format-patch --attach=xx --stdout -1; $G format-patch --base=HEAD~2 --stdout -1; cat out/*
 
 === refuse format-patch-binary
 seed; printf 'a\0b' > bin; git add bin; git commit -qm bin
