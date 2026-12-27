@@ -44,6 +44,15 @@ priv struct Plan {
 @derive(Copy)
 pub enum Loose { None, Normal, All }
 
+@derive(Copy)
+pub enum Hidden { Left, Whole, Matching }
+
+@derive(Copy)
+priv struct Sift {
+    every: bool
+    matching: bool
+}
+
 priv const NO: u32 = 4_294_967_295
 
 priv fn plan(x: bgit.index.Index) -> Plan {
@@ -489,7 +498,7 @@ priv fn Kin.same(k: Kin, x: bgit.index.Index, root: str, rel: str, folder: bool,
 }
 
 priv fn one_dir(
-    root: str, x: bgit.index.Index, p: Plan, d: u32, loose: Loose, modes: bool, symlinks: bool, fold: bool, compose: bool, gate: std.sync.Semaphore, mut attrs: bgit.attrs.Attrs, mut rules: Rules, mut links: Map<Vec<u8>, bool>, mut out: Found, s: Shared,
+    root: str, x: bgit.index.Index, p: Plan, d: u32, loose: Loose, modes: bool, symlinks: bool, fold: bool, compose: bool, gate: std.sync.Semaphore, mut attrs: bgit.attrs.Attrs, mut rules: Rules, mut links: Map<Vec<u8>, bool>, mut out: Found, s: Shared, hidden: Hidden,
 ) needs { std.sys.Fs } {
     let dir = p.dirs[d.to_u64()]
     let path = x.paths.view_range(dir.at.to_u64(), dir.at.to_u64() + dir.len.to_u64())
@@ -508,6 +517,8 @@ priv fn one_dir(
     let std.os.DirListing { entries: list, invalid } = listed(full, mut out.unknown)
     if invalid.len() > 0 && rules.enter(x, p, root, d, mut out.unknown) { unspelled(name, invalid.view_of(), rules.ig, mut out.odd) }
     let entered = false
+    let shut = false
+    let how = Sift { every: loose is .All, matching: hidden is .Matching }
     for e in list {
         if e.name == ".git" || e.kind is .Other { continue }
         let rel = if name.is_empty() { e.name.clone() } else { "$name/${e.name}" }
@@ -534,11 +545,20 @@ priv fn one_dir(
             }
         }
         if !entered {
-            if !rules.enter(x, p, root, d, mut out.unknown) { return }
+            shut = !rules.enter(x, p, root, d, mut out.unknown)
+            if shut && hidden is .Left { return }
             entered = true
         }
         let bare: view str = if is_dir { rel[0..rel.len() - 1] } else { rel[0..rel.len()] }
-        if rules.ig.ignored(bare, is_dir) { continue }
+        let hide = shut || rules.ig.ignored(bare, is_dir)
+        if hide && hidden is .Left { continue }
+        if !(hidden is .Left) && (hide || is_dir) {
+            if is_dir {
+                let (new, _) = sifted(mut rules.ig, root, bare.clone(), hide, how, mut out.loose, mut out.hidden, 0, mut out.unknown, mut out.odd)
+                if new && !how.every { out.loose.push(std.bytes.of_str(rel)) }
+            } else { out.hidden.push(std.bytes.of_str(rel)) }
+            continue
+        }
         if is_dir {
             let every = loose is .All
             if explore(mut rules.ig, root, bare, every, mut out.loose, 0, mut out.unknown, mut out.odd) && !every {
@@ -554,12 +574,67 @@ priv fn one_dir(
     }
 }
 
-priv fn unruly(repo: git.Repo, set: str, path: str) -> str needs { std.sys.Fs } {
-    let told = bgit.disk.maybe("${repo.root}/.gitmodules") ?? ""
-    let from = if told.is_empty() { "" } else { told }
+priv struct Heed {
+    set: str
+    told: str
+}
+
+priv fn heed(repo: git.Repo) -> Heed needs { std.sys.Fs, std.sys.Env } { Heed { set: bgit.config.all(repo), told: bgit.disk.maybe("${repo.root}/.gitmodules") ?? "" } }
+
+priv fn Heed.how(h: Heed, path: str, rest: str) -> str {
     let name = path.clone()
-    for l in bgit.config.entries(from) { if l.section.starts_with("submodule.") && l.key == "path" && l.value == path { name = l.section[10..l.section.len()].clone() } }
-    bgit.config.get(set, "submodule.$name", "ignore") ?? (bgit.config.get(from, "submodule.$name", "ignore") ?? (bgit.config.get(set, "diff", "ignoresubmodules") ?? "none"))
+    for l in bgit.config.entries(h.told) { if l.section.starts_with("submodule.") && l.key == "path" && l.value == path { name = l.section[10..l.section.len()].clone() } }
+    bgit.config.get(h.set, "submodule.$name", "ignore") ?? (bgit.config.get(h.told, "submodule.$name", "ignore") ?? (bgit.config.get(h.set, "diff", "ignoresubmodules") ?? rest.clone()))
+}
+
+priv fn sifted(mut ig: bgit.ignore.Rules, root: str, path: str, shut: bool, how: Sift, mut loose: Vec<Vec<u8>>, mut hidden: Vec<Vec<u8>>, depth: u64, mut unknown: str, mut odd: Vec<Vec<u8>>) -> (bool, bool) needs { std.sys.Fs } {
+    if depth > 200 {
+        unknown = "$path is more than 200 folders down, which bgit does not follow; use git here"
+        return (false, false)
+    }
+    let whole = std.bytes.of_str("$path/")
+    if shut && how.matching {
+        hidden.push(whole)
+        return (false, true)
+    }
+    let kept = hidden.len()
+    let (any_loose, any_hidden) = (false, false)
+    let std.os.DirListing { entries: list, invalid } = listed("$root/$path", mut unknown)
+    if list.any({ e => e.name == ".git" }) && nested("$root/$path") {
+        if shut { hidden.push(whole) } else if how.every { loose.push(whole) }
+        return (!shut, shut)
+    }
+    let mark = ig.mark()
+    if !shut && list.any({ e => e.name == ".gitignore" }) { add_file(mut ig, root, path, mut unknown) }
+    for raw in invalid {
+        let one = whole.clone()
+        one.push_bytes(raw)
+        odd.push(move one)
+    }
+    for e in list {
+        if e.kind is .Other || e.name == ".git" { continue }
+        let rel = "$path/${e.name}"
+        let dir = e.kind is .Dir
+        let hide = shut || ig.ignored(rel, dir)
+        if dir {
+            let (l, h) = sifted(mut ig, root, rel, hide, how, mut loose, mut hidden, depth + 1, mut unknown, mut odd)
+            any_loose = any_loose || l
+            any_hidden = any_hidden || h
+        } else if hide {
+            any_hidden = true
+            hidden.push(std.bytes.of_str(rel))
+        } else {
+            any_loose = true
+            if how.every { loose.push(std.bytes.of_str(rel)) }
+        }
+        if shut && any_hidden && !how.every { break }
+    }
+    ig.rewind(mark)
+    if any_hidden && !any_loose && !how.every && !how.matching {
+        hidden.truncate(kept)
+        hidden.push(whole)
+    }
+    (any_loose, any_hidden)
 }
 
 pub struct Stirred {
@@ -569,48 +644,58 @@ pub struct Stirred {
 
 pub fn stirred(repo: git.Repo, x: bgit.index.Index) -> Stirred needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let out = Stirred { dirty: [], hidden: Set.new() }
-    let set = bgit.config.all(repo)
+    let told = heed(repo)
     for i in 0..x.entries.len() {
         let e = x.entries[i]
         if e.mode != bgit.index.LINK || e.stage() != 0 || e.assumed() || e.skipped() { continue }
         let name = std.text.from_utf8_lossy(x.path(i))
-        let how = unruly(repo, set, name)
+        let how = told.how(name, "none")
         if how == "all" { let _ = out.hidden.insert(name.clone()) }
         if how == "all" || how == "dirty" || !(std.sys.Fs.exists("${repo.root}/$name/.git") ?? true) { continue }
-        let got: Option<bool> = try muddy("${repo.root}/$name", if how == "untracked" { .None } else { .Normal }, 0)
-        if got ?? true { out.dirty.push(name) }
+        let got: Option<Mess> = try muddy("${repo.root}/$name", i, if how == "untracked" { .None } else { .Normal }, 0)
+        if got is .Some(one) && !one.changed && !one.loose { continue }
+        out.dirty.push(name)
     }
     out
 }
 
-priv fn muddy(full: str, loose: Loose, depth: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+@derive(Copy)
+pub struct Mess {
+    pub entry: u64
+    pub changed: bool
+    pub loose: bool
+    pub muted: bool = false
+}
+
+priv fn muddy(full: str, entry: u64, loose: Loose, depth: u64) -> Mess needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let repo = git.open(full)?
     let v = bgit.vault.open(repo.objects_dir())?
     defer bgit.vault.close(move v)
     let x = bgit.index.read(repo.git_dir)?
-    if x.entries.any({ e => e.stage() != 0 }) { return true }
     let r = bgit.vault.Reader.new()
     let tree = bgit.NONE
-    let top: Option<Option<bgit.Id>> = try { .Some(bgit.names.read(repo, "HEAD")?) } catch { bgit.Refusal { .. } => .None }
-    let .Some(at) = top else { return true }
-    if at is .Some(id) { tree = bgit.names.peel(v, mut r, id, bgit.vault.TREE)? }
-    if staged(v, x, tree)?.len() > 0 { return true }
-    let found = look(repo.root, x, loose, shared(repo))
-    if found.local.len() > 0 || found.loose.len() > 0 || found.clash.len() > 0 || !found.trouble.is_empty() || !found.unknown.is_empty() || found.odd.len() > 0 { return true }
-    muddied(repo, x, depth + 1).len() > 0
-}
-
-priv fn hushed(text: str) -> bool {
-    for line in text.lines() {
-        let one = std.text.ascii_lower_str(line.trim())
-        if one.starts_with("ignore ") || one.starts_with("ignore=") || one.starts_with("ignore\t") || one.starts_with("ignoresubmodules") { return true }
+    if bgit.names.read(repo, "HEAD")? is .Some(id) { tree = bgit.names.peel(v, mut r, id, bgit.vault.TREE)? }
+    let shared = shared(repo)
+    shared.habits.spare = bgit.plant.books(v, x, [])?
+    let found = look(repo.root, x, loose, shared)
+    found.sound()?
+    guessing(shared, "bgit does not guess what is new in the submodule there")?
+    if found.blind.len() > 0 { fail bgit.Refusal { code: "unsupported", message: "${found.blind[0]} there goes through a Git filter or re-encoding, which bgit does not run" } }
+    let out = Mess { entry, changed: x.clashes || staged(v, x, tree)?.len() > 0, loose: found.loose.len() > 0 }
+    let under = messes(repo, x, "", "none", loose, depth + 1)?
+    for one in under {
+        if one.changed { out.changed = true }
+        if one.loose { out.loose = true }
     }
-    false
+    for l in found.local { if !hushes(x, under, l) { out.changed = true } }
+    out
 }
 
-pub fn muddied(repo: git.Repo, x: bgit.index.Index, depth: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
-    let out: Vec<str> = []
-    let quiet: Option<bool> = .None
+pub fn hushes(x: bgit.index.Index, list: Vec<Mess>, l: Local) -> bool { x.entries[l.entry.to_u64()].mode == bgit.index.LINK && list.any({ one => one.muted && one.entry == l.entry.to_u64() }) }
+
+pub fn messes(repo: git.Repo, x: bgit.index.Index, said: str, rest: str, loose: Loose, depth: u64 = 0) -> Vec<Mess> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal } {
+    let out: Vec<Mess> = []
+    let told: Option<Heed> = .None
     let sparse = returning(bgit.config.all(repo))
     for i in 0..x.entries.len() {
         let e = x.entries[i]
@@ -618,15 +703,18 @@ pub fn muddied(repo: git.Repo, x: bgit.index.Index, depth: u64) -> Vec<str> need
         let name = std.text.from_utf8_lossy(x.path(i))
         let full = "${repo.root}/$name"
         if away(e, full, sparse) { continue }
-        if !(std.sys.Fs.exists("$full/.git") ?? true) { continue }
-        let told = quiet ?? (hushed(bgit.config.all(repo)) || hushed(bgit.disk.maybe("${repo.root}/.gitmodules") ?? ""))
-        quiet = .Some(told)
-        if told || depth > 20 {
-            out.push(name)
-            continue
+        if told.is_none() { told = .Some(heed(repo)) }
+        let how = said.clone()
+        if how.is_empty() { if told is .Some(h) { how = h.how(name, rest) } }
+        if how == "all" { out.push(Mess { entry: i, changed: false, loose: false, muted: true }) }
+        if how == "all" || how == "dirty" || !(std.sys.Fs.exists("$full/.git") ?? true) { continue }
+        if how != "none" && how != "untracked" { fail bgit.Refusal { code: "unsupported", message: "the submodule $name is to be ignored '$how', which bgit does not know; use git for this one" } }
+        if depth > 20 { fail bgit.Refusal { code: "unsupported", message: "submodules are nested more than 20 deep at $name, which bgit does not follow; use git for this one" } }
+        let one = muddy(full, i, if how == "untracked" || (loose is .None && said != "none") { .None } else { .Normal }, depth) catch {
+            bgit.Refusal { message, .. } => fail bgit.Refusal { code: "unsupported", message: "bgit cannot tell what changed inside the submodule $name: $message; use git for this one" },
+            _ => fail bgit.Refusal { code: "unsupported", message: "the submodule $name cannot be read, so bgit cannot tell what changed inside it; use git for this one" },
         }
-        let got: Option<bool> = try muddy(full, .Normal, depth)
-        if got ?? true { out.push(name) }
+        if one.changed || one.loose { out.push(one) }
     }
     out
 }
@@ -645,7 +733,7 @@ pub fn shut_out(root: str, s: Shared, path: str) -> Option<str> needs { std.sys.
     if rules.ig.ignored(path, folder) { .Some(path.clone()) } else { .None }
 }
 
-pub fn look(root: str, x: bgit.index.Index, loose: Loose, s: Shared) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn look(root: str, x: bgit.index.Index, loose: Loose, s: Shared, hidden: Hidden = .Left) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
     let p = plan(x)
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let size: u64 = 4
@@ -660,14 +748,14 @@ pub fn look(root: str, x: bgit.index.Index, loose: Loose, s: Shared) -> Found ne
         while true {
             let c = next.fetch_add(size, std.sync.Ordering.Relaxed)
             if c >= p.dirs.len() { break }
-            for d in c..std.num.min(c + size, p.dirs.len()) { one_dir(root, x, p, d.to_u32(), loose, s.modes, s.habits.links, fold, s.compose, gate, mut attrs, mut rules, mut links, mut out, s) }
+            for d in c..std.num.min(c + size, p.dirs.len()) { one_dir(root, x, p, d.to_u32(), loose, s.modes, s.habits.links, fold, s.compose, gate, mut attrs, mut rules, mut links, mut out, s, hidden) }
         }
         for one in rules.ig.unread { out.passed.push(one.clone()) }
         out
     }
     let all = Found { local: [], loose: [], hidden: [], fresh: [], clash: [], trouble: "", unknown: "", blind: [], odd: [], passed: [] }
     for part in move parts {
-        let Found { local, loose, hidden: _, fresh, clash, trouble, unknown, blind, odd, passed } = move part
+        let Found { local, loose, hidden: buried, fresh, clash, trouble, unknown, blind, odd, passed } = move part
         for one in odd { all.odd.push(one.clone()) }
         for one in passed { if !all.passed.contains(one) { all.passed.push(one.clone()) } }
         for one in blind { all.blind.push(one.clone()) }
@@ -677,9 +765,11 @@ pub fn look(root: str, x: bgit.index.Index, loose: Loose, s: Shared) -> Found ne
         for l in local { all.local.push(l) }
         for f in fresh { all.fresh.push(f) }
         for path in move loose { all.loose.push(move path) }
+        for path in move buried { all.hidden.push(move path) }
     }
     all.local.sort_unstable_by { a, b => a.entry.cmp(b.entry) }
     all.loose.sort_by { a, b => std.bytes.cmp(a, b) }
+    all.hidden.sort_by { a, b => std.bytes.cmp(a, b) }
     all.passed.sort_by { a, b => a.cmp(b) }
     all
 }
