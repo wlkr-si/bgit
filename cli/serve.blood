@@ -7,7 +7,6 @@ priv const PUSHERS: u64 = 24
 priv const PER_NAME: u64 = 8
 priv const SPARE: u64 = 4
 priv const ROOM: u64 = 2_147_483_648
-priv const UNSTATED: u64 = 134_217_728
 priv const SMALL: u64 = 1_048_576
 priv const ASKING: u64 = 4_194_304
 priv const BUILDING: u64 = 2_147_483_648
@@ -71,7 +70,6 @@ priv struct Call {
     hand: u64 = NOBODY
     waits: bool = false
     heavy: Option<u64> = .None
-    stock: u64 = 0
     lead: std.bytes.Bytes
     led: bool = false
     status: u64 = 0
@@ -106,6 +104,7 @@ priv struct Hand {
     name: str = ""
     slot: bool = false
     weight: u64 = 0
+    stock: u64 = 0
     till: u64 = NEVER
     late: bool = false
     words: std.bytes.Bytes
@@ -291,10 +290,6 @@ priv fn Hall.routed(mut h: Hall, i: u64, head: http.RequestHead) needs { std.sys
         if how == "gzip" || how == "x-gzip" { packing = "gzip" } else if how != "" && how != "identity" { return h.say(i, 400, "bad-request: unknown packing\n", !body) }
         h.calls[i].most = if push { bgit.MAX_PACK } else { ASKING }
         if head.content_length > h.calls[i].most { return h.say(i, 413, "too-large: a request may hold ${h.calls[i].most} bytes\n", false) }
-        let wanted = if !push { 0 } else if head.chunked { UNSTATED } else if head.content_length <= SMALL { 0 } else { head.content_length }
-        if wanted > 0 && sum(h.stock, wanted) > ROOM { return h.say(i, 503, full(), !body) }
-        h.stock = sum(h.stock, wanted)
-        h.calls[i].stock = wanted
     }
     h.calls[i].what = what.clone()
     h.calls[i].name = name.clone()
@@ -333,6 +328,7 @@ priv fn Hall.take_in(mut h: Hall, i: u64) needs { std.sys.Clock, std.sys.ProcSys
             h.calls[i].whole = h.calls[i].left == 0
         }
     }
+    if !h.calls[i].whole && h.calls[i].waits { return }
     if !h.calls[i].whole { h.calls[i].till = std.num.min(after(std.sys.Clock.now(), QUIET), after(h.calls[i].born, WHOLE_BODY)) } else if !h.calls[i].told { h.calls[i].till = NEVER }
 }
 
@@ -347,8 +343,6 @@ priv fn Hall.let_go(mut h: Hall, i: u64) needs { std.sys.Clock, std.sys.ProcSys,
     let k = h.calls[i].hand
     h.calls[i].hand = NOBODY
     h.calls[i].waits = false
-    h.stock -= std.num.min(h.stock, h.calls[i].stock)
-    h.calls[i].stock = 0
     if k == NOBODY || !h.hands[k].live { return }
     h.hands[k].owner = NOBODY
     if h.hands[k].what != "push" { return bgit.cli.kid.kill(h.hands[k].pid) }
@@ -394,7 +388,7 @@ priv fn Hall.enlist(mut h: Hall, i: u64) needs { std.sys.Clock } {
     if !begun && h.calls[i].sunk { return }
     h.calls[i].waits = true
     h.queue.push(i)
-    if push && h.calls[i].whole { h.calls[i].till = after(std.sys.Clock.now(), sum(QUIET, h.calls[i].taken / SMALL * SECOND)) }
+    if push { h.calls[i].till = after(std.sys.Clock.now(), sum(QUIET, (if h.calls[i].whole { h.calls[i].taken } else { h.calls[i].most }) / SMALL * SECOND)) }
 }
 
 priv fn Hall.working(h: Hall) -> u64 {
@@ -440,6 +434,7 @@ priv fn Hall.admitted(mut h: Hall, mut p: std.sys.Poller, i: u64) -> bool needs 
         if need > 0 && h.weight > 0 && sum(h.weight, need) > BUILDING { return false }
     }
     if push && h.calls[i].whole {
+        if h.stock > 0 && sum(h.stock, h.calls[i].taken) > ROOM { return false }
         if !h.entered(bgit.house.stem(h.calls[i].name)) { return false }
         if !begun && h.spares.len() == 0 && std.sys.Clock.now() < h.tired {
             h.left(bgit.house.stem(h.calls[i].name))
@@ -464,9 +459,11 @@ priv fn Hall.admitted(mut h: Hall, mut p: std.sys.Poller, i: u64) -> bool needs 
     }
     if push && h.calls[i].whole {
         h.hands[h.calls[i].hand].slot = true
+        h.hands[h.calls[i].hand].stock = h.calls[i].taken
+        h.stock = sum(h.stock, h.calls[i].taken)
         h.hands[h.calls[i].hand].till = after(std.sys.Clock.now(), WORKING)
         h.calls[i].till = NEVER
-    }
+    } else if push { h.calls[i].till = after(std.sys.Clock.now(), QUIET) }
     true
 }
 
@@ -875,6 +872,7 @@ priv fn Hall.reaped(mut h: Hall, mut p: std.sys.Poller, k: u64) needs { std.sys.
     for raw in [h.hands[k].into, h.hands[k].out, h.hands[k].err] { bgit.cli.kid.close(raw) }
     if h.hands[k].slot { h.left(h.hands[k].name.clone()) }
     h.weight -= std.num.min(h.weight, h.hands[k].weight)
+    h.stock -= std.num.min(h.stock, h.hands[k].stock)
     h.spares.retain { one => one != k }
     h.hands[k] = fresh_hand()
     if i == NOBODY { return }
