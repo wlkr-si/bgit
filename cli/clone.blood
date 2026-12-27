@@ -38,6 +38,7 @@ priv struct Plan {
     without: Vec<str>
     start: str
     grumbles: Vec<str>
+    wrong: str
 }
 
 priv fn folder(path: str) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
@@ -110,9 +111,10 @@ priv fn borrowed(objects: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Ref
     out
 }
 
-priv fn near(there: git.Repo) -> bgit.fetch.Offer needs { std.sys.Fs } fails { bgit.Refusal, git.Error, std.sys.IoError } {
+priv fn near(there: git.Repo) -> bgit.fetch.Offer needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     if bgit.cli.fetch.partial(there, bgit.config.local(there), "")? { fail no("that repository is a partial copy, which bgit does not clone; use git for this one") }
     if !(there.object_format()? is .Sha1) { fail no("that repository uses names bgit does not read; use git for this one") }
+    bgit.settings.served(bgit.config.all(there), "upload-pack")?
     let all = bgit.names.census(there)?
     if all.broken.len() > 0 { fail no("${all.broken[0]} is broken there, and Git clones nothing while it is") }
     let o = bgit.fetch.Offer { head_id: bgit.names.read(there, "HEAD")?, ..bgit.fetch.Offer.new() }
@@ -243,6 +245,12 @@ priv fn rules(p: Plan, more: Vec<str>) -> Vec<bgit.refspec.Rule> fails { bgit.Re
     out
 }
 
+priv fn sought(o: bgit.fetch.Offer, all: Vec<bgit.refspec.Rule>) fails { bgit.Refusal } {
+    let names: Vec<str> = ["HEAD"]
+    for x in o.refs { names.push(x.0.clone()) }
+    for r in all { if !r.glob && !r.barred && !r.exact && bgit.refspec.best(if r.from.is_empty() { "HEAD" } else { r.from.clone() }, names).is_none() { fail fatal("couldn't find remote ref ${r.from}") } }
+}
+
 priv fn mapped(o: bgit.fetch.Offer, all: Vec<bgit.refspec.Rule>, only: str, mut out: Vec<Take>) {
     for r in all {
         if r.barred { continue }
@@ -286,11 +294,19 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
     let settings = bgit.config.all(repo)
     bgit.config.trouble(settings, true)?
     if !bgit.refspec.named("refs/remotes/${p.origin}/test") || p.origin.is_empty() { fail fatal("'${p.origin}' is not a valid remote name") }
+    for (key, value) in [("bare", if p.bare { "true" } else { "" }), ("repositoryformatversion", "0")] {
+        if value.is_empty() || !early.any({ e => e is .Add { head, sub, key: name, .. } && head == "core" && sub.is_empty() && name == key }) { continue }
+        std.sys.Stdio.eprintln("warning: core.$key has multiple values")
+        fail fatal("could not set 'core.$key' to '$value'")
+    }
+    if !p.wrong.is_empty() { fail fatal(p.wrong) }
     for one in p.grumbles { std.sys.Stdio.eprintln(one) }
+    if !p.revision.is_empty() && (!p.branch.is_empty() || p.mirror) { fail fatal("options '--revision' and '${if p.branch.is_empty() { "--mirror" } else { "--branch" }}' cannot be used together") }
     let section = "remote.${p.origin}"
     for key in ["url", "vcs", "proxy"] { if bgit.config.get(settings, section, key).is_some() { fail no("your settings already describe a remote called ${p.origin}, which bgit clone does not follow; use git clone") } }
     for l in bgit.config.entries(settings) { if l.section == section && l.bare { fail no("$section.${l.key} has no value, which Git does not accept") } }
     let more = bgit.config.every(settings, section, "fetch")
+    for one in more { if bgit.refspec.read(one, true) is .Some(r) { if !r.barred && (!p.revision.is_empty() || (!r.glob && (p.single || !r.from.starts_with("refs/")))) { fail no("$section.fetch is $one, which git clone treats in a way of its own here and bgit does not follow; use git clone") } } }
     let lines: Vec<bgit.config.Edit> = [.Put { head: "remote", sub: p.origin.clone(), key: "url", value: p.url.clone() }]
     if !p.tags || (p.mirror && p.revision.is_empty()) { lines.push(.Put { head: "remote", sub: p.origin.clone(), key: "tagOpt", value: "--no-tags" }) }
     let objects = "${p.git_dir}/objects"
@@ -313,6 +329,7 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
     if p.local is .Some(there) {
         bgit.view.trust_source(there)?
         o = near(there)?
+        sought(o, all)?
     } else {
         let hail = bgit.cli.pipe.Hail { settings: settings.clone(), service: "git-upload-pack", remote: p.origin.clone(), program: p.program.clone(), family: p.family.clone(), version: bgit.cli.pipe.version(settings)?, url: p.reach.clone(), who: "clone" }
         let road = bgit.cli.pipe.open(bgit.cli.pipe.way(p.reach)?, hail)?
@@ -326,6 +343,7 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
         }
         let options = if p.options.len() > 0 { p.options.clone() } else { bgit.remote.listed(settings, "remote.${p.origin}", "serveroption") }
         o = bgit.cli.deal.offered(mut road, prefixes, options, p.options.len() > 0, true)?
+        sought(o, all)?
         let wanted = wants(p, o, all, usual)?
         let v = bgit.vault.open(repo.objects_dir())?
         defer bgit.vault.close(move v)
@@ -367,7 +385,7 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
     let picked = ""
     let start: Option<bgit.Id> = .None
     if !p.revision.is_empty() {
-        let .Some(one) = revision(p, o) else { fail fatal("Remote revision ${p.revision} not found in upstream ${p.origin}") }
+        let .Some(one) = revision(p, o) else { fail fatal(if o.refs.len() > 0 && (if p.local.is_some() { bgit.cli.pipe.version(settings)? } else { o.version }) != 2 { "couldn't find remote ref ${p.revision}" } else { "Remote revision ${p.revision} not found in upstream ${p.origin}" }) }
         start = .Some(one)
     } else if !p.branch.is_empty() {
         for lead in ["refs/heads/", "refs/tags/"] { if picked.is_empty() && o.find("$lead${p.branch}").is_some() { picked = "$lead${p.branch}" } }
@@ -420,6 +438,7 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
         if t.to.starts_with("refs/heads/") && bgit.names.tip(v, mut r, t.id, t.from)?.is_none() { fail fatal("cannot update ref '${t.to}': trying to write non-commit object ${t.id.hex()} to branch '${t.to}'") }
         plain.push(Take { from: t.from.clone(), id: t.id, to: t.to.clone() })
     }
+    let followed = if p.single && !p.mirror { plain.filter { t => t.to.starts_with("refs/tags/") && t.to != picked } } else { [] }
     if plain.len() > 0 || o.refs.len() > 0 { put("${p.git_dir}/packed-refs", packed(v, mut r, plain)?)? }
     if p.revision.is_empty() && (p.mirror || !p.bare) {
         let spec = if p.mirror { "+refs/*:refs/*" } else if !p.single { "+refs/heads/*:refs/remotes/${p.origin}/*" } else if picked.starts_with("refs/tags/") { "+$picked:$picked" } else if picked.starts_with("refs/heads/") { "+$picked:refs/remotes/${p.origin}/${picked[11..picked.len()]}" } else { "" }
@@ -439,11 +458,13 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
     bgit.lock.replace(config, configured(bgit.disk.text(config)? ?? "", lines)?)?
     let who = bgit.cli.commit.teller(repo)?
     let about = "clone: from ${bgit.remote.plain_url(p.url)}"
+    for t in followed { if bgit.refs.logs(repo, settings, t.to) { bgit.refs.append(bgit.refs.log_of(repo, t.to), bgit.refs.line(.None, .Some(t.id), who, about))? } }
     if cold && (!p.quiet || o.refs.len() > 0) { std.sys.Stdio.eprintln("warning: You appear to have cloned an empty repository.") }
     if p.local.is_some() && !p.quiet && cold { std.sys.Stdio.eprintln("done.") }
-    let to = if theirs.starts_with("refs/heads/") && !p.bare { "refs/remotes/${p.origin}/${theirs[11..theirs.len()]}" } else { "" }
+    let to = ""
+    if theirs.starts_with("refs/heads/") && !p.bare { for t in takes { if to.is_empty() && t.from == theirs { to = t.to.clone() } } }
     let unasked = p.single && !p.branch.is_empty() && bgit.cli.pipe.version(settings)? == 2
-    if !to.is_empty() && !unasked && takes.any({ t => t.to == to }) {
+    if !to.is_empty() && !unasked {
         bgit.refs.move_all(repo, who, [bgit.refs.Change { name: "refs/remotes/${p.origin}/HEAD", aim: to, new: o.find(theirs), itself: true, about: about.clone() }])?
     }
     let tree: Option<bgit.Id> = .None
@@ -455,8 +476,9 @@ priv fn work(p: Plan) -> u8 needs { std.sys.FsSys, http.Client, std.sys.Fs, std.
             bgit.refs.move_all(repo, who, [bgit.refs.Change { name: "HEAD", new: .Some(commit), itself: true, about: about.clone(), quiet: p.bare }])?
         } else {
             bgit.refs.move_all(repo, who, [bgit.refs.Change { name: "HEAD", aim: "refs/heads/$branch", itself: true, quiet: true }])?
-            if !p.bare { bgit.refs.move_all(repo, who, [bgit.refs.Change { name: "refs/heads/$branch", old: .Some(.None), new: .Some(commit), about }])? }
+            if !p.bare { bgit.refs.move_all(repo, who, [bgit.refs.Change { name: "refs/heads/$branch", old: .Some(.None), new: .Some(commit), about: about.clone() }])? }
         }
+        if p.bare && bgit.refs.logs(repo, settings, "HEAD") { bgit.refs.append(bgit.refs.log_of(repo, "HEAD"), bgit.refs.line(.None, .Some(commit), who, if branch.is_empty() { about } else { "" }))? }
     } else {
         bgit.refs.move_all(repo, who, [bgit.refs.Change { name: "HEAD", aim: "refs/heads/$branch", itself: true, quiet: true }])?
         if !cold && p.files { std.sys.Stdio.eprintln("warning: remote HEAD refers to nonexistent ref, unable to checkout") }
@@ -629,6 +651,7 @@ pub fn run(args: [str], loud: bool) -> u8 needs { std.sys.FsSys, http.Client, st
         if one.0 == "--reference-if-able" { refs.push((one.1.clone(), false)) }
     }
     let wrong = ""
+    let lent: Vec<str> = []
     for one in refs {
         let why = ""
         match repository(one.0) {
@@ -638,8 +661,9 @@ pub fn run(args: [str], loud: bool) -> u8 needs { std.sys.FsSys, http.Client, st
             .None => why = "reference repository '${one.0}' is not a local repository.",
         }
         if why.is_empty() { continue }
-        if one.1 { wrong = why } else { grumbles.push("info: Could not add alternate for '${one.0}': $why") }
+        if one.1 { wrong = why } else { lent.push("info: Could not add alternate for '${one.0}': $why") }
     }
+    for one in grumbles { lent.push(one.clone()) }
     if said.has("--dissociate") { borrow.clear() }
     let nested = bgit.cli.nested.aims(said)?
     if nested.len() > 0 && (borrow.len() > 0 || said.has("--dissociate")) { fail no("bgit clone does not lend to submodules, so it does not take --recurse-submodules with --reference; use git clone") }
@@ -653,16 +677,12 @@ pub fn run(args: [str], loud: bool) -> u8 needs { std.sys.FsSys, http.Client, st
         template: bgit.cli.init.template(said, set), program: used, options: bgit.cli.fetch.every(said, "--server-option", ""), family: if said.has("-4") { "-4" } else if said.has("-6") { "-6" } else { "" },
         depth: deep, since: if use_local { "" } else { since }, without: if use_local { [] } else { without },
         start: "refs/heads/${bgit.config.get(set, "init", "defaultbranch") ?? "master"}",
-        grumbles,
+        grumbles: lent, wrong,
     }
     let open: Result<(), bgit.Refusal> = try bgit.cli.pipe.allowed(set, bgit.cli.pipe.way(p.reach)?)
     if open is .Err(e) {
         if e.code == "fatal" && !quiet { std.sys.Stdio.eprintln("Cloning into${if bare { " bare repository" } else { "" }} '${p.named}'...") }
         fail bgit.Refusal { code: e.code.clone(), message: e.message.clone() }
-    }
-    if !wrong.is_empty() || (!p.revision.is_empty() && (!p.branch.is_empty() || p.mirror)) {
-        if !p.quiet { std.sys.Stdio.eprintln("Cloning into${if p.bare { " bare repository" } else { "" }} '${p.named}'...") }
-        fail fatal(if !wrong.is_empty() { wrong } else { "options '--revision' and '${if p.mirror { "--mirror" } else { "--branch" }}' cannot be used together" })
     }
     let code = work(p)?
     if code != 0 || nested.len() == 0 || !p.files { return code }

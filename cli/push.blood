@@ -251,8 +251,8 @@ priv fn pruned(y: Yard, p: Plan, mut aims: Vec<Aim>) {
         if p.prune { if fit(p.specs, aims[i].name, p.mirror, true) is .Some(f) { if !y.names.contains(f.name) { gone = true } } }
         if !gone { continue }
         aims[i].set = true
-        aims[i].from = "(delete)"
-        aims[i].swept = true
+        aims[i].from = if p.mirror { "" } else { "(delete)" }
+        aims[i].swept = p.mirror
     }
 }
 
@@ -299,8 +299,9 @@ priv fn stops(repo: git.Repo, name: str) -> Vec<Stop> needs { std.sys.Fs } {
     out
 }
 
-priv fn lately(repo: git.Repo, mine: str, copy: str) -> Vec<bgit.Id> needs { std.sys.Fs } {
+priv fn lately(repo: git.Repo, mine: str, copy: str, web: bool) -> Vec<bgit.Id> needs { std.sys.Fs } {
     let there = stops(repo, copy)
+    if web && there.len() == 0 { return [] }
     let since = if there.len() > 0 { there[there.len() - 1].time } else { 0 }
     let out: Vec<bgit.Id> = []
     let all = stops(repo, mine)
@@ -312,7 +313,7 @@ priv fn lately(repo: git.Repo, mine: str, copy: str) -> Vec<bgit.Id> needs { std
     out
 }
 
-priv fn leased(y: Yard, p: Plan, m: bgit.remote.Remote, v: bgit.vault.Vault, mut r: bgit.vault.Reader, a: Aim) -> Option<(bgit.Id, bool)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+priv fn leased(y: Yard, p: Plan, web: bool, m: bgit.remote.Remote, v: bgit.vault.Vault, mut r: bgit.vault.Reader, a: Aim) -> Option<(bgit.Id, bool)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     let track = p.lease_rest
     for l in p.leases {
         if bgit.refspec.rank(l.name, a.name) == 0 { continue }
@@ -326,7 +327,7 @@ priv fn leased(y: Yard, p: Plan, m: bgit.remote.Remote, v: bgit.vault.Vault, mut
     let seen = bgit.names.read(y.repo, bgit.refspec.local(to))? ?? bgit.NONE
     if !p.includes || seen.is_none() { return .Some((seen, true)) }
     let .Some(mine) = bgit.names.read(y.repo, a.name)? else { return .Some((seen, false)) }
-    let past = lately(y.repo, a.name, bgit.refspec.local(to))
+    let past = lately(y.repo, a.name, bgit.refspec.local(to), web)
     past.push(mine)
     let h = bgit.history.History.new()
     h.shallow(v, y.repo.common_dir)?
@@ -339,7 +340,7 @@ priv fn leased(y: Yard, p: Plan, m: bgit.remote.Remote, v: bgit.vault.Vault, mut
     .Some((seen, false))
 }
 
-priv fn judged(y: Yard, p: Plan, m: bgit.remote.Remote, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut aims: Vec<Aim>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+priv fn judged(y: Yard, p: Plan, m: bgit.remote.Remote, v: bgit.vault.Vault, mut r: bgit.vault.Reader, web: bool, mut aims: Vec<Aim>) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     let h = bgit.history.History.new()
     h.shallow(v, y.repo.common_dir)?
     for i in 0..aims.len() {
@@ -352,7 +353,7 @@ priv fn judged(y: Yard, p: Plan, m: bgit.remote.Remote, v: bgit.vault.Vault, mut
         }
         let force = p.force || aims[i].forced
         let why = WAITING
-        if leased(y, p, m, v, mut r, a)? is .Some(want) { if want.0 != a.old { why = STALE } else if !want.1 { why = RENEWED } else { force = true } }
+        if leased(y, p, web, m, v, mut r, a)? is .Some(want) { if want.0 != a.old { why = STALE } else if !want.1 { why = RENEWED } else { force = true } }
         if why == WAITING && !a.new.is_none() && !a.old.is_none() {
             if a.name.starts_with("refs/tags/") { why = TAKEN } else if !v.has(a.old) { why = UNSEEN } else {
                 let was = bgit.names.tip(v, mut r, a.old, a.name)?
@@ -360,6 +361,7 @@ priv fn judged(y: Yard, p: Plan, m: bgit.remote.Remote, v: bgit.vault.Vault, mut
                 if was is .Some(x) && now is .Some(z) { if !bgit.choose.reaches(mut h, v, mut r, z, x)? { why = BEHIND } } else { why = FORCE }
             }
         }
+        if web && a.new.is_none() && why == STALE { force = false }
         if !force { aims[i].state = why } else if why != WAITING { aims[i].over = true }
     }
 }
@@ -736,7 +738,9 @@ pub fn to_one(repo: git.Repo, m: bgit.remote.Remote, url: str, p: Plan) -> Sent 
     v.asked = least
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
-    let y = Yard { repo: repo.clone(), settings: settings.clone(), mine: bgit.names.all(repo, "refs/")?, names: [] }
+    let known = bgit.names.survey(repo, "refs/")?
+    for name in known.broken { if fit(p.specs, name, p.mirror, false).is_some() { fail bgit.names.broken("${bgit.refs.home(repo, name)}/$name") } }
+    let y = Yard { repo: repo.clone(), settings: settings.clone(), mine: known.refs.clone(), names: [] }
     y.mine.sort_by { a, b => a.name.cmp(b.name) }
     for one in y.mine { y.names.push(one.name.clone()) }
     let out = Sent { code: 0, aims: [], words: [], stopped: false }
@@ -779,7 +783,7 @@ pub fn to_one(repo: git.Repo, m: bgit.remote.Remote, url: str, p: Plan) -> Sent 
         out.code = 1
         return out
     }
-    judged(y, p, m, v, mut r, mut out.aims)?
+    judged(y, p, m, v, mut r, road.web, mut out.aims)?
     if p.hook && !cleared(repo, m, url, out.aims)? {
         bgit.cli.deal.leave(mut road, o)
         left = true
@@ -831,8 +835,8 @@ pub fn to_one(repo: git.Repo, m: bgit.remote.Remote, url: str, p: Plan) -> Sent 
     let wrong = !unpacked || out.aims.any({ a => a.set && a.state != GOOD && a.state != SAME })
     let told: Result<(), bgit.Refusal> = .Ok(())
     if (!p.quiet || wrong) && !p.mute { told = try table(settings, v, p, url, out.aims) }
-    if !p.dry { noted(repo, m, url, settings, p, out.aims)? }
     if p.track { upstreams(repo, m, p, out.aims)? }
+    if !p.dry { noted(repo, m, url, settings, p, out.aims)? }
     told?
     if p.porcelain && sound { bgit.out.put("Done\n")? } else if p.porcelain {} else if !p.quiet && !wrong && !out.aims.any({ a => a.set && a.state != SAME }) { std.sys.Stdio.eprintln("Everything up-to-date") }
     if wrong {
@@ -870,7 +874,7 @@ priv fn usual(repo: git.Repo, settings: str, m: bgit.remote.Remote, same: str, m
     let own = "refs/heads/$b"
     let apart = bgit.remote.home(settings, b).name != m.name
     if mode == "current" || (mode == "simple" && apart) {
-        if bgit.config.yes(settings, "push", "autosetupremote", false) && bgit.config.every(settings, "branch.$b", "merge").len() == 0 { track = true }
+        if bgit.config.yes(settings, "push", "autosetupremote", false) && (bgit.config.every(settings, "branch.$b", "merge").len() == 0 || bgit.config.get(settings, "branch.$b", "remote").is_none()) { track = true }
         return "$own:$own"
     }
     if apart { fail fatal("You are pushing to remote '${m.name}', which is not the upstream of\nyour current branch '$b', without telling me what to push\nto update which remote branch.") }
@@ -894,7 +898,7 @@ priv fn usual(repo: git.Repo, settings: str, m: bgit.remote.Remote, same: str, m
 priv fn spelled(repo: git.Repo, settings: str, m: bgit.remote.Remote, words: Vec<str>, gone: bool) -> Vec<str> needs { std.sys.Fs } fails { bgit.Refusal } {
     let out: Vec<str> = []
     let mine: Vec<str> = []
-    for one in bgit.names.all(repo, "refs/")? { mine.push(one.name.clone()) }
+    for one in bgit.names.survey(repo, "refs/")?.refs { mine.push(one.name.clone()) }
     let i: u64 = 0
     while i < words.len() {
         let w = words[i].clone()
@@ -1074,6 +1078,7 @@ pub fn run(at: bgit.view.look.Where, args: [str], loud: bool) -> u8 needs { http
 
 pub fn pushed(repo: git.Repo, said: bgit.view.words.Read, move p: Plan) -> Table needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, git.Error, std.sys.IoError } {
     let settings = bgit.config.all(repo)
+    if bgit.config.get(settings, "push", "recursesubmodules") is .Some(v) && !["check", "on-demand", "only"].any({ w => w == std.text.lower(v) }) && bgit.config.truth(v) != .Some(false) { fail fatal("bad push.recursesubmodules argument: $v") }
     let words = said.words.clone()
     let gone = said.has("-d")
     let tags = bgit.cli.fetch.switched(said, "--tags", "--no-tags") ?? false
@@ -1096,6 +1101,7 @@ pub fn pushed(repo: git.Repo, said: bgit.view.words.Read, move p: Plan) -> Table
     for name in names {
         let m = far(repo, settings, name)?
         let own = p.clone()
+        if names.len() > 1 { own.lease_rest = false }
         let said_no = ""
         ready(repo, settings, m, rest, gone, tags, mut own) catch { bgit.Refusal { code, message } => {
             if names.len() == 1 || code != "fatal" { fail bgit.Refusal { code, message } }
@@ -1115,6 +1121,7 @@ pub fn pushed(repo: git.Repo, said: bgit.view.words.Read, move p: Plan) -> Table
             out.code = 1
             continue
         }
+        let fine = true
         for url in job.0.pushes {
             if jobs.len() == 1 {
                 let sent = to_one(repo, job.0, url, job.1)?
@@ -1130,10 +1137,11 @@ pub fn pushed(repo: git.Repo, said: bgit.view.words.Read, move p: Plan) -> Table
                 },
                 _ => ?,
             }
-            if !good {
-                std.sys.Stdio.eprintln("error: could not push to ${job.0.name}")
-                out.code = 1
-            }
+            if !good { fine = false }
+        }
+        if !fine {
+            std.sys.Stdio.eprintln("error: could not push to ${job.0.name}")
+            out.code = 1
         }
     }
     out
