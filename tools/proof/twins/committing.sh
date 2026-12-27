@@ -319,3 +319,20 @@ seed; for e in nothere ./nothere false "sh -c 'exit 3'"; do GIT_EDITOR="$e" "$G"
 
 === check line-ending-warnings state
 seed; for n in a b win; do printf '1\n2\n' > $n; done; printf 'x\r\n' > win; mkdir d; printf 'y\n' > d/y; git add -A; git commit -qm x; sleep 1.1; git status -s; printf '1\n2\n3\n' > a; printf 'n\n' > n; touch -t 202001010000 b win; sleep 1.1; git config core.autocrlf true; "$G" commit -m said a 2>&1; sleep 1.1; git status -s 2>/dev/null; touch -t 202001020000 b win; "$G" add -A 2>&1; sleep 1.1; git status -s 2>/dev/null; touch -t 202001030000 b win; "$G" checkout -f; git ls-files --eol
+
+=== check template-merge state
+S() { rm -rf ../r2; git init -q -b main ../r2; cd ../r2; echo a > f; git add f; git commit -qm x; git switch -q -c q1; echo 1 > f; git commit -qam 1; git switch -q -c q2 main; echo 2 > f; git commit -qam 2; git branch -q -u main; git $1 q1 >/dev/null 2>&1; echo 5 > f; }; for w in merge cherry-pick 'merge --squash'; do for c in 'commit -a' 'commit -i f' 'commit -a -s' 'commit --cleanup=scissors -a' 'commit --cleanup=verbatim -a' 'commit -a --trailer A:b' 'commit -a -v'; do S "$w"; echo "== $w $c"; GIT_EDITOR=true $G $c 2>&1; echo rc=$?; cat .git/COMMIT_EDITMSG; git log -1 --format=%B; done; done
+
+=== check template-kept state
+git init -q -b main; echo a > f; git add f; git commit -qm x; printf 'one\n# two\n' > ../m; printf 'one\n\n# two\n\n' > ../m2; for m in m m2; do for c in "-F ../$m" "-F ../$m -e" "-t ../$m -e" "-t ../$m --no-edit" "-F ../$m --cleanup=verbatim"; do for x in -q -s '--trailer A:b'; do echo z >> f; GIT_EDITOR=true $G commit -a $x $c 2>&1; echo "$c $x rc=$?"; cat .git/COMMIT_EDITMSG; git log -1 --format=%B; done; done; done
+
+=== check flags-commit-odd state
+git init -q -b main; echo a > f; git add f; git commit -qm x; git switch -q -t -c two; echo b >> f; git commit -qam y; for c in '-uno' '-uno -uall -z' '--dry-run' '--branch -m b' ; do echo n > n; $G commit $c 2>&1; echo "$c rc=$?"; done; echo c >> f; git add f; for c in '-v --short' '-v --porcelain' '--amend --dry-run' '--branch -m z'; do $G commit $c 2>&1; echo "$c rc=$?"; done; git status -sb
+
+=== refuse flags-commit-unborn
+git init -q -b main; echo a > f; git add f
+--- then
+$G commit -C HEAD --dry-run
+
+=== check hints-upstream state
+seed; git branch even; git branch behind; git branch ahead; git branch apart; git branch gone; git switch -q -c up; git commit -q --allow-empty -m up; for b in ahead apart; do git switch -q $b; git commit -q --allow-empty -m $b; done; git switch -q main; for b in even ahead; do git branch -q -u main $b; done; for b in behind apart; do git branch -q -u up $b; done; git config branch.gone.remote .; git config branch.gone.merge refs/heads/nope; for set in a.b=c advice.statusHints=false status.aheadBehind=false; do for b in even behind ahead apart gone; do echo "== $set $b"; $G -c $set switch $b 2>&1; echo n >> f; git add f; $G -c $set status; $G -c $set commit --dry-run; $G -c $set commit --amend --dry-run; GIT_EDITOR=true $G -c $set commit --amend 2>&1; cat .git/COMMIT_EDITMSG; $G -c $set checkout 2>&1; git reset -q --hard HEAD; done; done

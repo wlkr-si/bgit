@@ -54,8 +54,8 @@ priv fn read(args: [str]) -> Ask needs { std.sys.Fs, std.sys.Stdio } fails { bgi
         messages, file: r.value("-F") ?? "", all: r.has("-a"), also: r.has("-i"), only: r.has("-o"), amend: r.has("--amend"), empty: r.has("--allow-empty"), no_words: r.has("--allow-empty-message"), quiet: r.has("-q"),
         edit: if r.has("-e") { .Some(true) } else if r.has("--no-edit") { .Some(false) } else { .None }, skip_hooks: r.has("-n"), author: r.value("--author") ?? "", date: r.value("--date") ?? "", fresh: r.has("--reset-author"),
         sign_off: r.has("-s"), reuse: r.value("-C") ?? "", redo: r.value("-c") ?? "", fixup: r.value("--fixup") ?? "", squash: r.value("--squash") ?? "", template: r.value("-t") ?? "",
-        status: if r.has("--no-status") { .Some(false) } else if r.has("--status") { .Some(true) } else { .None }, cleanup: r.value("--cleanup") ?? "", dry: r.has("--dry-run") || shape.len() > 0, shape,
-        loose: if r.has("-u") { "-u${r.value("-u") ?? ""}" } else { "" }, rewrites: !r.has("--no-post-rewrite"), paths, listed: listed.is_some(),
+        status: if r.has("--no-status") { .Some(false) } else if r.has("--status") { .Some(true) } else { .None }, cleanup: r.value("--cleanup") ?? "", dry: r.has("--dry-run") || shape.any({ one => one != "--branch" }), shape,
+        loose: if r.last(["-u"]) is .Some(how) { "-u${how.1}" } else { "" }, rewrites: !r.has("--no-post-rewrite"), paths, listed: listed.is_some(),
         trailers: [], sign: .None, unsigned: false, verbose: .None,
     }
     for one in r.flags {
@@ -163,7 +163,7 @@ priv fn put_above(text: str, mine: str, mark: str, set: str) -> str {
     while n > 0 && (lines[n - 1].trim().is_empty() || lines[n - 1].starts_with(mark)) { n -= 1 }
     let upper = std.text.join(lines.slice(0, n), "\n")
     let rest = std.text.join(lines.slice(n, lines.len()), "\n")
-    "${trailed(upper, mine, set)}${if rest.trim().is_empty() { "" } else { "\n$rest" }}${text[cut..text.len()]}"
+    "${trailed(upper, mine, set)}${if rest.trim().is_empty() { "" } else { rest.clone() }}${text[cut..text.len()]}"
 }
 
 pub fn person(repo: git.Repo, role: str) -> str needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } { bgit.ident.strict(bgit.config.all(repo), role)? }
@@ -620,10 +620,14 @@ priv fn shown_patch(at: bgit.view.look.Where, v: bgit.vault.Vault, x: bgit.index
     out
 }
 
-priv fn advice(mark: str, how: str, merging: bool, facts: str, bare: bool) -> str {
-    let out = "\n"
-    if merging { out.push(if how == "scissors" { "" } else { commented(mark, "\nIt looks like you may be committing a merge.\nIf this is not correct, please run\n\tgit update-ref -d MERGE_HEAD\nand try again.\n\n") }) }
-    if how == "scissors" { out.push(cut_line(mark)) }
+priv fn advice(mark: str, how: str, during: str, facts: str, bare: bool) -> str {
+    let out = ""
+    if !during.is_empty() {
+        if how == "scissors" { out.push(cut_line(mark)) }
+        out.push("${commented(mark, "\nIt looks like you may be committing a $during.\nIf this is not correct, please run\n\tgit update-ref -d ${if during == "merge" { "MERGE_HEAD" } else { "CHERRY_PICK_HEAD" }}\nand try again.\n")}\n")
+    }
+    out.push("\n")
+    if how == "scissors" { if during.is_empty() { out.push(cut_line(mark)) } }
     else if how == "whitespace" || how == "verbatim" { out.push(commented(mark, "Please enter the commit message for your changes. Lines starting\nwith '$mark' will be kept; you may remove them yourself if you want to.\n${if bare { "" } else { "An empty message aborts the commit.\n" }}")) }
     else { out.push(commented(mark, "Please enter the commit message for your changes. Lines starting\nwith '$mark' will be ignored${if bare { "" } else { ", and an empty message aborts the commit" }}.\n")) }
     if !facts.is_empty() { out.push("$mark\n${commented(mark, facts)}") }
@@ -702,6 +706,17 @@ pub fn run_as(at: bgit.view.look.Where, args: [str], tty: bool, easy: bool) -> u
     let me = person_or(repo, "COMMITTER", easy)?
     let now_stamp = moment(repo, "COMMITTER")?
     if a.fresh || (!a.amend && a.reuse.is_empty() && a.redo.is_empty() && picked.len() == 0) { let _ = moment(repo, "AUTHOR")? }
+    let borrowed: Vec<str> = []
+    for one in [a.redo.clone(), a.reuse.clone(), a.squash.clone(), a.fixup.clone()] { if !one.is_empty() { borrowed.push(one.clone()) } }
+    if borrowed.len() > 0 {
+        let v = bgit.vault.open(repo.objects_dir())?
+        defer bgit.vault.close(move v)
+        let r = bgit.vault.Reader.new()
+        for word in borrowed {
+            let named = bgit.names.parse(repo, v, mut r, word)?
+            let _ = bgit.names.peel(v, mut r, named, bgit.vault.COMMIT)?
+        }
+    }
     let hooked = asks(repo, a, "pre-commit") || asks(repo, a, "commit-msg") || bgit.view.guard.path_of(repo, "prepare-commit-msg").is_some()
     let d = bgit.cli.add.take(repo)?
     defer d.leave()
@@ -728,7 +743,7 @@ pub fn run_as(at: bgit.view.look.Where, args: [str], tty: bool, easy: bool) -> u
         let drawn = bgit.view.status.text(at, shape, tty, bgit.view.status.Drawn { index: if b.held { if b.spare is .Some(l) { l.at.clone() } else { "${repo.git_dir}/index.lock" } } else { "${repo.git_dir}/index" }, base })?
         let items: Vec<bgit.stow.Item> = []
         let tree = bgit.tree.build(mut b.cache, v0, b.index, mut items)?
-        if loud > 0 { drawn.push_bytes(shown_patch(at, v0, b.index, base_tree)?) }
+        if loud > 0 && !a.shape.any({ one => one.starts_with("--short") || one.starts_with("--porcelain") || one == "-z" }) { drawn.push_bytes(shown_patch(at, v0, b.index, base_tree)?) }
         bgit.out.put(drawn)?
         return if tree == base_tree && !(head.is_none() && b.index.entries.len() > 0) && others.len() == 0 { 1 } else { 0 }
     }
@@ -809,7 +824,7 @@ pub fn run_as(at: bgit.view.look.Where, args: [str], tty: bool, easy: bool) -> u
     let path = "${repo.git_dir}/COMMIT_EDITMSG"
     let near = bgit.cli.hook.near(repo, path)
     let mode = if how == "scissors" && !editing { "whitespace" } else if how == "default" { if editing { "strip" } else { "whitespace" } } else { how.clone() }
-    let start = if how == "verbatim" { words.text.clone() } else { tidy(words.text, "") }
+    let start = if how == "verbatim" || words.kind == "template" { words.text.clone() } else { tidy(words.text, "") }
     if a.sign_off { start = put_above(start, "Signed-off-by: $me", mark, set) }
     let tight = start.is_empty() && a.trailers.len() > 0
     for one in a.trailers { start = if start.is_empty() { "\n${trailer_of(one)?}\n" } else { put_above(start, trailer_of(one)?, mark, set) } }
@@ -826,7 +841,7 @@ pub fn run_as(at: bgit.view.look.Where, args: [str], tty: bool, easy: bool) -> u
         if name_of(author) != me { facts.push("Author:    ${name_of(author)}\n") }
         if a.date != "" || !kept_author.is_empty() { facts.push("Date:      ${when_shown(author)}\n") }
         let shown = bgit.view.status.text(at, loose, false, bgit.view.status.Drawn { index: drawn_from.clone(), base, template: true })?
-        let lead = advice(mark, if how == "default" { "strip" } else { how }, others.len() > 0, facts, a.no_words)
+        let lead = advice(mark, if how == "default" { "strip" } else { how }, if others.len() > 0 { "merge" } else if picked.len() > 0 { "cherry-pick" } else { "" }, facts, a.no_words)
         told.push(if tight { lead[1..lead.len()].clone() } else { lead })
         told.push(commented(mark, unhinted(std.text.from_utf8_lossy(shown))))
         if loud > 0 {
@@ -834,7 +849,7 @@ pub fn run_as(at: bgit.view.look.Where, args: [str], tty: bool, easy: bool) -> u
             told.push(std.text.from_utf8_lossy(shown_patch(at, v, b.index, base_tree)?))
         }
     }
-    let idling = if idle { bgit.view.status.text(at, [], tty, bgit.view.status.Drawn { index: drawn_from, base })? } else { [] }
+    let idling = if idle { bgit.view.status.text(at, loose, tty, bgit.view.status.Drawn { index: drawn_from, base })? } else { [] }
     bgit.disk.lay(path, told)?
     if idle {
         if a.amend { std.sys.Stdio.eprintln("You asked to amend the most recent commit, but doing so would make\nit empty. You can repeat your command with --allow-empty, or you can\nremove the commit entirely with \"git reset HEAD^\".") }
@@ -852,7 +867,7 @@ pub fn run_as(at: bgit.view.look.Where, args: [str], tty: bool, easy: bool) -> u
         if !let_through(repo, "commit-msg", [near.clone()], b, given)? { return 1 }
     } else if !a.skip_hooks { bgit.cli.hook.overlooked(repo, "commit-msg") }
     let text = cleaned(std.sys.Fs.read_text(path) catch { _ => fail bad("the message is not UTF-8 text") }, mode, mark, loud > 0)
-    if words.kind == "template" && !a.no_words && editing {
+    if words.kind == "template" && !a.no_words {
         let untouched = cleaned(words.template, mode, mark, false)
         let after: str = if text.starts_with(untouched) { text[untouched.len()..text.len()].clone() } else { "x" }
         if only_signed(after) {
@@ -903,11 +918,13 @@ pub fn remembering(repo: git.Repo, set: str, marked: bool) needs { std.sys.Fs } 
     if marked && !(std.sys.Fs.exists("${repo.git_dir}/MERGE_RR") ?? true) { bgit.disk.lay("${repo.git_dir}/MERGE_RR", "") ?? () }
 }
 
+priv const FOLLOWING: [str; 4] = ["  (use \"git push\"", "  (use \"git pull\"", "  (use \"git status --ahead-behind\"", "  (use \"git branch --unset-upstream\""]
+
 priv fn unhinted(text: str) -> str {
     let out = ""
     let lines = text.split("\n")
     for i in 0..lines.len() {
-        if lines[i].starts_with("  (") || (i + 1 == lines.len() && lines[i].is_empty()) { continue }
+        if (lines[i].starts_with("  (") && !FOLLOWING.any({ one => lines[i].starts_with(one) })) || (i + 1 == lines.len() && lines[i].is_empty()) { continue }
         out.push(if lines[i].starts_with("Untracked files not listed") { "Untracked files not listed\n" } else { "${lines[i]}\n" })
     }
     out

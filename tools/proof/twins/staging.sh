@@ -405,3 +405,11 @@ seed; echo new > new; chmod -R a-w .git/objects; "$G" add new 2>&1; echo $?; ech
 
 === check empty-submodule state
 seed; git init -q sub; (cd sub; echo z > z; git add z; git commit -qm z); git add sub 2>/dev/null; git commit -qm sub; rm -rf sub/.git sub/z; (cd sub; "$G" add . 2>&1; echo $?; "$G" add ../f 2>&1; echo $?)
+
+=== check flags-add-odd state
+seed; git switch -q -c q1; echo 1 > f; git commit -qam 1; git switch -q -c q2 main; echo 2 > f; git commit -qam 2; git merge q1 >/dev/null 2>&1; echo u > u; for c in '--refresh .' '--refresh f' '--refresh u' '--refresh nope' '-A --chmod=+x' '-N -v u'; do "$G" add $c 2>&1; echo u >> u; echo "$c rc=$?"; git ls-files -s; done
+
+=== refuse flags-add-later-in-conflict
+seed; git switch -q -c q1; echo 1 > f; git commit -qam 1; git switch -q -c q2 main; echo 2 > f; git commit -qam 2; git merge q1 >/dev/null 2>&1
+--- then
+"$G" add -N f
