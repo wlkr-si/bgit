@@ -35,7 +35,7 @@ two log --count; two log --oneline --reverse -1 --diff-filter=A -- a; two log --
 two show HEAD d/x; two show HEAD nothere
 echo "# dates"
 new when; at "$now +0000"; save top
-"$g" checkout -q --orphan flat; { for s in $( { seq -f %.0f 1593561600 600 1593648000; seq -f %.0f $((now - 345600)) 1800 $now; } ); do printf 'commit refs/heads/flat\ncommitter a <a@b> %d +0000\ndata 1\nx\n' $s; done; } | "$g" fast-import --quiet --force
+"$g" checkout -q --orphan flat; { for s in $( { seq -f %.0f 1593561600 600 1593648000; seq -f %.0f $((now - 344700)) 1800 $now; } ); do printf 'commit refs/heads/flat\ncommitter a <a@b> %d +0000\ndata 1\nx\n' $s; done; } | "$g" fast-import --quiet --force
 for d in today "2020-07-01 12:00" "2020-07-01 10pm" "2020-07-01 noon" "2020-07-01T12:00:00+05:30" "2020-07-01 12:00:00 EST" "yesterday noon" "3 days ago" "a week ago" "an hour ago"; do [ "$(uname)" = Darwin ] && case $d in today|*noon) continue;; esac; two rev-list --count "--since=$d" flat; done
 echo "# --stat on a terminal without a pager, and narrow"
 new stat; seq 1 400 > numbers.txt; echo a > a-file-with-a-rather-long-name-in-a-place.txt; save one; seq 1 3 700 > numbers.txt; echo b > a-file-with-a-rather-long-name-in-a-place.txt; save two
@@ -43,7 +43,7 @@ term 120 show --stat; term 50 show --stat; term 80 show --stat; seq 1 3000 > num
 echo "# exit codes on a terminal, when a pager is in use"
 code diff --quiet HEAD~1; code diff --exit-code HEAD~1; code show nothere; code log --graph
 echo "# pager settings"
-printf '[pager]\n log = echo PAGED\n[color]\n pager = false\n' > "$t/pager"; unset GIT_PAGER; GIT_CONFIG_GLOBAL=$t/pager term 80 log -1 --oneline; GIT_CONFIG_GLOBAL=$t/pager PAGER='head -50' term 80 show --oneline; export GIT_PAGER=cat
+printf '[pager]\n log = cat >/dev/null; echo PAGED\n[color]\n pager = false\n' > "$t/pager"; unset GIT_PAGER; GIT_CONFIG_GLOBAL=$t/pager term 80 log -1 --oneline; GIT_CONFIG_GLOBAL=$t/pager PAGER='sed -n 1,50p' term 80 show --oneline; export GIT_PAGER=cat
 echo "# merges of many parents"
 new many; { printf 'commit refs/heads/main\ncommitter a <a@b> 1700000000 +0000\ndata 1\nr\nM 100644 inline f\ndata 2\n1\n\n'; for i in $(seq 1 70); do printf 'commit refs/heads/o%d\nmark :%d\ncommitter a <a@b> 1700000%d +0000\ndata 1\na\nfrom refs/heads/main\nM 100644 inline f\ndata 4\n%03d\n\n' $i $i $((100 + i)) $i; done; printf 'commit refs/heads/main\ncommitter a <a@b> 1700000900 +0000\ndata 1\nm\n'; for i in $(seq 1 70); do echo "merge :$i"; done; printf 'M 100644 inline f\ndata 4\nall\n\n'; } | "$g" fast-import --quiet; two show main; two log -1 --cc main
 echo "# blame"
