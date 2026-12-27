@@ -164,6 +164,11 @@ seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirna
 === check push-follow-tags state
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.followTags true; echo n>f; git commit -qam n; git tag -a -m t follow; git tag light; $G push -q origin main >/dev/null 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
+=== check push-into-linked-worktree-hook state
+seed; git config receive.denyCurrentBranch updateInstead; git worktree add -q -b feat ../linked 2>/dev/null; hook push-to-checkout 'git read-tree -u -m HEAD "$1"'
+git clone -q . ../client; cd ../client; for b in feat main; do git switch -q $b; echo $b > only-$b; echo $b >> f; git add .; git commit -qm $b; git push -q --receive-pack="$G receive-pack" origin $b; echo $?; done
+cd ../linked; git status --porcelain; ls; cd - >/dev/null; git -C "$(git config remote.origin.url)" status --porcelain
+
 === refuse push-two-addresses
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config --add remote.origin.url "host:/elsewhere.git"
 --- then
