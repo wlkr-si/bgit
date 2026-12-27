@@ -257,3 +257,6 @@ seed; git switch -q -d; $G switch --orphan n1 2>&1; git switch -q -d main; echo 
 
 === check flags-branch-odd state
 seed; git branch -q other; for c in '-c main' '-C main main' '-d main' '-D main' '--no-column --column' '--column --no-column'; do $G branch $c 2>&1; echo "$c rc=$?"; done; cut -f2 .git/logs/HEAD; git switch -q -d; $G branch --list HEAD; $G branch --list 'H*'; $G branch --list main; git switch -q --orphan un; $G branch -D un 2>&1; echo rc=$?
+
+=== check carried-put-back state
+seed; mkdir d; echo 1 > d/x; echo 1 > k; git add .; git commit -qm d; git branch other; echo 2 > d/x; echo 2 > k; chmod +x k; git add .; echo 1 > d/x; for c in checkout 'checkout main' 'switch other' 'checkout HEAD' 'switch -d'; do (cd d; $G $c 2>/dev/null; echo "$c rc=$?"); done; git rm -q --cached k; $G checkout; rm d/x; $G checkout

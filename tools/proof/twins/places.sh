@@ -168,3 +168,13 @@ git init -q -b main src; ( cd src; echo a > a; git add a; git commit -qm one ); 
 top=$(cd ..; pwd -P)
 $G clone -q ../src/ one; $G clone -q ../w/../src two; $G clone -q in/../../src three 2>/dev/null || echo stopped
 for at in one two three; do git -C $at config remote.origin.url | sed "s|$top|TOP|"; done
+
+=== refuse init-again-extension
+git init -q -b main; git config extensions.relativeWorktrees true
+--- then
+$G init
+
+=== refuse init-again-newer
+git init -q -b main; git config extensions.preciousObjects true; git config core.repositoryformatversion 1
+--- then
+$G init
