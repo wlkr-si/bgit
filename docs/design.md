@@ -62,6 +62,8 @@ bgit is a library in `core/`, the reading commands in `view/` and the full comma
 
 **The pager is started directly.** `pager` waits until there is something to show, then starts the program Git would start, with a shell only when its command needs one, and hands it standard output. An interrupt closes the pipe and waits for the pager before bgit ends. A pager that only the settings of a repository name is refused.
 
+**Every command runs with one set of services.** Blood compiles a function again for each set of layers it is reached with, so a second layer over the output or the environment is a second copy of every command below it. Standard output and the environment therefore have one layer each, `voice.Voice` and `voice.Around`, and what differs (a pager, output that is kept, a run that listens for signals, another variable) is a value in them. Give those layers another value; never lay a new one over them.
+
 **What a branch follows has three answers.** `names.upstream` follows Git's rules for `branch.X.remote`, `branch.X.merge`, the fetch settings, their exclusions and a remote of `.`. It says that nothing is set, which name it is, or that it cannot be certain. In the last case `status` and `branch -v` stop, and `branch -d` keeps the branch.
 
 ## A program that only reads
