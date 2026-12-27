@@ -155,7 +155,8 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 - `fetch`, `pull` and `clone` do not write a commit-graph and do not start Git's tidying, whatever `fetch.writeCommitGraph` and `maintenance.auto` say.
 - A repository that Git's client reads from plain files on a web server is refused.
 - A push by pattern, `--all`, `--tags` or `--mirror` stops when a name it covers is broken here. Git deletes that name on the server.
-- `pull` stops before it begins when its fetch would delete the branch you are on, or when Git would make a merge or put your branch on another version. Git does the fetch first.
+- `pull` stops before it begins when its fetch would delete the branch you are on. Git does the fetch first. When the merge or the rebase after the fetch is one bgit does not do, what was fetched stays fetched, and your files, your index and your branch are as they were.
+- Pulling a tag into a repository without a commit is refused. Git writes the files and then fails to move the branch.
 - `clone -c remote.NAME.fetch=...` with one name and not a pattern is refused together with `--single-branch`, `--depth` or `--revision`, and with a short name.
 - `clone --shared` of a folder that borrows from another through more than five more is refused. Git makes a copy that it cannot read.
 - A `reference-transaction` hook here is refused before a name moves.
