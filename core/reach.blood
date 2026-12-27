@@ -71,8 +71,25 @@ priv struct Batch {
 priv struct Hand {
     r: bgit.vault.Reader
     mine: Herd
-    before: Map<Vec<u8>, Vec<u8>>
+    before: Map<Vec<u8>, Past>
     path: Vec<u8>
+}
+
+priv struct Past {
+    data: Vec<u8> = []
+    starts: Vec<u32> = []
+}
+
+priv fn alike(a: [u8], from: u64, b: [u8], at: u64) -> u64 {
+    let most = std.num.min(a.len() - from, b.len() - at)
+    let k: u64 = 0
+    while k + 32 <= most {
+        let apart: u32 = (std.simd.u8x32.load(a, from + k) != std.simd.u8x32.load(b, at + k)).bitmask()
+        if apart != 0 { return k + apart.trailing_zeros().to_u64() }
+        k += 32
+    }
+    while k < most && a[from + k] == b[at + k] { k += 1 }
+    k
 }
 
 pub struct Scale { rows: Vec<Vec<u64>> }
@@ -149,27 +166,46 @@ priv fn Hand.visit(mut m: Hand, v: bgit.vault.Vault, seen: Herd, w: Wants, id: b
     m.r.expect(v, id, bgit.vault.TREE)?
     let data = std.mem.replace(mut m.r.data, [])
     let key = m.path.clone()
-    let old = m.before.remove(key) ?? []
-    let at: u64 = 0
-    let back: u64 = 0
+    let old = m.before.remove(key) ?? Past {}
+    let starts: Vec<u32> = Vec.with_capacity(old.starts.len() + 16)
+    let (at, back, k) = (0u64, 0u64, 0u64)
     let last = bgit.compare.Row { mode: 0, name: 0, end: 0 }
     while at < data.len() {
+        if k < old.starts.len() {
+            let reach = back + alike(data, at, old.data, back)
+            let next = if k + 1 < old.starts.len() { old.starts[k + 1].to_u64() } else { old.data.len() }
+            if next <= reach {
+                while next <= reach {
+                    starts.push((at + old.starts[k].to_u64() - back).to_u32())
+                    k += 1
+                    if k == old.starts.len() { break }
+                    next = if k + 1 < old.starts.len() { old.starts[k + 1].to_u64() } else { old.data.len() }
+                }
+                let to = if k < old.starts.len() { old.starts[k].to_u64() } else { old.data.len() }
+                at += to - back
+                back = to
+                let held = starts[starts.len() - 1].to_u64()
+                last = bgit.compare.row(data, mut held)?
+                if at >= data.len() { break }
+            }
+        }
         let from = at
-        let known = false
         let row = bgit.compare.row(data, mut at)?
         bgit.compare.follows(data, last, row)?
+        starts.push(from.to_u32())
         last = row
-        while back < old.len() {
+        let known = false
+        while k < old.starts.len() {
             let probe = back
-            let o = bgit.compare.row(old, mut probe)?
-            let order = std.bytes.cmp(old[o.name..o.end], data[row.name..row.end])
+            let o = bgit.compare.row(old.data, mut probe)?
+            let order = std.bytes.cmp(old.data[o.name..o.end], data[row.name..row.end])
             if order is .Greater { break }
-            if order is .Equal && data[from..at].eq(old[back..probe]) { known = true }
+            if order is .Equal && data[from..at].eq(old.data[back..probe]) { known = true }
             back = probe
+            k += 1
             if order is .Equal { break }
         }
-        if known { continue }
-        if (row.mode >> 12) == 14 { continue }
+        if known || (row.mode >> 12) == 14 { continue }
         let child = bgit.Id.at(data, row.end + 1)
         let keep = m.path.len()
         if keep > 0 { m.path.push('/') }
@@ -181,7 +217,7 @@ priv fn Hand.visit(mut m: Hand, v: bgit.vault.Vault, seen: Herd, w: Wants, id: b
         }
         m.path.truncate(keep)
     }
-    m.before.insert(key, move data)
+    m.before.insert(key, Past { data: move data, starts: move starts })
 }
 
 priv fn Hand.start(mut m: Hand, v: bgit.vault.Vault, seen: Herd, w: Wants, one: Given, mut out: Batch) needs { std.sys.Fs } fails { bgit.Refusal } {
