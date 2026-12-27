@@ -63,13 +63,29 @@ $G fetch origin v1
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .
 $G fetch origin main:other
 
+=== check pull-merges
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); echo x > g; git add g; git commit -qm mine; $G pull --no-rebase origin main; echo rc=$?; git log --format='%s %an %ad' | sed 's/ of [^ ]*//'; git show --stat --format=%N; git ls-files -s; git status --short
+
+=== check pull-rebases state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); echo x > g; git add g; git commit -qm mine; $G pull --rebase origin main; echo rc=$?; git log --format=%s -3
+
+=== check pull-several-at-once
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); echo x > g; git add g; git commit -qm mine; $G pull --no-rebase origin main v2; echo rc=$?; git log --format='%s %an %ad' | sed 's/ of [^ ]*//'; git show --stat --format=%N; git ls-files -s; git status --short
+
+=== check pull-clash-put-back state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); echo x > g; git add g; git commit -qm mine; echo c > f; git commit -qam clash; echo z > g; $G pull --no-rebase --autostash origin main; echo rc=$?; $G merge --abort; echo rc=$?; cat f g
+
+=== check pull-replay-clash-put-back state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); echo x > g; git add g; git commit -qm mine; echo c > f; git commit -qam clash; echo z > g; $G pull --rebase --autostash origin main; echo rc=$?; $G rebase --abort; echo rc=$?; cat f g
+
+=== check pull-keeps-the-first-autostash state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); echo x > g; git add g; git commit -qm mine; echo z > g; git add g; $G pull --no-rebase --squash --autostash origin main; echo y > f; $G pull --no-rebase --squash --autostash origin main; echo rc=$?; cat f
+
 === hold pull-diverged-moves-nothing
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo b >> f; git commit -qam two; git tag v1; git tag -a -m t v2; git branch side; git push -q ../far main side --tags); echo x > g; git add g; git commit -qm mine; ! $B pull origin main && [ "$(git log -1 --format=%s)" = mine ] && [ -z "$(git status --porcelain)" ]
 
-=== refuse pull-empty-with-staged
-git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git init -q -b main .; git remote add origin "ssh://x$(cd ../far; pwd)"; echo mine > g; git add g
---- then
-$G pull origin main
+=== check pull-empty-with-staged state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f; git add f; git commit -qm one; git push -q ../far main); git init -q -b main .; git remote add origin "ssh://x$(cd ../far; pwd)"; echo mine > g; git add g; $G pull origin main; echo rc=$?; git stash list
 
 === check rename-current state
 seed; $G branch -M trunk 2>&1

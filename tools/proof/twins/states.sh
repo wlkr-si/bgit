@@ -404,10 +404,8 @@ seed; echo TEMPLATE > t; git config commit.template t; echo n > g; git add g; $G
 === check template-below state
 seed; echo TEMPLATE > t; git config commit.template t; mkdir d; cd d; echo n > g; git add g; printf "#!/bin/sh\necho said >> \$1\n" > ../ed; chmod +x ../ed; export GIT_EDITOR=$PWD/../ed; $G commit -q
 
-=== refuse rebase-autostash-unstaged
-git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo x > f1; git commit -qam two; git push -q ../far main); git config pull.rebase true; git config rebase.autoStash true; echo mine > f3
---- then
-$G pull -q
+=== check rebase-autostash-unstaged state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo x > f1; git commit -qam two; git push -q ../far main); git config pull.rebase true; git config rebase.autoStash true; echo mine > f3; $G pull -q; echo rc=$?; git stash list
 
 === check rebase-clean state
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo x > f1; git commit -qam two; git push -q ../far main); git config pull.rebase true; $G pull -q; echo rc=$?
@@ -415,10 +413,8 @@ git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > 
 === check rebase-off-for-branch state
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo x > f1; git commit -qam two; git push -q ../far main); git config pull.rebase true; git config branch.main.rebase false; echo mine > f3; $G pull -q; echo rc=$?
 
-=== refuse rebase-staged
-git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo x > f1; git commit -qam two; git push -q ../far main); git config pull.rebase true; git config rebase.autoStash true; echo mine > f3; git add f3
---- then
-$G pull -q
+=== check rebase-staged state
+git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo x > f1; git commit -qam two; git push -q ../far main); git config pull.rebase true; git config rebase.autoStash true; echo mine > f3; git add f3; $G pull -q; echo rc=$?; git stash list
 
 === refuse rebase-unstaged
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo x > f1; git commit -qam two; git push -q ../far main); git config branch.main.rebase true; echo mine > f3

@@ -57,10 +57,8 @@ $G fetch -q
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git fetch -q; git config --add remote.origin.fetch "^refs/heads/secret"
 $G fetch -q
 
-=== refuse pull-noff
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git fetch -q; git clone -q "host:$(dirname "$PWD")/far.git" ../other; O="git -C ../other"; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main); git config pull.ff false
---- then
-$G pull -q
+=== check pull-noff
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git fetch -q; git clone -q "host:$(dirname "$PWD")/far.git" ../other; O="git -C ../other"; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main); git config pull.ff false; $G pull -q; echo rc=$?; git log --format='%s %an %ad' | sed 's/ of [^ ]*//'; git show --stat --format=%N; git ls-files -s; git status --short
 
 === refuse pull-while-merging
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git fetch -q; git clone -q "host:$(dirname "$PWD")/far.git" ../other; O="git -C ../other"; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main); git switch -qc o; echo n>n; git add n; git commit -qm n; git switch -q main; git merge -q --no-ff --no-commit o

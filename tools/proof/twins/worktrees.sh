@@ -95,3 +95,6 @@ seed; echo 2>f; git commit -qam 2; echo 3>f; git commit -qam 3; git bisect start
 
 === check verbose-tracking state 
 seed; git branch base; git branch -q -u base main; echo 2>f; git commit -qam 2; git branch -q -u main base; git switch -qc gone; git branch gtmp; git branch -q -u gtmp gone; git branch -q -D gtmp; git switch -q main; git worktree add -q ../w base; $G branch -v; $G branch -vv; $G branch -a -v;
+
+=== check new-from-a-branch-and-a-tag
+git init -q -b main .; echo a > f; git add f; git commit -qm one; git branch both; echo b > f; git commit -qam two; git tag both; $G worktree add -b new ../wt-both both; echo rc=$?; git for-each-ref; $G worktree add ../wt-both both; echo rc=$?; cat ../wt-both/f

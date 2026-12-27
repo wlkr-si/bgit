@@ -45,10 +45,8 @@ seed; git config merge.autostash true; git switch -qc side; echo s > f1; git com
 --- then
 $G commit -qm merged
 
-=== refuse pull-autostash-setting
-seed; far; other "echo x > f1; git commit -qam two; git push -q"; git config merge.autostash true; echo mine > f1; git fetch -q
---- then
-$G pull -q
+=== check pull-autostash-setting state
+seed; far; other "echo x > f1; git commit -qam two; git push -q"; git config merge.autostash true; echo mine > f1; git fetch -q; $G pull -q; echo rc=$?; git stash list
 
 === check pull-rebase-setting-ff
 seed; far; other "echo x > f1; git commit -qam two; git push -q"; git config pull.rebase true; $G pull -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
