@@ -51,7 +51,7 @@ pub fn emit(v: bgit.vault.Vault, show: bgit.patch.Show, list: Vec<bgit.compare.C
     if !show.patch && !show.check { return false }
     if list.any({ c => c.idle }) { return emit(v, bgit.patch.Show { stat: false, numbers: false, short_stat: false, summary: false, raw: false, names: false, states: false, ..show.clone() }, list.filter { c => !c.idle }, root, habits)? }
     if show.moving() && !show.check {
-        moving(v, show, list, root, habits)?
+        moving(v, show, list.filter { c => c.clash }, list.filter { c => !c.clash }, root, habits)?
         return false
     }
     let flawed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -79,7 +79,11 @@ pub fn emit(v: bgit.vault.Vault, show: bgit.patch.Show, list: Vec<bgit.compare.C
     flawed.load(std.sync.Ordering.Relaxed)
 }
 
-priv fn moving(v: bgit.vault.Vault, show: bgit.patch.Show, list: Vec<bgit.compare.Change>, root: str, habits: bgit.attrs.Habits) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+priv fn moving(v: bgit.vault.Vault, show: bgit.patch.Show, clashes: Vec<bgit.compare.Change>, list: Vec<bgit.compare.Change>, root: str, habits: bgit.attrs.Habits) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let press = bgit.patch.Press.under([], root, habits)
+    let first: Vec<u8> = []
+    press.patches(mut first, v, show, clashes)?
+    bgit.out.put(first)?
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let gate = std.sync.Semaphore.new(bgit.ROOM)
     let parts = std.tasks.run_workers(std.num.clamp(list.len() / 2, 1, std.tasks.Tasks.width())) { _n =>
@@ -174,11 +178,7 @@ priv fn named(list: Vec<bgit.compare.Change>) -> Vec<Vec<u8>> {
     out
 }
 
-priv fn showable(at: bgit.view.look.Where, x: bgit.index.Index, list: Vec<bgit.compare.Change>, paths: Vec<str>, habits: bgit.attrs.Habits, patch: bool, words: bool) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
-    for i in 0..x.entries.len() {
-        if x.entries[i].stage() == 0 || !wanted(paths, x.path(i), x.entries[i].mode == bgit.index.LINK) { continue }
-        fail unable("${std.text.from_utf8_lossy(x.path(i))} has a conflict that is not settled, which bgit diff does not show; use git diff")
-    }
+priv fn showable(at: bgit.view.look.Where, list: Vec<bgit.compare.Change>, habits: bgit.attrs.Habits, patch: bool, words: bool) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
     let attrs = bgit.attrs.Attrs.under(at.repo.root, habits)
     for c in list {
         let kind = attrs.of(c.path)
@@ -187,6 +187,120 @@ priv fn showable(at: bgit.view.look.Where, x: bgit.index.Index, list: Vec<bgit.c
         if patch && kind.outside { fail unable("${std.text.from_utf8_lossy(c.path)} has a diff driver that changes what is shown, which bgit does not run; use git diff") }
         if c.new.is_none() && (c.new_mode >> 12) == 8 && (kind.filter || kind.coded) { fail unable("${std.text.from_utf8_lossy(c.path)} goes through a Git filter or re-encoding, which bgit does not run; use git diff") }
     }
+}
+
+pub fn unturned(v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut attrs: bgit.attrs.Attrs, path: [u8], mode: u32, id: bgit.Id) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    if (mode >> 12) != 8 || !(attrs.of(path).lines is .Auto) || !v.has(id) { return false }
+    r.expect(v, id, bgit.vault.BLOB)?
+    bgit.dress.kept(r.data)
+}
+
+pub struct Rift {
+    pub both: Vec<bgit.combine.Path> = []
+    pub list: Vec<bgit.compare.Change> = []
+}
+
+pub struct Side {
+    pub tree: Option<bgit.Id> = .None
+    pub cached: bool = false
+    pub stage: u8 = 2
+    pub joined: bool = false
+    pub muted: bool = false
+    pub each: bool = false
+}
+
+pub fn stood(root: str, path: [u8], mode: u32, modes: bool) -> u32 needs { std.sys.Fs } fails { bgit.Refusal } {
+    if bgit.text_of(path).is_none() { fail unable(bgit.state.unspeakable(path)) }
+    let name = std.text.from_utf8_lossy(path)
+    for k in 0..path.len() {
+        if path[k] != '/' { continue }
+        let above: Option<std.sys.Stat> = try std.sys.Fs.lstat("$root/${name[0..k]}")
+        if above is .Some(st) && st.kind is .Dir { continue }
+        return 0
+    }
+    let full = "$root/$name"
+    let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
+    let .Some(st) = found else { return 0 }
+    if st.kind is .Dir { return if mode == bgit.index.LINK || bgit.state.committed(full) { bgit.index.LINK } else { 0 } }
+    if st.kind is .Other { fail unable("$full is a pipe, socket or device where a saved file was, which bgit does not handle; move it aside, or use git") }
+    if st.kind is .File && !modes { if (mode >> 12) == 8 { mode } else { 0o100644 } } else { bgit.state.mode_of(st) }
+}
+
+pub fn rift(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, side: Side, wants: ([u8], bool) -> bool) -> Rift needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bgit.Refusal } {
+    let out = Rift {}
+    if !x.entries.any({ e => e.stage() != 0 }) { return out }
+    let shared = bgit.state.manners(repo)
+    let attrs = bgit.attrs.Attrs.under(repo.root, shared.habits)
+    let r = bgit.vault.Reader.new()
+    let i: u64 = 0
+    while i < x.entries.len() {
+        let first = x.entries[i]
+        let path = x.path(i).to_vec()
+        i += 1
+        if first.stage() == 0 { continue }
+        let held: Vec<(u32, bgit.Id)> = std.Vec.filled(4, (0, bgit.NONE))
+        held[first.stage().to_u64()] = (first.mode, first.id)
+        while i < x.entries.len() && x.path(i).eq(path) {
+            held[x.entries[i].stage().to_u64()] = (x.entries[i].mode, x.entries[i].id)
+            i += 1
+        }
+        let linked = held.any({ one => one.0 == bgit.index.LINK })
+        if !wants(path, linked) { continue }
+        let name = std.text.from_utf8_lossy(path)
+        let was: (u32, bgit.Id) = (0, bgit.NONE)
+        if side.tree is .Some(tree) && !tree.is_none() && bgit.names.inside(v, mut r, tree, name)? is .Some(one) && !bgit.compare.is_tree(one.0) { was = one }
+        if side.cached {
+            out.list.push(bgit.compare.Change { path, old_path: [], old_mode: was.0, new_mode: 0, old: was.1, new: bgit.NONE, score: 0, renamed: false, clash: true })
+            continue
+        }
+        let now = stood(repo.root, path, first.mode, shared.modes)?
+        let link = now == bgit.index.LINK
+        if (link || linked) && (side.muted || bgit.state.quieted(repo)) { fail unable("the submodule $name has a conflict, and what changed in submodules is to be left out, which bgit diff does not follow here; use git diff") }
+        let head = if link { bgit.state.head_of("${repo.root}/$name") ?? bgit.NONE } else { bgit.NONE }
+        if !head.is_none() {
+            let soiled = bgit.state.dirty("${repo.root}/$name") catch { _ => fail unable("the submodule $name has a conflict and cannot be read, so bgit cannot tell what changed inside it; use git diff") }
+            if soiled { fail unable("the submodule $name has a conflict and holds changes of its own, which bgit diff does not show; use git diff") }
+        }
+        let keep = false
+        if (now >> 12) == 8 {
+            let kind = attrs.of(path)
+            if kind.odd { fail bgit.attrs.oddly(path) }
+            if kind.filter || kind.coded { fail unable("$name goes through a Git filter or re-encoding, which bgit does not run; use git diff") }
+            keep = unturned(v, mut r, mut attrs, path, held[2].0, held[2].1)?
+            if !shared.habits.hushed && !(kind.lines is .Unset | .Never) {
+                let data: Vec<u8> = []
+                bgit.disk.read(mut data, "${repo.root}/$name", false)?
+                if bgit.dress.swapped(data, kind, keep).is_some() { fail unable("$name has a conflict and other line endings than Git would write, which Git warns about in a way bgit does not follow; use git diff") }
+            }
+        }
+        if side.tree.is_some() {
+            if now == 0 && side.each {
+                now = first.mode
+                head = first.id
+                if was.0 == now && was.1 == head { continue }
+            }
+            if link && first.mode == bgit.index.LINK {
+                if head.is_none() && (was.0 != now || was.1 != first.id) { fail unable("the submodule $name has a conflict and is not laid out here, which bgit diff does not compare with a version; use git diff") }
+                if was.0 == now && (head.is_none() || was.1 == head) { continue }
+            }
+            if was.0 != 0 || now != 0 { out.list.push(bgit.compare.Change { path, old_path: [], old_mode: was.0, new_mode: now, old: was.1, new: head, score: 0, renamed: false, keep, moved_on: link }) }
+            continue
+        }
+        if side.joined && held[2].0 != 0 && held[3].0 != 0 {
+            let odd: Option<std.sys.Stat> = if now == 0 { try std.sys.Fs.lstat("${repo.root}/$name") } else { .None }
+            if odd.is_some() { fail unable("a folder or a link stands where $name was, which has a conflict, and bgit does not show both sides of it then; use git diff") }
+            let real = if now == 0 || link { now } else { stood(repo.root, path, 0, true)? }
+            out.both.push(bgit.combine.Path { path, mode: now, real, id: head, modes: [held[2].0, held[3].0], ids: [held[2].1, held[3].1], states: ['M', 'M'], live: true, keep })
+            continue
+        }
+        out.list.push(bgit.compare.Change { path: path.clone(), old_path: [], old_mode: 0, new_mode: now, old: bgit.NONE, new: bgit.NONE, score: 0, renamed: false, clash: true, keep })
+        let own = held[side.stage.to_u64()]
+        if side.stage == 0 || own.0 == 0 { continue }
+        if now != 0 { now = stood(repo.root, path, own.0, shared.modes)? }
+        if link && own.0 == bgit.index.LINK && (head.is_none() || head == own.1) { continue }
+        out.list.push(bgit.compare.Change { path, old_path: [], old_mode: own.0, new_mode: now, old: own.1, new: head, score: 0, renamed: false, keep, moved_on: link })
+    }
+    out
 }
 
 priv fn soil(stains: Vec<bgit.state.Mess>, entry: u64) -> u8 {
@@ -340,6 +454,7 @@ priv fn ending(ends: Vec<Ended>, list: Vec<bgit.compare.Change>, q: bgit.view.lo
     for one in ends { if one.plain { bgit.tongue.warn(one.text)? } }
     if ends.any({ one => !one.plain }) && (q.quiet || q.silent || q.verdict || q.show.filter != "" || q.show.needle != "" || q.show.grep.is_some()) { fail unable("some files have other line endings than Git would write, and Git warns about that in a way bgit does not follow with these options; use git diff") }
     let shown = ends.filter { one => list.any({ c => c.path.view_of().eq(one.path) }) }
+    if q.show.sifts() && ends.any({ one => !one.plain && !list.any({ c => c.path.view_of().eq(one.path) }) }) { fail unable("some files have other line endings than Git would write, and Git warns about that in a way bgit does not follow with these options; use git diff") }
     if q.quiet || q.silent || shown.len() == 0 { return }
     let counts = q.show.counts()
     let fresh = shown.any({ one => !one.plain })
@@ -432,6 +547,9 @@ pub fn run(at: bgit.view.look.Where, said: bgit.view.words.Read, tty: bool) -> u
             new = .Some(bgit.names.peel(v, mut r, b, bgit.vault.TREE)?)
         }
     }
+    if q.stage.is_some() && (new.is_some() || old.is_some()) { fail bgit.Refusal { code: "usage", message: "--base, --ours, --theirs and -0 compare the files here with one side of a conflict, not with a version" } }
+    if q.joined && (new.is_some() || old.is_some() || q.cached || q.stage.is_some()) { fail bgit.Refusal { code: "usage", message: "bgit diff takes -c and --cc only for the files here and their conflicts; use git for this one" } }
+    let split = Rift {}
     let stirred: Vec<u64> = []
     let ends: Vec<Ended> = []
     let list: Vec<bgit.compare.Change> = if new is .Some(b) {
@@ -456,14 +574,24 @@ pub fn run(at: bgit.view.look.Where, said: bgit.view.words.Read, tty: bool) -> u
             let stains = bgit.state.messes(at.repo, x, q.show.modules, "untracked", .Normal)?
             live(at.repo, v, x, old, true, mut stirred, q.show.raw || q.show.names || q.show.states || q.show.summary, q.show.patch, paths, stains)?
         }
+        let rest = Side { tree: base, cached: q.cached, stage: q.stage ?? 2, joined: q.joined || (q.stage.is_none() && q.show.patch && !q.quiet && !q.silent), muted: said.has("--ignore-submodules") }
+        split = rift(at.repo, v, x, rest, { path, link => wanted(paths, path, link) })?
+        if split.list.len() > 0 {
+            let attrs = bgit.attrs.Attrs.under(at.repo.root, q.habits)
+            for c in move split.list { if c.clash || !restored(at.repo.root, c, mut attrs)? { all.push(move c) } }
+            split.list = []
+            all.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+        }
         let some = within(all, paths)
         ends = endings(at, v, x, stirred, paths, old, q.habits)?
-        showable(at, x, some, paths, q.habits, q.show.patch, q.show.parts())?
+        ends.retain { one => one.path.view_of().starts_with(q.show.strip) }
+        showable(at, some, q.habits, q.show.patch, q.show.parts())?
         if q.show.harder && q.show.renames {
             if base is .Some(from) { press.still = press.walk.trees(v, bgit.NONE, from)? } else { press.still = listed(x, paths) }
         }
         press.refine(v, q.show, mut some)?
         let shown = named(some)
+        for one in split.both { shown.push(one.path.clone()) }
         if !q.cached { for path in move bgit.state.recent(x) { if wanted(paths, path, false) { shown.push(move path) } } }
         bgit.attrs.vet(at.repo.root, mut q.habits, shown, false)?
         some
@@ -475,6 +603,7 @@ pub fn run(at: bgit.view.look.Where, said: bgit.view.words.Read, tty: bool) -> u
     if q.verdict && !q.quiet && q.show.summary && !(q.show.patch || q.show.check || q.show.counts() || q.show.names || q.show.states || q.show.raw) { fail bgit.Refusal { code: "usage", message: "Git gives an odd exit code for --summary with --exit-code, which bgit does not; use git for this one" } }
     if q.verdict && !q.quiet && q.show.counts() && q.show.idle.len() > 0 && list.any({ c => c.old_mode == bgit.index.LINK || c.new_mode == bgit.index.LINK }) { fail bgit.Refusal { code: "usage", message: "a submodule changed, for which Git gives an odd exit code with -I and a count; use git for this one" } }
     if ends.len() > 0 { ending(ends, list, q)? }
+    if !q.quiet && !q.silent { bgit.combine.emit(v, q.show, split.both, at.repo.root, q.habits, q.dense)? }
     let flawed = !q.quiet && !q.silent && emit(v, q.show, list, at.repo.root, q.habits, press.emptied)?
     bgit.renames.told(press.short, press.lesser)?
     (if q.verdict && list.len() > 0 { 1u8 } else { 0 }) + (if flawed { 2 } else { 0 })
