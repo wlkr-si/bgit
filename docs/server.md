@@ -39,7 +39,7 @@ It differs from `git http-backend` in five ways. What a forced change or a delet
 
 Every clone, fetch and push is worked on by a process of its own, which is bgit again. The process that listens only reads the head of a request, checks and counts it and passes the bytes on. It opens no repository. If a process crashes, is killed or takes too long, one request fails, its unfinished files are cleared away, the log says which request it was, and everybody else goes on. Four processes wait ready, so nobody waits for one to start.
 
-- Pushes that are arriving may add up to 2 GB. Git does not say how big a push over 1 MiB is, so each of those counts as 128 MB, and 16 can arrive together. Past that the server answers 503 and the push has to be run again. A push that says it is 1 MiB or less is not counted.
+- Up to 32 pushes over 1 MiB can arrive at once. They go to disk while they arrive, so they cost disk space and no memory. Those being worked on together add up to at most 2 GB, or it is a single larger one.
 - Reading is never counted against that and never refused: clone, fetch and receive wait their turn.
 - 24 pushes are worked on at once and 8 for one repository, so a hook that hangs holds up its own repository and nobody who reads. Others wait their turn: a minute, and a second more for each MiB they sent. After that the server answers 503.
 - A process may take an hour over a push, and 15 minutes in which it says nothing over a clone or fetch. Then it is stopped.
@@ -47,7 +47,7 @@ Every clone, fetch and push is worked on by a process of its own, which is bgit 
 - Making an answer takes two to three times the size of what is sent in memory. The server makes as many at once as fit in 2 GB, and a larger repository alone.
 - An answer over 256 KB is put on disk in the root folder, without a name, and sent from there. A reader that stops reading costs disk space and no memory, and is dropped after 15 minutes. If the disk is full the answer is sent from memory instead, so that reading still works.
 - There are 512 connections. A request that has started may take as long as 6 hours, so long as it does not stop for more than 1 minute, so a slow line can still send 512 MB. A connection that says nothing is closed after 1 minute. When all 512 are taken, a new caller gets the place of the one that has been silent longest.
-- The count is a guess for a push that does not say its size. Sixteen of them that each grew to 512 MB would reach the 8 GB the service file allows, and systemd would restart the server.
+- The service file allows 8 GB for all of it. If that is ever reached, Linux ends the largest process. That is one request, and the server goes on.
 
 ## Run it
 
