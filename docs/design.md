@@ -20,7 +20,7 @@ bgit is a library in `core/`, the reading commands in `view/` and the full comma
 
 **Two parts and folded folders are one index.** `index.read` puts a split index together from both files, and opens the folders a sparse index keeps whole from their trees, so nothing else has to know. `status` and `diff` ask `state.opened` instead, which leaves those folders shut until something staged lies in one or one is on the disk. bgit writes an index whole, and Git splits or folds it again.
 
-**What a submodule holds is asked once.** `state.messes` says of each whether tracked files changed and whether new ones are there, as deep as they are nested, and heeds `submodule.X.ignore`, `.gitmodules`, `diff.ignoreSubmodules` and `--ignore-submodules` in that order. What cannot be told is a refusal.
+**What a submodule holds is asked once.** `state.messes` says of each whether tracked files changed and whether new ones are there, as deep as they are nested, and heeds `submodule.X.ignore`, `.gitmodules`, `diff.ignoreSubmodules` and `--ignore-submodules` in that order. Leaving new files out, as `-uno` and the plumbing do, does not outweigh a submodule's own `ignore`, and a submodule's own `status.showUntrackedFiles` counts inside it. What cannot be told is a refusal.
 
 **Status visits each folder once.** Folders are shared between workers. Each one lists the folder, checks the files Git tracks there and looks for new ones, and reads ignore files only when it meets a name Git does not know.
 
