@@ -109,16 +109,23 @@ priv fn Scale.of(v: bgit.vault.Vault) -> Scale {
     Scale { rows }
 }
 
-priv fn size_of(v: bgit.vault.Vault, s: Scale, id: bgit.Id) -> u64 needs { std.sys.Fs } {
+priv fn unplaced(id: bgit.Id) -> bgit.Refusal { bgit.damaged("the index of a pack", "does not say where ${id.hex()} ends") }
+
+priv fn size_of(v: bgit.vault.Vault, s: Scale, id: bgit.Id) -> u64 needs { std.sys.Fs } fails { bgit.Refusal } {
     if id == bgit.Id.hash_of("tree", []) { return 0 }
     if v.find(id) is .Some(spot) {
         let row: view Vec<u64> = s.rows[spot.pack]
-        if row.len() == 0 { return v.span(spot.pack, spot.offset) }
+        if row.len() == 0 {
+            let size = v.span(spot.pack, spot.offset)
+            if size == 0 { fail unplaced(id) }
+            return size
+        }
         let (lo, hi) = (0u64, row.len() - 1)
         while lo < hi {
             let mid = lo + ((hi - lo) >> 1)
             if row[mid] < spot.offset { lo = mid + 1 } else { hi = mid }
         }
+        if lo + 1 >= row.len() || row[lo] != spot.offset || row[lo + 1] <= spot.offset { fail unplaced(id) }
         return row[lo + 1] - spot.offset
     }
     let hex = id.hex()
@@ -126,27 +133,32 @@ priv fn size_of(v: bgit.vault.Vault, s: Scale, id: bgit.Id) -> u64 needs { std.s
     0
 }
 
-pub fn weigh(v: bgit.vault.Vault, ids: Vec<bgit.Id>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn weigh(v: bgit.vault.Vault, ids: Vec<bgit.Id>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let scale = Scale.of(v)
     let sums = std.tasks.run_workers(std.num.clamp(ids.len() / 4096, 1, std.tasks.Tasks.width())) { _n =>
         let sum: u64 = 0
-        while true {
+        let trouble: Option<bgit.Refusal> = .None
+        while trouble.is_none() {
             let at = next.fetch_add(1024, std.sync.Ordering.Relaxed)
             if at >= ids.len() { break }
-            for i in at..std.num.min(at + 1024, ids.len()) { sum += size_of(v, scale, ids[i]) }
+            try { for i in at..std.num.min(at + 1024, ids.len()) { sum += size_of(v, scale, ids[i])? } } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
         }
-        sum
+        (sum, trouble)
     }
     let all: u64 = 0
-    for one in sums { all += one }
+    for part in move sums {
+        let (one, trouble) = move part
+        if trouble is .Some(t) { fail t }
+        all += one
+    }
     all
 }
 
-priv fn Hand.emit(mut m: Hand, v: bgit.vault.Vault, w: Wants, id: bgit.Id, lost: bool, mut out: Batch) needs { std.sys.Fs } {
+priv fn Hand.emit(mut m: Hand, v: bgit.vault.Vault, w: Wants, id: bgit.Id, lost: bool, mut out: Batch) needs { std.sys.Fs } fails { bgit.Refusal } {
     out.ids.push(id)
     out.lost.push(lost)
-    if w.scale is .Some(s) { out.sizes.push(if lost { 0 } else { size_of(v, s, id) }) } else if w.named && !w.quiet {
+    if w.scale is .Some(s) { out.sizes.push(if lost { 0 } else { size_of(v, s, id)? }) } else if w.named && !w.quiet {
         out.names.push_bytes(m.path)
         out.ends.push(out.names.len())
     }
@@ -157,12 +169,12 @@ priv fn missing(id: bgit.Id, kind: str) -> bgit.Refusal { bgit.Refusal { code: "
 priv fn Hand.visit(mut m: Hand, v: bgit.vault.Vault, seen: Herd, w: Wants, id: bgit.Id, mut out: Batch, depth: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
     if seen.has(id) || !m.mine.add(id) { return }
     if depth > 2000 { fail bgit.compare.too_deep() }
-    if !v.has(id) {
+    if v.lacks(id)? {
         if !w.lenient { fail missing(id, "folder") }
-        m.emit(v, w, id, true, mut out)
+        m.emit(v, w, id, true, mut out)?
         return
     }
-    m.emit(v, w, id, false, mut out)
+    m.emit(v, w, id, false, mut out)?
     m.r.expect(v, id, bgit.vault.TREE)?
     let data = std.mem.replace(mut m.r.data, [])
     let key = m.path.clone()
@@ -211,9 +223,9 @@ priv fn Hand.visit(mut m: Hand, v: bgit.vault.Vault, seen: Herd, w: Wants, id: b
         if keep > 0 { m.path.push('/') }
         m.path.push_bytes(data[row.name..row.end])
         if bgit.compare.is_tree(row.mode) { m.visit(v, seen, w, child, mut out, depth + 1)? } else if !seen.has(child) && m.mine.add(child) {
-            let there = v.has(child)
+            let there = !v.lacks(child)?
             if !there && !w.lenient { fail missing(child, "file") }
-            m.emit(v, w, child, !there, mut out)
+            m.emit(v, w, child, !there, mut out)?
         }
         m.path.truncate(keep)
     }
@@ -223,15 +235,15 @@ priv fn Hand.visit(mut m: Hand, v: bgit.vault.Vault, seen: Herd, w: Wants, id: b
 priv fn Hand.start(mut m: Hand, v: bgit.vault.Vault, seen: Herd, w: Wants, one: Given, mut out: Batch) needs { std.sys.Fs } fails { bgit.Refusal } {
     m.path.clear()
     m.path.push_bytes(one.name)
-    if !v.has(one.id) {
+    if v.lacks(one.id)? {
         if seen.has(one.id) || !m.mine.add(one.id) { return }
         if !w.lenient { fail missing(one.id, "folder") }
-        m.emit(v, w, one.id, true, mut out)
+        m.emit(v, w, one.id, true, mut out)?
         return
     }
     if m.r.load(v, one.id)? == bgit.vault.TREE {
         m.visit(v, seen, w, one.id, mut out, 0)?
-    } else if !seen.has(one.id) && m.mine.add(one.id) { m.emit(v, w, one.id, false, mut out) }
+    } else if !seen.has(one.id) && m.mine.add(one.id) { m.emit(v, w, one.id, false, mut out)? }
 }
 
 priv fn round(v: bgit.vault.Vault, seen: Herd, w: Wants, list: [Given]) -> Vec<Batch> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
