@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, re, shutil, subprocess, sys, tempfile
+import hashlib, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 bgit, shim = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 only = sys.argv[3:]
@@ -20,6 +20,10 @@ git init -q --bare -b main ../far; git remote add origin "x:$(cd ../far; pwd)"; 
 git clone -q ../far ../o; cd ../o; echo theirs > t; echo three > f; git add .; git commit -qm theirs; git push -q origin main; git push -q origin :gone; git push -q -f origin main:side; cd ../r; rm -rf ../o
 echo staged > s; git add s; echo work > s
 '''
+FAR = 'git reset -q --hard; git switch -q -c far; echo three > f; echo t > t; git add .; git commit -qm theirs; git switch -q main; '
+MINE = 'echo mine > m; git add m; git commit -qm mine; '
+WALKS = {'picks': ('sequencer', 'cherry-pick'), 'rebase': ('rebase-merge', 'rebase'), 'rebase-stash': ('rebase-merge', 'rebase')}
+MOVES = ('pull', 'switch', 'restore', 'reset-hard', 'merge-ff', 'merge', 'pick', 'revert', 'stash', 'stash-pop')
 OPS = {
     'commit': ('', 'commit -qm x'), 'commit-a': ('', 'commit -qam x'), 'amend': ('', 'commit -q --amend -m x'), 'detached': ('git switch -q --detach', 'commit -qm x'),
     'amend-a': ('', 'commit -qa --amend -m x'),
@@ -27,6 +31,10 @@ OPS = {
     'branch-new': ('', 'branch a/b/c'), 'branch-force': ('', 'branch -f side main~1'), 'rename-side': ('', 'branch -m side z/z'), 'rename-current': ('', 'branch -m trunk'),
     'rename-over': ('', 'branch -f -m side loose'), 'rename-packed': ('', 'branch -m packed p2'), 'delete-packed': ('', 'branch -D packed'), 'delete-side': ('', 'branch -D side'),
     'add': ('echo more > keep; echo n > n', 'add -A'), 'restore': ('echo more > keep; echo more > f', 'restore .'), 'switch': ('git reset -q --hard; git branch -q far origin/main', 'switch -q far'),
+    'reset': ('', 'reset -q main~1'), 'reset-hard': ('', 'reset -q --hard main~1'), 'merge-ff': (FAR, 'merge -q far'), 'merge': (FAR + MINE, 'merge -q -m joined far'), 'pick': (FAR + MINE, 'cherry-pick far'), 'revert': (FAR + MINE, 'revert --no-edit HEAD'),
+    'stash': ('echo more > keep; echo n > n', 'stash push -q -u'), 'stash-pop': (FAR + 'echo more > keep; echo n > n; git stash -q -u', 'stash pop -q'),
+    'picks': (FAR + MINE + 'git switch -q far; echo a > a; git add a; git commit -qm a; echo b > a; git commit -qam b; git switch -q main', 'cherry-pick far~2..far'),
+    'rebase': (FAR + MINE + 'echo o > o; git add o; git commit -qm o', 'rebase -q far'), 'rebase-stash': (FAR + MINE + 'echo more > keep', 'rebase -q --autostash far'),
     'fetch': ('', 'fetch -q -p'), 'pull': ('git reset -q --hard', 'pull -q'), 'push-new': ('git branch fresh', 'push -q -u origin fresh'), 'track': ('', 'branch t origin/main'), 'switch-c': ('', 'switch -q -c t2'),
 }
 HELD = re.compile(r'(.*\.lock|gc\.pid|packed-refs\.new|logs/refs/\.tmp-renamed-log|objects/pack/pack-[0-9a-f]{40}\.keep)$')
@@ -76,11 +84,49 @@ def one(op, how, n, program):
     steps = open(f'{d}/log').read().splitlines() if os.path.exists(f'{d}/log') else []
     return d, r, old, code, out, steps
 
-def judge(op, how, n, end, program):
+def missing(r, old):
+    have = set(tree(r).values())
+    return [k for k, v in old['files'].items() if v not in have and subprocess.run(['git', 'cat-file', '-e', hashlib.sha1(b'blob %d\0' % len(v) + v).hexdigest()], cwd=r, env=E, capture_output=True).returncode]
+
+def walked(op, how, n, end, program):
     d, r, old, code, out, steps = one(op, how, n, program)
     bad = []
     try:
         now = look(r)
+        for name, id in old['refs'].items():
+            if now['refs'].get(name) not in (id, end['refs'].get(name)): bad.append(f'{name} is {now["refs"].get(name)}')
+        if how == 'eio' and code == 0:
+            for k in ('HEAD', 'head', 'refs', 'index', 'files', 'config'):
+                if now[k] != end[k]: bad.append(f'said done but {k} is not what success leaves')
+        bad += [f'{k} is lost' for k in missing(r, old)]
+        locks = held(r)
+        if how == 'eio' and locks: bad.append(f'left {locks}')
+        if any('bgit' in x or 'blood' in x for x in locks): bad.append(f'left something of its own: {locks}')
+        for x in locks: os.remove(f'{r}/.git/{x}')
+        c, o = sh(r, 'git fsck --full 2>&1 | grep -v "^dangling\\|^notice"')
+        if o.strip(): bad.append(f'fsck {o.strip()[:140]}')
+        where, verb = WALKS[op]
+        if now['refs'] != end['refs'] or os.path.exists(f'{r}/.git/{where}'):
+            c, o = sh(r, f'if [ -e .git/sequencer ] && [ ! -e .git/sequencer/todo ] || [ -e .git/rebase-merge ] && [ ! -s .git/rebase-merge/orig-head ]; then "{program}" {verb} --quit; elif [ -e .git/{where} ]; then "{program}" {verb} --abort || {{ git reset -q --hard && git clean -fdq && "{program}" {verb} --abort; }}; fi; echo rc=$?')
+            back = look(r)
+            if not o.strip().endswith('rc=0'): bad.append(f'no way back: {o.strip()[:200]}')
+            if back['HEAD'] != old['HEAD'] or back['refs'].get('refs/heads/main') not in (old['head'], end['head']): bad.append(f'after the way back HEAD is {back["HEAD"]} at {back["head"][:9]}')
+            bad += [f'{k} is lost on the way back' for k in missing(r, old)]
+        c, o = sh(r, 'git commit -q --allow-empty -m next')
+        if c: bad.append(f'next git: {o.strip()[:140]}')
+    except Exception as e:
+        bad.append(f'{type(e).__name__} {e}')
+    step = steps[n - 1] if n <= len(steps) else '?'
+    shutil.rmtree(d, ignore_errors=True)
+    return n, step.replace(d, ''), code, out.strip().replace(d, '')[:150], bad
+
+def judge(op, how, n, end, program):
+    if op in WALKS: return walked(op, how, n, end, program)
+    d, r, old, code, out, steps = one(op, how, n, program)
+    bad = []
+    try:
+        now = look(r)
+        bad += [f'{k} is lost' for k in missing(r, old) if op != 'restore' and op != 'reset-hard']
         if now['head'] not in (old['head'], end['head']): bad.append(f'HEAD is {now["head"][:9] or "nothing"}')
         if how == 'eio' and code == 0 and 'error: update_ref failed for ref' not in out:
             for k in ('HEAD', 'head', 'refs', 'index', 'files', 'config'):
@@ -92,7 +138,7 @@ def judge(op, how, n, end, program):
             if name in end['refs'] and now['refs'].get(name) not in (id, end['refs'][name]): bad.append(f'{name} is {now["refs"].get(name)}')
             if name not in end['refs'] and 'rename' in op and name not in now['refs'] and not any(now['refs'].get(x) == id for x in end['refs'] if x not in old['refs'] or end['refs'][x] != old['refs'][x]) and op != 'rename-over': bad.append(f'{name} gone')
         if now['index'] not in (old['index'], end['index']): bad.append('index is neither old nor new')
-        moves = op in ('pull', 'switch', 'restore')
+        moves = op in MOVES
         if not moves and now['files'] != old['files']: bad.append('files changed')
         if moves:
             for k, v in now['files'].items():
@@ -114,7 +160,7 @@ def judge(op, how, n, end, program):
         if again['head'] != now['head']: bad.append('the next command moved HEAD')
         c, o = sh(r, 'git fsck --full 2>&1 | grep -v "^dangling\\|^notice"')
         if o.strip(): bad.append(f'fsck {o.strip()[:140]}')
-        if moves and op != 'restore' and how == 'kill':
+        if moves and op in ('pull', 'switch', 'reset-hard', 'merge-ff', 'merge', 'pick', 'revert') and now['head'] != end['head'] and how == 'kill':
             c, o = sh(r, f'"{program}" {OPS[op][1]} || {{ git checkout -qf && git clean -fdq && "{program}" {OPS[op][1]}; }}; echo rc=$?; git status --porcelain')
             if not o.strip().endswith('rc=0') or look(r)['files'] != end['files']: bad.append(f'{op} again: {o.strip()[-140:]}')
         c, o = sh(r, 'git commit -q --allow-empty -m next')

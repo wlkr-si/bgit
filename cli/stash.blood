@@ -480,6 +480,27 @@ priv fn held_up(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, tree: 
     ""
 }
 
+priv fn fitting(repo: git.Repo, v: bgit.vault.Vault, x: bgit.index.Index, e: Entry) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let .Some(tree) = e.loose else { return }
+    let r = bgit.vault.Reader.new()
+    let (list, _) = bgit.plant.leaves(v, mut r, tree)?
+    let writes: Vec<bgit.plant.Leaf> = []
+    for one in list {
+        let path = std.text.from_utf8_lossy(one.path)
+        for i in 0..path.len() {
+            if path.byte(i) != '/' { continue }
+            let above: str = path[0..i].clone()
+            let there: Option<std.sys.Stat> = try std.sys.Fs.lstat("${repo.root}/$above")
+            if there is .Some(st) && !(st.kind is .Dir) { fail bgit.Refusal { code: "conflict", message: "$above is in the way of $path, which this stash brings back; nothing was changed, move it first" } }
+        }
+        if (try std.sys.Fs.lstat("${repo.root}/$path")).is_err() { writes.push(bgit.plant.Leaf { path: one.path.clone(), mode: one.mode, id: one.id }) }
+    }
+    let habits = bgit.attrs.habits(repo)
+    habits.books = bgit.plant.books(v, x, [])?
+    bgit.plant.fit(repo, writes, [])?
+    bgit.plant.plain(repo.root, v, writes, habits)?
+}
+
 pub fn put_back(repo: git.Repo, set: str, e: Entry, index: bool, labels: Labels) -> Put needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bgit.mark.Mark, std.sys.FsSys } fails { bgit.Refusal, std.sys.IoError } {
     let p = Put {}
     let d = bgit.cli.add.take(repo)?
@@ -505,19 +526,7 @@ pub fn put_back(repo: git.Repo, set: str, e: Entry, index: bool, labels: Labels)
         p.code = 128
         return p
     }
-    if e.loose is .Some(tree) {
-        let r = bgit.vault.Reader.new()
-        let (list, _) = bgit.plant.leaves(v0, mut r, tree)?
-        for one in list {
-            let path = std.text.from_utf8_lossy(one.path)
-            for i in 0..path.len() {
-                if path.byte(i) != '/' { continue }
-                let above: str = path[0..i].clone()
-                let there: Option<std.sys.Stat> = try std.sys.Fs.lstat("${repo.root}/$above")
-                if there is .Some(st) && !(st.kind is .Dir) { fail bgit.Refusal { code: "conflict", message: "$above is in the way of $path, which this stash brings back; nothing was changed, move it first" } }
-            }
-        }
-    }
+    fitting(repo, v0, d.index, e)?
     let items: Vec<bgit.stow.Item> = []
     let now = bgit.tree.build(mut d.cache, v0, d.index, mut items)?
     bgit.stow.keep(repo, items)?
@@ -538,13 +547,13 @@ pub fn put_back(repo: git.Repo, set: str, e: Entry, index: bool, labels: Labels)
     if staged.is_some() {
         let r = bgit.vault.Reader.new()
         if head.is_none() || bgit.names.peel(v, mut r, head, bgit.vault.TREE)? != now { fail bgit.Refusal { code: "unsupported", message: UNSTAGED.clone() } }
-        reset_told(repo, head)?
     }
     if e.work == e.base_tree { p.out.push_str("Already up to date.\n") }
     let ours = if !labels.ours.is_empty() { labels.ours.clone() } else if now == e.base_tree { "Version stash was based on" } else { "Updated upstream" }
     let k = bgit.cli.weave.kit(repo, set, labels.base, ours, labels.theirs, [])?
     let a = bgit.merge.trees(mut k, v, e.base_tree, now, e.work)?
     let laid = bgit.cli.weave.ready(repo, set, v, d.index, mut k, now, a, e.work != e.base_tree)?
+    if staged.is_some() { reset_told(repo, head)? }
     let touched = laid.stopped.is_empty()
     if touched { laid.carry(repo, set, mut d)? }
     if !touched {
@@ -645,6 +654,7 @@ priv fn push(at: bgit.view.look.Where, said: bgit.view.words.Read, words: str, i
         }
         if !lost.is_empty() { fail plain("${lost}Did you forget to 'git add'?") }
     }
+    if how.specs is .Some(specs) && (how.loose || how.every) { bgit.cli.add.unopened(repo.root, specs) }
     let .Some(head) = bgit.names.read(repo, "HEAD")? else {
         if !quiet { std.sys.Stdio.eprintln("You do not have the initial commit yet") }
         return if implied { 1 } else { 128 }
@@ -690,14 +700,18 @@ priv fn push(at: bgit.view.look.Where, said: bgit.view.words.Read, words: str, i
     let some = how.specs.is_some()
     let lost = ""
     if how.specs is .Some(specs) && keep {
+        let eye = bgit.vault.Reader.new()
+        let top = bgit.names.peel(w, mut eye, head, bgit.vault.TREE)?
+        let (last, _) = bgit.plant.leaves(w, mut eye, top)?
         for i in 0..specs.items.len() {
-            let met = false
+            let met = last.any({ one => specs.items[i].has(one.path) })
             for k in 0..d.index.entries.len() { if specs.items[i].has(d.index.path(k)) { met = true } }
             if !met { lost.push("error: pathspec ':(prefix:${repo.prefix.len()})${specs.items[i].text}' did not match any file(s) known to git\n") }
         }
     }
     let plan = if how.specs is .Some(specs) { undoing(repo, w, d.index, head, specs, after, how.loose || how.every)? } else { wiping(repo, w, d.index, head, after)? }
     all_kept(repo, d.index, plan, t.loose)?
+    if keep { all_kept(repo, d.index, if how.specs is .Some(specs) { undoing(repo, w, d.index, head, specs, .None, true)? } else { wiping(repo, w, d.index, head, .None)? }, t.loose)? }
     listed(repo, t.id, t.words)?
     let refused = swept(repo, t.loose, !some)?
     acted(repo, w, mut d, plan)?
@@ -882,6 +896,10 @@ pub fn run(at: bgit.view.look.Where, args: [str], tty: bool) -> u8 needs { std.s
                 let top = if bgit.names.read(repo, "HEAD")? is .Some(id) { bgit.names.peel(v, mut r, id, bgit.vault.TREE)? } else { bgit.NONE }
                 if bgit.state.staged(v, bgit.index.read(repo.git_dir)?, top)?.len() > 0 { fail bgit.Refusal { code: "unsupported", message: UNSTAGED.clone() } }
             }
+            let x = bgit.index.read(repo.git_dir)?
+            let now = if bgit.names.read(repo, "HEAD")? is .Some(id) { bgit.names.peel(v, mut r, id, bgit.vault.TREE)? } else { bgit.vault.NO_FILES }
+            fitting(repo, v, x, e)?
+            bgit.cli.weave.passable(repo, v, now, now, e.base_tree, [(e.base_tree, e.work)])?
             let code = bgit.cli.switch.run(at, ["-b", rest[0].clone(), e.base.hex()], true)?
             if code != 0 { return code }
             let p = put_back(repo, set, e, true, Labels {})?

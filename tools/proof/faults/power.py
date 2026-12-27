@@ -185,9 +185,18 @@ def scenario(name,base,out,tool):
     if name=='add-few': put(r+'/d0/f0','edited\n'); S['cmds']=[[P,'add','-A']]; return S
     if name=='commit': put(r+'/d0/f0','edited\n'); git(r,'add','-A'); S['cmds']=[[P,'commit','-qm','x']]; return S
     if name=='commit-a': big(r,'first'); git(r,'add','-A'); git(r,'commit','-qm','b'); big(r,'second'); S['cmds']=[[P,'commit','-qam','x']]; return S
+    if name in('merge','merge-many','merge-ff','pick','picks','revert','rebase'):
+        git(r,'switch','-q','-c','far'); put(r+'/d1/f1','theirs\n'); big(r,'theirs',130 if 'many' in name else 3); git(r,'add','-A'); git(r,'commit','-qm','theirs'); put(r+'/d1/f1','more\n'); git(r,'commit','-qam','more'); git(r,'switch','-q','main')
+        if name!='merge-ff': put(r+'/d0/f0','mine\n'); git(r,'commit','-qam','mine')
+        S['cmds']=[[P]+{'merge':['merge','-q','-m','x','far'],'merge-many':['merge','-q','-m','x','far'],'merge-ff':['merge','-q','far'],'pick':['cherry-pick','far~1'],'picks':['cherry-pick','far~2..far'],'revert':['revert','--no-edit','HEAD'],'rebase':['rebase','-q','far']}[name]]; return S
+    if name in('stash','stash-pop'):
+        put(r+'/d0/f0','edited\n'); put(r+'/new','new\n')
+        if name=='stash-pop': git(r,'stash','push','-q','-u')
+        S['cmds']=[[P,'stash','push','-q','-u'] if name=='stash' else [P,'stash','pop','-q']]; return S
+    if name=='reset-hard': put(r+'/d0/f0','edited\n'); S['cmds']=[[P,'reset','-q','--hard','other']]; return S
     if name=='gc': put(r+'/d0/f0','edited\n'); git(r,'add','-A'); git(r,'hash-object','-w','--stdin',input=b'nothing points here\n'); S['cmds']=[[P,'gc','-q']]; return S
     sys.exit('no such scenario '+name)
-ALL=['add-few','add-many','commit','commit-a','gc','init','clone-ssh','clone-local','clone-bare','clone-http','pull','pull-many','receive','receive-many','recover-many','push-u','push-u-many','send','send-many','save','save-many','restore','restore-staged','branch','branch-delete','branch-move','switch','switch-c','server-new','server-force','server-force-few','server-delete','server-branches','snapshot-first','snapshot-again']
+ALL=['merge','merge-many','merge-ff','pick','picks','revert','rebase','stash','stash-pop','reset-hard','add-few','add-many','commit','commit-a','gc','init','clone-ssh','clone-local','clone-bare','clone-http','pull','pull-many','receive','receive-many','recover-many','push-u','push-u-many','send','send-many','save','save-many','restore','restore-staged','branch','branch-delete','branch-move','switch','switch-c','server-new','server-force','server-force-few','server-delete','server-branches','snapshot-first','snapshot-again']
 def one(name,tool,strict=False):
     W=f'{T}/{name}-{tool}{"-all" if strict else ""}'; base=W+'/base'; out=W+'/out'; mnt=W+'/mnt'; back=W+'/back'; log=W+'/log'; os.makedirs(base); os.makedirs(out); os.makedirs(mnt)
     env=dict(E); put(W+'/ssh','#!/bin/sh\nfor a; do l=$a; done\nexec sh -c "$l"\n'); os.chmod(W+'/ssh',0o755); env.update(GIT_SSH_COMMAND=W+'/ssh',GIT_SSH_VARIANT='ssh')

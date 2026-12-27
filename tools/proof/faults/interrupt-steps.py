@@ -27,6 +27,7 @@ git init -q --bare -b main ../far; git remote add origin "x:$(cd ../far; pwd)"; 
 git clone -q ../far ../o; cd ../o; echo theirs > t; echo three > f; git add .; git commit -qm theirs; git push -q origin main; git push -q origin :side; cd ../r; rm -rf ../o
 git config gc.auto 0; git config maintenance.auto false
 '''
+MINE = 'echo mine > m; git add m; git commit -qm mine'
 OPS = {
     'add': ('echo more > f; for i in $(seq 1 6); do echo n$i > n$i; done; rm k2', 'add -A', ''),
     'add-many': ('for i in $(seq 1 120); do echo n$i > n$i; done', 'add .', ''),
@@ -41,6 +42,12 @@ OPS = {
     'branch-new': ('', 'branch a/b/c', ''),
     'branch-delete': ('', 'branch -D packed', ''),
     'branch-rename': ('', 'branch -m side z/z', 'branch -f -m side z/z'),
+    'merge': (MINE, 'merge -q -m joined other', ''),
+    'reset-hard': ('', 'reset -q --hard other', ''),
+    'stash': ('echo x > d/2; echo n > n', 'stash push -q -u', ''),
+    'stash-pop': ('echo x > d/2; echo n > n; git stash -q -u', 'stash pop -q', ''),
+    'pick': (MINE, 'cherry-pick other', ''),
+    'rebase': (MINE, 'rebase -q other', 'rebase --continue'),
     'gc': ('for i in 1 2 3 4; do echo $i >> f; git commit -qam g$i; done', 'gc', ''),
 }
 os.mkdir(f'{Z}/base'); code, out = sh(f'{Z}/base', 'set -e' + BASE)
