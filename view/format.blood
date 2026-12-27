@@ -10,6 +10,7 @@ pub struct Atom {
     pub name: str
     pub arg: Option<str>
     pub deep: bool
+    pub bare: bool
 }
 
 pub struct Body {
@@ -36,6 +37,9 @@ pub struct Setting {
     pub short: u64
     pub strict: bool
     pub seats: Seats
+    pub books: Map<str, bgit.view.describe.Book>
+    pub h: bgit.history.History
+    pub gaps: Map<str, Map<bgit.Id, (u64, u64)>>
 }
 
 priv struct Frame {
@@ -54,8 +58,8 @@ priv fn die(text: str) -> bgit.Refusal { bgit.view.home.die(text) }
 
 priv fn no(what: str) -> bgit.Refusal { bgit.Refusal { code: "usage", message: "bgit does not know %($what) in a format yet; use git for this one" } }
 
-priv const FIELDS: str = " refname objecttype objectsize objectname deltabase tree parent numparent object type tag author authorname authoremail authordate committer committername committeremail committerdate tagger taggername taggeremail taggerdate creator creatordate subject body contents trailers raw upstream push symref HEAD color worktreepath align end if then else ahead-behind "
-priv const LATER: str = " describe signature flag is-base rest "
+priv const FIELDS: str = " describe signature rest refname objecttype objectsize objectname deltabase tree parent numparent object type tag author authorname authoremail authordate committer committername committeremail committerdate tagger taggername taggeremail taggerdate creator creatordate subject body contents trailers raw upstream push symref HEAD color worktreepath align end if then else ahead-behind "
+priv const LATER: str = " flag "
 
 pub fn atom(text: str) -> Atom fails { bgit.Refusal } {
     if text.is_empty() || text == "*" { fail die("malformed field name: $text") }
@@ -64,34 +68,91 @@ pub fn atom(text: str) -> Atom fails { bgit.Refusal } {
     let cut = whole.find(":") ?? whole.len()
     let name: str = whole[0..cut].clone()
     let arg: Option<str> = if cut < whole.len() { .Some(whole[cut + 1..whole.len()].clone()) } else { .None }
-    if LATER.contains(" $name ") || name.starts_with("signature") { fail no(text) }
+    if name == "is-base" {
+        if (arg ?? "").is_empty() { fail die("expected format: %(is-base:<committish>)") }
+        fail no(text)
+    }
+    if LATER.contains(" $name ") { fail no(text) }
     if name.contains(" ") || !FIELDS.contains(" $name ") { fail die("unknown field name: $text") }
-    if arg is .Some(a) && a.is_empty() { arg = .None }
-    let a = Atom { text: text.clone(), name, arg, deep }
+    let bare = arg is .Some(_) && ["author", "committer", "tagger", "body"].any({ one => one == name })
+    if arg is .Some(a) && a.is_empty() && !name.ends_with("date") { arg = .None }
+    let a = Atom { text: text.clone(), name, arg, deep, bare }
     a.judge()?
     a
 }
 
 priv fn number(text: str) -> Option<i64> {
-    let plain: str = if text.starts_with("-") { text[1..text.len()].clone() } else { text.clone() }
-    let d: [u8] = plain
-    if d.len() == 0 || d.len() > 9 || !d.all({ c => c >= '0' && c <= '9' }) { return .None }
-    let n = bgit.count(plain, 0).to_i64()
-    .Some(if text.starts_with("-") { -n } else { n })
+    let d: [u8] = text
+    let at: u64 = 0
+    while at < d.len() && (d[at] == ' ' || (d[at] >= 9 && d[at] <= 13)) { at += 1 }
+    let less = at < d.len() && d[at] == '-'
+    if at < d.len() && (d[at] == '-' || d[at] == '+') { at += 1 }
+    if at == d.len() || !d[at..d.len()].all({ c => c >= '0' && c <= '9' }) { return .None }
+    let n: i64 = 0
+    for c in d[at..d.len()] {
+        n = n * 10 + (c - '0').to_i64()
+        if n > 4_294_967_295 { return .None }
+    }
+    .Some(if less { -n } else { n })
+}
+
+priv fn whole(text: str) -> Option<i64> {
+    let n = number(text) ?? { return .None }
+    if n > 2_147_483_647 || n < -2_147_483_648 { .None } else { .Some(n) }
+}
+
+priv fn natural(text: str) -> Option<u64> {
+    if text.contains("-") { return .None }
+    let n = number(text) ?? { return .None }
+    .Some(n.to_u64())
+}
+
+priv struct Telling {
+    tags: bool = false
+    digits: Option<u64> = .Some(0)
+    only: Vec<str> = []
+    never: Vec<str> = []
+}
+
+priv fn telling(given: str) -> Telling fails { bgit.Refusal } {
+    let t = Telling {}
+    let at: u64 = 0
+    while at < given.len() {
+        let end = given.find_from(",", at) ?? given.len()
+        let one: str = given[at..end].clone()
+        let cut = one.find("=") ?? one.len()
+        let name: str = one[0..cut].clone()
+        let value: str = if cut < one.len() { one[cut + 1..one.len()].clone() } else { "" }
+        let yes: Option<bool> = if cut == one.len() { .Some(true) } else if value.is_empty() { .Some(false) } else { bgit.config.truth(value) }
+        if name == "tags" && yes is .Some(on) { t.tags = on } else if name == "abbrev" {
+            if value.is_empty() { fail die("argument expected for describe:abbrev") }
+            let n = number(value) ?? { fail die("cannot fully parse describe:abbrev=$value") }
+            if n < 0 { fail die("positive value expected describe:abbrev=$value") }
+            t.digits = if n == 0 { .None } else { .Some(std.num.clamp(n.to_u64(), 4, 40)) }
+        } else if name == "match" || name == "exclude" {
+            if value.is_empty() { fail die("value expected describe:$name=") }
+            if name == "match" { t.only.push(value) } else { t.never.push(value) }
+        } else { fail die("unrecognized %(describe) argument: ${given[at..given.len()]}") }
+        at = end + 1
+    }
+    t
 }
 
 priv fn Atom.judge(a: Atom) fails { bgit.Refusal } {
     let given = a.arg ?? ""
     let wrong = die("unrecognized %(${a.name}) argument: $given")
+    let full: str = if a.deep { "*${a.name}" } else { a.name.clone() }
     match a.name {
-        "refname" | "symref" => if a.arg.is_some() && !shape(given) { fail named_wrong(a.name, given) },
-        "upstream" | "push" => if a.arg.is_some() {
-            for one in given.split(",") { if !shape(one) && !["track", "trackshort", "nobracket", "remotename", "remoteref"].any({ w => w == one }) { fail named_wrong(a.name, one) } }
+        "refname" | "symref" => if a.arg.is_some() && !shape(given)? { fail die("unrecognized %($full) argument: $given") },
+        "upstream" | "push" => if a.arg.is_some() && !shape(given)? {
+            for one in given.split(",") { if !["track", "trackshort", "nobracket", "remotename", "remoteref"].any({ w => w == one }) { fail die("unrecognized %($full) argument: $given") } }
         },
+        "describe" => { let _ = telling(given)? },
+        "signature" => if a.arg.is_some() && !["signer", "grade", "key", "fingerprint", "primarykeyfingerprint", "trustlevel"].any({ w => w == given }) { fail wrong },
+        "rest" => if a.arg.is_some() { fail die("%(rest) does not take arguments") },
         "objectname" | "tree" | "parent" => if a.arg.is_some() && given != "short" {
-            if !given.starts_with("short=") { fail wrong }
-            let n = number(given[6..given.len()])
-            if n is .None || n == .Some(0) || (n ?? 0) < 0 { fail die("positive value expected '${given[6..given.len()]}' in %(${a.text})") }
+            if !given.starts_with("short=") { fail die("unrecognized %($full) argument: $given") }
+            if (natural(given[6..given.len()]) ?? 0) == 0 { fail die("positive value expected '${given[6..given.len()]}' in %(${a.text})") }
         },
         "objectsize" => if a.arg.is_some() && given != "disk" { fail wrong },
         "raw" => if a.arg.is_some() && given != "size" { fail wrong },
@@ -100,23 +161,23 @@ priv fn Atom.judge(a: Atom) fails { bgit.Refusal } {
             let rest = given.clone()
             while !rest.is_empty() {
                 let size: u64 = if rest.starts_with("trim") { 4 } else if rest.starts_with("localpart") { 9 } else if rest.starts_with("mailmap") { 7 } else { 0 }
-                if size == 0 { fail die("unrecognized %(${a.name}) argument: $rest") }
+                if size == 0 { fail die("unrecognized %($full) argument: $rest") }
                 rest = rest[size..rest.len()].clone()
                 if rest.is_empty() { break }
-                if !rest.starts_with(",") { fail die("unrecognized %(${a.name}) argument: $rest") }
+                if !rest.starts_with(",") { fail die("unrecognized %($full) argument: $rest") }
                 rest = rest[1..rest.len()].clone()
-                if rest.is_empty() { fail die("unrecognized %(${a.name}) argument: ") }
+                if rest.is_empty() { fail die("unrecognized %($full) argument: ") }
             }
         },
-        "authorname" | "committername" | "taggername" => if a.arg.is_some() && given != "mailmap" { fail wrong },
+        "authorname" | "committername" | "taggername" => if a.arg.is_some() && given != "mailmap" { fail die("unrecognized %($full) argument: $given") },
         "contents" => if a.arg.is_some() {
             if given == "trailers" || given.starts_with("trailers:") {
                 let _ = bgit.view.trail.manner(if given.len() > 9 { given[9..given.len()].clone() } else { "" })?
                 return
             }
             if given.starts_with("lines=") {
-                if (number(given[6..given.len()]) ?? -1) < 0 { fail die("positive value expected contents:lines=${given[6..given.len()]}") }
-            } else if !["body", "size", "signature", "subject", "subject:sanitize"].any({ one => one == given }) { fail wrong }
+                if natural(given[6..given.len()]).is_none() { fail die("positive value expected contents:lines=${given[6..given.len()]}") }
+            } else if !["body", "size", "signature", "subject"].any({ one => one == given }) { fail wrong }
         },
         "color" => {
             if a.arg.is_none() { fail die("expected format: %(color:<color>)") }
@@ -125,21 +186,19 @@ priv fn Atom.judge(a: Atom) fails { bgit.Refusal } {
         "trailers" => { let _ = bgit.view.trail.manner(given)? },
         "if" => if a.arg.is_some() && !given.starts_with("equals=") && !given.starts_with("notequals=") { fail wrong },
         "ahead-behind" => if a.arg.is_none() { fail die("expected format: %(ahead-behind:<committish>)") },
-        "authordate" | "committerdate" | "taggerdate" | "creatordate" => if a.arg.is_some() && bgit.when.mode_of(given, false).is_none() { fail bgit.Refusal { code: "usage", message: "bgit does not know the date style '$given'; use git for this one" } },
         "align" => { let _ = a.aligned()? },
-        "objecttype" | "deltabase" | "numparent" | "object" | "type" | "tag" | "author" | "committer" | "tagger" | "creator" | "HEAD" | "worktreepath" | "end" | "then" | "else" | "body" => if a.arg.is_some() { fail if a.name == "body" { die("%(body) does not take arguments") } else { die("%(${a.name}) does not take arguments") } },
+        "objecttype" | "deltabase" | "HEAD" | "body" => if a.arg.is_some() { fail die("%(${a.name}) does not take arguments") },
         _ => {},
     }
 }
 
-priv fn named_wrong(name: str, given: str) -> bgit.Refusal {
-    for lead in ["lstrip=", "strip=", "rstrip="] { if given.starts_with(lead) { return die("Integer value expected refname:$given") } }
-    die("unrecognized %($name) argument: $given")
-}
-
-priv fn shape(given: str) -> bool {
+priv fn shape(given: str) -> bool fails { bgit.Refusal } {
     if given == "short" { return true }
-    for lead in ["lstrip=", "strip=", "rstrip="] { if given.starts_with(lead) { return number(given[lead.len()..given.len()]).is_some() } }
+    for lead in ["lstrip=", "strip=", "rstrip="] {
+        if !given.starts_with(lead) { continue }
+        if whole(given[lead.len()..given.len()]).is_none() { fail die("Integer value expected refname:${if lead == "strip=" { "l" } else { "" }}$given") }
+        return true
+    }
     false
 }
 
@@ -149,7 +208,7 @@ priv fn Atom.aligned(a: Atom) -> (u64, u8) fails { bgit.Refusal } {
     let side: u8 = 'l'
     for one in given.split(",") {
         let plain: str = if one.starts_with("position=") { one[9..one.len()].clone() } else if one.starts_with("width=") { one[6..one.len()].clone() } else { one.clone() }
-        if plain == "left" { side = 'l' } else if plain == "right" { side = 'r' } else if plain == "middle" { side = 'm' } else if number(plain) is .Some(n) && n >= 0 && !one.starts_with("position=") { wide = .Some(n.to_u64()) } else if one.starts_with("position=") { fail die("unrecognized position:$plain") } else if one.starts_with("width=") { fail die("unrecognized width:$plain") } else { fail die("unrecognized %(align) argument: $one") }
+        if plain == "left" { side = 'l' } else if plain == "right" { side = 'r' } else if plain == "middle" { side = 'm' } else if natural(plain) is .Some(n) && !one.starts_with("position=") { wide = .Some(n) } else if one.starts_with("position=") { fail die("unrecognized position:$plain") } else if one.starts_with("width=") { fail die("unrecognized width:$plain") } else { fail die("unrecognized %(align) argument: $one") }
     }
     let .Some(w) = wide else { fail die("positive width expected with the %(align) atom") }
     (w, side)
@@ -186,7 +245,9 @@ pub fn compile(format: str) -> Vec<Piece> fails { bgit.Refusal } {
                 plain = []
             }
             let inner: str = format[i + 2..end].clone()
-            out.push(Piece { plain: [], atom: .Some(atom(inner)?) })
+            let one = atom(inner)?
+            if one.name == "rest" { fail die("this command reject atom %(${one.text})") }
+            out.push(Piece { plain: [], atom: .Some(one) })
             i = end + 1
             continue
         }
@@ -207,7 +268,7 @@ pub fn weight(list: [Atom]) -> (u8, u8) {
     let end: u8 = 0
     for a in list {
         let need: u8 = match a.name {
-            "objecttype" | "objectsize" | "deltabase" => if a.name == "objecttype" { 1 } else { 2 },
+            "objecttype" | "objectsize" | "deltabase" | "describe" => if a.name == "objecttype" || a.name == "describe" { 1 } else { 2 },
             "refname" | "objectname" | "upstream" | "push" | "symref" | "HEAD" | "color" | "worktreepath" | "align" | "end" | "if" | "then" | "else" => 0,
             _ => 3,
         }
@@ -352,7 +413,7 @@ pub fn shaped(mut f: bgit.view.revs.Finder, name: str, given: str, strict: bool)
     if given == "short" { return bgit.view.parse.short_name(mut f, name, strict)? }
     for lead in ["lstrip=", "strip=", "rstrip="] {
         if !given.starts_with(lead) { continue }
-        let n = number(given[lead.len()..given.len()]) ?? 0
+        let n = whole(given[lead.len()..given.len()]) ?? 0
         let parts = name.split("/")
         let many = parts.len().to_i64()
         let drop = if n < 0 { std.num.max(many + n, 0) } else { n }
@@ -363,40 +424,27 @@ pub fn shaped(mut f: bgit.view.revs.Finder, name: str, given: str, strict: bool)
     name.clone()
 }
 
-pub fn apart(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, x: bgit.Id, y: bgit.Id) -> (u64, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
-    if x == y { return (0, 0) }
-    let out: Vec<u64> = []
-    for pair in [(x, y), (y, x)] {
-        let h = bgit.history.History.new()
-        h.shallow(v, f.home.repo.common_dir)?
-        let c = bgit.choose.Choice.new()
-        c.tip(.Some(pair.0))
-        c.hide(.Some(pair.1))
-        let s = bgit.choose.Stream.open(c, mut h, v, mut f.r)?
-        let n: u64 = 0
-        while s.next(c, mut h, v, mut f.r)?.is_some() { n += 1 }
-        out.push(n)
-    }
-    (out[0], out[1])
-}
+priv fn Setting.least(s: Setting, given: str) -> u64 { if given == "short" { s.short } else { std.num.clamp(natural(given[6..given.len()]) ?? 7, 4, 40) } }
 
 priv fn Setting.follow(mut s: Setting, v: bgit.vault.Vault, a: Atom, w: Row) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     if !w.tip.name.starts_with("refs/heads/") { return "" }
     let branch: str = w.tip.name[11..w.tip.name.len()].clone()
     let t = if a.name == "push" { s.find.push(branch)? } else { s.find.upstream(branch)? }
     let given = a.arg ?? ""
-    let ways = given.split(",")
-    if ways.any({ one => one == "remotename" }) { return if a.name == "push" { if s.find.remote_for(branch, true) == "origin" && s.find.set("remote.origin", "url").is_none() && s.find.set("branch.$branch", "remote").is_none() { "" } else { s.find.remote_for(branch, true) } } else { t.remote } }
-    if ways.any({ one => one == "remoteref" }) { return t.merge }
+    let way = ""
+    let bare = false
+    for one in given.split(",") { if one == "nobracket" { bare = true } else { way = one.clone() } }
+    let known = a.name == "push" || (!t.remote.is_empty() && !t.merge.is_empty())
+    if way == "remotename" { return if a.name == "push" { s.find.told(branch) } else if known { t.remote } else { "" } }
+    if way == "remoteref" { return if known { t.merge } else { "" } }
     let .Ok(name) = t.name else { return "" }
-    if ways.any({ one => one == "track" || one == "trackshort" }) {
-        let short = ways.any({ one => one == "trackshort" })
-        let bare = ways.any({ one => one == "nobracket" })
+    if way == "track" || way == "trackshort" {
+        let short = way == "trackshort"
         let far = s.find.store.id(name)?
         let words = ""
         if far is .Some(id) {
             let (.Some((x, _)), .Some((y, _))) = (s.find.kin(v, w.tip.id)?, s.find.kin(v, id)?) else { return "" }
-            let (ahead, behind) = apart(mut s.find, v, x, y)?
+            let (ahead, behind) = bgit.choose.apart(mut s.h, v, mut s.find.r, x, y)?
             if short { return if ahead > 0 && behind > 0 { "<>" } else if ahead > 0 { ">" } else if behind > 0 { "<" } else { "=" } }
             words = if ahead > 0 && behind > 0 { "ahead $ahead, behind $behind" } else if ahead > 0 { "ahead $ahead" } else if behind > 0 { "behind $behind" } else { "" }
         } else {
@@ -405,9 +453,7 @@ priv fn Setting.follow(mut s: Setting, v: bgit.vault.Vault, a: Atom, w: Row) -> 
         }
         return if words.is_empty() || bare { words } else { "[$words]" }
     }
-    let how = ""
-    for one in ways { if shape(one) { how = one.clone() } }
-    shaped(mut s.find, name, how, s.strict)?
+    shaped(mut s.find, name, way, s.strict)?
 }
 
 priv fn Setting.person(mut s: Setting, v: bgit.vault.Vault, mut out: Vec<u8>, a: Atom, data: [u8], from: u64, to: u64, what: str) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
@@ -437,8 +483,12 @@ priv fn Setting.person(mut s: Setting, v: bgit.vault.Vault, mut out: Vec<u8>, a:
         },
         _ => {
             if !p.dated && data[p.mail.b..to].any({ c => c >= '0' && c <= '9' }) { fail bgit.view.home.no("a commit or tag holds a date no Git writes") }
+            let how = bgit.when.Mode.of(.Default)
+            if a.arg.is_some() {
+                let .Some(one) = bgit.when.mode_of(given, false) else { fail if given.starts_with("format:") || given.starts_with("format-local:") { bgit.Refusal { code: "usage", message: "bgit does not know the date style '$given'; use git for this one" } } else { die(if given.starts_with("format") { "date format missing colon separator: $given" } else { "unknown date format $given" }) } }
+                how = one
+            }
             if !p.dated || p.late { return }
-            let how = if given.is_empty() { bgit.when.Mode.of(.Default) } else { bgit.when.mode_of(given, false) ?? bgit.when.Mode.of(.Default) }
             if how.local && s.here.zones.len() == 0 { fail bgit.Refusal { code: "failed", message: "the time zone was not read" } }
             bgit.when.shown(mut out, p.when, how, s.here)
         },
@@ -454,26 +504,26 @@ pub fn Setting.value(mut s: Setting, v: bgit.vault.Vault, a: Atom, w: Row) -> Ve
             if a.deep { out.push_str("^{}") }
             return out
         },
-        "symref" => return std.bytes.of_str(shaped(mut s.find, w.tip.link, given, s.strict)?),
+        "symref" => {
+            out.push_str(shaped(mut s.find, w.tip.link, given, s.strict)?)
+            if a.deep { out.push_str("^{}") }
+            return out
+        },
         "HEAD" => return std.bytes.of_str(if w.tip.name == s.head { "*" } else { " " }),
         "color" => return std.bytes.of_str(if s.color { bgit.pretty.paint(given) ?? "" } else { "" }),
         "worktreepath" => {
             for one in s.places { if one.0 == w.tip.name { return std.bytes.of_str(one.1) } }
             return out
         },
+        "push" if a.deep => fail die("missing object ${w.tip.id.hex()} for ${w.tip.name}"),
         "upstream" | "push" => return std.bytes.of_str(s.follow(v, a, w)?),
         "objectname" => if !a.deep {
-            if given.is_empty() { w.tip.id.push_hex(mut out, 40) } else { w.tip.id.push_hex(mut out, v.digits(w.tip.id, if given == "short" { s.short } else { std.num.clamp(bgit.count(given[6..given.len()], 7), 4, 40) })) }
+            if given.is_empty() { w.tip.id.push_hex(mut out, 40) } else { w.tip.id.push_hex(mut out, v.digits(w.tip.id, s.least(given))) }
             return out
         },
         "ahead-behind" => {
-            let .Some(hit) = s.find.find(v, given, .Committish, false)? else { fail die("failed to find '$given'") }
-            let .Some((x, _)) = s.find.kin(v, w.tip.id)? else {
-                if s.find.deref(v, w.tip.id)? is .Some((id, kind)) { std.sys.Stdio.eprintln("error: object ${id.hex()} is a ${bgit.view.revs.kind_name(kind)}, not a commit") }
-                return out
-            }
-            let .Some((y, _)) = s.find.kin(v, hit.id)? else { return out }
-            let (ahead, behind) = apart(mut s.find, v, x, y)?
+            let .Some(gaps) = s.gaps.get_view(given) else { return out }
+            let .Some((ahead, behind)) = gaps.get_cloned(w.tip.id) else { return out }
             return std.bytes.of_str("$ahead $behind")
         },
         _ => {},
@@ -487,21 +537,36 @@ pub fn Setting.value(mut s: Setting, v: bgit.vault.Vault, a: Atom, w: Row) -> Ve
         "objecttype" => out.push_str(bgit.view.revs.kind_name(b.kind)),
         "objectsize" => if given == "disk" { out.push_u64(s.seats.disk(v, b.id)) } else { out.push_u64(b.size) },
         "deltabase" => s.seats.base(v, b.id).push_hex(mut out, 40),
-        "objectname" => b.id.push_hex(mut out, if given.is_empty() { 40 } else { v.digits(b.id, if given == "short" { s.short } else { std.num.clamp(bgit.count(given[6..given.len()], 7), 4, 40) }) }),
+        "objectname" => b.id.push_hex(mut out, if given.is_empty() { 40 } else { v.digits(b.id, s.least(given)) }),
+        "describe" => {
+            let .Some((id, _)) = s.find.kin(v, b.id)? else { return out }
+            let how = telling(given)?
+            if !s.books.contains(given) { s.books.insert(given.clone(), bgit.view.describe.Book.open(mut s.find, v, how.only, how.never, false, true)?) }
+            let .Some(book) = s.books.remove(given) else { return out }
+            let digits: Option<u64> = if how.digits == .Some(0) { .Some(bgit.config.abbrev(s.find.home.text)?) } else { how.digits }
+            if book.word(mut s.find, v, id, how.tags, digits)? is .Some(said) { out.push_str(said) }
+            s.books.insert(given.clone(), move book)
+        },
+        "signature" => if b.kind == bgit.vault.COMMIT {
+            if line_of(data, "gpgsig").is_some() { fail bgit.view.home.no("a commit is signed, which bgit does not check") }
+            out.push_str(if given == "grade" { "N" } else if given == "trustlevel" { "undefined" } else { "" })
+        },
         "raw" => if given == "size" { out.push_u64(b.size) } else { out.push_bytes(data) },
         "tree" | "parent" | "numparent" => if b.kind == bgit.vault.COMMIT {
             let kin: Vec<bgit.Id> = []
             let f = bgit.history.facts(data, mut kin)?
+            if a.name != "tree" { kin = bgit.names.above(s.find.home.repo, v, mut s.find.r, b.id)? }
             if a.name == "numparent" { out.push_u64(kin.len()) } else {
                 let list: Vec<bgit.Id> = if a.name == "tree" { [f.tree] } else { kin }
                 for i in 0..list.len() {
                     if i > 0 { out.push(' ') }
-                    list[i].push_hex(mut out, if given.is_empty() { 40 } else { v.digits(list[i], if given == "short" { s.short } else { std.num.clamp(bgit.count(given[6..given.len()], 7), 4, 40) }) })
+                    list[i].push_hex(mut out, if given.is_empty() { 40 } else { v.digits(list[i], s.least(given)) })
                 }
             }
         },
         "object" | "type" | "tag" => if b.kind == bgit.vault.TAG && line_of(data, a.name) is .Some((x, y)) { out.push_bytes(data[x..y]) },
         "contents" | "subject" | "body" | "trailers" => {
+            if a.bare { return out }
             if b.kind != bgit.vault.TAG && b.kind != bgit.vault.COMMIT { return out }
             let t = texts(data, b.kind)
             if a.name == "trailers" || given == "trailers" || given.starts_with("trailers:") {
@@ -513,13 +578,13 @@ pub fn Setting.value(mut s: Setting, v: bgit.vault.Vault, a: Atom, w: Row) -> Ve
                 let line = flat(data[t.subject..t.subject_end])
                 out.push_bytes(if given.ends_with("sanitize") { clean(line) } else { line })
             } else if given == "body" { out.push_bytes(data[t.body..std.num.max(t.seal, t.body)]) } else if given == "size" { out.push_u64(data.len() - t.subject) } else if given == "signature" { out.push_bytes(data[t.seal..data.len()]) } else if given.starts_with("lines=") {
-                let n = number(given[6..given.len()]) ?? 0
-                first_lines(mut out, data, t.subject, t.seal, if n < 0 { std.u64.MAX } else { n.to_u64() })
+                let n = natural(given[6..given.len()]) ?? 0
+                first_lines(mut out, data, t.subject, t.seal, if n > 2_147_483_647 { 0 } else { n })
             } else { out.push_bytes(data[t.subject..data.len()]) }
         },
         _ => {
             for who in ["author", "committer", "tagger", "creator"] {
-                if !a.name.starts_with(who) { continue }
+                if !a.name.starts_with(who) || a.bare { continue }
                 let what: str = a.name[who.len()..a.name.len()].clone()
                 let field = if who == "creator" { if b.kind == bgit.vault.TAG { "tagger" } else { "committer" } } else { who.clone() }
                 if (field == "tagger") != (b.kind == bgit.vault.TAG) || (b.kind != bgit.vault.TAG && b.kind != bgit.vault.COMMIT) { return out }

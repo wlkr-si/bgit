@@ -184,6 +184,143 @@ pub fn limited(
     found
 }
 
+pub fn apart(mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mine: bgit.Id, theirs: bgit.Id) -> (u64, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if mine == theirs { return (0, 0) }
+    let paint = Paint.new()
+    let read: Vec<u32> = []
+    let starts: Vec<Start> = []
+    for b in bases(mut h, v, mut r, mine, theirs, mut read)? { starts.push(Start { id: b, how: HIDE }) }
+    for n in read { paint.add(n, READ) }
+    starts.push(Start { id: mine, how: TIP })
+    starts.push(Start { id: theirs, how: TIP })
+    paint.add(h.number(v, mine), LEFT)
+    let same = bgit.same.Same.new([], false)
+    let all = limited(mut h, v, mut r, starts, false, .None, mut same, mut paint)?
+    let left: u64 = 0
+    for n in all { if (paint.get(n) & LEFT) != 0 { left += 1 } }
+    (left, all.len() - left)
+}
+
+pub struct Levels {
+    pub h: bgit.history.History
+    deep: Vec<u32> = []
+}
+
+priv fn Levels.age(l: Levels, v: bgit.vault.Vault, n: u32) -> i64 {
+    if l.h.levelled(v) {
+        let age = l.h.age(v, n)
+        if age != std.i64.MAX { return age }
+    }
+    if n.to_u64() < l.deep.len() { l.deep[n.to_u64()].to_i64() } else { 0 }
+}
+
+priv fn Levels.sound(mut l: Levels, v: bgit.vault.Vault, mut r: bgit.vault.Reader, from: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    l.h.load(v, mut r, from)?
+    if l.h.levelled(v) && l.h.age(v, from) != std.i64.MAX { return }
+    let base: u32 = 0
+    if l.h.levelled(v) { base = 4_000_000_000 }
+    let line: Vec<(u32, u64)> = [(from, 0)]
+    while line.len() > 0 {
+        let (n, k) = line[line.len() - 1]
+        let i = n.to_u64()
+        while l.deep.len() <= i { l.deep.push(0) }
+        if l.deep[i] > 0 {
+            line.truncate(line.len() - 1)
+            continue
+        }
+        if k == 0 { l.h.load(v, mut r, n)? }
+        if k == l.h.parents(n) {
+            let top = base
+            for p in 0..k { top = std.num.max(top, l.deep[l.h.parent(n, p).to_u64()]) }
+            l.deep[i] = top + 1
+            line.truncate(line.len() - 1)
+            continue
+        }
+        let at = line.len() - 1
+        line[at] = (n, k + 1)
+        let q = l.h.parent(n, k)
+        while l.deep.len() <= q.to_u64() { l.deep.push(0) }
+        if l.deep[q.to_u64()] > 0 { continue }
+        l.h.load(v, mut r, q)?
+        if l.h.levelled(v) && l.h.age(v, q) != std.i64.MAX { l.deep[q.to_u64()] = base } else { line.push((q, 0)) }
+    }
+}
+
+priv struct Marks {
+    wide: u64
+    pool: Vec<u64> = []
+    free: Vec<u64> = []
+    seat: Vec<u64> = []
+}
+
+priv fn Marks.of(mut m: Marks, n: u32) -> (u64, bool) {
+    let i = n.to_u64()
+    while m.seat.len() <= i { m.seat.push(0) }
+    if m.seat[i] > 0 { return (m.seat[i] - 1, false) }
+    let at = m.free.try_pop() ?? m.pool.len()
+    if at == m.pool.len() { for _ in 0..m.wide { m.pool.push(0) } } else { for k in at..at + m.wide { m.pool[k] = 0 } }
+    m.seat[i] = at + 1
+    (at, true)
+}
+
+priv fn Marks.full(m: Marks, at: u64, every: [u64]) -> bool {
+    for k in 0..m.wide { if m.pool[at + k] != every[k] { return false } }
+    true
+}
+
+pub fn Levels.apart(mut l: Levels, v: bgit.vault.Vault, mut r: bgit.vault.Reader, tips: [bgit.Id], base: bgit.Id) -> Vec<(u64, u64)> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let many = tips.len() + 1
+    let m = Marks { wide: (many + 63) / 64 }
+    let every: Vec<u64> = []
+    for k in 0..m.wide { every.push(if k + 1 < m.wide || many % 64 == 0 { std.u64.MAX } else { (1u64 << (many % 64).to_u32()) - 1 }) }
+    let starts: Vec<u32> = []
+    for i in 0..many {
+        let n = l.h.number(v, if i == 0 { base } else { tips[i - 1] })
+        l.sound(v, mut r, n)?
+        starts.push(n)
+    }
+    let w = bgit.history.Walk.new()
+    for i in 0..many {
+        let (at, new) = m.of(starts[i])
+        m.pool[at + i / 64] = m.pool[at + i / 64] | (1u64 << (i % 64).to_u32())
+        if new { w.push_at(l.h.time(starts[i]), starts[i], l.age(v, starts[i])) }
+    }
+    let fresh: u64 = 0
+    for n in w.queued() { if !m.full(m.of(n).0, every) { fresh += 1 } }
+    let out: Vec<(u64, u64)> = []
+    for _ in tips { out.push((0, 0)) }
+    while fresh > 0 {
+        let .Some(n) = w.pop() else { break }
+        let (from, _) = m.of(n)
+        let whole = m.full(from, every)
+        if !whole {
+            fresh -= 1
+            let behind = (m.pool[from] & 1) != 0
+            for k in 0..m.wide {
+                let bits = if behind { every[k] & (m.pool[from + k] ^ std.u64.MAX) } else { m.pool[from + k] }
+                while bits != 0 {
+                    let i = k * 64 + bits.trailing_zeros() - 1
+                    if behind { out[i] = (out[i].0, out[i].1 + 1) } else { out[i] = (out[i].0 + 1, out[i].1) }
+                    bits = bits & (bits - 1)
+                }
+            }
+        }
+        for k in 0..l.h.parents(n) {
+            let q = l.h.parent(n, k)
+            l.h.load(v, mut r, q)?
+            let (at, new) = m.of(q)
+            let was = !new && m.full(at, every)
+            for j in 0..m.wide { m.pool[at + j] = m.pool[at + j] | m.pool[from + j] }
+            let now = m.full(at, every)
+            if new { w.push_at(l.h.time(q), q, l.age(v, q)) }
+            if new && !now { fresh += 1 } else if !new && now && !was { fresh -= 1 }
+        }
+        m.free.push(from)
+        m.seat[n.to_u64()] = 0
+    }
+    out
+}
+
 pub fn bases(mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, x: bgit.Id, y: bgit.Id, mut read: Vec<u32>) -> Vec<bgit.Id> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
     if x == y { return [x] }
     let w = bgit.history.Walk.new()
