@@ -3,6 +3,7 @@ namespace bgit.reach
 pub struct Given {
     pub id: bgit.Id
     pub name: Vec<u8>
+    pub root: bool = false
 }
 
 pub struct Wants {
@@ -20,10 +21,11 @@ pub struct Found {
 
 priv struct Herd {
     ids: Vec<bgit.Id>
+    trees: Vec<bool>
     slots: Vec<u64>
 }
 
-priv fn Herd.new() -> Herd { Herd { ids: [], slots: std.Vec.filled(1024, 0) } }
+priv fn Herd.new() -> Herd { Herd { ids: [], trees: [], slots: std.Vec.filled(1024, 0) } }
 
 priv fn Herd.seat(h: Herd, id: bgit.Id) -> (u64, u64) {
     let key = id.a
@@ -33,18 +35,24 @@ priv fn Herd.seat(h: Herd, id: bgit.Id) -> (u64, u64) {
     while true {
         let one = h.slots[at]
         if one == 0 { return (at, mark) }
-        if (one >> 32) == (mark >> 32) && h.ids[(one & 0xFFFF_FFFF) - 1] == id { return (std.u64.MAX, mark) }
+        if (one >> 32) == (mark >> 32) && h.ids[(one & 0xFFFF_FFFF) - 1] == id { return (std.u64.MAX, (one & 0xFFFF_FFFF) - 1) }
         at = (at + 1) & mask
     }
     (0, 0)
 }
 
-priv fn Herd.has(h: Herd, id: bgit.Id) -> bool { h.seat(id).0 == std.u64.MAX }
+priv fn Herd.has(h: Herd, id: bgit.Id, tree: bool) -> bool fails { bgit.Refusal } {
+    let (at, i) = h.seat(id)
+    if at != std.u64.MAX { return false }
+    if h.trees[i] != tree { fail bgit.Refusal { code: "unread", message: "the saved piece ${id.hex()} is not a ${if tree { "tree" } else { "blob" }}, though a folder or a version says it is" } }
+    true
+}
 
-priv fn Herd.add(mut h: Herd, id: bgit.Id) -> bool {
+priv fn Herd.add(mut h: Herd, id: bgit.Id, tree: bool) -> bool {
     let (at, mark) = h.seat(id)
     if at == std.u64.MAX { return false }
     h.ids.push(id)
+    h.trees.push(tree)
     h.slots[at] = mark | h.ids.len()
     if h.ids.len() * 2 > h.slots.len() {
         let mask = h.slots.len() * 4 - 1
@@ -62,6 +70,7 @@ priv fn Herd.add(mut h: Herd, id: bgit.Id) -> bool {
 
 priv struct Batch {
     ids: Vec<bgit.Id> = []
+    trees: Vec<bool> = []
     ends: Vec<u64> = []
     names: Vec<u8> = []
     sizes: Vec<u64> = []
@@ -155,8 +164,9 @@ pub fn weigh(v: bgit.vault.Vault, ids: Vec<bgit.Id>) -> u64 needs { std.sys.Fs, 
     all
 }
 
-priv fn Hand.emit(mut m: Hand, v: bgit.vault.Vault, w: Wants, id: bgit.Id, lost: bool, mut out: Batch) needs { std.sys.Fs } fails { bgit.Refusal } {
+priv fn Hand.emit(mut m: Hand, v: bgit.vault.Vault, w: Wants, id: bgit.Id, tree: bool, lost: bool, mut out: Batch) needs { std.sys.Fs } fails { bgit.Refusal } {
     out.ids.push(id)
+    out.trees.push(tree)
     out.lost.push(lost)
     if w.scale is .Some(s) { out.sizes.push(if lost { 0 } else { size_of(v, s, id)? }) } else if w.named && !w.quiet {
         out.names.push_bytes(m.path)
@@ -167,14 +177,15 @@ priv fn Hand.emit(mut m: Hand, v: bgit.vault.Vault, w: Wants, id: bgit.Id, lost:
 priv fn missing(id: bgit.Id, kind: str) -> bgit.Refusal { bgit.Refusal { code: "missing", message: "the $kind ${id.hex()} is not here, though something saved needs it; git fsck names what is gone" } }
 
 priv fn Hand.visit(mut m: Hand, v: bgit.vault.Vault, seen: Herd, w: Wants, id: bgit.Id, mut out: Batch, depth: u64) needs { std.sys.Fs } fails { bgit.Refusal } {
-    if seen.has(id) || !m.mine.add(id) { return }
+    if seen.has(id, true)? || m.mine.has(id, true)? { return }
+    let _ = m.mine.add(id, true)
     if depth > 2000 { fail bgit.compare.too_deep() }
     if v.lacks(id)? {
         if !w.lenient { fail missing(id, "folder") }
-        m.emit(v, w, id, true, mut out)?
+        m.emit(v, w, id, true, true, mut out)?
         return
     }
-    m.emit(v, w, id, false, mut out)?
+    m.emit(v, w, id, true, false, mut out)?
     m.r.expect(v, id, bgit.vault.TREE)?
     let data = std.mem.replace(mut m.r.data, [])
     let key = m.path.clone()
@@ -222,10 +233,11 @@ priv fn Hand.visit(mut m: Hand, v: bgit.vault.Vault, seen: Herd, w: Wants, id: b
         let keep = m.path.len()
         if keep > 0 { m.path.push('/') }
         m.path.push_bytes(data[row.name..row.end])
-        if bgit.compare.is_tree(row.mode) { m.visit(v, seen, w, child, mut out, depth + 1)? } else if !seen.has(child) && m.mine.add(child) {
+        if bgit.compare.is_tree(row.mode) { m.visit(v, seen, w, child, mut out, depth + 1)? } else if !seen.has(child, false)? && !m.mine.has(child, false)? {
+            let _ = m.mine.add(child, false)
             let there = !v.lacks(child)?
             if !there && !w.lenient { fail missing(child, "file") }
-            m.emit(v, w, child, !there, mut out)?
+            m.emit(v, w, child, false, !there, mut out)?
         }
         m.path.truncate(keep)
     }
@@ -235,15 +247,19 @@ priv fn Hand.visit(mut m: Hand, v: bgit.vault.Vault, seen: Herd, w: Wants, id: b
 priv fn Hand.start(mut m: Hand, v: bgit.vault.Vault, seen: Herd, w: Wants, one: Given, mut out: Batch) needs { std.sys.Fs } fails { bgit.Refusal } {
     m.path.clear()
     m.path.push_bytes(one.name)
+    if one.root { return m.visit(v, seen, w, one.id, mut out, 0)? }
     if v.lacks(one.id)? {
-        if seen.has(one.id) || !m.mine.add(one.id) { return }
+        if seen.has(one.id, true)? || !m.mine.add(one.id, true) { return }
         if !w.lenient { fail missing(one.id, "folder") }
-        m.emit(v, w, one.id, true, mut out)?
+        m.emit(v, w, one.id, true, true, mut out)?
         return
     }
     if m.r.load(v, one.id)? == bgit.vault.TREE {
         m.visit(v, seen, w, one.id, mut out, 0)?
-    } else if !seen.has(one.id) && m.mine.add(one.id) { m.emit(v, w, one.id, false, mut out)? }
+    } else if !seen.has(one.id, false)? && !m.mine.has(one.id, false)? {
+        let _ = m.mine.add(one.id, false)
+        m.emit(v, w, one.id, false, false, mut out)?
+    }
 }
 
 priv fn round(v: bgit.vault.Vault, seen: Herd, w: Wants, list: [Given]) -> Vec<Batch> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
@@ -293,7 +309,7 @@ pub fn walk(v: bgit.vault.Vault, list: Vec<Given>, hidden: Vec<Given>, mut w: Wa
     let still = Wants { named: false, quiet: true, lenient: true }
     while at < hidden.len() {
         let end = std.num.min(at + many, hidden.len())
-        for batch in round(v, seen, still, hidden[at..end])? { for id in batch.ids { let _ = seen.add(id) } }
+        for batch in round(v, seen, still, hidden[at..end])? { for i in 0..batch.ids.len() { let _ = seen.add(batch.ids[i], batch.trees[i]) } }
         at = end
         many = std.num.min(many * 32, 32_768)
     }
@@ -305,7 +321,8 @@ pub fn walk(v: bgit.vault.Vault, list: Vec<Given>, hidden: Vec<Given>, mut w: Wa
         for batch in round(v, seen, w, list[at..end])? {
             for i in 0..batch.ids.len() {
                 let id = batch.ids[i]
-                if !seen.add(id) { continue }
+                if seen.has(id, batch.trees[i])? { continue }
+                let _ = seen.add(id, batch.trees[i])
                 if batch.lost[i] {
                     found.absent.push(id)
                     continue
