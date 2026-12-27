@@ -326,10 +326,8 @@ seed; mkdir d; echo "* text=auto" > d/.gitattributes; printf "a\n" > d/t; git ad
 === check ident state
 seed; echo "t ident" > .gitattributes; echo "\$Id\$" > t; git add .; git commit -qm x; rm t; git checkout -q t; touch t; $G diff; $G blame t | sed "s/Yet [0-9-]* [0-9:]*/Yet/; s/^\([0-9a-f]\{7\}\)[0-9a-f]* /\1 /"
 
-=== refuse unmerged
-seed; git switch -qc o; echo o>f; git commit -qam o; git switch -q main; echo m>f; git commit -qam m; git merge o
---- then
-$G diff
+=== check unmerged state
+seed; echo g>g; git add g; git commit -qm g; git switch -qc o; echo o>f; git rm -q g; git commit -qam o; git switch -q main; echo m>f; echo h>g; git commit -qam m; git merge o; for one in "" --stat --raw --name-status --check --color -w -U1 --ours --theirs --base -0 --cc -c --cached HEAD "--cached --raw" "HEAD --stat"; do $G diff $one; echo $?; done; rm f; $G diff; $G diff-files; $G diff-files -p; $G diff-index HEAD; $G diff-index --cached -p HEAD
 
 === check staged-crlf state
 seed; printf "a\nb\nc\n" > t; git add t; git commit -qm t; git config core.autocrlf true; rm t; git checkout -q t; printf "a\r\nQ\r\n" > t; git add t; $G diff; $G diff --cached; $G diff HEAD

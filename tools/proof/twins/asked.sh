@@ -105,7 +105,7 @@ done
 === refuse another-commands-options
 story; echo x >> README; git add README
 --- then
-$G log --cached && exit; $G show --staged && exit; $G diff --all && exit; $G diff -1 && exit; $G diff --no-decorate && exit; $G rev-list --quiet --count HEAD && exit; $G log --quiet --exit-code && exit; $G diff --cc HEAD && exit; $G log --count && exit; $G log -m && exit; exit 2
+$G log --cached && exit; $G show --staged && exit; $G diff --all && exit; $G diff --cached -1 && exit; $G diff --no-decorate && exit; $G rev-list --quiet --count HEAD && exit; $G log --quiet --exit-code && exit; $G diff --cc HEAD && exit; $G log --count && exit; $G log -m && exit; exit 2
 
 === check quiet-and-last-of-two
 story; echo x >> README; git add README

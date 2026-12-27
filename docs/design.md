@@ -113,6 +113,7 @@ A driver that runs a program is refused, and so is `-X subtree` without a folder
 - **Nothing that is saved nowhere is overwritten.** Git loses files here in a few cases: `stash` where a folder stands in place of a tracked file, also with `-k`, and `stash pop --index` for edits outside a sparse checkout. bgit refuses these. Without `--index` it writes such edits into the folder, as Git does.
 - **A group of fixups ends with its last line,** whether that line made a commit or was dropped because it changed nothing. What was remembered about the group is told to the `post-rewrite` hook and forgotten there, so it cannot reach the next one.
 - **The folder you stand in stays,** also when `stash -u` empties it.
+- **A conflict is read in one place.** `rift` in `view/diff` goes through the versions the index holds of a file in conflict and gives either both sides for `combine` or a change marked `clash`, which every output knows as unmerged. `diff`, `diff-files` and `diff-index` ask it.
 - **A conflict that is settled is still known.** The index keeps the three versions of a file after `add`, and `rerere forget` works from those.
 - **Many picks are one step on the disk where they can be.** `forge` works out a row of commits in memory and lands them together. It stops before the first one that needs a person or a hook.
 
