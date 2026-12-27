@@ -1,0 +1,151 @@
+namespace bgit.view.plain
+
+pub fn nowhere() -> git.Repo { git.Repo { root: "", git_dir: "", common_dir: "", prefix: "" } }
+
+priv fn lost(message: str) -> bgit.Refusal { bgit.Refusal { code: "not-found", message: message.clone() } }
+
+priv fn unable(message: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: message.clone() } }
+
+priv fn seen(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { bgit.Refusal } {
+    try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { kind, .. } => fail lost("'$path' cannot be read: ${kind.message()}") }
+}
+
+priv fn mode_of(path: str, st: std.sys.Stat) -> u32 fails { bgit.Refusal } {
+    match st.kind {
+        .File => if (st.mode & 0o100) != 0 { 0o100755 } else { 0o100644 },
+        .Symlink => 0o120000,
+        .Dir => 0o040000,
+        _ => fail unable("$path is not a file, a link or a folder; use git diff"),
+    }
+}
+
+priv fn under(dir: str, name: str) -> str { if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" } }
+
+priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    let out: Vec<str> = []
+    let list = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { kind, .. } => fail lost("'$dir' cannot be read: ${kind.message()}") }
+    for one in list { out.push(one.name.clone()) }
+    out.sort_by { x, y => std.bytes.cmp(x, y) }
+    out
+}
+
+priv fn pair(old: str, old_mode: u32, new: str, new_mode: u32) -> bgit.compare.Change {
+    let (one, two) = (if old_mode == 0 { new.clone() } else { old.clone() }, if new_mode == 0 { old.clone() } else { new.clone() })
+    bgit.compare.Change { path: std.bytes.of_str(two), old_path: std.bytes.of_str(one), old_mode, new_mode, old: bgit.NONE, new: bgit.NONE, score: 0, renamed: false, parted: true }
+}
+
+priv fn alone(path: str, mode: u32, old: bool, mut out: Vec<bgit.compare.Change>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if mode != 0o040000 {
+        out.push(if old { pair(path, mode, "", 0) } else { pair("", 0, path, mode) })
+        return
+    }
+    for name in names(path)? {
+        let next = under(path, name)
+        alone(next, mode_of(next, seen(next)?)?, old, mut out)?
+    }
+}
+
+priv fn alike(old: str, new: str, link: bool) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    let x: Vec<u8> = []
+    let y: Vec<u8> = []
+    bgit.disk.read(mut x, old, link)?
+    bgit.disk.read(mut y, new, link)?
+    x.view_of().eq(y)
+}
+
+priv fn both(old: str, old_mode: u32, new: str, new_mode: u32, mut out: Vec<bgit.compare.Change>) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if old_mode != 0o040000 && new_mode != 0o040000 {
+        if old_mode != new_mode || !alike(old, new, old_mode == 0o120000)? { out.push(pair(old, old_mode, new, new_mode)) }
+        return
+    }
+    if old_mode != new_mode { fail unable("$old and $new are a file and a folder of the same name, which bgit diff --no-index does not put together; use git diff") }
+    let left = names(old)?
+    let right = names(new)?
+    let (i, j) = (0u64, 0u64)
+    while i < left.len() || j < right.len() {
+        let order: std.Ordering = if i == left.len() { .Greater } else if j == right.len() { .Less } else { std.bytes.cmp(left[i], right[j]) }
+        let one = if order is .Greater { "" } else { under(old, left[i]) }
+        let two = if order is .Less { "" } else { under(new, right[j]) }
+        match order {
+            .Less => alone(one, mode_of(one, seen(one)?)?, true, mut out)?,
+            .Greater => alone(two, mode_of(two, seen(two)?)?, false, mut out)?,
+            .Equal => both(one, mode_of(one, seen(one)?)?, two, mode_of(two, seen(two)?)?, mut out)?,
+        }
+        if !(order is .Greater) { i += 1 }
+        if !(order is .Less) { j += 1 }
+    }
+}
+
+priv fn last(path: str) -> str {
+    let d: [u8] = path
+    let end = d.len()
+    while end > 1 && d[end - 1] == '/' { end -= 1 }
+    let from = end
+    while from > 0 && d[from - 1] != '/' { from -= 1 }
+    path[from..end].clone()
+}
+
+priv fn mode_at(path: str) -> u32 needs { std.sys.Fs } fails { bgit.Refusal } {
+    if path == "-" { fail unable("bgit diff --no-index does not read standard input; use git diff") }
+    if path == "/dev/null" { return 0 }
+    let mode = mode_of(path, seen(path)?)?
+    if mode == 0o120000 {
+        let to: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        if to is .Some(st) { if st.kind is .Dir { fail unable("$path is a link to a folder, which bgit diff --no-index does not follow; use git diff") } }
+    }
+    mode
+}
+
+pub fn run(at: bgit.view.look.Where, said: bgit.view.words.Read, tty: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    let q = bgit.view.look.read_args("diff", said, tty, bgit.settings.Settings { pretty: "", ..at.set.clone() })?
+    let given: Vec<str> = []
+    for one in q.revs { given.push(one.clone()) }
+    for one in q.paths { given.push(one.clone()) }
+    if given.len() != 2 { fail bgit.Refusal { code: "usage", message: "bgit diff --no-index takes two files or two folders" } }
+    if q.cached || q.show.strip != "" { fail bgit.Refusal { code: "usage", message: "bgit diff --no-index does not take --cached or --relative; use git for this one" } }
+    if (q.show.patch || !q.show.any()) && !said.has("--no-ext-diff") && (std.sys.Env.var("GIT_EXTERNAL_DIFF").is_some() || bgit.config.get(at.set.text, "diff", "external").is_some()) { fail unable("another program is set to show differences, which bgit does not run; add --no-ext-diff, or use git diff") }
+    let habits = bgit.attrs.habits(at.repo)
+    if habits.autocrlf != 0 || habits.crlf { fail unable("a setting turns line endings around, which bgit diff --no-index does not follow; use git diff") }
+    for name in ["$/.gitattributes", habits.below.clone(), habits.above.clone(), habits.system.clone()] {
+        let path = if name.starts_with("$") { "${at.repo.root}${name[1..name.len()]}" } else { name.clone() }
+        if path.starts_with("/.gitattributes") || path.is_empty() || !path.starts_with("/") { continue }
+        if bgit.disk.there(path)? { fail unable("$path may say how these files are compared, which bgit diff --no-index does not follow; use git diff") }
+    }
+    q.placed(at)?
+    q.show.sought = true
+    if !q.show.any() { q.show.patch = true }
+    if q.quiet { q.show.renames = false }
+    if q.show.width == 0 { q.show.width = at.wide }
+    let v = if at.repo.git_dir.is_empty() { bgit.vault.open_own("/dev/null/none")? } else { bgit.vault.open(at.repo.objects_dir())? }
+    defer bgit.vault.close(move v)
+    q.show.digits = if q.counted { q.look.digits } else { v.short() }
+    let (old, new) = (given[0].clone(), given[1].clone())
+    let (old_mode, new_mode) = (mode_at(old)?, mode_at(new)?)
+    if (old_mode == 0 && new_mode == 0o040000) || (new_mode == 0 && old_mode == 0o040000) { fail lost("a folder cannot be compared with /dev/null") }
+    if old_mode == 0o040000 && new_mode != 0o040000 && new_mode != 0 {
+        old = under(old, last(new))
+        old_mode = mode_at(old)?
+    } else if new_mode == 0o040000 && old_mode != 0o040000 && old_mode != 0 {
+        new = under(new, last(old))
+        new_mode = mode_at(new)?
+    }
+    let list: Vec<bgit.compare.Change> = []
+    if old_mode == 0 && new_mode == 0 {
+    } else if old_mode == 0 {
+        alone(new, new_mode, false, mut list)?
+    } else if new_mode == 0 {
+        alone(old, old_mode, true, mut list)?
+    } else {
+        both(old, old_mode, new, new_mode, mut list)?
+    }
+    habits.config = at.set.text.clone()
+    let press = bgit.patch.Press.under([], "", habits)
+    press.refine(v, q.show, mut list)?
+    if !at.set.plain_prefix && !said.has("--default-prefix") && !said.has("--no-prefix") {
+        if !said.has("--src-prefix") { q.show.before = "1/" }
+        if !said.has("--dst-prefix") { q.show.after = "2/" }
+    }
+    let flawed = !q.quiet && !q.silent && bgit.view.diff.emit(v, q.show, list, "", habits, press.emptied)?
+    bgit.renames.told(press.short, press.lesser)?
+    (if list.len() > 0 { 1u8 } else { 0 }) + (if flawed { 2 } else { 0 })
+}

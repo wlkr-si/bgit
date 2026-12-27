@@ -1,0 +1,651 @@
+namespace bgit.weave
+
+pub struct Weave {
+    pub list: Vec<u32>
+    pub turned: Vec<u32> = []
+    pub paint: bgit.choose.Paint
+    first: bool
+    knit: bool
+    pulls: bool
+    narrow: bool
+    pub topo: Option<Topo>
+    kept: Map<u32, Vec<u32>>
+}
+
+priv const NOBODY: u32 = 4_294_967_295
+
+priv fn Weave.near(w: Weave, n: u32) -> bool {
+    let f = w.paint.get(n)
+    (f & bgit.choose.HIDDEN) == 0 || (f & bgit.choose.BOTTOM) != 0
+}
+
+priv fn Weave.up(w: Weave, h: bgit.history.History, s: bgit.same.Same, n: u32) -> Vec<u32> {
+    if w.kept.get_view(n) is .Some(own) { return own.to_owned() }
+    let out: Vec<u32> = []
+    for k in 0..h.parents(n) { if s.follows(n, k) { out.push(h.parent(n, k)) } }
+    out
+}
+
+priv fn Weave.led(w: Weave, h: bgit.history.History, s: bgit.same.Same, n: u32) -> Vec<u32> {
+    let up = w.up(h, s, n)
+    if w.narrow { up.truncate(1) }
+    up
+}
+
+priv fn Weave.sole(w: Weave, up: Vec<u32>) -> Option<u32> {
+    if up.len() == 0 { return .None }
+    if w.first || up.len() == 1 { return .Some(up[0]) }
+    let found: Option<u32> = .None
+    for q in up {
+        if !w.near(q) { continue }
+        if found.is_some() { return .None }
+        found = .Some(q)
+    }
+    found
+}
+
+priv fn Weave.pulled(w: Weave, h: bgit.history.History, s: bgit.same.Same, n: u32) -> bool {
+    w.pulls && h.parents(n) > 0 && !s.twin(n, h.parent(n, 0))
+}
+
+priv fn Weave.dull(w: Weave, s: bgit.same.Same, n: u32) -> bool {
+    if w.pulls && s.dull(n) && s.verdict_of(n) is .Some(k) && k > 0 { return false }
+    s.dull(n)
+}
+
+pub fn Weave.shows(w: Weave, h: bgit.history.History, s: bgit.same.Same, n: u32) -> bool {
+    if (w.paint.get(n) & (bgit.choose.HIDDEN | bgit.choose.GONE)) != 0 { return false }
+    if !w.dull(s, n) { return true }
+    if !w.knit { return false }
+    if w.pulled(h, s, n) { return true }
+    let many: u64 = 0
+    for q in w.up(h, s, n) { if w.near(q) { many += 1 } }
+    many >= 2
+}
+
+pub fn Weave.kin(w: Weave, h: bgit.history.History, s: bgit.same.Same, n: u32) -> Vec<u32> {
+    let up = w.up(h, s, n)
+    if !w.knit { return up }
+    let out: Vec<u32> = []
+    for one in up {
+        let p = one
+        let lost = false
+        while (w.paint.get(p) & bgit.choose.HIDDEN) == 0 && w.dull(s, p) {
+            let above = w.up(h, s, p)
+            if above.len() == 0 {
+                lost = true
+                break
+            }
+            let .Some(q) = w.sole(above) else { break }
+            p = q
+        }
+        if !lost && !out.contains(p) { out.push(p) }
+    }
+    out
+}
+
+priv fn authored(h: bgit.history.History, v: bgit.vault.Vault, list: Vec<u32>) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let parts = std.tasks.run_workers(std.num.clamp(list.len() / 64, 1, std.tasks.Tasks.width())) { _n =>
+        let r = bgit.vault.Reader.new()
+        let out: Vec<(u64, i64)> = []
+        let trouble: Option<bgit.Refusal> = .None
+        while trouble.is_none() {
+            let c = next.fetch_add(64, std.sync.Ordering.Relaxed)
+            if c >= list.len() { break }
+            for i in c..std.num.min(c + 64, list.len()) {
+                try {
+                    h.read(v, mut r, list[i])?
+                    let who = bgit.pretty.parts(r.data)?.author
+                    out.push((i, if who.dated { who.when.time } else { 0 }))
+                } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
+            }
+        }
+        (out, trouble)
+    }
+    let all: Vec<i64> = std.Vec.filled(list.len(), 0)
+    for part in move parts {
+        let (rows, trouble) = move part
+        if trouble is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } }
+        for row in rows { all[row.0] = row.1 }
+    }
+    all
+}
+
+priv fn Weave.sort(mut w: Weave, h: bgit.history.History, v: bgit.vault.Vault, s: bgit.same.Same, order: u8) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let list = std.mem.take(mut w.list)
+    let waits: Vec<u32> = std.Vec.filled(h.len(), 0)
+    for n in list { waits[n.to_u64()] = 1 }
+    for n in list { for q in w.led(h, s, n) { if waits[q.to_u64()] != 0 { waits[q.to_u64()] += 1 } } }
+    let out: Vec<u32> = Vec.with_capacity(list.len())
+    if order == bgit.choose.TOPO {
+        let line: Vec<u32> = []
+        for n in list { if waits[n.to_u64()] == 1 { line.push(n) } }
+        line.reverse()
+        while line.try_pop() is .Some(n) {
+            out.push(n)
+            for q in w.led(h, s, n) {
+                let i = q.to_u64()
+                if waits[i] == 0 { continue }
+                waits[i] -= 1
+                if waits[i] == 1 { line.push(q) }
+            }
+            waits[n.to_u64()] = 0
+        }
+        w.list = move out
+        return
+    }
+    let times: Vec<i64> = []
+    if order == bgit.choose.AUTHORED {
+        times = std.Vec.filled(h.len(), 0)
+        let read = authored(h, v, list)?
+        for i in 0..list.len() { times[list[i].to_u64()] = read[i] }
+    }
+    let line = bgit.history.Walk.new()
+    for n in list { if waits[n.to_u64()] == 1 { line.push_at(if times.len() > 0 { times[n.to_u64()] } else { h.time(n) }, n) } }
+    while line.pop() is .Some(n) {
+        out.push(n)
+        for q in w.led(h, s, n) {
+            let i = q.to_u64()
+            if waits[i] == 0 { continue }
+            waits[i] -= 1
+            if waits[i] == 1 { line.push_at(if times.len() > 0 { times[i] } else { h.time(q) }, q) }
+        }
+        waits[n.to_u64()] = 0
+    }
+    w.list = move out
+}
+
+priv fn Weave.between(mut w: Weave, h: bgit.history.History, s: bgit.same.Same, from: [u32], both: bool) {
+    let above: Vec<u8> = Vec.zeroed_u8(h.len())
+    let below: Vec<u8> = Vec.zeroed_u8(h.len())
+    for n in from {
+        above[n.to_u64()] = 1
+        below[n.to_u64()] = 1
+    }
+    let more = true
+    while more {
+        more = false
+        let i = w.list.len()
+        while i > 0 {
+            i -= 1
+            let n = w.list[i]
+            if above[n.to_u64()] != 0 { continue }
+            if w.up(h, s, n).any({ q => above[q.to_u64()] != 0 }) {
+                above[n.to_u64()] = 1
+                more = true
+            }
+        }
+    }
+    if both { for n in w.list { if below[n.to_u64()] != 0 { for q in w.up(h, s, n) { below[q.to_u64()] = 1 } } } }
+    for n in w.list { if above[n.to_u64()] == 0 && (!both || below[n.to_u64()] == 0) { w.paint.add(n, bgit.choose.HIDDEN) } }
+}
+
+priv fn stamp(mut press: bgit.patch.Press, v: bgit.vault.Vault, h: bgit.history.History, n: u32) -> bgit.Id needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let show = bgit.patch.Show.new()
+    show.renames = false
+    show.patch = true
+    show.whole_ids = true
+    show.before = "a/"
+    show.after = "b/"
+    let old = if h.parents(n) == 0 { bgit.NONE } else { h.tree(h.parent(n, 0)) }
+    let list = press.changes(v, show, old, h.tree(n))?
+    let raw: Vec<u8> = []
+    let out: Vec<u8> = []
+    for c in list {
+        raw.clear()
+        press.patches(mut raw, v, show, [c.clone()])?
+        let at: u64 = 0
+        let (from, to) = (0u64, 0u64)
+        while at < raw.len() {
+            let end = std.num.min(std.bytes.find_byte(raw, at, raw.len(), '\n') + 1, raw.len())
+            let line = raw.view_range(at, end)
+            at = end
+            if line.starts_with("@@ -") || line.starts_with("old mode ") || line.starts_with("new mode ") { continue }
+            if line.starts_with("index ") {
+                from = at - line.len()
+                to = at
+                continue
+            }
+            if line.starts_with("Binary files ") {
+                out.push_bytes(raw.view_range(from, to))
+                continue
+            }
+            for b in line { if !bgit.blank(b) && b != 11 && b != 12 { out.push(b) } }
+        }
+    }
+    bgit.Id.hash_of("blob", out)
+}
+
+priv fn Weave.pair(mut w: Weave, h: bgit.history.History, v: bgit.vault.Vault, c: bgit.choose.Choice) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let list: Vec<u32> = []
+    let left: u64 = 0
+    for n in w.list {
+        if h.parents(n) > 1 { continue }
+        if (w.paint.get(n) & bgit.choose.LEFT) != 0 { left += 1 }
+        list.push(n)
+    }
+    if left == 0 || left == list.len() { return }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let parts = std.tasks.run_workers(std.num.clamp(list.len() / 4, 1, std.tasks.Tasks.width())) { _n =>
+        let press = bgit.patch.Press.under(c.paths, c.root, c.habits)
+        let out: Vec<(u64, bgit.Id)> = []
+        let trouble: Option<bgit.Refusal> = .None
+        while trouble.is_none() {
+            let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if i >= list.len() { break }
+            try { out.push((i, stamp(mut press, v, h, list[i])?)) } catch { bgit.Refusal { code, message } => { trouble = .Some(bgit.Refusal { code, message }) } }
+        }
+        (out, trouble)
+    }
+    let ids: Vec<bgit.Id> = std.Vec.filled(list.len(), bgit.NONE)
+    for part in move parts {
+        let (rows, trouble) = move part
+        if trouble is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } }
+        for row in rows { ids[row.0] = row.1 }
+    }
+    let held: Map<bgit.Id, u8> = Map.new()
+    for i in 0..list.len() {
+        let side: u8 = if (w.paint.get(list[i]) & bgit.choose.LEFT) != 0 { 1 } else { 2 }
+        held.insert(ids[i], (held.lookup(ids[i]) ?? 0) | side)
+    }
+    for i in 0..list.len() { if held.lookup(ids[i]) == .Some(3) { w.paint.add(list[i], if c.paired == bgit.choose.MARK { bgit.choose.ALIKE } else { bgit.choose.GONE }) } }
+}
+
+priv fn Weave.rises(
+    w: Weave, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, s: bgit.same.Same, place: Vec<u32>, from: u32, to: u32,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let seen: Set<u32> = Set.new()
+    let line: Vec<u32> = [from]
+    let edge: Vec<u32> = []
+    while line.try_pop() is .Some(n) {
+        for q in w.up(h, s, n) {
+            if q == to { return true }
+            if !seen.insert(q) { continue }
+            if place[q.to_u64()] == NOBODY { edge.push(q) } else { line.push(q) }
+        }
+    }
+    let goal = h.id(v, to)
+    for q in edge {
+        let id = h.id(v, q)
+        if bgit.choose.reaches(mut h, v, mut r, id, goal)? { return true }
+    }
+    false
+}
+
+priv fn Weave.redundant(
+    w: Weave, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, s: bgit.same.Same, up: Vec<u32>, place: Vec<u32>,
+) -> Vec<bool> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let out: Vec<bool> = std.Vec.filled(up.len(), false)
+    let last: u32 = 0
+    for p in up { if place[p.to_u64()] != NOBODY { last = std.num.max(last, place[p.to_u64()]) } }
+    for j in 0..up.len() {
+        for i in 0..up.len() {
+            if i == j || out[i] || out[j] || (place[up[i].to_u64()] != NOBODY && place[up[j].to_u64()] != NOBODY) { continue }
+            let (x, y) = (h.id(v, up[i]), h.id(v, up[j]))
+            if bgit.choose.reaches(mut h, v, mut r, x, y)? && (place[up[i].to_u64()] == NOBODY || w.rises(mut h, v, mut r, s, place, up[i], up[j])?) { out[j] = true }
+        }
+    }
+    for i in 0..up.len() {
+        if out[i] { continue }
+        let seen: Set<u32> = Set.new()
+        let line: Vec<u32> = [up[i]]
+        while line.try_pop() is .Some(n) {
+            for q in w.up(h, s, n) {
+                if place[q.to_u64()] > last || !seen.insert(q) { continue }
+                for j in 0..up.len() { if up[j] == q && j != i { out[j] = true } }
+                line.push(q)
+            }
+        }
+    }
+    out
+}
+
+priv fn Weave.reconsider(w: Weave, h: bgit.history.History, mut s: bgit.same.Same) {
+    for n in w.list {
+        if s.dull(n) || h.parents(n) < 2 { continue }
+        let near = false
+        for k in 0..h.parents(n) { if w.near(h.parent(n, k)) { near = true } }
+        let differs = false
+        for k in 0..h.parents(n) { if w.near(h.parent(n, k)) == near && !s.twin(n, h.parent(n, k)) { differs = true } }
+        if !differs { s.rejudge(n, true) }
+    }
+}
+
+priv fn Weave.simplify(mut w: Weave, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut s: bgit.same.Same) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let to: Vec<u32> = std.Vec.filled(h.len(), NOBODY)
+    let place: Vec<u32> = std.Vec.filled(h.len(), NOBODY)
+    let i = w.list.len()
+    for k in 0..i { place[w.list[k].to_u64()] = k.to_u32() }
+    while i > 0 {
+        i -= 1
+        let n = w.list[i]
+        let was = w.up(h, s, n)
+        if (w.paint.get(n) & bgit.choose.HIDDEN) != 0 || was.len() == 0 {
+            to[n.to_u64()] = n
+            continue
+        }
+        let up: Vec<u32> = []
+        let alike: Vec<bool> = []
+        for k in 0..was.len() {
+            let q = was[k]
+            let p = if to[q.to_u64()] == NOBODY { q } else { to[q.to_u64()] }
+            if w.first && k > 0 {
+                up.push(q)
+                alike.push(s.twin(n, q))
+                continue
+            }
+            if up.contains(p) && !w.first { continue }
+            up.push(p)
+            alike.push(s.twin(n, q))
+        }
+        let whole = up.len()
+        if up.len() > 1 && !w.first {
+            let drop = w.redundant(mut h, v, mut r, s, up, place)?
+            for k in 0..up.len() { if w.up(h, s, up[k]).len() == 0 && w.dull(s, up[k]) { drop[k] = true } }
+            let safe = false
+            let spare: Option<u64> = .None
+            for k in 0..up.len() {
+                if !alike[k] { continue }
+                if !drop[k] { safe = true } else if spare.is_none() { spare = .Some(k) }
+            }
+            if !safe && spare is .Some(k) { drop[k] = false }
+            let kept: Vec<u32> = []
+            let still: Vec<bool> = []
+            for k in 0..up.len() {
+                if drop[k] { continue }
+                kept.push(up[k])
+                still.push(alike[k])
+            }
+            up = move kept
+            alike = move still
+        }
+        if up.len() != whole {
+            let near = up.any({ q => w.near(q) })
+            let differs = if up.len() == 0 { !s.bare(n) } else if up.len() == 1 { !alike[0] } else { false }
+            if up.len() > 1 { for k in 0..up.len() { if w.near(up[k]) == near && !alike[k] { differs = true } } }
+            if near || up.len() < 2 || !s.dull(n) { s.rejudge(n, !differs) }
+        }
+        w.kept.insert(n, up.clone())
+        to[n.to_u64()] = n
+        if s.dull(n) && up.len() > 0 && !w.pulled(h, s, n) { if w.sole(up) is .Some(only) { to[n.to_u64()] = if to[only.to_u64()] == NOBODY { only } else { to[only.to_u64()] } } }
+    }
+    w.list.retain { n => to[n.to_u64()] == n }
+}
+
+priv const EXPLORED: u8 = 1
+priv const COUNTED: u8 = 2
+priv const READ: u8 = 4
+priv const JUDGED: u8 = 8
+
+pub struct Topo {
+    explore: bgit.history.Walk
+    count: bgit.history.Walk
+    line: Vec<u32>
+    heap: bgit.history.Walk
+    order: u8
+    since: Option<i64>
+    floor: i64
+    waits: Vec<u32>
+    flags: Vec<u8>
+}
+
+priv fn Topo.has(t: Topo, n: u32, bit: u8) -> bool { n.to_u64() < t.flags.len() && (t.flags[n.to_u64()] & bit) != 0 }
+
+priv fn Topo.set(mut t: Topo, n: u32, bit: u8) {
+    let i = n.to_u64()
+    if i >= t.flags.len() {
+        let size = std.num.max(i + 1, t.flags.len() * 2)
+        t.flags.resize_u8(size, 0)
+        while t.waits.len() < size { t.waits.push(0) }
+    }
+    t.flags[i] = t.flags[i] | bit
+}
+
+priv fn Topo.offer(mut t: Topo, h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, n: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if t.order == bgit.choose.TOPO { t.line.push(n) } else { t.heap.push_at(if t.order == bgit.choose.AUTHORED { authored(h, v, [n])?[0] } else { h.time(n) }, n) }
+}
+
+priv fn hide(mut t: Topo, mut w: Weave, h: bgit.history.History, s: bgit.same.Same, n: u32) {
+    let line: Vec<u32> = [n]
+    while line.try_pop() is .Some(m) {
+        for k in 0..h.parents(m) {
+            let q = h.parent(m, k)
+            if !s.follows(m, k) || (w.paint.get(q) & bgit.choose.HIDDEN) != 0 { continue }
+            w.paint.add(q, bgit.choose.HIDDEN)
+            if t.has(q, READ) { line.push(q) }
+        }
+    }
+}
+
+priv fn Topo.deepen(mut t: Topo, mut w: Weave, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut s: bgit.same.Same, to: i64) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    while t.count.peek() is .Some(n) {
+        if h.age(v, n) < to { break }
+        let _ = t.count.pop()
+        while t.explore.peek() is .Some(m) {
+            if h.age(v, m) < h.age(v, n) { break }
+            let _ = t.explore.pop()
+            h.load(v, mut r, m)?
+            t.set(m, READ)
+            if t.since is .Some(limit) && h.time(m) < limit { w.paint.add(m, bgit.choose.HIDDEN) }
+            t.judge(mut w, mut h, v, mut r, mut s, m)?
+            for q in w.up(h, s, m) {
+                if t.has(q, EXPLORED) { continue }
+                h.load(v, mut r, q)?
+                t.set(q, EXPLORED)
+                t.explore.push_at(h.time(q), q, h.age(v, q))
+            }
+        }
+        for q in w.up(h, s, n) {
+            h.load(v, mut r, q)?
+            if !t.has(q, COUNTED) {
+                t.set(q, COUNTED)
+                t.count.push_at(h.time(q), q, h.age(v, q))
+            }
+            let i = q.to_u64()
+            t.waits[i] = if t.waits[i] == 0 { 2 } else { t.waits[i] + 1 }
+            if w.first { break }
+        }
+    }
+}
+
+priv fn Topo.open(mut w: Weave, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut s: bgit.same.Same, c: bgit.choose.Choice, starts: Vec<bgit.choose.Start>, read: Vec<u32>) -> Topo needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let t = Topo { explore: bgit.history.Walk.new(), count: bgit.history.Walk.new(), line: [], heap: bgit.history.Walk.new(), order: c.order, since: c.since, floor: std.i64.MAX, waits: [], flags: [] }
+    for n in read { t.set(n, READ) }
+    let sorted = bgit.history.Walk.new()
+    for one in starts {
+        let n = h.number(v, one.id)
+        h.load(v, mut r, n)?
+        t.set(n, READ)
+        if one.how == bgit.choose.HIDE {
+            w.paint.add(n, bgit.choose.HIDDEN | bgit.choose.BOTTOM)
+            hide(mut t, mut w, h, s, n)
+        }
+        if sorted.mark(n) { sorted.push(h, n) }
+    }
+    let list: Vec<u32> = []
+    while sorted.pop() is .Some(n) { list.push(n) }
+    for n in list {
+        t.set(n, EXPLORED | COUNTED)
+        t.explore.push_at(h.time(n), n, h.age(v, n))
+        t.count.push_at(h.time(n), n, h.age(v, n))
+        t.waits[n.to_u64()] = 1
+        t.floor = std.num.min(t.floor, h.age(v, n))
+    }
+    t.deepen(mut w, mut h, v, mut r, mut s, t.floor)?
+    for n in list { if t.waits[n.to_u64()] == 1 { t.offer(h, v, mut r, n)? } }
+    t.line.reverse()
+    t
+}
+
+priv fn Topo.judge(mut t: Topo, mut w: Weave, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut s: bgit.same.Same, n: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if t.has(n, JUDGED) { return }
+    t.set(n, JUDGED)
+    h.load(v, mut r, n)?
+    if (w.paint.get(n) & bgit.choose.HIDDEN) != 0 {
+        for k in 0..h.parents(n) {
+            let q = h.parent(n, k)
+            h.load(v, mut r, q)?
+            t.set(q, READ)
+            w.paint.add(q, bgit.choose.HIDDEN)
+            hide(mut t, mut w, h, s, q)
+        }
+        return
+    }
+    let aside: u64 = 0
+    for k in 0..std.num.min(h.parents(n), 64) {
+        let q = h.parent(n, k)
+        h.load(v, mut r, q)?
+        t.set(q, READ)
+        if !w.near(q) { aside = aside | (1u64 << k) }
+    }
+    s.aside = aside
+    s.settle(mut h, v, mut r, t.explore, n)?
+    s.aside = 0
+    if (w.paint.get(n) & bgit.choose.LEFT) != 0 { for q in w.led(h, s, n) { w.paint.add(q, bgit.choose.LEFT) } }
+}
+
+pub fn Topo.next(mut t: Topo, mut w: Weave, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut s: bgit.same.Same) -> Option<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    while true {
+        let .Some(n) = (if t.order == bgit.choose.TOPO { t.line.try_pop() } else { t.heap.pop() }) else { return .None }
+        t.waits[n.to_u64()] = 0
+        if t.since is .Some(limit) && h.time(n) < limit { continue }
+        t.judge(mut w, mut h, v, mut r, mut s, n)?
+        for q in w.led(h, s, n) {
+            if (w.paint.get(q) & bgit.choose.HIDDEN) != 0 { continue }
+            h.load(v, mut r, q)?
+            t.set(q, READ)
+            let age = h.age(v, q)
+            if age < t.floor {
+                t.floor = age
+                t.deepen(mut w, mut h, v, mut r, mut s, age)?
+            }
+            let i = q.to_u64()
+            if t.waits[i] == 0 { continue }
+            t.waits[i] -= 1
+            if t.waits[i] == 1 { t.offer(h, v, mut r, q)? }
+        }
+        if w.shows(h, s, n) && (w.knit || s.whole) { t.ready(mut w, mut h, v, mut r, mut s, n)? }
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn Topo.ready(mut t: Topo, mut w: Weave, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut s: bgit.same.Same, n: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let line = w.up(h, s, n)
+    while line.try_pop() is .Some(first) {
+        let p = first
+        while (w.paint.get(p) & bgit.choose.HIDDEN) == 0 {
+            t.judge(mut w, mut h, v, mut r, mut s, p)?
+            if !w.dull(s, p) { break }
+            let .Some(q) = w.sole(w.up(h, s, p)) else { break }
+            p = q
+        }
+    }
+}
+
+priv fn Weave.flow(
+    mut w: Weave, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut s: bgit.same.Same, starts: Vec<bgit.choose.Start>, since: Option<i64>, until: Option<i64>,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let line = bgit.history.Walk.new()
+    let done: Set<u32> = Set.new()
+    for one in starts {
+        let n = h.number(v, one.id)
+        h.load(v, mut r, n)?
+        if line.mark(n) { line.push(h, n) }
+    }
+    while line.pop() is .Some(n) {
+        if since is .Some(limit) && h.time(n) < limit { continue }
+        let fresh: Vec<u32> = []
+        w.pass(mut h, v, mut r, mut s, mut line, mut done, mut fresh, n)?
+        for q in fresh { line.push(h, q) }
+        w.list.push(n)
+        if !w.shows(h, s, n) || (until is .Some(limit) && h.time(n) > limit) { continue }
+        for one in w.up(h, s, n) {
+            let p = one
+            let side = bgit.history.Walk.new()
+            while true {
+                let ahead: Vec<u32> = []
+                w.pass(mut h, v, mut r, mut s, mut line, mut done, mut ahead, p)?
+                for q in ahead { side.push(h, q) }
+                if !w.dull(s, p) { break }
+                let .Some(q) = w.sole(w.up(h, s, p)) else { break }
+                p = q
+            }
+            while side.pop() is .Some(q) { line.push(h, q) }
+        }
+    }
+}
+
+priv fn Weave.pass(
+    mut w: Weave, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut s: bgit.same.Same, mut line: bgit.history.Walk, mut done: Set<u32>, mut fresh: Vec<u32>, n: u32,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    if !done.insert(n) { return }
+    s.settle(mut h, v, mut r, line, n)?
+    for q in w.up(h, s, n) {
+        h.load(v, mut r, q)?
+        if (w.paint.get(n) & bgit.choose.LEFT) != 0 { w.paint.add(q, bgit.choose.LEFT) }
+        if line.mark(q) { fresh.push(q) }
+    }
+}
+
+pub fn open(
+    c: bgit.choose.Choice, mut h: bgit.history.History, v: bgit.vault.Vault, mut r: bgit.vault.Reader, starts: Vec<bgit.choose.Start>, mut s: bgit.same.Same, mut read: Vec<u32>,
+) -> Weave needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let w = Weave { list: [], paint: bgit.choose.Paint.new(), first: c.first, knit: c.kin || c.simpler, pulls: c.pulls, narrow: false, topo: .None, kept: Map.new() }
+    for id in c.through {
+        let n = h.number(v, id)
+        h.load(v, mut r, n)?
+        read.push(n)
+    }
+    for n in read { w.paint.add(n, bgit.choose.READ) }
+    s.whole = c.whole || c.simpler || c.along
+    for one in c.starts { if one.how == bgit.choose.SIDE { w.paint.add(h.number(v, one.id), bgit.choose.LEFT) } }
+    let loose = c.simpler || c.paired != 0 || c.along || c.left_only || c.right_only
+    w.narrow = c.first
+    if c.order != bgit.choose.BY_DATE && !loose && h.levelled(v) {
+        w.topo = .Some(Topo.open(mut w, mut h, v, mut r, mut s, c, starts, read)?)
+        return w
+    }
+    w.narrow = false
+    if w.knit && c.order == bgit.choose.BY_DATE && !loose && c.paths.len() > 0 && !starts.any({ one => one.how == bgit.choose.HIDE }) {
+        w.flow(mut h, v, mut r, mut s, starts, c.since, c.until)?
+        if c.until is .Some(limit) { w.list.retain { n => h.time(n) <= limit } }
+        return w
+    }
+    w.list = bgit.choose.limited(mut h, v, mut r, starts, c.first, c.since, mut s, mut w.paint, c.until, c.paired != 0 || c.edges)?
+    if c.paired != 0 { w.pair(h, v, c)? }
+    if c.edges { w.turned = w.list.filter { n => (w.paint.get(n) & bgit.choose.HIDDEN) != 0 } }
+    w.list.retain { n => (w.paint.get(n) & bgit.choose.HIDDEN) == 0 }
+    if c.left_only || c.right_only { for n in w.list { if ((w.paint.get(n) & bgit.choose.LEFT) != 0) != c.left_only { w.paint.add(n, bgit.choose.GONE) } } }
+    if c.along {
+        let from: Vec<u32> = []
+        for id in c.through { from.push(h.number(v, id)) }
+        if from.len() == 0 { for one in starts { if one.how == bgit.choose.HIDE { from.push(h.number(v, one.id)) } } }
+        if from.len() == 0 { fail bgit.Refusal { code: "usage", message: "--ancestry-path needs a version to leave out, as in A..B, or a value" } }
+        w.between(h, s, from, c.through.len() > 0)
+    }
+    if s.whole && !c.first && c.paths.len() > 0 && (loose || c.order == bgit.choose.BY_DATE || !h.levelled(v)) { w.reconsider(h, mut s) }
+    if c.order != bgit.choose.BY_DATE || c.simpler { w.sort(h, v, s, if c.order == bgit.choose.BY_DATE { bgit.choose.TOPO } else { c.order })? }
+    if c.simpler && c.paths.len() > 0 { w.simplify(mut h, v, mut r, mut s)? }
+    w
+}
+
+pub fn Weave.edges(mut w: Weave, h: bgit.history.History, v: bgit.vault.Vault, s: bgit.same.Same, order: u8, given: [u32]) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {
+    let shown: Vec<u8> = Vec.zeroed_u8(h.len())
+    for n in given { shown[n.to_u64()] = 1 }
+    let out: Vec<u32> = []
+    for n in given {
+        for q in w.kin(h, s, n) {
+            if shown[q.to_u64()] != 0 || (w.paint.get(q) & bgit.choose.GONE) != 0 { continue }
+            shown[q.to_u64()] = 2
+            w.paint.add(q, bgit.choose.EDGE)
+            out.push(q)
+        }
+    }
+    out.reverse()
+    w.narrow = false
+    w.list = move out
+    w.sort(h, v, s, if order == bgit.choose.BY_DATE { bgit.choose.TOPO } else { order })?
+    std.mem.take(mut w.list)
+}

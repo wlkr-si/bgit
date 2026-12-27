@@ -69,60 +69,118 @@ pub fn special(d: [u8], from: u64) -> u64 {
     i
 }
 
-priv fn one(h: bgit.view.home.Home, said: str) -> Spec needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
-    if said.is_empty() { fail die("empty string is not a valid pathspec. please use . instead if you meant to match all paths") }
-    let literal = switched("GIT_LITERAL_PATHSPECS")
-    let glob = switched("GIT_GLOB_PATHSPECS")
-    let plain = switched("GIT_NOGLOB_PATHSPECS")
-    let fold = switched("GIT_ICASE_PATHSPECS")
-    if glob && plain { fail die("global 'glob' and 'noglob' pathspec settings are incompatible") }
-    if literal && (glob || plain || fold) { fail die("global 'literal' pathspec setting is incompatible with all other global pathspec settings") }
-    let top = false
-    let barred = false
-    let path = said.clone()
-    if !literal && said.starts_with(":(") {
-        let end = said.find(")") ?? fail die("Missing ')' at the end of pathspec magic in '$said'")
-        let magic: str = said[2..end].clone()
-        for word in magic.split(",") {
-            match word {
-                "" => {},
-                "top" => top = true,
-                "literal" => plain = true,
-                "glob" => {
-                    glob = true
-                    if !literal { plain = false }
-                },
-                "icase" => fold = true,
-                "exclude" => barred = true,
-                _ => fail if word.starts_with("attr") || word.starts_with("prefix:") { bgit.view.home.no("bgit does not know the path magic '$word' in '$said'") } else { die("Invalid pathspec magic '$word' in '$said'") },
+pub const TOP: u32 = 1
+pub const LITERAL: u32 = 2
+pub const GLOB: u32 = 4
+pub const ICASE: u32 = 8
+pub const EXCLUDE: u32 = 16
+pub const ATTR: u32 = 32
+pub const ANY: u32 = 63
+
+priv const MAGIC: [(u32, str); 6] = [(1, "'top' (mnemonic: '/')"), (2, "'literal'"), (4, "'glob'"), (8, "'icase'"), (16, "'exclude' (mnemonic: '!')"), (32, "'attr'")]
+
+priv struct Magic {
+    bits: u32
+    path: str
+    lead: Option<u64>
+    traits: str
+}
+
+priv fn magic(said: str) -> Magic fails { bgit.Refusal } {
+    let m = Magic { bits: 0, path: said.clone(), lead: .None, traits: "" }
+    if said.starts_with(":(") {
+        let list: Vec<str> = []
+        let end: u64 = 2
+        let from: u64 = 2
+        while end < said.len() {
+            let c = said.byte(end)
+            if c == '\\' && end + 1 < said.len() { end += 1 } else if c == ',' || c == ')' {
+                list.push(said[from..end].clone())
+                from = end + 1
+                if c == ')' { break }
             }
+            end += 1
         }
-        if said.contains("literal") && glob && said[2..end].contains("glob") { fail die("$said: 'literal' and 'glob' are incompatible") }
-        path = said[end + 1..said.len()].clone()
-    } else if !literal && said.starts_with(":") {
+        if end >= said.len() { fail die("Missing ')' at the end of pathspec magic in '$said'") }
+        for word in list {
+            if word.starts_with("prefix:") {
+                let size: str = word[7..word.len()].clone()
+                if size.is_empty() || !std.bytes.of_str(size).all({ c => c >= '0' && c <= '9' }) { fail die("invalid parameter for pathspec magic 'prefix'") }
+                m.lead = .Some(bgit.count(size, 0))
+                continue
+            }
+            if word == "attr" || word.starts_with("attr:") {
+                if word == "attr:" { fail die("attr spec must not be empty") }
+                if !m.traits.is_empty() && word.len() > 4 { fail die("Only one 'attr:' specification is allowed.") }
+                m.bits = m.bits | ATTR
+                if word.len() > 4 { m.traits = word[5..word.len()].clone() }
+                continue
+            }
+            m.bits = m.bits | (match word {
+                "" => 0,
+                "top" => TOP,
+                "literal" => LITERAL,
+                "glob" => GLOB,
+                "icase" => ICASE,
+                "exclude" => EXCLUDE,
+                _ => fail die("Invalid pathspec magic '$word' in '$said'"),
+            })
+        }
+        m.path = said[end + 1..said.len()].clone()
+    } else if said.starts_with(":") {
         let d: [u8] = said
         let at: u64 = 1
         while at < d.len() && d[at] != ':' {
-            if d[at] == '/' { top = true } else if d[at] == '!' || d[at] == '^' { barred = true } else {
-                let magic: [u8] = "\"#%&',-;<=>@_`~"
-                if std.bytes.find_byte(magic, 0, magic.len(), d[at]) < magic.len() { fail die("Unimplemented pathspec magic '${std.text.from_utf8_lossy([d[at]])}' in '$said'") }
+            if d[at] == '/' { m.bits = m.bits | TOP } else if d[at] == '!' || d[at] == '^' { m.bits = m.bits | EXCLUDE } else {
+                let marks: [u8] = "\"#%&',-;<=>@_`~"
+                if std.bytes.find_byte(marks, 0, marks.len(), d[at]) < marks.len() { fail die("Unimplemented pathspec magic '${std.text.from_utf8_lossy([d[at]])}' in '$said'") }
                 break
             }
             at += 1
         }
         if at < d.len() && d[at] == ':' { at += 1 }
-        path = said[at..said.len()].clone()
+        m.path = said[at..said.len()].clone()
     }
-    let lead = if top { "" } else { h.repo.prefix.clone() }
-    let text = whole(h, "$said: ", lead, path)?
-    let size = if path.starts_with("/") || path.contains("..") { 0 } else { lead.len() }
-    Spec { said: said.clone(), plain: if literal || plain { text.len() } else { std.num.max(special(text, 0), std.num.min(size, text.len())) }, near: std.num.min(size, text.len()), text, fold, glob, barred }
+    m
 }
 
-pub fn make(h: bgit.view.home.Home, words: [str], near: bool) -> Paths needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+priv fn global() -> u32 needs { std.sys.Env } fails { bgit.Refusal } {
+    let glob = switched("GIT_GLOB_PATHSPECS")
+    let plain = switched("GIT_NOGLOB_PATHSPECS")
+    if glob && plain { fail die("global 'glob' and 'noglob' pathspec settings are incompatible") }
+    let out = (if glob { GLOB } else { 0 }) | (if plain { LITERAL } else { 0 }) | (if switched("GIT_ICASE_PATHSPECS") { ICASE } else { 0 })
+    if !switched("GIT_LITERAL_PATHSPECS") { return out }
+    if out != 0 { fail die("global 'literal' pathspec setting is incompatible with all other global pathspec settings") }
+    ALONE
+}
+
+priv const ALONE: u32 = 1024
+
+priv fn one(h: bgit.view.home.Home, said: str, set: u32, takes: u32) -> Spec needs { std.sys.Fs } fails { bgit.Refusal } {
+    if said.is_empty() { fail die("empty string is not a valid pathspec. please use . instead if you meant to match all paths") }
+    let m = if set == ALONE { Magic { bits: LITERAL, path: said.clone(), lead: .None, traits: "" } } else { magic(said)? }
+    if set != ALONE { m.bits = m.bits | (if (m.bits & GLOB) != 0 { set & ~LITERAL } else if (m.bits & LITERAL) != 0 { set & ~GLOB } else { set }) }
+    if (m.bits & (LITERAL | GLOB)) == (LITERAL | GLOB) { fail die("$said: 'literal' and 'glob' are incompatible") }
+    if m.lead.is_some() && !h.repo.prefix.is_empty() { fail bgit.view.home.no("'$said' says how deep it was written, which Git takes only at the top of the folder") }
+    let lead = if (m.bits & TOP) != 0 || m.lead.is_some() { "" } else { h.repo.prefix.clone() }
+    let text = whole(h, "$said: ", lead, m.path)?
+    let odd = m.bits & ~takes
+    if odd != 0 {
+        let names: Vec<str> = []
+        for pair in MAGIC { if (odd & pair.0) != 0 { names.push(pair.1.clone()) } }
+        fail die("$said: pathspec magic not supported by this command: ${std.text.join(names, ", ")}")
+    }
+    if !m.traits.is_empty() { fail bgit.view.home.no("bgit does not pick files by their attributes, as '$said' asks") }
+    let size = m.lead ?? (if m.path.starts_with("/") || m.path.contains("..") { 0 } else { lead.len() })
+    let near = std.num.min(size, text.len())
+    Spec { said: said.clone(), plain: if (m.bits & LITERAL) != 0 { text.len() } else { std.num.max(special(text, 0), near) }, near, text, fold: (m.bits & ICASE) != 0, glob: (m.bits & GLOB) != 0, barred: (m.bits & EXCLUDE) != 0 }
+}
+
+pub fn make(h: bgit.view.home.Home, words: [str], near: bool, takes: u32 = ANY) -> Paths needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
     let p = Paths { items: [], barred: false }
+    let set = if words.len() > 0 { global()? } else { 0 }
     for w in words {
-        let s = one(h, w)?
+        let s = one(h, w, set, takes)?
         if s.barred { p.barred = true }
         p.items.push(s)
     }
@@ -160,17 +218,22 @@ pub fn Paths.has(p: Paths, path: [u8]) -> bool {
     !(p.barred && p.items.any({ s => s.barred && s.hits(path) > 0 }))
 }
 
-pub fn Spec.leads(s: Spec, dir: [u8]) -> bool {
-    let want = s.text.view_of()
-    if want.len() > dir.len() && same(want[0..dir.len()], dir, s.fold) { return true }
-    s.plain < want.len() && dir.len() >= s.plain && same(want[0..s.plain], dir[0..s.plain], s.fold)
-}
-
-pub fn Paths.coarse(p: Paths, dir: [u8]) -> bool {
-    p.items.len() == 0 || p.items.any({ s =>
-        let n = std.num.min(s.plain, dir.len())
-        same(s.text.view_range(0, n), dir[0..n], s.fold)
-    })
+pub fn Paths.grade(p: Paths, dir: str, barring: bool) -> u8 {
+    if p.items.len() == 0 { return 1 }
+    let shut: [u8] = "$dir/"
+    let best: u8 = 0
+    for s in p.items {
+        let want = s.text.view_of()
+        let n = std.num.min(s.plain, shut.len())
+        let one: u8 = match s.hits(shut) {
+            3 => 4,
+            2 => 3,
+            1 => 1,
+            _ => if s.like(want[0..n], shut[0..n]) && (s.plain > shut.len() || s.plain < want.len()) { 2 } else if s.hits(dir) == 3 { 1 } else { 0 },
+        }
+        if s.barred { if barring && (one == 1 || one > 2) { return 0 } } else { best = std.num.max(best, one) }
+    }
+    best
 }
 
 pub fn Paths.may(p: Paths, dir: [u8]) -> bool {

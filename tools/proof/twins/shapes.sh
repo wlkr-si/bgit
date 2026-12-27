@@ -54,7 +54,7 @@ seed; git switch -qc o; rm f; mkdir f; echo 1 > f/a; git add -A; git commit -qm 
 === check untracked-cache state 
 seed; git update-index --untracked-cache; git status -s; echo n > n; "$G" add n >/dev/null 2>&1; rc; echo m > m; git status --porcelain
 
-=== refuse split-index
+=== step split-index
 seed; git update-index --split-index; echo n > n 
 --- then
  "$G" add n

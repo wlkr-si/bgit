@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Do not use bgit on work you care about, and do not run it beside other repositories you care about.** A review on 2026-12-25 found that 0.3.0 can still lose work: `restore` run inside a folder with brackets in its name can overwrite a file in another folder, some mistyped `checkout`, `switch` and `branch` commands go ahead where Git refuses, and `snapshot` can delete repositories next to its target. [All of it is listed](docs/proof.md#what-is-wrong-in-030). Every download is withdrawn until it is fixed and checked again.
 
-bgit runs many of Git's commands in the repositories you already have, and splits the big reading jobs between your cores. For the commands and options it knows, it prints what Git 2.56 prints, in English and apart from the [known differences](docs/proof.md#known-differences); for the rest it [stops and says so](#what-it-leaves-out). It does not have every command or flag yet, `log --graph` and `diff -w` among them. For those you use `git` in the same folder. It is written in [Blood](https://github.com/anomalyco/blood) and never calls `git`.
+bgit runs many of Git's commands in the repositories you already have, and splits the big reading jobs between your cores. For the commands and options it knows, it prints what Git 2.56 prints, in English and apart from the [known differences](docs/proof.md#known-differences); for the rest it [stops and says so](#what-it-leaves-out). It does not have every command or flag yet, `merge` and `stash` among them. For those you use `git` in the same folder. It is written in [Blood](https://github.com/anomalyco/blood) and never calls `git`.
 
 ```sh
 bgit log --stat -- drivers/net        # history, one path at a time
@@ -90,30 +90,27 @@ bgit stops at all of these, says so and touches nothing. Use `git` for them.
 
 **What people meet first**
 
-- **`log --graph`.**
-- **`diff -w` and `-b`,** and every other way to ignore spaces.
 - **`merge`, `rebase`, `stash`, `reset`, `cherry-pick`, `revert`, `submodule`, `am`, `range-diff`** and every other command that is not in the table above. bgit's own list of commands is `bgit commands`.
 - **Moving `HEAD` by hand.** `symbolic-ref` only looks, and `ls-remote` reads only repositories on the same disk.
 - **Patches:** changes to files that are not text in `format-patch` (`--no-binary` leaves them out), `format-patch --range-diff`, and `apply --3way` with `rerere` on.
 - **Smaller things:** `clean -X` and `clean` with paths where Git would take a whole folder and more than was named, `reflog expire --stale-fix`, a pattern with an open `[` in `config`, and a path called `@` for `worktree`.
-- **Looking:** `log --follow`, `log -L`, `log -g`, word diffs, `diff -R`, `diff --no-index`, `blame -w`, `blame -C`, `status --ignored`, and `-m` without `--first-parent`.
+- **Looking:** `status -v`, `--submodule=diff`, `-m`, `rev-list --filter`, and `blame --ignore-rev` where the version it names changed lines that are shown.
 - **Changing:** `add -p` and every other `-p` that asks piece by piece, `checkout -m`, `switch` and `restore` with `--recurse-submodules`, and `init --separate-git-dir` and `--shared`.
 - **Sharing:** `pull` when there are commits to merge or replay, `clone --filter` and everything else about a partial copy, `push --signed`, bundle addresses, `git://` addresses, remote helpers such as `ext::`, and servers that only hand out files. `clone --recurse-submodules` works, and `fetch` and `pull` go into submodules as Git does by default. `pull --recurse-submodules` and `push --recurse-submodules=check` or `on-demand` stop.
 - **Signing** when bringing back an old version: with `commit.gpgsign` on, `recover` stops. `commit` and `save` sign through your own `gpg`, `gpgsm` or `ssh-keygen`, as Git does.
 - **Large file storage and other filters,** and `working-tree-encoding`. `clone` is the exception: it writes those files as they are stored and says how many.
-- **In the middle of a merge or a rebase:** `diff` while a conflict is open, `blame` on uncommitted lines, the long `status` during a rebase or `git am`, committing one of several cherry-picks, a merged annotated tag or a merge with `--autostash` or `rerere`, and `pull` with `merge.autostash` when there are changes to put aside.
+- **In the middle of a merge or a rebase:** `diff` while a conflict is open, `blame` on uncommitted lines, committing one of several cherry-picks, a merged annotated tag or a merge with `--autostash` or `rerere`, and `pull` with `merge.autostash` when there are changes to put aside.
 - **Changing branch over a staged file** that would have to make way for a folder, or the other way round, and in a sparse checkout over a file Git does not know. Git goes on, and what was there is lost.
 - **Patterns Git reads differently from one system to another,** in `--grep`, `--author` and `-G`: `\d`, `\w`, `\s`, `\b`, back references, a backslash inside `[ ]`, `[[:alpha:]]` and the other named groups (`[[:digit:]]` and `[[:xdigit:]]` work on Linux), and letters outside ASCII with `-i`. On a Mac, `-G` also stops at a changed line that is not UTF-8. `[0-9]` and `[A-Za-z_]` work everywhere.
-- **Dates and formats it does not know in full,** such as `--since="last friday"`, `"a week ago"` or `%G?`. `today`, `"3 days ago"` and `"2020-07-01 12:00"` work. `%c`, `%x` and `%X` work only in the C locale.
+- **Dates and formats it does not know in full,** such as `--since="last friday"` and `"a week ago"`. `today`, `"3 days ago"` and `"2020-07-01 12:00"` work. `%c`, `%x` and `%X` work only in the C locale.
 - **Aliases that run a shell command** or start with an option such as `-c`. Your other aliases work.
 
 **Kinds of repository**
 
 - Making one in a folder that is itself a link, with `init`. The real path works.
-- SHA-256 names, the `reftable` format, and split or sparse indexes.
-- Fetching into a partial clone. In a sparse checkout, the long `status`.
+- SHA-256 names, the `reftable` format, and changing anything where the index is a sparse one.
+- Fetching into a partial clone.
 - Replaced versions (`git replace`) and grafts. `fetch` and `push` work, and `pull` when a graft only changes older history.
-- `status` and `diff` when a submodule holds changes of its own.
 - File, branch and tag names that are not UTF-8, commits in an encoding other than UTF-8, Latin-1, Latin-2 or Latin-9, and on a Mac new names spelled with separate accent marks.
 - Files over 2 GiB, folders more than 200 deep, and the combined diff of a merge with more than 63 parents.
 
@@ -121,7 +118,7 @@ bgit stops at all of these, says so and touches nothing. Use `git` for them.
 
 - `textconv`, your own diff drivers and external diff programs.
 - `fetch.fsckObjects`, `core.sharedRepository`, `core.splitIndex`, `core.preferSymlinkRefs`, hooks named with `hook.NAME.event`, `push.negotiate`, `fetch.bundleURI`, `uploadpack.packObjectsHook`, `http.sslVersion` and `http.saveCookies`.
-- Settings that change the output in a way bgit does not draw, such as `diff.orderFile`. bgit names the setting it stopped at.
+- Settings that change the output in a way bgit does not draw, such as `status.displayCommentPrefix`. bgit names the setting it stopped at.
 - A settings file it cannot read the way Git would. Commands that write or send stop.
 
 A few settings are ignored instead. They are in the [known differences](docs/proof.md#known-differences).

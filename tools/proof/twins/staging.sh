@@ -40,7 +40,7 @@ seed; git init -q s; (cd s; echo 1>x; git add x; git commit -qm n); git add s 2>
 === check sub-diff-clean state
 seed; git init -q s; (cd s; echo 1>x; git add x; git commit -qm n); git add s 2>/dev/null; git commit -qm s; echo e >> f; "$G" diff; "$G" status --porcelain; rc
 
-=== refuse sub-diff-dirty
+=== step sub-diff-dirty
 seed; git init -q s; (cd s; echo 1>x; git add x; git commit -qm n); git add s 2>/dev/null; git commit -qm s; echo edit > s/x
 --- then
 "$G" diff
@@ -130,12 +130,12 @@ seed; git clone -q . ../far; (cd ../far; echo "* -text" > .gitattributes; git ad
 === check gitattributes-own-eol state
 seed; git switch -qc o; echo "* text eol=crlf" > .gitattributes; echo x > x; git add .; git commit -qm a; git switch -q main; "$G" switch o; rc; od -c .gitattributes; od -c x
 
-=== refuse submodule-dirty
+=== step submodule-dirty
 seed; git init -q s; (cd s; echo 1>x; git add x; git commit -qm n); git add s 2>/dev/null; git commit -qm s; echo edit > s/x
 --- then
 "$G" status --porcelain
 
-=== refuse submodule-untracked
+=== step submodule-untracked
 seed; git init -q s; (cd s; echo 1>x; git add x; git commit -qm n); git add s 2>/dev/null; git commit -qm s; echo edit > s/new
 --- then
 "$G" status --porcelain

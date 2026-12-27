@@ -136,6 +136,7 @@ pub fn show(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std.s
 
 priv struct Key {
     atom: bgit.view.format.Atom
+    shaped: bool
     down: bool
     version: bool
     number: bool
@@ -166,12 +167,11 @@ priv fn key(text: str) -> Key fails { bgit.Refusal } {
         }
     }
     let a = bgit.view.format.atom(rest)?
-    if a.name.ends_with("date") && ((a.arg ?? "").contains("relative") || (a.arg ?? "").contains("human")) { fail usage("bgit does not sort by dates such as '3 days ago'; use git for this one") }
+    let shaped = a.name.ends_with("date") && a.arg.is_some()
     let dated = a.name.ends_with("date") && a.arg.is_none()
     let number = dated || a.name == "objectsize" || a.name == "numparent" || (a.name == "raw" && a.arg == .Some("size")) || (a.name == "contents" && a.arg == .Some("size"))
-    if a.name == "ahead-behind" { fail usage("bgit does not sort by %(ahead-behind) yet; use git for this one") }
-    if dated { a = bgit.view.format.Atom { arg: .Some("unix"), text: a.text.clone(), name: a.name.clone(), deep: a.deep } }
-    Key { atom: a, down, version, number }
+    if dated { a = bgit.view.format.Atom { arg: .Some("unix"), text: a.text.clone(), name: a.name.clone(), deep: a.deep, bare: false } }
+    Key { atom: a, shaped, down, version, number }
 }
 
 priv fn matched(s: Sift, name: str) -> bool {
@@ -317,7 +317,7 @@ priv fn places(d: bgit.view.ask.Desk) -> Vec<(str, str)> needs { std.sys.Fs } fa
     let read = bgit.disk.maybe("$common/HEAD") ?? ""
     if read.starts_with("ref: ") {
         let top = if common.ends_with("/.git") { common[0..common.len() - 5].clone() } else { common.clone() }
-        if common != d.home.repo.git_dir || !d.home.naked { out.push((read[5..read.len()].trim().clone(), if d.home.repo.git_dir == common && !d.home.repo.root.is_empty() { d.home.repo.root.clone() } else { top })) } else { out.push((read[5..read.len()].trim().clone(), top)) }
+        out.push((read[5..read.len()].trim().clone(), top))
     }
     for e in bgit.disk.list("$common/worktrees")? {
         let head = bgit.disk.maybe("$common/worktrees/${e.name}/HEAD") ?? ""
@@ -356,9 +356,14 @@ priv fn order(k: Key, a: [u8], b: [u8], fold: bool) -> std.Ordering {
 priv fn dressed(mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, atoms: Vec<bgit.view.format.Atom>, tagging: bool, quote: u8, tint: Option<str>) -> bgit.view.format.Setting needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { bgit.Refusal } {
     if atoms.any({ a => (a.name.ends_with("date") && ((a.arg ?? "").contains("relative") || (a.arg ?? "").contains("human"))) }) { bgit.tongue.plain("dates such as '3 days ago'")? }
     let local = atoms.any({ a => (a.arg ?? "").contains("local") })
+    let h = bgit.history.History.new()
+    h.shallow(v, d.home.repo.common_dir)?
     bgit.view.format.Setting {
         seats: bgit.view.format.Seats {},
-        color: if atoms.any({ a => a.name == "color" }) { bgit.view.grep.colored(if tagging { d.home.text.clone() } else { "" }, "", tint)? } else { false }, quote, strict: d.find.warns, people: .None, short: v.short(),
+        color: if atoms.any({ a => a.name == "color" }) { bgit.view.grep.colored(if tagging { d.home.text.clone() } else { "" }, "", tint)? } else { false }, quote, strict: d.find.warns, people: .None, short: match bgit.config.abbrev(d.home.text)? {
+            0 => v.short(),
+            n => n,
+        }, books: Map.new(), h, gaps: Map.new(),
         here: bgit.when.Here { zones: if local { bgit.view.look.zones() } else { [] }, now: d.find.now, zone: bgit.view.look.zone() }, head: d.find.store.follow("HEAD")?.name, places: if atoms.any({ a => a.name == "worktreepath" }) { places(d)? } else { [] }, find: bgit.view.revs.Finder.new(d.home, d.find.now),
     }
 }
@@ -430,7 +435,7 @@ pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.vie
     let (own, end) = bgit.view.format.weight(atoms)
     let s = Sift { lead: if tagging { "refs/tags/" } else { "refs/" }, words: g.words.clone(), names: if tagging { 't' } else { 0 }, fold: g.has("--ignore-case") || g.has("-i"), points: [], holds: [], lacks: [], merged: [], apart: [], out: [], asked: false }
     if g.has("--stdin") {
-        let feed = bgit.view.small.Lines.new('\n')
+        let feed = bgit.view.small.Lines.new('\n', true)
         while feed.next(mut out)? is .Some(line) { s.words.push(bgit.text_of(line) ?? fail bgit.view.home.no("a pattern on standard input is not UTF-8 text")) }
         if !past.is_empty() && s.words.len() > 0 { fail die("cannot use --start-after with patterns") }
     }
@@ -451,6 +456,18 @@ pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.vie
             "--merged" => s.merged.push(c),
             _ => s.apart.push(c),
         }
+    }
+    let bases: Map<str, bgit.Id> = Map.new()
+    let read: Set<str> = Set.new()
+    for a in atoms {
+        if a.name != "ahead-behind" || !read.insert(a.text.clone()) { continue }
+        let base = a.arg ?? ""
+        let .Some(hit) = d.find.find(v, base, .Committish, false)? else { fail die("failed to find '$base'") }
+        let .Some((at, _)) = d.find.kin(v, hit.id)? else {
+            if d.find.deref(v, hit.id)? is .Some((_, kind)) { std.sys.Stdio.eprintln("error: object ${hit.id.hex()} is a ${bgit.view.revs.kind_name(kind)}, not a commit") }
+            fail die("failed to find '$base'")
+        }
+        bases.insert(base.clone(), at)
     }
     let lead = s.lead.clone()
     if !tagging && s.words.len() > 0 {
@@ -480,20 +497,55 @@ pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.vie
     let rows: Vec<bgit.view.format.Row> = []
     for t in list { rows.push(bgit.view.format.Row { tip: bgit.view.tips.Tip { name: t.name.clone(), id: t.id, link: t.link.clone(), state: t.state }, own: .None, end: .None }) }
     if own > 0 || end > 0 { fill(v, mut rows, own, end)? }
+    let gaps: Map<str, Map<bgit.Id, (u64, u64)>> = Map.new()
+    if bases.len() > 0 {
+        let names: Vec<bgit.Id> = []
+        let ends: Vec<bgit.Id> = []
+        for w in rows { if d.find.kin(v, w.tip.id)? is .Some((id, _)) {
+            names.push(w.tip.id)
+            ends.push(id)
+        } else if d.find.deref(v, w.tip.id)? is .Some((_, kind)) { std.sys.Stdio.eprintln("error: object ${w.tip.id.hex()} is a ${bgit.view.revs.kind_name(kind)}, not a commit") } }
+        let l = bgit.choose.Levels { h: bgit.history.History.new() }
+        l.h.shallow(v, d.home.repo.common_dir)?
+        for base in bases.keys_view().to_vec() {
+            let all = l.apart(v, mut d.find.r, ends, bases.lookup(base) ?? bgit.NONE)?
+            let one: Map<bgit.Id, (u64, u64)> = Map.new()
+            for i in 0..names.len() { one.insert(names[i], all[i]) }
+            gaps.insert(base.clone(), one)
+        }
+    }
     let shown = dressed(mut d, v, atoms, tagging, quote, g.last("--color"))?
+    shown.gaps = move gaps
     let turn: Vec<u64> = []
     for i in 0..rows.len() { turn.push(i) }
     if keys.len() > 0 {
         let held: Vec<Vec<Vec<u8>>> = []
+        let few = rows.len()
+        while few > 3 { few = few / 2 }
+        if few > 0 { for k in keys { let _ = shown.value(v, k.atom, rows[few / 3])? } }
+        let times: Vec<Vec<Vec<u8>>> = []
         for w in rows {
             let one: Vec<Vec<u8>> = []
             for k in keys { one.push(shown.value(v, k.atom, w)?) }
             held.push(one)
+            if keys.any({ k => k.shaped }) {
+                let when: Vec<Vec<u8>> = []
+                for k in keys { when.push(if k.shaped { shown.value(v, bgit.view.format.Atom { text: "", name: k.atom.name.clone(), arg: .Some("unix"), deep: k.atom.deep, bare: false }, w)? } else { [] }) }
+                times.push(when)
+            }
         }
-        turn.sort_by({ a, b => {
+        let raw = keys.any({ k => k.shaped })
+        merged(mut turn, 0, rows.len(), { a, b => {
             let way: std.Ordering = .Equal
-            for i in 0..keys.len() { if way is .Equal { way = order(keys[i], held[a][i], held[b][i], s.fold) } }
-            if way is .Equal { std.bytes.cmp(rows[a].tip.name, rows[b].tip.name) } else { way }
+            for i in 0..keys.len() {
+                if !(way is .Equal) { break }
+                let young = raw && keys[i].shaped
+                way = if young { order(Key { atom: keys[i].atom.clone(), shaped: true, down: keys[i].down, version: false, number: true }, times[a][i], times[b][i], false) } else { order(keys[i], held[a][i], held[b][i], s.fold) }
+                if raw { for k in 0..keys.len() { if times[a][k].len() > 0 || times[b][k].len() > 0 { raw = false } } }
+            }
+            if !(way is .Equal) { return way }
+            let way = if s.fold { std.bytes.cmp(std.text.ascii_lower_str(rows[a].tip.name), std.text.ascii_lower_str(rows[b].tip.name)) } else { std.bytes.cmp(rows[a].tip.name, rows[b].tip.name) }
+            if way is .Equal { a.cmp(b) } else { way }
         } })
         if most > 0 { turn.truncate(most) }
     }
@@ -510,6 +562,26 @@ pub fn each(args: [str], tagging: bool, mut out: Vec<u8>) -> u8 needs { bgit.vie
         bgit.view.columns.laid(mut out, rows, way, bgit.view.columns.room(), 2, "")
     }
     0
+}
+
+priv fn merged(mut turn: Vec<u64>, from: u64, to: u64, way: |u64, u64| -> std.Ordering) {
+    if to - from < 2 { return }
+    let mid = from + (to - from) / 2
+    merged(mut turn, from, mid, way)
+    merged(mut turn, mid, to, way)
+    let left = turn.slice(from, mid)
+    let right = turn.slice(mid, to)
+    let i: u64 = 0
+    let j: u64 = 0
+    for at in from..to {
+        if j == right.len() || (i < left.len() && !(way(left[i], right[j]) is .Greater)) {
+            turn[at] = left[i]
+            i += 1
+        } else {
+            turn[at] = right[j]
+            j += 1
+        }
+    }
 }
 
 priv fn fill(v: bgit.vault.Vault, mut rows: Vec<bgit.view.format.Row>, own: u8, end: u8) needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.Refusal } {

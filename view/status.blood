@@ -17,6 +17,13 @@ priv struct Ask {
     amending: bool = false
     quick: bool = false
     full: bool = false
+    modules: str = ""
+    hidden: bgit.state.Hidden = .Left
+    columns: Option<bgit.view.columns.Way> = .None
+    room: u64 = 80
+    least: u64 = bgit.renames.LEAST
+    stashed: u64 = 0
+    sparse: str = ""
 }
 
 priv const PLAIN: str = "\x1b[m"
@@ -83,6 +90,8 @@ priv fn read(args: [str], tty: bool, prefix: str, set: bgit.settings.Settings) -
     if named { a.branch = true }
     a.nul = asked.has("-z")
     a.full = asked.has("--ahead-behind")
+    if asked.value("--ignored") is .Some(how) { a.hidden = if how == "matching" { .Matching } else if how == "no" { .Left } else { .Whole } }
+    if asked.value("--ignore-submodules") is .Some(how) { a.modules = if how.is_empty() { "all" } else { how } }
     if a.nul { a.porcelain = 1 }
     for one in asked.flags {
         match one.0 {
@@ -106,6 +115,10 @@ priv fn read(args: [str], tty: bool, prefix: str, set: bgit.settings.Settings) -
                 _ => fail bgit.Refusal { code: "usage", message: "bgit status does not know -u${one.1}" },
             },
             "--no-renames" => a.pairs = false,
+            "-M" => {
+                a.pairs = true
+                a.least = bgit.view.look.alike(one.1)?
+            },
             "--renames" => {
                 a.pairs = true
                 a.copies = false
@@ -113,6 +126,10 @@ priv fn read(args: [str], tty: bool, prefix: str, set: bgit.settings.Settings) -
             _ => {},
         }
     }
+    if a.hidden is .Matching && a.loose is .None { fail bgit.Refusal { code: "usage", message: "--ignored=matching and -uno do not go together" } }
+    let laid: Vec<str> = []
+    if asked.last(["--column", "--no-column"]) is .Some(one) { laid.push(if one.0 == "--no-column" { "never" } else { one.1.clone() }) }
+    a.columns = bgit.view.columns.chosen(set.text, ["ui", "status"], laid, set.seen)?
     if a.porcelain > 0 { a.color = false }
     if (a.porcelain > 0 || a.nul) && !named { a.branch = false }
     a
@@ -129,13 +146,22 @@ priv struct Place {
     behind: u64
 }
 
+priv fn under(repo: git.Repo) -> (str, bool) needs { std.sys.Fs } fails { bgit.Refusal } {
+    for one in ["rebase-apply", "rebase-merge"] {
+        let dir = "${repo.git_dir}/$one"
+        if !bgit.disk.there(dir)? { continue }
+        return if bgit.disk.there("$dir/applying")? { ("", true) } else { (dir, false) }
+    }
+    ("", false)
+}
+
 priv fn where_at(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, numbered: bool) -> Place needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env } fails { bgit.Refusal } {
     let p = Place { branch: bgit.names.branch(repo), head: bgit.names.read(repo, "HEAD")?, upstream: .None, name: "", pushes: true, gone: false, ahead: 0, behind: 0 }
     let .Some(branch) = p.branch else {
-        if replaying(repo) { return p }
         if p.head is .Some(id) && numbered {
+            if !under(repo)?.0.is_empty() { return p }
             let from = parted(repo, v, id)?.0
-            if ["rebase-merge", "rebase-apply"].any({ name => std.sys.Fs.exists("${repo.git_dir}/$name") ?? true }) || bgit.names.tracked(repo, from)?.is_some() { fail bgit.Refusal { code: "unsupported", message: "Git names the upstream of $from here although you are not on it, which bgit does not; use git status" } }
+            if bgit.names.tracked(repo, from)?.is_some() { fail bgit.Refusal { code: "unsupported", message: "Git names the upstream of $from here although you are not on it, which bgit does not; use git status" } }
         }
         return p
     }
@@ -155,10 +181,9 @@ priv fn beside(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, he
     if mine == theirs { return p }
     let h = bgit.history.History.new()
     h.shallow(v, repo.common_dir)?
-    let none = bgit.same.Same.new([], false)
-    p.ahead = bgit.choose.between(mut h, v, mut r, [mine], [theirs], false, .None, mut none)?.len()
-    let again = bgit.same.Same.new([], false)
-    p.behind = bgit.choose.between(mut h, v, mut r, [theirs], [mine], false, .None, mut again)?.len()
+    let (ahead, behind) = bgit.choose.apart(mut h, v, mut r, mine, theirs)?
+    p.ahead = ahead
+    p.behind = behind
     p
 }
 
@@ -208,13 +233,16 @@ priv struct Row {
     index: bgit.Id
     score: u64
     clash: Vec<(u32, bgit.Id)>
+    commits: bool = false
+    changed: bool = false
+    fresh: bool = false
 }
 
 priv fn blank_row(path: Vec<u8>) -> Row {
     Row { path: path.clone(), from: [], x: ' ', y: ' ', head_mode: 0, index_mode: 0, work_mode: 0, head: bgit.NONE, index: bgit.NONE, score: 0, clash: [] }
 }
 
-priv fn rows(repo: git.Repo, x: bgit.index.Index, found: bgit.state.Found, staged: Vec<bgit.compare.Change>) -> Vec<Row> needs { std.sys.Fs } {
+priv fn rows(repo: git.Repo, x: bgit.index.Index, found: bgit.state.Found, staged: Vec<bgit.compare.Change>, messes: Vec<bgit.state.Mess>) -> Vec<Row> needs { std.sys.Fs } {
     let out: Vec<Row> = []
     let at: Map<Vec<u8>, u64> = Map.new()
     for c in staged {
@@ -230,19 +258,17 @@ priv fn rows(repo: git.Repo, x: bgit.index.Index, found: bgit.state.Found, stage
         at.insert(c.path.clone(), out.len())
         out.push(move r)
     }
-    for l in found.local {
+    let local: Vec<bgit.state.Local> = []
+    for l in found.local { if !bgit.state.hushes(x, messes, l) { local.push(l) } }
+    for one in messes { if !one.muted && !local.any({ l => l.entry.to_u64() == one.entry }) { local.push(bgit.state.Local { entry: one.entry.to_u32(), what: 'm', mode: bgit.index.LINK }) } }
+    for l in local {
         let i = l.entry.to_u64()
         let path: Vec<u8> = []
         path.push_bytes(x.path(i))
-        if at.lookup(path) is .Some(k) {
-            out[k].y = l.what
-            out[k].work_mode = l.mode
-        } else {
+        if !at.contains(path) {
             let r = blank_row(path)
-            r.y = l.what
             r.head_mode = x.entries[i].mode
             r.index_mode = r.head_mode
-            r.work_mode = l.mode
             r.head = x.entries[i].id
             r.index = r.head
             if l.what == 'A' {
@@ -251,9 +277,17 @@ priv fn rows(repo: git.Repo, x: bgit.index.Index, found: bgit.state.Found, stage
                 r.head = bgit.NONE
                 r.index = bgit.NONE
             }
-            at.insert(path, out.len())
+            at.insert(path.clone(), out.len())
             out.push(move r)
         }
+        let k = at.lookup(path) ?? 0
+        out[k].y = if l.what == 'm' { 'M' } else { l.what }
+        out[k].work_mode = l.mode
+        out[k].commits = l.mode == bgit.index.LINK && (l.what == 'M' || l.what == 'T')
+        for one in messes { if one.entry == i {
+            out[k].changed = one.changed
+            out[k].fresh = one.loose
+        } }
     }
     let i: u64 = 0
     while i < x.entries.len() {
@@ -278,7 +312,8 @@ priv fn rows(repo: git.Repo, x: bgit.index.Index, found: bgit.state.Found, stage
         r.x = two[mask].byte(0)
         r.y = two[mask].byte(1)
         let full = "${repo.root}/${std.text.from_utf8_lossy(path)}"
-        r.work_mode = try { bgit.state.mode_of(std.sys.Fs.lstat(full)?) } catch { std.sys.IoError { .. } => 0 }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
+        r.work_mode = if st is .Some(one) { if !(one.kind is .Dir) { bgit.state.mode_of(one) } else if bgit.state.committed(full) { bgit.index.LINK } else { 0 } } else { 0 }
         if at.lookup(path) is .Some(k) { out[k] = move r } else { out.push(move r) }
     }
     out.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
@@ -293,7 +328,142 @@ priv fn octal(mut out: Vec<u8>, mode: u32) {
     }
 }
 
-priv fn second(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<u8>>, prefix: str, stashed: u64) {
+priv fn strewn(mut out: Vec<u8>, a: Ask, mark: str, paths: Vec<Vec<u8>>, lead: str, end: u8, spaced: bool) {
+    for path in paths {
+        if spaced { open(mut out, a, a.tint.loose) }
+        out.push_str(mark)
+        if spaced { shut(mut out, a, a.tint.loose) }
+        out.push(' ')
+        push_name(mut out, a, near(path, lead), a.nul, spaced)
+        out.push(end)
+    }
+}
+
+priv fn heap(mut out: Vec<u8>, a: Ask, title: str, verb: str, paths: Vec<Vec<u8>>, prefix: str) {
+    if paths.len() == 0 { return }
+    out.push_str("$title files:\n  (use \"git $verb <file>...\" to include in what will be committed)\n")
+    let names: Vec<Vec<u8>> = []
+    for path in paths {
+        let one: Vec<u8> = []
+        push_name(mut one, a, near(path, prefix), false, false)
+        names.push(move one)
+    }
+    let taken: u64 = 2 + (if a.color { a.tint.loose.len() } else { 0 })
+    if a.columns is .Some(way) { names = bgit.view.columns.rows(names, way, if a.room > taken { a.room - taken } else { 1 }, 1) }
+    for row in names {
+        out.push('\t')
+        open(mut out, a, a.tint.loose)
+        out.push_bytes(row)
+        shut(mut out, a, a.tint.loose)
+        out.push('\n')
+    }
+    out.push('\n')
+}
+
+priv const NAMING: [str; 17] = ["pick", "p", "revert", "edit", "e", "reword", "r", "squash", "s", "fixup", "f", "drop", "d", "reset", "t", "merge", "m"]
+
+priv fn step(v: bgit.vault.Vault, line: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    let at: u64 = 0
+    let n: u64 = 0
+    let verb = ""
+    let done = false
+    while at < line.len() {
+        let from = at
+        while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') { at += 1 }
+        out.push(line[from..at])
+        from = at
+        while at < line.len() && line.byte(at) != ' ' && line.byte(at) != '\t' { at += 1 }
+        let word: str = line[from..at].clone()
+        n += 1
+        if n == 1 {
+            verb = word.clone()
+            done = !NAMING.any({ one => one == word })
+        } else if !done && !(n == 2 && (word == "-C" || word == "-c") && ["merge", "m", "fixup", "f"].any({ one => one == verb })) {
+            let id: Option<bgit.Id> = if word.len() == 40 { bgit.Id.from_hex(word) } else { .None }
+            if word.starts_with("#") { done = true } else if id is .Some(one) && one.hex() == word { word = brief_id(v, one) }
+            if verb != "merge" && verb != "m" { done = true }
+        }
+        out.push(word)
+    }
+    out
+}
+
+priv fn brief_id(v: bgit.vault.Vault, id: bgit.Id) -> str needs { std.sys.Fs } {
+    let short: Vec<u8> = []
+    id.push_hex(mut short, v.digits(id, v.short()))
+    std.text.from_utf8_lossy(short)
+}
+
+priv fn steps(repo: git.Repo, v: bgit.vault.Vault, file: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let .Some(text) = bgit.disk.text(file)? else { return .None }
+    let mark = bgit.config.get(bgit.config.all(repo), "core", "commentchar") ?? "#"
+    if mark == "auto" || mark.is_empty() { mark = "#" }
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let one: str = line.trim().clone()
+        if one.is_empty() || one.starts_with(mark) { continue }
+        out.push(step(v, one))
+    }
+    .Some(out)
+}
+
+priv fn onto(v: bgit.vault.Vault, dir: str, name: str) -> str needs { std.sys.Fs } fails { bgit.Refusal } {
+    let text: str = (bgit.disk.text("$dir/$name")? ?? "").trim().clone()
+    if text.is_empty() { fail bgit.Refusal { code: "unsupported", message: "a rebase is under way and $dir/$name does not say where, which bgit status does not describe; use git status" } }
+    if text.starts_with("refs/heads/") { return text[11..text.len()].clone() }
+    if text.len() == 40 && bgit.Id.from_hex(text) is .Some(id) { return brief_id(v, id) }
+    text
+}
+
+priv fn id_in(path: str) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } { bgit.Id.from_hex((bgit.disk.text(path)? ?? "").trim()) }
+
+priv fn replaying(mut out: Vec<u8>, a: Ask, repo: git.Repo, v: bgit.vault.Vault, dir: str, bare: bool, merging: bool, clashes: bool, dirty: bool) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let steady = bgit.disk.there("$dir/interactive")?
+    let target = onto(v, dir, "onto")?
+    if bare {
+        open(mut out, a, a.tint.nobranch)
+        out.push_str(if steady { "interactive rebase in progress; onto " } else { "rebase in progress; onto " })
+        shut(mut out, a, a.tint.nobranch)
+        named(mut out, a, target)
+        out.push('\n')
+    }
+    if steady {
+        let done = steps(repo, v, "$dir/done")? ?? []
+        let todo = steps(repo, v, "$dir/git-rebase-todo")?
+        if todo.is_none() { out.push_str("git-rebase-todo is missing.\n") }
+        let left = todo ?? []
+        if done.len() == 0 { out.push_str("No commands done.\n") } else {
+            out.push_str(if done.len() == 1 { "Last command done (1 command done):\n" } else { "Last commands done (${done.len()} commands done):\n" })
+            for k in (if done.len() > 2 { done.len() - 2 } else { 0 })..done.len() { out.push_str("   ${done[k]}\n") }
+            if done.len() > 2 { out.push_str("  (see more in file ${if dir == "${repo.root}/.git/rebase-merge" { ".git/rebase-merge" } else { dir.clone() }}/done)\n") }
+        }
+        if left.len() == 0 { out.push_str("No commands remaining.\n") } else {
+            out.push_str(if left.len() == 1 { "Next command to do (1 remaining command):\n" } else { "Next commands to do (${left.len()} remaining commands):\n" })
+            for k in 0..std.num.min(left.len(), 2) { out.push_str("   ${left[k]}\n") }
+            out.push_str("  (use \"git rebase --edit-todo\" to view and edit)\n")
+        }
+    }
+    if merging {
+        out.push('\n')
+        return
+    }
+    let name = onto(v, dir, "head-name")?
+    let known = (bgit.disk.text("$dir/head-name")? ?? "").starts_with("refs/")
+    if clashes || bgit.disk.there("${repo.git_dir}/MERGE_MSG")? || !steady {
+        out.push_str(if known { "You are currently rebasing branch '$name' on '$target'.\n" } else { "You are currently rebasing.\n" })
+        out.push_str(if clashes { "  (fix conflicts and then run \"git rebase --continue\")\n  (use \"git rebase --skip\" to skip this patch)\n  (use \"git rebase --abort\" to check out the original branch)\n\n" } else { "  (all conflicts fixed: run \"git rebase --continue\")\n\n" })
+        return
+    }
+    let amend = id_in("$dir/amend")?
+    let first = id_in("$dir/orig-head")?
+    let parting = dirty && !a.committing && amend.is_some() && (if amend == first { bgit.names.read(repo, "HEAD")? != amend } else { id_in("${repo.git_dir}/ORIG_HEAD")? != first })
+    out.push_str(if parting { "You are currently splitting a commit " } else { "You are currently editing a commit " })
+    out.push_str(if known { "while rebasing branch '$name' on '$target'.\n" } else { "during a rebase.\n" })
+    out.push_str(if parting { "  (Once your working directory is clean, run \"git rebase --continue\")\n\n" } else { "  (use \"git commit --amend\" to amend the current commit)\n  (use \"git rebase --continue\" once you are satisfied with your changes)\n\n" })
+}
+
+priv fn second(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<u8>>, hidden: Vec<Vec<u8>>, prefix: str, stashed: u64) {
     let end: u8 = if a.nul { 0 } else { '\n' }
     let lead = if a.nul { "" } else { prefix }
     if a.branch {
@@ -322,9 +492,14 @@ priv fn second(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Ve
             out.push_str(if clash { "u " } else if r.x == 'R' || r.x == 'C' { "2 " } else { "1 " })
             out.push(if r.x == ' ' { '.' } else { r.x })
             out.push(if r.y == ' ' { '.' } else { r.y })
-            let became = r.y == 'T' && r.work_mode == bgit.index.LINK
-            let sub = r.index_mode == bgit.index.LINK || r.head_mode == bgit.index.LINK || became
-            out.push_str(if sub { if r.y == 'M' || became { " SC.. " } else { " S... " } } else { " N... " })
+            let sub = r.index_mode == bgit.index.LINK || r.head_mode == bgit.index.LINK || r.commits
+            if sub || (clash && r.work_mode == bgit.index.LINK) {
+                out.push_str(if clash || r.commits { " SC" } else { " S." })
+                out.push(if r.changed { 'M' } else { '.' })
+                out.push_str(if r.fresh { "U " } else { ". " })
+            } else {
+                out.push_str(" N... ")
+            }
             if clash {
                 for c in r.clash {
                     octal(mut out, c.0)
@@ -361,14 +536,11 @@ priv fn second(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Ve
             out.push(end)
         }
     }
-    for path in loose {
-        out.push_str("? ")
-        push_name(mut out, a, near(path, lead), a.nul, false)
-        out.push(end)
-    }
+    strewn(mut out, a, "?", loose, lead, end, false)
+    strewn(mut out, a, "!", hidden, lead, end, false)
 }
 
-priv fn brief(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<u8>>, prefix: str) {
+priv fn brief(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<u8>>, hidden: Vec<Vec<u8>>, prefix: str) {
     let end: u8 = if a.nul { 0 } else { '\n' }
     if a.branch {
         out.push_str("## ")
@@ -414,7 +586,7 @@ priv fn brief(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec
     let lead = if a.porcelain > 0 || a.nul { "" } else { prefix }
     for r in list {
         let clash = r.clash.len() > 0
-        let y = if a.porcelain == 0 && r.y == 'T' && r.work_mode == bgit.index.LINK { 'M' } else { r.y }
+        let y = if a.porcelain > 0 || r.work_mode != bgit.index.LINK || clash || !(r.commits || r.changed || r.fresh) { r.y } else if r.commits { 'M' } else if r.changed { 'm' } else { '?' }
         if clash {
             open(mut out, a, a.tint.unmerged)
             out.push(r.x)
@@ -440,14 +612,8 @@ priv fn brief(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec
             out.push(end)
         }
     }
-    for path in loose {
-        open(mut out, a, a.tint.loose)
-        out.push_str("??")
-        shut(mut out, a, a.tint.loose)
-        out.push(' ')
-        push_name(mut out, a, near(path, lead), a.nul, true)
-        out.push(end)
-    }
+    strewn(mut out, a, "??", loose, lead, end, true)
+    strewn(mut out, a, "!!", hidden, lead, end, true)
 }
 
 priv fn label(c: u8) -> str {
@@ -482,66 +648,6 @@ priv fn named(mut out: Vec<u8>, a: Ask, name: str) {
 }
 
 priv fn unstage(p: Place, amending: bool) -> str { if p.head.is_none() { "  (use \"git rm --cached <file>...\" to unstage)\n" } else { "  (use \"git restore ${if amending { "--source=HEAD^1 " } else { "" }}--staged <file>...\" to unstage)\n" } }
-
-priv fn replaying(repo: git.Repo) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${repo.git_dir}/rebase-merge/head-name") ?? false }
-
-priv fn cut_id(v: bgit.vault.Vault, text: str) -> str needs { std.sys.Fs } {
-    let .Some(id) = bgit.Id.from_hex(text) else { return text.clone() }
-    let out: Vec<u8> = []
-    id.push_hex(mut out, v.digits(id, v.short()))
-    std.text.from_utf8_lossy(out)
-}
-
-priv fn commands(repo: git.Repo, v: bgit.vault.Vault, name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
-    let mark = bgit.config.get(bgit.config.all(repo), "core", "commentchar") ?? "#"
-    let out: Vec<str> = []
-    for raw in (bgit.disk.text("${repo.git_dir}/rebase-merge/$name")? ?? "").lines() {
-        let line = raw.trim().clone()
-        if line.is_empty() || line.starts_with(mark) { continue }
-        let words = line.split(" ")
-        let at: u64 = if words.len() > 2 && (words[1] == "-C" || words[1] == "-c") { 2 } else { 1 }
-        if words[0] != "exec" && words[0] != "x" && words[0] != "label" && words[0] != "l" && words.len() > at { words[at] = cut_id(v, words[at]) }
-        out.push(std.text.join(words, " "))
-    }
-    out
-}
-
-priv fn id_in(repo: git.Repo, name: str) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } { bgit.Id.from_hex((bgit.disk.text("${repo.git_dir}/$name")? ?? "").trim()) }
-
-priv fn replay(mut out: Vec<u8>, a: Ask, repo: git.Repo, v: bgit.vault.Vault, p: Place, clashes: bool, dirty: bool, merging: bool) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
-    let known = bgit.disk.there("${repo.git_dir}/rebase-merge/interactive")?
-    let done = commands(repo, v, "done")?
-    let left = commands(repo, v, "git-rebase-todo")?
-    if known && done.len() == 0 { out.push_str("No commands done.\n") } else if known {
-        out.push_str(if done.len() == 1 { "Last command done (1 command done):\n" } else { "Last commands done (${done.len()} commands done):\n" })
-        for i in (if done.len() > 2 { done.len() - 2 } else { 0 })..done.len() { out.push_str("   ${done[i]}\n") }
-        if done.len() > 2 { out.push_str("  (see more in file ${if repo.git_dir == "${repo.root}/.git" { ".git" } else { repo.git_dir }}/rebase-merge/done)\n") }
-    }
-    if known && left.len() == 0 { out.push_str("No commands remaining.\n") } else if known {
-        out.push_str(if left.len() == 1 { "Next command to do (1 remaining command):\n" } else { "Next commands to do (${left.len()} remaining commands):\n" })
-        for i in 0..std.num.min(left.len(), 2) { out.push_str("   ${left[i]}\n") }
-        out.push_str("  (use \"git rebase --edit-todo\" to view and edit)\n")
-    }
-    if merging { return }
-    let name = (bgit.disk.text("${repo.git_dir}/rebase-merge/head-name")? ?? "").trim().clone()
-    let onto = cut_id(v, (bgit.disk.text("${repo.git_dir}/rebase-merge/onto")? ?? "").trim())
-    let where = if name.starts_with("refs/heads/") { " branch '${name["refs/heads/".len()..name.len()]}' on '$onto'" } else if name.starts_with("refs/") { " branch '$name' on '$onto'" } else { "" }
-    if clashes || !known || bgit.disk.there("${repo.git_dir}/MERGE_MSG")? {
-        out.push_str("You are currently rebasing$where.\n")
-        out.push_str(if clashes { "  (fix conflicts and then run \"git rebase --continue\")\n  (use \"git rebase --skip\" to skip this patch)\n  (use \"git rebase --abort\" to check out the original branch)\n\n" } else { "  (all conflicts fixed: run \"git rebase --continue\")\n\n" })
-        return
-    }
-    let amend = id_in(repo, "rebase-merge/amend")?
-    let first = id_in(repo, "rebase-merge/orig-head")?
-    let split = dirty && !a.committing && amend.is_some() && (if amend == first { p.head != amend } else { id_in(repo, "ORIG_HEAD")? != first })
-    if split {
-        out.push_str(if where.is_empty() { "You are currently splitting a commit during a rebase.\n" } else { "You are currently splitting a commit while rebasing$where.\n" })
-        out.push_str("  (Once your working directory is clean, run \"git rebase --continue\")\n\n")
-        return
-    }
-    out.push_str(if where.is_empty() { "You are currently editing a commit during a rebase.\n" } else { "You are currently editing a commit while rebasing$where.\n" })
-    out.push_str("  (use \"git commit --amend\" to amend the current commit)\n  (use \"git rebase --continue\" once you are satisfied with your changes)\n\n")
-}
 
 priv fn under_way(mut out: Vec<u8>, repo: git.Repo, v: bgit.vault.Vault, verb: str, mark: str, clashes: bool) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
     let head = bgit.Id.from_hex((bgit.disk.text("${repo.git_dir}/$mark")? ?? "").trim())
@@ -637,20 +743,16 @@ priv fn unhinted(text: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<u8>>, repo: git.Repo, prefix: str, v: bgit.vault.Vault) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<u8>>, hidden: Vec<Vec<u8>>, repo: git.Repo, prefix: str, v: bgit.vault.Vault) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let (dir, mailing) = under(repo)?
+    let moving = !dir.is_empty()
     if p.branch is .Some(b) {
         out.push_str("On branch ")
         named(mut out, a, b)
         out.push('\n')
         let stands = upstream(p, true, a.quick, !a.committing)
         if p.head.is_some() && !stands.is_empty() { out.push_str("$stands\n") }
-    } else if replaying(repo) {
-        open(mut out, a, a.tint.nobranch)
-        out.push_str("interactive rebase in progress; onto ")
-        shut(mut out, a, a.tint.nobranch)
-        named(mut out, a, cut_id(v, (bgit.disk.text("${repo.git_dir}/rebase-merge/onto")? ?? "").trim()))
-        out.push('\n')
-    } else if p.head is .Some(id) {
+    } else if p.head is .Some(id) && !moving {
         open(mut out, a, a.tint.nobranch)
         let (from, here) = parted(repo, v, id)?
         out.push_str(if from.is_empty() { "Not currently on any branch." } else if here { "HEAD detached at " } else { "HEAD detached from " })
@@ -661,12 +763,20 @@ priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<
     let merging = bgit.disk.there("${repo.git_dir}/MERGE_HEAD")?
     let clashes = list.any({ r => r.clash.len() > 0 })
     let picking = !merging && bgit.disk.there("${repo.git_dir}/CHERRY_PICK_HEAD")?
-    let again = std.sys.Fs.exists("${repo.git_dir}/rebase-merge") ?? false
-    if again {
-        replay(mut out, a, repo, v, p, clashes, list.any({ r => r.clash.len() == 0 && r.y != ' ' }), merging)?
-        if merging { out.push('\n') }
+    let dirty = list.any({ r => r.clash.len() == 0 && r.y != ' ' })
+    if moving { replaying(mut out, a, repo, v, dir, p.branch.is_none(), merging, clashes, dirty)? }
+    if merging {
+        out.push_str(if clashes { "You have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)\n\n" } else { "All conflicts fixed but you are still merging.\n  (use \"git commit\" to conclude merge)\n\n" })
+    } else if mailing {
+        let empty = (bgit.disk.text("${repo.git_dir}/rebase-apply/patch")? ?? "").is_empty()
+        out.push_str("You are in the middle of an am session.\n")
+        out.push_str(if empty { "The current patch is empty.\n" } else { "  (fix conflicts and then run \"git am --continue\")\n" })
+        out.push_str("  (use \"git am --skip\" to skip this patch)\n")
+        if empty { out.push_str("  (use \"git am --allow-empty\" to record this patch as an empty commit)\n") }
+        out.push_str("  (use \"git am --abort\" to restore the original branch)\n\n")
+    } else if !moving {
+        if !under_way(mut out, repo, v, "cherry-pick", "CHERRY_PICK_HEAD", clashes)? { let _ = under_way(mut out, repo, v, "revert", "REVERT_HEAD", clashes)? }
     }
-    if !merging && !again && !under_way(mut out, repo, v, "cherry-pick", "CHERRY_PICK_HEAD", clashes)? { let _ = under_way(mut out, repo, v, "revert", "REVERT_HEAD", clashes)? }
     if bgit.disk.there("${repo.git_dir}/BISECT_LOG")? {
         let from: str = (bgit.disk.text("${repo.git_dir}/BISECT_START")? ?? "").trim().clone()
         if bgit.Id.from_hex(from) is .Some(id) {
@@ -677,9 +787,7 @@ priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<
         out.push_str(if from.is_empty() { "You are currently bisecting.\n" } else { "You are currently bisecting, started from branch '$from'.\n" })
         out.push_str("  (use \"git bisect reset\" to get back to the original branch)\n\n")
     }
-    if merging {
-        out.push_str(if clashes { "You have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)\n\n" } else { "All conflicts fixed but you are still merging.\n  (use \"git commit\" to conclude merge)\n\n" })
-    }
+    out.push_str(a.sparse)
     if p.head.is_none() { out.push_str(if a.committing { "\nInitial commit\n\n" } else { "\nNo commits yet\n\n" }) }
     let ready = list.any({ r => r.clash.len() == 0 && r.x != ' ' })
     if ready {
@@ -702,38 +810,39 @@ priv fn long(mut out: Vec<u8>, a: Ask, p: Place, list: Vec<Row>, loose: Vec<Vec<
         }
         out.push('\n')
     }
-    let dirty = list.any({ r => r.clash.len() == 0 && r.y != ' ' })
     if dirty {
         out.push_str("Changes not staged for commit:\n")
         out.push_str(if list.any({ r => r.clash.len() == 0 && r.y == 'D' }) { "  (use \"git add/rm <file>...\" to update what will be committed)\n" } else { "  (use \"git add <file>...\" to update what will be committed)\n" })
         out.push_str("  (use \"git restore <file>...\" to discard changes in working directory)\n")
+        if list.any({ r => r.changed || r.fresh }) { out.push_str("  (commit or discard the untracked or modified content in submodules)\n") }
         for r in list {
             if r.clash.len() > 0 || r.y == ' ' { continue }
             line(mut out, a, a.tint.change, label(r.y), r, prefix, false)
-            if (r.index_mode == bgit.index.LINK && r.y == 'M') || (r.y == 'T' && r.work_mode == bgit.index.LINK) {
+            let what: Vec<str> = []
+            if r.commits { what.push("new commits") }
+            if r.changed { what.push("modified content") }
+            if r.fresh { what.push("untracked content") }
+            if what.len() > 0 {
                 out.truncate(out.len() - 1)
-                out.push_str(" (new commits)\n")
+                out.push_str(" (${std.text.join(what, ", ")})\n")
             }
         }
         out.push('\n')
     }
-    if loose.len() > 0 {
-        out.push_str("Untracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n")
-        for path in loose {
-            out.push('\t')
-            open(mut out, a, a.tint.loose)
-            push_name(mut out, a, near(path, prefix), false, false)
-            shut(mut out, a, a.tint.loose)
-            out.push('\n')
-        }
-        out.push('\n')
-    } else if a.loose is .None && (ready || (merging && !clashes)) {
+    heap(mut out, a, "Untracked", "add", loose, prefix)
+    heap(mut out, a, "Ignored", "add -f", hidden, prefix)
+    if loose.len() == 0 && a.loose is .None && (ready || (merging && !clashes)) {
         out.push_str("Untracked files not listed (use -u option to show untracked files)\n")
     }
-    if ready || (merging && !clashes) { return }
-    if a.amending { out.push_str("No changes\n") } else if dirty || clashes {
+    verdict(mut out, a, p, ready || (merging && !clashes), dirty || clashes, loose.len() > 0)
+    if a.stashed > 0 { out.push_str("Your stash currently has ${a.stashed} ${if a.stashed == 1 { "entry" } else { "entries" }}\n") }
+}
+
+priv fn verdict(mut out: Vec<u8>, a: Ask, p: Place, ready: bool, dirty: bool, loose: bool) {
+    if ready { return }
+    if a.amending { out.push_str("No changes\n") } else if dirty {
         out.push_str("no changes added to commit (use \"git add\" and/or \"git commit -a\")\n")
-    } else if loose.len() > 0 {
+    } else if loose {
         out.push_str("nothing added to commit but untracked files present (use \"git add\" to track)\n")
     } else if p.head.is_none() {
         out.push_str("nothing to commit (create/copy files and use \"git add\" to track)\n")
@@ -774,12 +883,19 @@ pub fn text(at: bgit.view.look.Where, args: [str], tty: bool, how: Drawn) -> Vec
     v.asked = v_least
     defer bgit.vault.close(move v)
     let r = bgit.vault.Reader.new()
-    let x = bgit.index.read_at(if a.committing { committing.clone() } else { "${repo.git_dir}/index" })?
+    let x = bgit.state.opened(repo, if a.committing { committing.clone() } else { "${repo.git_dir}/index" }, at.set.text)?
     if !a.committing && !(a.loose is .None) && a.specs.items.len() == 0 && !x.home.is_empty() && x.home != "Location ${repo.root}, system ${if std.os.target() is .MacOs { "Darwin" } else { "Linux" }}" { fail bgit.Refusal { code: "unsupported", message: "the index holds a list of new files made in another place, which Git warns about and bgit does not; use git status" } }
     let plain = a.porcelain == 0 && !a.short
     if (plain && !a.committing) || (a.branch && a.porcelain == 0) { bgit.tongue.plain("this status")? }
-    if plain && bgit.view.guard.sparse(repo) { fail bgit.Refusal { code: "unsupported", message: "this is a sparse checkout, which bgit status does not describe; use git status, or bgit status --porcelain" } }
-    if plain && (std.sys.Fs.exists("${repo.git_dir}/rebase-apply") ?? true) { fail bgit.Refusal { code: "unsupported", message: "a rebase by patches or git am is under way, which bgit status does not describe; use git status, or bgit status --porcelain" } }
+    if plain && x.entries.len() > 0 && bgit.config.yes(at.set.text, "core", "sparsecheckout", false) {
+        let away: u64 = 0
+        let sparse = bgit.state.returning(at.set.text)
+        for i in 0..x.entries.len() { if x.entries[i].skipped() && bgit.state.away(x.entries[i], "${repo.root}/${std.text.from_utf8_lossy(x.path(i))}", sparse) { away += 1 } }
+        a.sparse = if x.folded { "You are in a sparse checkout.\n\n" } else { "You are in a sparse checkout with ${100 - 100 * away / x.entries.len()}% of tracked files present.\n\n" }
+    }
+    a.room = bgit.count(std.sys.Env.var("COLUMNS") ?? "", 0)
+    if a.room == 0 { a.room = at.wide }
+    if (if args.any({ one => one == "--show-stash" }) { true } else { !args.any({ one => one == "--no-show-stash" }) && bgit.config.yes(at.set.text, "status", "showstash", false) }) { a.stashed = stashes(repo) }
     let p = if plain || a.branch { where_at(repo, v, mut r, a.porcelain == 2)? } else {
         Place { branch: .None, head: bgit.names.read(repo, "HEAD")?, upstream: .None, name: "", pushes: true, gone: false, ahead: 0, behind: 0 }
     }
@@ -792,11 +908,12 @@ pub fn text(at: bgit.view.look.Where, args: [str], tty: bool, how: Drawn) -> Vec
         if base.is_none() { p.head = .None }
     }
     let staged = bgit.state.staged(v, x, tree)?
-    if staged.len() > 1 && a.pairs { bgit.renames.find(mut staged, v, mut r, a.limit, Map.new(), a.copies)? }
+    if staged.any({ c => bgit.state.within(x, c.path) }) { bgit.index.unfold(repo.git_dir, mut x)? }
+    if a.modules == "all" { staged.retain { c => !((c.old_mode == 0 || c.old_mode == bgit.index.LINK) && (c.new_mode == 0 || c.new_mode == bgit.index.LINK)) } }
     let shared = bgit.state.shared(repo)
     shared.habits.spare = bgit.plant.books(v, x, [])?
-    if !a.committing { bgit.attrs.checked(repo.root, x, shared.habits, false)? }
-    let found = bgit.state.look(repo.root, x, a.loose, shared)
+    shared.habits.careful = !a.committing
+    let found = bgit.state.look(repo.root, x, a.loose, shared, a.hidden)
     if !(a.loose is .None) && !how.asking {
         for one in shared.shut {
             if one.1.starts_with("it is ") || one.1.starts_with("bgit ") { fail bgit.Refusal { code: "unsupported", message: "${one.0} says what to leave out, and ${one.1}, so bgit does not guess; use git status" } }
@@ -810,16 +927,24 @@ pub fn text(at: bgit.view.look.Where, args: [str], tty: bool, how: Drawn) -> Vec
         path.push_bytes(x.path(l.entry.to_u64()))
         read.push(move path)
     }
+    for path in move bgit.state.recent(x) { read.push(move path) }
+    let added = staged.any({ c => c.old_mode == 0 }) && staged.any({ c => c.new_mode == 0 || a.copies })
+    if added && a.pairs { for c in staged { read.push(c.path.clone()) } }
+    bgit.attrs.vet(repo.root, mut shared.habits, read, false)?
+    if added && a.pairs {
+        let attrs = bgit.attrs.Attrs.under(repo.root, shared.habits)
+        let _ = bgit.renames.find(mut staged, v, mut r, mut attrs, a.limit, Map.new(), a.copies, a.least)?
+    }
     if !how.asking { for one in bgit.attrs.unheard(repo.root, shared.habits, read) { bgit.tongue.warn(one)? } }
     found.sound()?
-    let inner = bgit.state.muddied(repo, x, 0)
+    let messes = bgit.state.messes(repo, x, a.modules, "none", a.loose)?
     if plain && x.entries.any({ e => e.mode == bgit.index.LINK }) && bgit.config.yes(at.set.text, "status", "submodulesummary", false) { fail bgit.Refusal { code: "unsupported", message: "status.submoduleSummary is set, which bgit does not follow; use git status" } }
     if bgit.config.get(at.set.text, "diff", "orderfile") is .Some(f) && f != "/dev/null" && !(std.sys.Fs.exists(f) ?? false) { fail bgit.Refusal { code: "unsupported", message: "diff.orderFile names a file that is not here, where Git stops; use git status" } }
-    if inner.len() > 0 { fail bgit.Refusal { code: "unsupported", message: "the submodule ${inner[0]} may hold changes of its own, which bgit status does not describe; use git status" } }
     if found.blind.len() > 0 { fail bgit.Refusal { code: "unsupported", message: "${found.blind[0]} goes through a Git filter or re-encoding, which bgit does not run, so it cannot tell whether it changed; use git status" } }
-    let list = rows(repo, x, found, staged)
+    let list = rows(repo, x, found, staged, messes)
     if a.pairs && x.entries.any({ e => e.stage() == 0 && e.promised() }) && list.any({ one => one.y == 'D' || one.y == 'M' }) { fail bgit.Refusal { code: "unsupported", message: "a file is only marked to be added and another is changed or gone, which Git may show as renamed and bgit does not; add --no-renames, or use git status" } }
     let loose: Vec<Vec<u8>> = found.loose.clone()
+    let hidden: Vec<Vec<u8>> = found.hidden.clone()
     let specs: view bgit.spec.Specs = a.specs
     if specs.items.len() > 0 && !(a.loose is .None) {
         let why = unopened(repo.root, x, specs)?
@@ -830,15 +955,22 @@ pub fn text(at: bgit.view.look.Where, args: [str], tty: bool, how: Drawn) -> Vec
                 if one.y == 'D' && (try { std.sys.Fs.lstat("${repo.root}/$name")?.kind is .Dir } catch { std.sys.IoError { .. } => false }) { fail bgit.Refusal { code: "unsupported", message: "$name was a file and is a folder now, which bgit status does not narrow down; use git status" } }
             }
         }
+        for folder in hidden { if inside_loose(specs, folder) { fail bgit.Refusal { code: "unsupported", message: "bgit status cannot narrow down the ignored folder ${std.text.from_utf8_lossy(folder)} to those paths; name the folder, or use git status" } } }
         for one in loose { if inside_loose(specs, one) { fail bgit.Refusal { code: "unsupported", message: "bgit status cannot narrow down the new folder ${std.text.from_utf8_lossy(one)} to those paths; name the folder, or use git status" } } }
     }
     if specs.items.len() > 0 && !specs.every {
         folder_only(repo.root, x, specs)?
+        if x.folded { for one in list { if specs.has(one.path) && bgit.state.within(x, one.path) { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(one.path)} is outside the sparse checkout and staged, which Git leaves out when paths are named; name no paths, or use git status" } } } }
         for one in list { if one.from.len() > 0 && specs.has(one.path) != specs.has(one.from) { fail bgit.Refusal { code: "unsupported", message: "bgit status cannot show one side of a rename; name both, or use git status" } } }
         list.retain { one => specs.has(one.path) }
         loose.retain { one => specs.has(one) }
+        for one in hidden {
+            let name = std.text.from_utf8_lossy(if one.view_of().ends_with("/") { one[0..one.len() - 1] } else { one.view_of() })
+            if !specs.has(one) && specs.items.any({ s => s.text.starts_with(name) || name.starts_with(s.text) }) { fail bgit.Refusal { code: "unsupported", message: "the ignored $name begins like one of those paths, and Git may list it; name one folder, or use git status" } }
+        }
+        hidden.retain { one => specs.has(one) }
     }
-    if shared.compose && loose.any({ one => bgit.state.apart(one) }) { fail bgit.Refusal { code: "unsupported", message: "a new file name is spelled with separate accent marks, which Git joins into one letter; use git status" } }
+    if shared.compose && (loose.any({ one => bgit.state.apart(one) }) || hidden.any({ one => bgit.state.apart(one) })) { fail bgit.Refusal { code: "unsupported", message: "a new file name is spelled with separate accent marks, which Git joins into one letter; use git status" } }
     let hints = true
     let relative = true
     let long_form = a.porcelain == 0 && !a.short
@@ -847,19 +979,17 @@ pub fn text(at: bgit.view.look.Where, args: [str], tty: bool, how: Drawn) -> Vec
         relative = bgit.config.yes(set, "status", "relativepaths", true)
         hints = bgit.config.yes(set, "advice", "statushints", true)
         if long_form {
-            let columns = std.text.ascii_lower_str(bgit.config.get(set, "column", "status") ?? bgit.config.get(set, "column", "ui") ?? "never")
-            let off = columns.contains("never") || columns == "false" || columns == "no" || columns == "off" || columns == "0"
-            let columned = !off && (columns.contains("always") || tty)
-            if columned || bgit.config.yes(set, "status", "showstash", false) || bgit.config.yes(set, "status", "displaycommentprefix", false) { fail bgit.Refusal { code: "unsupported", message: "settings ask for a status bgit does not draw (column.status, status.showStash or status.displayCommentPrefix); use git status, or bgit status --porcelain" } }
+            if bgit.config.yes(set, "status", "displaycommentprefix", false) { fail bgit.Refusal { code: "unsupported", message: "status.displayCommentPrefix is set, which bgit does not draw; use git status, or bgit status --porcelain" } }
         }
     }
+    if long_form && (if a.columns is .Some(way) { !way.plain } else { false }) && loose.len() + hidden.len() > 0 && a.room < 2 + (if a.color { a.tint.loose.len() } else { 0 }) { fail bgit.Refusal { code: "unsupported", message: "a screen ${a.room} wide has no room for columns; give --no-column, or use git status" } }
     let out: Vec<u8> = []
     if a.porcelain == 2 {
-        second(mut out, a, p, list, loose, if relative { repo.prefix.clone() } else { "" }, if bgit.config.yes(at.set.text, "status", "showstash", false) { stashes(repo) } else { 0 })
+        second(mut out, a, p, list, loose, hidden, if relative { repo.prefix.clone() } else { "" }, a.stashed)
     } else if a.porcelain == 1 || a.short {
-        brief(mut out, a, p, list, loose, if relative { repo.prefix.clone() } else { "" })
+        brief(mut out, a, p, list, loose, hidden, if relative { repo.prefix.clone() } else { "" })
     } else {
-        long(mut out, a, p, list, loose, repo, if relative { repo.prefix.clone() } else { "" }, v)?
+        long(mut out, a, p, list, loose, hidden, repo, if relative { repo.prefix.clone() } else { "" }, v)?
         if !hints { out = unhinted(out) }
     }
     if how.template {

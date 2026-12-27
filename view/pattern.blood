@@ -10,6 +10,8 @@ pub struct Pattern {
     priv later: Option<regex.Matcher> = .None
     priv field: Option<regex.Matcher>
     priv perl: Option<regex.PcreMatcher>
+    priv after: Option<regex.PcreMatcher> = .None
+    priv tired: std.sync.Atomic<bool>
     priv old: Option<bgit.seek.Pattern>
     priv anchored: bool
     pub empty: bool
@@ -67,6 +69,8 @@ priv fn coded(mut out: Vec<u8>, c: u8) {
     out.push(hex[(c & 15).to_u64()])
 }
 
+priv const OPEN: str = "Unmatched [, [^, [:, [., or [="
+
 priv const WORDS: str = "0-9A-Za-z"
 priv const WIDE: str = "\\p{Alphabetic}[\\p{Nd}--0-9]"
 priv const GAPS: str = " \\t\\r\\x0b\\x0c"
@@ -90,7 +94,7 @@ priv fn Spell.class(s: Spell, name: str) -> str fails { bgit.Refusal } {
         "print" => " -~",
         "graph" => "!-~",
         "cntrl" => "\\x00-\\x09\\x0b-\\x1f\\x7f",
-        _ => fail no("[:$name:]"),
+        _ => fail fault("Invalid character class name"),
     }
     if s.narrow || name == "digit" || name == "xdigit" { return ascii.clone() }
     match name {
@@ -135,15 +139,15 @@ priv fn Spell.bracket(s: Spell, d: [u8], from: u64, mut out: Vec<u8>) -> u64 fai
     let first = i
     let holds = false
     while true {
-        if i >= d.len() { fail no("an open [") }
+        if i >= d.len() { fail fault(if i == first { "Invalid regular expression" } else { OPEN }) }
         if d[i] == ']' && i > first { break }
         if d[i] == '[' && i + 1 < d.len() && (d[i + 1] == ':' || d[i + 1] == '.' || d[i + 1] == '=') {
             if d[i + 1] != ':' { fail no("[${if d[i + 1] == '.' { "." } else { "=" }} ]") }
             let end = std.bytes.find(d, i + 2, d.len(), ":]")
-            if end >= d.len() { fail no("an open [:") }
+            if end >= d.len() { fail fault(OPEN) }
             out.push_str(s.class(std.text.from_utf8_lossy(d[i + 2..end]))?)
             i = end + 2
-            if i + 1 < d.len() && d[i] == '-' && d[i + 1] != ']' { fail no("a - after a class") }
+            if i + 1 < d.len() && d[i] == '-' && d[i + 1] != ']' { fail fault("Invalid range end") }
             holds = true
             continue
         }
@@ -152,10 +156,10 @@ priv fn Spell.bracket(s: Spell, d: [u8], from: u64, mut out: Vec<u8>) -> u64 fai
         if dash + 1 < d.len() && d[dash] == '-' && d[dash + 1] != ']' {
             let b = if s.narrow { 1 } else { scalar(d, dash + 1) }
             let (x, y) = (d[i], d[dash + 1])
-            if y == '[' && dash + 2 < d.len() && (d[dash + 2] == ':' || d[dash + 2] == '.' || d[dash + 2] == '=') { fail no("a range that ends in a class") }
+            if y == '[' && dash + 2 < d.len() && (d[dash + 2] == ':' || d[dash + 2] == '.' || d[dash + 2] == '=') { fail fault("Invalid range end") }
             let same = a == 1 && b == 1 && ((digit(x) && digit(y)) || (letter(x) && letter(y) && (x & 32) == (y & 32)))
             if !same && !s.sorted { fail no("the range ${std.text.from_utf8_lossy(d[i..dash + 1 + b])}") }
-            if std.bytes.cmp(d[i..i + a], d[dash + 1..dash + 1 + b]) is .Greater { fail no("a range that runs backwards") }
+            if std.bytes.cmp(d[i..i + a], d[dash + 1..dash + 1 + b]) is .Greater { fail fault("Invalid range end") }
             if s.fold && !same { fail no("the range ${std.text.from_utf8_lossy(d[i..dash + 1 + b])} without regard to case") }
             if a == 1 { coded(mut out, x) } else { out.push_bytes(d[i..i + a]) }
             out.push('-')
@@ -272,7 +276,7 @@ priv fn Spell.told(s: Spell, d: [u8], wide: bool) -> str fails { bgit.Refusal } 
         let mark: u8 = 0
         let size: u64 = 1
         if c == '\\' {
-            if i + 1 >= d.len() { fail no("a backslash at the end") }
+            if i + 1 >= d.len() { fail fault("Trailing backslash") }
             let n = d[i + 1]
             if n == 'w' || n == 'W' {
                 out.push_str("[${if n == 'W' { "^" } else { "" }}${s.words()}${if n == 'W' && !s.whole { "\\n" } else { "" }}]")
@@ -321,7 +325,7 @@ priv fn Spell.told(s: Spell, d: [u8], wide: bool) -> str fails { bgit.Refusal } 
             again = true
         } else if mark == '^' {
             if wide && !fresh { fail no("a ^ that is not at the start") }
-            if wide && i < d.len() && (d[i] == '^' || d[i] == '*' || d[i] == '+' || d[i] == '?' || d[i] == '{') { fail no("a repeat of ^") }
+            if wide && i < d.len() && (d[i] == '^' || d[i] == '*' || d[i] == '+' || d[i] == '?' || d[i] == '{') { fail fault("Invalid preceding regular expression") }
             out.push_str(if s.field { "(?:\\A|\\n)" } else if s.later { "(?!a)a" } else { "^" })
             heads.add(stack.len(), root)
             again = false
@@ -340,7 +344,7 @@ priv fn Spell.told(s: Spell, d: [u8], wide: bool) -> str fails { bgit.Refusal } 
             fresh = true
             again = false
         } else if mark == ')' {
-            if stack.len() == 0 { fail no("a \\) without its \\(") }
+            if stack.len() == 0 { fail fault("Unmatched ( or \\(") }
             stack.truncate(stack.len() - 1)
             if stack.len() == 0 {
                 shut = i
@@ -357,13 +361,14 @@ priv fn Spell.told(s: Spell, d: [u8], wide: bool) -> str fails { bgit.Refusal } 
         } else if mark == '}' {
             fail no("a \\} without its \\{")
         } else {
+            if !again && lone && fresh { fail fault("Invalid preceding regular expression") }
             if !again { fail no("a repeat with nothing to repeat before it, or two in a row") }
             if heads.group > 0 && heads.group == root && stack.len() == 0 && i == shut + (if c == '\\' { 2 } else { 1 }) { heads.odd = true }
             if mark == '{' { i = interval(d, i, wide, mut out)? } else { out.push(mark) }
             again = false
         }
     }
-    if stack.len() > 0 { fail no("an open (") }
+    if stack.len() > 0 { fail fault("Unmatched ( or \\(") }
     if s.field && (heads.odd || tails.odd) { fail no("^ or $$ in a group") }
     bgit.text_of(out) ?? fail no("bytes that are not text")
 }
@@ -375,33 +380,658 @@ priv fn compiled(text: str, narrow: bool) -> regex.Matcher fails { bgit.Refusal 
 pub fn Pattern.whole(text: str) -> Pattern needs { std.sys.Env } fails { bgit.Refusal } {
     let t = tongue()
     let d: [u8] = text
-    if simple(d) { return Pattern { plain: d.to_vec(), exact: true, line: .None, field: .None, perl: .None, old: .None, anchored: false, empty: d.len() == 0 } }
+    if simple(d) { return Pattern { plain: d.to_vec(), exact: true, line: .None, field: .None, perl: .None, old: .None, tired: std.sync.Atomic.new(false), anchored: false, empty: d.len() == 0 } }
     if std.os.target() is .MacOs { fail no("signs such as * and [") }
-    let made = compiled(Spell { fold: false, narrow: t.narrow, sorted: t.sorted, field: false, whole: true }.told(d, true)?, t.narrow)?
-    Pattern { plain: [], exact: false, line: .Some(made), field: .None, perl: .None, old: .None, anchored: true, empty: false }
+    let words = Spell { fold: false, narrow: t.narrow, sorted: t.sorted, field: false, whole: true }.told(d, true) catch { bgit.Refusal { code, message } => fail if code == "pattern" { no("'$text' ($message)") } else { bgit.Refusal { code, message } } }
+    let made = compiled(words, t.narrow)?
+    Pattern { plain: [], exact: false, line: .Some(made), field: .None, perl: .None, old: .None, tired: std.sync.Atomic.new(false), anchored: true, empty: false }
 }
 
-priv const PERLS: str = "wWsSdDbB"
+priv fn fault(why: str) -> bgit.Refusal { bgit.Refusal { code: "pattern", message: why.clone() } }
 
-priv fn perlish(d: [u8]) fails { bgit.Refusal } {
-    let i: u64 = 0
-    let deep = false
-    while i < d.len() {
-        if d[i] == '\\' {
-            if i + 1 >= d.len() { fail no("a backslash at the end") }
-            let n = d[i + 1]
-            let known: [u8] = PERLS
-            if (letter(n) || digit(n)) && std.bytes.find_byte(known, 0, known.len(), n) == known.len() && n != 't' && n != 'K' { fail no("\\${std.text.from_utf8_lossy([n])}") }
-            if deep && (n == 'b' || n == 'B') { fail no("\\b inside [ ]") }
-            i += 2
+priv struct Perl {
+    narrow: bool
+    fold: bool
+    at: u64 = 0
+    groups: u64 = 0
+    names: Vec<str> = []
+    asked: Vec<u64> = []
+    called: Vec<str> = []
+    again: bool = false
+    quoted: bool = false
+    behind: bool = false
+}
+
+priv const HOLLOW: str = "\\t \\x{a0}\\x{1680}\\x{180e}\\x{2000}-\\x{200a}\\x{202f}\\x{205f}\\x{3000}"
+priv const TALL: str = "\\n\\x0b\\x0c\\r\\x{85}\\x{2028}\\x{2029}"
+
+priv fn Perl.blanks(p: Perl) -> str { if p.narrow { "\\t \\xa0" } else { HOLLOW.clone() } }
+
+priv fn Perl.breaks(p: Perl) -> str { if p.narrow { "\\n\\x0b\\x0c\\r\\x85" } else { TALL.clone() } }
+
+priv fn spelt(mut out: Vec<u8>, code: u32) {
+    if code < 128 {
+        coded(mut out, code.to_u8())
+        return
+    }
+    let digits: [u8] = "0123456789abcdef"
+    out.push_str("\\x{")
+    let started = false
+    let shift: u32 = 24
+    while shift > 0 {
+        shift -= 4
+        let one = (code >> shift) & 15
+        if one > 0 || started || shift == 0 {
+            started = true
+            out.push(digits[one.to_u64()])
+        }
+    }
+    out.push('}')
+}
+
+priv fn Perl.point(p: Perl, mut out: Vec<u8>, code: u32) fails { bgit.Refusal } {
+    if p.narrow {
+        if code > 255 { fail fault("character code point value in \\x{} or \\o{} is too large") }
+        coded(mut out, code.to_u8())
+        return
+    }
+    if code > 0x10FFFF { fail fault("character code point value in \\x{} or \\o{} is too large") }
+    if code >= 0xD800 && code < 0xE000 { fail fault("disallowed Unicode code point (>= 0xd800 && <= 0xdfff)") }
+    if code >= 128 && p.fold { fail no("letters outside ASCII without regard to case") }
+    spelt(mut out, code)
+}
+
+priv fn hexed(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    let low = c | 32
+    if low >= 'a' && low <= 'f' { .Some((low - 'a' + 10).to_u32()) } else { .None }
+}
+
+priv fn Perl.braced(mut p: Perl, d: [u8], base: u32) -> u32 fails { bgit.Refusal } {
+    p.at += 1
+    while p.at < d.len() && (d[p.at] == ' ' || d[p.at] == '\t') { p.at += 1 }
+    let code: u32 = 0
+    let many: u64 = 0
+    while p.at < d.len() && hexed(d[p.at]) is .Some(n) && n < base {
+        code = code * base + n
+        if code > 0x10FFFF { fail fault("character code point value in \\x{} or \\o{} is too large") }
+        many += 1
+        p.at += 1
+    }
+    while many > 0 && p.at < d.len() && (d[p.at] == ' ' || d[p.at] == '\t') { p.at += 1 }
+    if p.at >= d.len() || d[p.at] != '}' {
+        if many == 0 && p.at >= d.len() { fail fault("digits missing after \\x or in \\x{} or \\o{} or \\N{U+}") }
+        fail fault(if base == 8 { "non-octal character in \\o{} (closing brace missing?)" } else { "non-hex character in \\x{} (closing brace missing?)" })
+    }
+    if many == 0 { fail fault("digits missing after \\x or in \\x{} or \\o{} or \\N{U+}") }
+    p.at += 1
+    code
+}
+
+priv fn Perl.octal(mut p: Perl, d: [u8]) -> u32 {
+    let code: u32 = 0
+    let n: u64 = 0
+    while n < 3 && p.at < d.len() && d[p.at] >= '0' && d[p.at] <= '7' {
+        code = code * 8 + (d[p.at] - '0').to_u32()
+        p.at += 1
+        n += 1
+    }
+    code
+}
+
+priv fn Perl.code(mut p: Perl, d: [u8], n: u8) -> Option<u32> fails { bgit.Refusal } {
+    match n {
+        'a' => .Some(7),
+        'e' => .Some(27),
+        'f' => .Some(12),
+        'n' => .Some(10),
+        'r' => .Some(13),
+        't' => .Some(9),
+        '0' => {
+            p.at -= 1
+            .Some(p.octal(d))
+        },
+        'o' => {
+            if p.at >= d.len() || d[p.at] != '{' { fail fault("missing opening brace after \\o") }
+            .Some(p.braced(d, 8)?)
+        },
+        'x' => {
+            if p.at < d.len() && d[p.at] == '{' { return .Some(p.braced(d, 16)?) }
+            let code: u32 = 0
+            let many: u64 = 0
+            while many < 2 && p.at < d.len() && hexed(d[p.at]) is .Some(one) {
+                code = code * 16 + one
+                many += 1
+                p.at += 1
+            }
+            if many == 0 { fail fault("digits missing after \\x or in \\x{} or \\o{} or \\N{U+}") }
+            .Some(code)
+        },
+        'c' => {
+            if p.at >= d.len() { fail fault("\\c at end of pattern") }
+            let c = d[p.at]
+            if c < 32 || c > 126 { fail fault("\\c must be followed by a printable ASCII character") }
+            p.at += 1
+            .Some((if c >= 'a' && c <= 'z' { c - 32 } else { c } ^ 64).to_u32())
+        },
+        _ => .None,
+    }
+}
+
+priv const MARKS: str = "\\p{L}\\p{M}\\p{N}\\p{P}\\p{S}\\x{ad}\\x{600}-\\x{605}\\x{6dd}\\x{70f}\\x{890}\\x{891}\\x{8e2}\\x{200b}-\\x{200f}\\x{202a}-\\x{202e}\\x{2060}-\\x{2064}\\x{206a}-\\x{206f}\\x{feff}\\x{fff9}-\\x{fffb}\\x{110bd}\\x{110cd}\\x{13430}-\\x{1343f}\\x{1bca0}-\\x{1bca3}\\x{1d173}-\\x{1d17a}\\x{e0001}\\x{e0020}-\\x{e007f}"
+
+priv const KINDS: str = " L Lu Ll Lt Lm Lo M Mn Mc Me N Nd Nl No P Pc Pd Ps Pe Pi Pf Po S Sm Sc Sk So Z Zs Zl Zp C Cc Cf Co "
+
+priv fn Perl.kind(mut p: Perl, d: [u8], n: u8) -> str fails { bgit.Refusal } {
+    if p.at >= d.len() { fail fault("malformed \\P or \\p sequence") }
+    let name = ""
+    if d[p.at] == '{' {
+        let end = std.bytes.find_byte(d, p.at, d.len(), '}')
+        if end == d.len() { fail fault("malformed \\P or \\p sequence") }
+        name = std.text.from_utf8_lossy(d[p.at + 1..end])
+        p.at = end + 1
+    } else {
+        name = std.text.from_utf8_lossy([d[p.at]])
+        p.at += 1
+        if !letter(d[p.at - 1]) { fail fault("malformed \\P or \\p sequence") }
+    }
+    let nots = n == 'P'
+    if name.starts_with("^") {
+        nots = !nots
+        name = name[1..name.len()].clone()
+    }
+    if !KINDS.contains(" $name ") { fail no("\\p{$name}") }
+    if p.narrow || p.fold { fail no("\\p{$name} here") }
+    "\\${if nots { "P" } else { "p" }}{$name}"
+}
+
+priv fn Perl.posix(p: Perl, name: str) -> str fails { bgit.Refusal } {
+    if name == "ascii" && p.fold { fail no("[:ascii:] without regard to case") }
+    if p.narrow || name == "ascii" {
+        return match name {
+            "alpha" => "A-Za-z",
+            "alnum" => WORDS,
+            "digit" => "0-9",
+            "xdigit" => "0-9A-Fa-f",
+            "upper" => if p.fold { "A-Za-z" } else { "A-Z" },
+            "lower" => if p.fold { "A-Za-z" } else { "a-z" },
+            "space" => " \\t\\n\\r\\x0b\\x0c",
+            "blank" => " \\t",
+            "punct" => "!-/:-@\\[-`\\{-~",
+            "print" => " -~",
+            "graph" => "!-~",
+            "cntrl" => "\\x00-\\x1f\\x7f",
+            "word" => "0-9A-Za-z_",
+            "ascii" => "\\x00-\\x7f",
+            _ => fail fault("unknown POSIX class name"),
+        }
+    }
+    match name {
+        "alpha" => "\\p{L}",
+        "alnum" => "\\p{L}\\p{N}",
+        "digit" => "\\p{Nd}",
+        "xdigit" => "0-9A-Fa-f\\x{ff10}-\\x{ff19}\\x{ff21}-\\x{ff26}\\x{ff41}-\\x{ff46}",
+        "upper" => if p.fold { fail no("[:upper:] beside letters outside ASCII without regard to case") } else { "\\p{Lu}" },
+        "lower" => if p.fold { fail no("[:lower:] beside letters outside ASCII without regard to case") } else { "\\p{Ll}" },
+        "space" => "\\p{Z}\\t\\n\\r\\x0b\\x0c\\x{85}\\x{180e}",
+        "blank" => HOLLOW,
+        "cntrl" => "\\p{Cc}",
+        "word" => "\\p{L}\\p{N}\\p{Mn}\\p{Pc}",
+        "punct" => "\\p{P}\\x24\\x2b<=>\\x5e\\x60\\x7c\\x7e",
+        "graph" => MARKS,
+        "print" => "$MARKS\\p{Zs}\\x{180e}",
+        _ => fail fault("unknown POSIX class name"),
+    }
+}
+
+priv fn classy(d: [u8], at: u64) -> u64 {
+    if at + 1 >= d.len() || (d[at + 1] != ':' && d[at + 1] != '.' && d[at + 1] != '=') { return 0 }
+    let mark = d[at + 1]
+    let i = at + 2
+    while i + 1 < d.len() {
+        if d[i] == '\\' && (d[i + 1] == ']' || d[i + 1] == '\\') { i += 2 } else if (d[i] == '[' && d[i + 1] == mark) || d[i] == ']' { return 0 } else if d[i] == mark && d[i + 1] == ']' { return i } else { i += 1 }
+    }
+    0
+}
+
+priv fn Perl.barred(mut p: Perl, d: [u8], mut body: Vec<u8>) -> bool {
+    if p.at + 1 >= d.len() || d[p.at] != '-' || d[p.at + 1] == ']' { return false }
+    p.at += 1
+    body.push_str("\\x2d")
+    true
+}
+
+priv fn Perl.set(mut p: Perl, d: [u8], mut out: Vec<u8>) fails { bgit.Refusal } {
+    let nots = p.at < d.len() && d[p.at] == '^'
+    if nots { p.at += 1 }
+    let body: Vec<u8> = []
+    let first = true
+    let quoted = false
+    let last: Option<u32> = .None
+    let raw = false
+    let dash = false
+    let shut = false
+    let wide: Vec<str> = []
+    while true {
+        if p.at >= d.len() { fail fault("missing terminating ] for character class") }
+        let c = d[p.at]
+        if quoted && c == '\\' && p.at + 1 < d.len() && d[p.at + 1] == 'E' {
+            quoted = false
+            p.at += 2
             continue
         }
-        if d[i] >= 128 { fail no("letters outside ASCII with -P") }
-        if deep && d[i] == '[' { fail no("a [ inside [ ] with -P") }
-        if d[i] == '[' { deep = true } else if d[i] == ']' { deep = false }
-        if !deep && (d[i] == '*' || d[i] == '+' || d[i] == '?' || d[i] == '{') && i > 0 && (d[i - 1] == '^' || d[i - 1] == '$' || (i > 1 && (d[i - 1] == 'b' || d[i - 1] == 'B') && d[i - 2] == '\\')) { fail no("a repeat with nothing to repeat before it") }
-        if !deep && d[i] == '(' && i + 1 < d.len() && (d[i + 1] == '*' || (d[i + 1] == '?' && i + 2 < d.len() && d[i + 2] != ':' && d[i + 2] != '=' && d[i + 2] != '!' && d[i + 2] != '<' && !(d[i + 2] == 'i' && i + 3 < d.len() && d[i + 3] == ')'))) { fail no("this kind of ( )") }
+        if !quoted && c == ']' && !first { break }
+        let code: Option<u32> = .None
+        let text = ""
+        raw = false
+        if !quoted && c == '[' && classy(d, p.at) > 0 {
+            let end = classy(d, p.at)
+            if dash || shut { fail fault("invalid range in character class") }
+            if d[p.at + 1] != ':' { fail fault("POSIX collating elements are not supported") }
+            let name = std.text.from_utf8_lossy(d[p.at + 2..end])
+            let off = name.starts_with("^")
+            if off { name = name[1..name.len()].clone() }
+            let set = p.posix(name)?
+            if off { wide.push(set) } else { text = set }
+            p.at = end + 2
+            body.push_str(text)
+            last = .None
+            shut = p.barred(d, mut body)
+            first = false
+            continue
+        }
+        if !quoted && c == '\\' {
+            if p.at + 1 >= d.len() { fail fault("\\ at end of pattern") }
+            let n = d[p.at + 1]
+            p.at += 2
+            if n == 'Q' {
+                quoted = true
+                continue
+            }
+            if n == 'E' { continue }
+            if p.code(d, n)? is .Some(got) { code = .Some(got) } else if n == 'b' { code = .Some(8) } else if n >= '1' && n <= '9' {
+                if n >= '8' { code = .Some(n.to_u32()) } else {
+                    p.at -= 1
+                    code = .Some(p.octal(d))
+                }
+            } else if letter(n) {
+                match n {
+                    'd' => text = "\\d",
+                    'w' => text = "\\w",
+                    's' => text = p.posix("space")?,
+                    'h' => text = p.blanks(),
+                    'v' => text = p.breaks(),
+                    'p' | 'P' => text = p.kind(d, n)?,
+                    'S' => wide.push(p.posix("space")?),
+                    'D' | 'W' => text = std.text.from_utf8_lossy(['\\', n]),
+                    'H' => wide.push(p.blanks()),
+                    'V' => wide.push(p.breaks()),
+                    'N' => fail fault(if p.at < d.len() && d[p.at] == '{' { "PCRE2 does not support \\F, \\L, \\l, \\N{name}, \\U, or \\u" } else { "\\N is not supported in a class" }),
+                    'B' | 'R' | 'X' | 'A' | 'Z' | 'z' | 'G' | 'K' | 'C' | 'k' | 'g' => fail fault("escape sequence is invalid in character class"),
+                    'L' | 'U' | 'l' | 'u' | 'F' => fail fault("PCRE2 does not support \\F, \\L, \\l, \\N{name}, \\U, or \\u"),
+                    _ => fail fault("unrecognized character follows \\"),
+                }
+                if dash || shut { fail fault("invalid range in character class") }
+                body.push_str(text)
+                last = .None
+                shut = p.barred(d, mut body)
+                first = false
+                continue
+            } else { code = .Some(p.scalar(d, p.at - 1)) }
+        } else {
+            raw = !quoted
+            code = .Some(p.scalar(d, p.at))
+        }
+        first = false
+        if shut { fail fault("invalid range in character class") }
+        let one = code ?? 0
+        if dash {
+            dash = false
+            let low = last ?? 0
+            if one < low { fail fault("range out of order in character class") }
+            body.push('-')
+            p.point(mut body, one)?
+            last = .None
+            continue
+        }
+        if raw && last.is_some() && one == '-' && p.at < d.len() && d[p.at] != ']' {
+            dash = true
+            continue
+        }
+        p.point(mut body, one)?
+        last = .Some(one)
+    }
+    p.at += 1
+    if wide.len() > 0 {
+        if nots { fail no("a negated class inside a negated [ ]") }
+        out.push_str("(?:")
+        if body.len() > 0 {
+            out.push('[')
+            out.push_bytes(body)
+            out.push_str("]|")
+        }
+        for i in 0..wide.len() { out.push_str("${if i > 0 { "|" } else { "" }}[^${wide[i]}]") }
+        out.push(')')
+        return
+    }
+    out.push_str(if nots { "[^" } else { "[" })
+    out.push_bytes(body)
+    out.push(']')
+}
+
+priv fn Perl.scalar(mut p: Perl, d: [u8], from: u64) -> u32 {
+    let c = d[from]
+    if p.narrow || c < 128 {
+        p.at = from + 1
+        return c.to_u32()
+    }
+    let n = scalar(d, from)
+    let code: u32 = if n == 2 { (c & 31).to_u32() } else if n == 3 { (c & 15).to_u32() } else { (c & 7).to_u32() }
+    for i in 1..n { code = (code << 6) | (d[from + i] & 63).to_u32() }
+    p.at = from + n
+    code
+}
+
+priv fn Perl.bound(p: Perl, d: [u8]) -> Option<(u64, Option<u64>, u64)> fails { bgit.Refusal } {
+    let i = p.at + 1
+    let ends: Vec<Option<u64>> = []
+    let comma = false
+    for part in 0u64..2u64 {
+        while i < d.len() && (d[i] == ' ' || d[i] == '\t') { i += 1 }
+        let from = i
+        let n: u64 = 0
+        while i < d.len() && digit(d[i]) {
+            n = std.num.min(n * 10 + (d[i] - '0').to_u64(), 1_000_000)
+            i += 1
+        }
+        ends.push(if i > from { .Some(n) } else { .None })
+        while i < d.len() && (d[i] == ' ' || d[i] == '\t') { i += 1 }
+        if part == 0 {
+            if i < d.len() && d[i] == ',' {
+                comma = true
+                i += 1
+            } else { break }
+        }
+    }
+    if i >= d.len() || d[i] != '}' { return .None }
+    let low = ends[0]
+    let high: Option<u64> = if comma { ends[1] } else { low }
+    if low.is_none() && high.is_none() { return .None }
+    if (low ?? 0) > 65535 || (high ?? 0) > 65535 { fail fault("number too big in {} quantifier") }
+    if high is .Some(top) && top < (low ?? 0) { fail fault("numbers out of order in {} quantifier") }
+    .Some((low ?? 0, high, i + 1))
+}
+
+priv fn Perl.name(mut p: Perl, d: [u8], close: u8) -> str fails { bgit.Refusal } {
+    let from = p.at
+    if from < d.len() && digit(d[from]) { fail fault("subpattern name must start with a non-digit") }
+    while p.at < d.len() && (letter(d[p.at]) || digit(d[p.at]) || d[p.at] == '_') { p.at += 1 }
+    if p.at == from { fail fault("subpattern name expected") }
+    if p.at >= d.len() || d[p.at] != close { fail fault("syntax error in subpattern name (missing terminator?)") }
+    p.at += 1
+    std.text.from_utf8_lossy(d[from..p.at - 1])
+}
+
+priv fn broad(c: u8) -> bool { (c >= '0' && c <= '9') || std.bytes.find_byte("sWDHvnRPpxocXCQzZAG", 0, 19, c) < 19 }
+
+priv fn borders(d: [u8], from: u64) -> bool {
+    let depth: u64 = 1
+    let i = from
+    while i < d.len() && depth > 0 {
+        let c = d[i]
+        let next: u8 = if i + 1 < d.len() { d[i + 1] } else { 0 }
         i += 1
+        if c == '\\' {
+            if broad(next) { return true }
+            i += 1
+        } else if c == '(' { depth += 1 } else if c == ')' { depth -= 1 } else if c == '[' {
+            if next == '^' { return true }
+            if next == ']' { i += 1 }
+            while i < d.len() && d[i] != ']' {
+                let one = d[i]
+                let after: u8 = if i + 1 < d.len() { d[i + 1] } else { 0 }
+                if one <= '\n' && after == '-' { return true }
+                if one == '\\' {
+                    if broad(after) || after == 'S' || after == 'N' { return true }
+                    i += 1
+                } else if one == '[' && after == ':' {
+                    let end = std.bytes.find_byte(d, i + 2, d.len(), ':')
+                    let name = d[i + 2..end]
+                    if name.starts_with("^") || name.eq("space") || name.eq("cntrl") || name.eq("ascii") { return true }
+                    i = std.num.min(end + 1, d.len() - 1)
+                }
+                i += 1
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn Perl.open(mut p: Perl, d: [u8], mut out: Vec<u8>) -> bool fails { bgit.Refusal } {
+    if p.at >= d.len() || (d[p.at] != '?' && d[p.at] != '*') {
+        p.groups += 1
+        out.push('(')
+        return true
+    }
+    if d[p.at] == '*' { fail no("(* )") }
+    p.at += 1
+    if p.at >= d.len() { fail fault("missing closing parenthesis") }
+    let c = d[p.at]
+    let next: u8 = if p.at + 1 < d.len() { d[p.at + 1] } else { 0 }
+    if (c == '!' && borders(d, p.at + 1)) || (c == '<' && next == '!' && borders(d, p.at + 2)) { fail no("(?! ) or (?<! ) with something in it that can be the end of a line") }
+    if c == ':' || c == '=' || c == '!' || c == '>' {
+        p.at += 1
+        out.push_str("(?")
+        out.push(c)
+        return true
+    }
+    if c == '<' && (next == '=' || next == '!') {
+        p.at += 2
+        p.behind = true
+        out.push_str("(?<")
+        out.push(next)
+        return true
+    }
+    if c == '#' {
+        let end = std.bytes.find_byte(d, p.at, d.len(), ')')
+        if end == d.len() { fail fault("missing ) after (?# comment") }
+        p.at = end + 1
+        if p.at < d.len() && (d[p.at] == '?' || d[p.at] == '*' || d[p.at] == '+' || d[p.at] == '{') { fail no("(?# ) before a repeat") }
+        return false
+    }
+    if c == '<' || c == '\'' || (c == 'P' && next == '<') {
+        p.at += if c == 'P' { 2 } else { 1 }
+        let name = p.name(d, if c == '\'' { '\'' } else { '>' })?
+        if p.names.contains(name) { fail fault("two named subpatterns have the same name (PCRE2_DUPNAMES not set)") }
+        p.names.push(name.clone())
+        p.groups += 1
+        out.push_str("(?<$name>")
+        return true
+    }
+    if c == ')' {
+        p.at += 1
+        p.again = false
+        return false
+    }
+    if c == 'i' || c == 'm' || c == 's' || c == '-' {
+        let end = p.at
+        while end < d.len() && (d[end] == 'i' || d[end] == 'm' || d[end] == 's' || d[end] == '-') { end += 1 }
+        let said = std.text.from_utf8_lossy(d[p.at..end])
+        if end < d.len() && (d[end] == ')' || d[end] == ':') && twice(said) {
+            if said.contains("i") && !p.narrow { p.fold = true }
+            p.at = end + 1
+            out.push_str("(?$said")
+            out.push(d[end])
+            if d[end] == ')' { p.again = false }
+            return d[end] == ':'
+        }
+        fail no("this kind of ( )")
+    }
+    if c == 'x' || c == 'n' || c == 'J' || c == 'U' || c == '|' || c == '(' || c == 'R' || c == 'P' || c == '&' || c == 'C' || c == '+' || c == '^' || c == 'a' || c == 'r' || c == '*' || c == '[' || digit(c) { fail no("this kind of ( )") }
+    fail fault("unrecognized character after (? or (?-")
+}
+
+priv fn twice(s: str) -> bool {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == '-' { n += 1 } }
+    n < 2
+}
+
+priv fn Perl.escape(mut p: Perl, d: [u8], mut out: Vec<u8>) fails { bgit.Refusal } {
+    if p.at + 1 >= d.len() { fail fault("\\ at end of pattern") }
+    let n = d[p.at + 1]
+    p.at += 2
+    if n == 'Q' {
+        p.quoted = true
+        return
+    }
+    if n == 'E' { return }
+    p.again = true
+    if p.code(d, n)? is .Some(code) {
+        p.point(mut out, code)?
+        return
+    }
+    if n >= '1' && n <= '9' {
+        let from = p.at - 1
+        let k: u64 = 0
+        while p.at - 1 < d.len() && digit(d[p.at - 1]) && k < 1000 {
+            k = k * 10 + (d[p.at - 1] - '0').to_u64()
+            p.at += 1
+        }
+        p.at -= 1
+        if k < 10 || n >= '8' || k <= p.groups {
+            p.asked.push(k)
+            out.push_str("(?:\\$k)")
+            return
+        }
+        p.at = from
+        p.point(mut out, p.octal(d))?
+        return
+    }
+    if !letter(n) {
+        p.point(mut out, p.scalar(d, p.at - 1))?
+        return
+    }
+    match n {
+        'd' | 'D' | 'w' | 'W' => out.push_bytes(['\\', n]),
+        's' => out.push_str("[${p.posix("space")?}]"),
+        'S' => out.push_str("[^${p.posix("space")?}]"),
+        'b' | 'B' => {
+            out.push_bytes(['\\', n])
+            p.again = false
+        },
+        'h' => out.push_str("[${p.blanks()}]"),
+        'H' => out.push_str("[^${p.blanks()}]"),
+        'v' => out.push_str("[${p.breaks()}]"),
+        'V' => out.push_str("[^${p.breaks()}]"),
+        'N' => {
+            if p.at < d.len() && d[p.at] == '{' {
+                if p.bound(d)?.is_none() { fail no("\\N{ }") }
+            }
+            out.push_str("[^\\n]")
+        },
+        'p' | 'P' => out.push_str(p.kind(d, n)?),
+        'K' => {
+            out.push_str("\\K")
+            p.again = false
+        },
+        'L' | 'U' | 'l' | 'u' | 'F' => fail fault("PCRE2 does not support \\F, \\L, \\l, \\N{name}, \\U, or \\u"),
+        'A' | 'G' | 'z' | 'Z' | 'R' | 'X' | 'C' | 'g' | 'k' => fail no("\\${std.text.from_utf8_lossy([n])}"),
+        _ => fail fault("unrecognized character follows \\"),
+    }
+}
+
+priv fn Perl.read(mut p: Perl, d: [u8]) -> str fails { bgit.Refusal } {
+    let out: Vec<u8> = []
+    let depth: u64 = 0
+    while p.at < d.len() {
+        let c = d[p.at]
+        if p.quoted {
+            if c == '\\' && p.at + 1 < d.len() && d[p.at + 1] == 'E' {
+                p.quoted = false
+                p.at += 2
+                continue
+            }
+            p.point(mut out, p.scalar(d, p.at))?
+            p.again = true
+            continue
+        }
+        if c == '\\' {
+            p.escape(d, mut out)?
+            continue
+        }
+        if c == '[' {
+            let end = classy(d, p.at)
+            if end > 0 { fail fault(if d[p.at + 1] == ':' { "POSIX named classes are supported only within a class" } else { "POSIX collating elements are not supported" }) }
+            p.at += 1
+            p.set(d, mut out)?
+            p.again = true
+            continue
+        }
+        if c == '(' {
+            p.at += 1
+            if p.open(d, mut out)? {
+                depth += 1
+                p.again = false
+            }
+            continue
+        }
+        let few: Option<(u64, Option<u64>, u64)> = if c == '{' { p.bound(d)? } else { .None }
+        if c == '*' || c == '+' || c == '?' || few.is_some() {
+            if !p.again { fail fault("quantifier does not follow a repeatable item") }
+            p.again = false
+            if few is .Some(one) {
+                if one.1 == .Some(0) && p.behind { fail no("(?<= ) that is taken no times") }
+                out.push_str("{${one.0}${if one.1 == .Some(one.0) { "" } else { "," }}${if one.1 is .Some(top) && top != one.0 { "$top" } else { "" }}}")
+                p.at = one.2
+            } else {
+                out.push(c)
+                p.at += 1
+            }
+            while p.at + 1 < d.len() && d[p.at] == '\\' && d[p.at + 1] == 'E' { p.at += 2 }
+            if p.at < d.len() && (d[p.at] == '+' || d[p.at] == '?') {
+                out.push(d[p.at])
+                p.at += 1
+            }
+            continue
+        }
+        if c == ')' {
+            if depth == 0 { fail fault("unmatched closing parenthesis") }
+            depth -= 1
+            p.again = true
+            out.push(c)
+            p.at += 1
+            continue
+        }
+        if c == '|' || c == '^' || c == '$' || c == '.' {
+            p.again = c == '.'
+            out.push(c)
+            p.at += 1
+            continue
+        }
+        p.point(mut out, p.scalar(d, p.at))?
+        p.again = true
+    }
+    if depth > 0 { fail fault("missing closing parenthesis") }
+    if p.asked.any({ k => k > p.groups }) {
+        if p.behind { fail no("a reference to a group that is not there, beside (?<=") }
+        fail fault("reference to non-existent subpattern") }
+    bgit.text_of(out) ?? fail no("bytes that are not text")
+}
+
+priv fn perl(text: str, said: str, fold: bool, t: Tongue) -> regex.PcreMatcher fails { bgit.Refusal } {
+    regex.compile_pcre_with(if t.narrow { "(?-u)$text" } else { text }, regex.PcreOptions { case_insensitive: fold, multi_line: true }) catch { regex.Refused { why, .. } => fail no("'$said' ($why)") }
+}
+
+priv fn Pattern.seek(p: Pattern, m: regex.PcreMatcher, line: [u8]) -> Option<(u64, u64)> {
+    let got: Result<Option<regex.Span>, regex.MatchLimitExceeded> = try m.try_find_at(line, 0)
+    match got {
+        .Ok(hit) => if hit is .Some(s) { .Some((s.lo, s.hi)) } else { .None },
+        .Err(_) => {
+            p.tired.store(true, std.sync.Ordering.Relaxed)
+            .None
+        },
     }
 }
 
@@ -410,7 +1040,7 @@ pub fn Pattern.make(text: [u8], how: Manner, fold: bool, t: Tongue) -> Pattern f
     let fixed = how is .Fixed || simple(text)
     let .Some(said) = bgit.text_of(text) else { fail no("bytes that are not text") }
     if std.bytes.find_byte(text, 0, text.len(), 0) < text.len() { fail no("a zero byte") }
-    let none = Pattern { plain: [], exact: false, line: .None, field: .None, perl: .None, old: .None, anchored: false, empty: false }
+    let none = Pattern { plain: [], exact: false, line: .None, field: .None, perl: .None, old: .None, tired: std.sync.Atomic.new(false), anchored: false, empty: false }
     if fixed && !fold && !(mac && text.any({ c => c >= 128 })) { return Pattern { plain: text.to_vec(), exact: true, empty: text.len() == 0, ..none } }
     if fixed && text.len() == 0 { return Pattern { exact: true, empty: true, ..none } }
     if mac {
@@ -425,11 +1055,20 @@ pub fn Pattern.make(text: [u8], how: Manner, fold: bool, t: Tongue) -> Pattern f
         return Pattern { line: .Some(compiled(out, t.narrow)?), field: .Some(compiled(out, t.narrow)?), ..none }
     }
     if how is .Perl {
-        perlish(text)?
-        let made = regex.compile_pcre_with(if t.narrow { "(?-u)$said" } else { said }, regex.PcreOptions { case_insensitive: fold, multi_line: true }) catch { regex.Refused { why, .. } => fail no("'$said' ($why)") }
-        let plain = !said.contains("(?") && !said.contains("?") && !said.contains("^") && !said.contains("$")
-        let guess: Option<regex.Matcher> = if plain { try compiled(if fold { "(?i)$said" } else { said }, t.narrow) } else { .None }
-        return Pattern { field: guess, perl: .Some(made), anchored: said.contains("^"), greedy: !t.narrow && said.contains(".*"), ..none }
+        let way = Perl { narrow: t.narrow, fold: fold && !t.narrow }
+        let told = way.read(text)?
+        let bare: [u8] = told
+        let anchored = false
+        let cut: Vec<u8> = []
+        for i in 0..bare.len() {
+            if bare[i] == '^' && (i == 0 || bare[i - 1] != '[') {
+                anchored = true
+                cut.push_str("(?!)")
+            } else { cut.push(bare[i]) }
+        }
+        let plain = !told.contains("?") && !anchored && !said.contains("$")
+        let guess: Option<regex.Matcher> = if plain { try compiled(if fold { "(?i)$told" } else { told }, t.narrow) } else { .None }
+        return Pattern { field: guess, perl: .Some(perl(told, said, fold, t)?), after: if anchored { .Some(perl(std.text.from_utf8_lossy(cut), said, fold, t)?) } else { .None }, anchored, greedy: !t.narrow && told.contains(".*"), ..none }
     }
     let s = Spell { fold, narrow: t.narrow, sorted: t.sorted, field: false, whole: false }
     let wide = how is .Extended
@@ -471,10 +1110,10 @@ pub fn Pattern.next(p: Pattern, line: [u8], from: u64) -> Option<(u64, u64)> {
         return if at < line.len() { .Some((at, at + p.plain.len())) } else { .None }
     }
     if p.old is .Some(o) { return o.next(line, from) }
-    if p.perl is .Some(m) {
-        let skip = if p.anchored { 0 } else { from }
-        let .Some(s) = m.find_at(line[skip..line.len()], from - skip) else { return .None }
-        return .Some((skip + s.lo, skip + s.hi))
+    if p.perl is .Some(first) {
+        let got = if from > 0 && p.after is .Some(m) { p.seek(m, line[from..line.len()]) } else { p.seek(first, line[from..line.len()]) }
+        let .Some((lo, hi)) = got else { return .None }
+        return .Some((from + lo, from + hi))
     }
     if from == 0 {
         let .Some(m) = p.line else { return .None }
@@ -486,12 +1125,14 @@ pub fn Pattern.next(p: Pattern, line: [u8], from: u64) -> Option<(u64, u64)> {
     .Some((from + s.lo, from + s.hi))
 }
 
+pub fn Pattern.spent(p: Pattern) -> bool { p.tired.load(std.sync.Ordering.Relaxed) }
+
 pub fn Pattern.perlish(p: Pattern) -> bool { p.perl.is_some() }
 
 pub fn Pattern.hits(p: Pattern, line: [u8]) -> bool {
     if p.exact { return p.plain.len() == 0 || std.bytes.find(line, 0, line.len(), p.plain) < line.len() }
     if p.old is .Some(o) { return o.hits(line) }
-    if p.perl is .Some(m) { return m.find_at(line, 0).is_some() }
+    if p.perl is .Some(m) { return p.seek(m, line).is_some() }
     let .Some(m) = p.line else { return false }
     m.is_match_bytes_at(line, 0)
 }

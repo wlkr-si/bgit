@@ -96,7 +96,7 @@ umask 022; seed; git config core.sharedRepository group; echo new > n
 --- then
 $G add n
 
-=== refuse split-index
+=== step split-index
 seed; git update-index --split-index; echo 2 > g; git add g
 --- then
 $G commit -qm two

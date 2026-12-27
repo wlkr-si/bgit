@@ -203,7 +203,7 @@ seed; mkdir a b; echo 1 > a/1; echo 2 > b/2; git add .; git commit -qm ab; git s
 --- then
  "$G" add b/new
 
-=== refuse sparse-status
+=== step sparse-status
 seed; mkdir a b; echo 1 > a/1; echo 2 > b/2; git add .; git commit -qm ab; git sparse-checkout set a >/dev/null 2>&1 
 --- then
  "$G" status

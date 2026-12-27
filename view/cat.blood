@@ -278,76 +278,65 @@ priv fn Batch.every(b: Batch, v: bgit.vault.Vault) needs { std.sys.Fs, std.sys.S
         }
         trouble
     }
-    belt.close()?
-    for w in crew { if w is .Some(t) { fail bgit.Refusal { code: t.code.clone(), message: t.message.clone() } } }
+    let _ = belt.close(crew)?
+}
+
+priv struct Order {
+    what: str
+    text: Vec<u8>
+}
+
+priv fn Order.read(line: [u8], held: bool, cropped: bool) -> Order fails { bgit.Refusal } {
+    let text = std.text.from_utf8_lossy(line)
+    if line.len() == 0 && !cropped { fail die("empty command in input") }
+    if line.len() > 0 && (line[0] == ' ' || line[0] == '\t') { fail die("whitespace before command: '$text'") }
+    for word in ["contents", "info", "mailmap", "flush", "remote-object-info"] {
+        if !line.starts_with(word) { continue }
+        if word == "flush" {
+            if line.len() > word.len() { fail die("flush takes no arguments") }
+            if !held { fail die("flush is only for --buffer mode") }
+            return Order { what: word.clone(), text: [] }
+        }
+        if line.len() == word.len() || line[word.len()] != ' ' { fail die("$word requires arguments") }
+        if word == "remote-object-info" { fail bgit.view.home.no("remote-object-info asks another repository, which bgit cat-file does not do") }
+        return Order { what: word.clone(), text: line[word.len() + 1..line.len()].to_vec() }
+    }
+    fail die("unknown command: '$text'")
 }
 
 priv fn Batch.feed(mut b: Batch, mut out: Vec<u8>, v: bgit.vault.Vault, mut d: bgit.view.ask.Desk, orders: bool, held: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
     let r = bgit.vault.Reader.new()
     let s = bgit.view.format.Seats {}
-    let have = std.bytes.Bytes.new()
-    let at: u64 = 0
-    let queue: Vec<Vec<u8>> = []
-    let done = false
+    let queue: Vec<Order> = []
+    let lines = bgit.view.small.Lines.new(b.cut, b.cut != 0)
     d.find.hexes = false
-    while !done {
-        let got = try { std.sys.Stdio.read_in(mut have)? } catch { std.sys.IoError { .. } => 0 }
-        if got == 0 { done = true }
-        while at < have.len() {
-            let end = std.bytes.find_byte(have.view_of(), at, have.len(), b.cut)
-            if end == have.len() && !done { break }
-            let line = have.view_of()[at..end].to_vec()
-            line.truncate(std.bytes.find_byte(line, 0, line.len(), 0))
-            at = end + 1
-            if !orders {
-                b.line(b.whole, mut out, v, mut r, mut d.find, mut s, line)?
-                bgit.view.ask.brim(mut out)?
-                continue
-            }
-            if line.view_of().starts_with("mailmap ") && !held {
-                b.told(mut d, v, line)?
-                continue
-            }
-            if line.view_of().eq("flush") {
-                if !held { fail die("flush is only for --buffer mode") }
-                for one in queue { if one.view_of().starts_with("mailmap ") { b.told(mut d, v, one)? } else { b.order(mut out, v, mut r, mut d.find, mut s, one)? } }
-                queue.clear()
-                bgit.view.ask.spill(mut out)?
-                continue
-            }
-            if held { queue.push(line) } else { b.order(mut out, v, mut r, mut d.find, mut s, line)? }
+    while lines.next(mut out)? is .Some(line) {
+        if !orders {
+            b.line(b.whole, mut out, v, mut r, mut d.find, mut s, line)?
+            bgit.view.ask.brim(mut out)?
+            continue
         }
-        if at > 0 && at >= have.len() {
-            have.clear()
-            at = 0
+        let one = Order.read(line, held, lines.cropped)?
+        if one.what != "flush" {
+            if held { queue.push(one) } else { b.obey(mut out, v, mut r, mut d, mut s, one)? }
+            continue
         }
-        if !held { bgit.view.ask.spill(mut out)? }
+        for had in queue { b.obey(mut out, v, mut r, mut d, mut s, had)? }
+        queue.clear()
+        bgit.view.ask.spill(mut out)?
     }
-    for one in queue { if one.view_of().starts_with("mailmap ") { b.told(mut d, v, one)? } else { b.order(mut out, v, mut r, mut d.find, mut s, one)? } }
+    for had in queue { b.obey(mut out, v, mut r, mut d, mut s, had)? }
 }
 
-priv fn Batch.told(mut b: Batch, mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, line: Vec<u8>) needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
-    let say = std.text.from_utf8_lossy(line.view_range(8, line.len()))
-    let .Some(on) = bgit.config.truth(say) else { fail die("mailmap: invalid boolean '$say'") }
-    b.people = if on { .Some(bgit.mailmap.load(d.home.repo, v, mut d.find.r)) } else { .None }
-}
-
-priv fn Batch.order(b: Batch, mut out: Vec<u8>, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut f: bgit.view.revs.Finder, mut s: bgit.view.format.Seats, line: [u8]) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
-    let text = std.text.from_utf8_lossy(line)
-    if line.len() == 0 { fail die("empty command in input") }
-    if line[0] == ' ' || line[0] == '\t' { fail die("whitespace before command: '$text'") }
-    for word in ["contents", "info"] {
-        if !line.starts_with(word) { continue }
-        if line.len() > word.len() && line[word.len()] != ' ' { continue }
-        if line.len() <= word.len() { fail die("$word requires arguments") }
-        b.line(word == "contents", mut out, v, mut r, mut f, mut s, line[word.len() + 1..line.len()])?
-        bgit.view.ask.brim(mut out)?
+priv fn Batch.obey(mut b: Batch, mut out: Vec<u8>, v: bgit.vault.Vault, mut r: bgit.vault.Reader, mut d: bgit.view.ask.Desk, mut s: bgit.view.format.Seats, one: Order) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
+    if one.what == "mailmap" {
+        let say = std.text.from_utf8_lossy(one.text)
+        let .Some(on) = bgit.config.truth(say) else { fail die("mailmap: invalid boolean '$say'") }
+        b.people = if on { .Some(bgit.mailmap.load(d.home.repo, v, mut d.find.r)) } else { .None }
         return
     }
-    if line.starts_with("flush ") { fail die("flush takes no arguments") }
-    if text == "mailmap" { fail die("mailmap requires arguments") }
-    if text == "remote-object-info" || text.starts_with("remote-object-info ") { fail bgit.view.home.no("remote-object-info asks another repository, which bgit cat-file does not do") }
-    fail die("unknown command: '$text'")
+    b.line(one.what == "contents", mut out, v, mut r, mut d.find, mut s, one.text)?
+    bgit.view.ask.brim(mut out)?
 }
 
 priv fn dressed(mut d: bgit.view.ask.Desk, v: bgit.vault.Vault, mut out: Vec<u8>, name: str, path: str, filters: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
@@ -424,7 +413,7 @@ priv fn answer(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, st
         let (only, limit) = if g.last("--filter") is .Some(f) { sieve(f)? } else { (0u8, Option<u64>.None) }
         let b = Batch {
             links: g.has("--follow-symlinks"), only, limit,
-            people: if g.has("--use-mailmap") { .Some(bgit.mailmap.load(d.home.repo, v, mut d.find.r)) } else { .None }, split: pieces.any({ p => if p.atom is .Some(a) { a.name == "rest" } else { false } }), whole: mode == "--batch", level, cut: if g.has("-z") || g.has("-Z") { 0 } else { '\n' }, stop: if g.has("-Z") { 0 } else { '\n' }, plain: !given, pieces,
+            people: if g.has("--use-mailmap") { .Some(bgit.mailmap.load(d.home.repo, v, mut d.find.r)) } else { .None }, split: mode != "--batch-command" && pieces.any({ p => if p.atom is .Some(a) { a.name == "rest" } else { false } }), whole: mode == "--batch", level, cut: if g.has("-z") || g.has("-Z") { 0 } else { '\n' }, stop: if g.has("-Z") { 0 } else { '\n' }, plain: !given, pieces,
         }
         if all {
             if mode == "--batch-command" { fail usage("--batch-all-objects and --batch-command do not go together") }

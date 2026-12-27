@@ -148,6 +148,10 @@ pub fn Finder.upstream(f: Finder, branch: str) -> Track fails { bgit.Refusal } {
     Track { remote, name: .Err("upstream branch '$merge' not stored as a remote-tracking branch"), merge }
 }
 
+pub fn Finder.told(f: Finder, branch: str) -> str {
+    f.set("branch.$branch", "pushremote") ?? (f.set("remote", "pushdefault") ?? (f.set("branch.$branch", "remote") ?? ""))
+}
+
 pub fn Finder.remote_for(f: Finder, branch: str, pushing: bool) -> str {
     if pushing {
         if f.set("branch.$branch", "pushremote") is .Some(one) { return one }
@@ -168,29 +172,27 @@ pub fn Finder.push(f: Finder, branch: str) -> Track fails { bgit.Refusal } {
     let remote = f.remote_for(branch, true)
     let whole = "refs/heads/$branch"
     let up = f.upstream(branch)?
-    if remote == "." { fail no("pushing to this repository itself is something bgit does not follow") }
     let specs = bgit.config.every(f.home.text, "remote.$remote", "push")
     if specs.len() > 0 {
         for spec in specs {
             let plain: str = if spec.starts_with("+") { spec[1..spec.len()].clone() } else { spec.clone() }
-            if plain.starts_with("^") { fail no("remote.$remote.push is $spec, which bgit does not follow") }
+            if plain.starts_with("^") || !plain.contains(":") { continue }
             let cut = plain.find(":") ?? plain.len()
             let from: str = plain[0..cut].clone()
-            let to: str = if cut < plain.len() { plain[cut + 1..plain.len()].clone() } else { from.clone() }
-            if from == "HEAD" || from.is_empty() || !from.starts_with("refs/") || !to.starts_with("refs/") { fail no("remote.$remote.push is $spec, which bgit does not follow") }
+            let to: str = plain[cut + 1..plain.len()].clone()
+            if !from.is_empty() && (to.is_empty() || from.contains("*") != to.contains("*")) { fail die("invalid refspec '$spec'") }
             if bgit.refspec.swap(from, to, whole) is .Some(there) { return Track { name: f.kept(remote, there)?, remote, merge: there } }
         }
         return Track { remote: remote.clone(), merge: "", name: .Err("push refspecs for '$remote' do not include '$branch'") }
     }
-    if f.set("remote.$remote", "mirror") is .Some(m) && bgit.config.truth(m) == .Some(true) { return Track { name: f.kept(remote, whole)?, remote, merge: whole } }
+    if f.set("remote.$remote", "mirror") is .Some(m) && bgit.config.truth(m) == .Some(true) { return Track { name: f.kept(remote, whole)?, remote, merge: "" } }
     let how = f.set("push", "default") ?? "simple"
     if how == "nothing" { return Track { remote, merge: "", name: .Err("push has no destination (push.default is 'nothing')") } }
-    if how == "matching" || how == "current" { return Track { name: f.kept(remote, whole)?, remote, merge: whole } }
-    if how == "upstream" || how == "tracking" { return up }
-    if up.name is .Err(_) { return up }
+    if how == "matching" || how == "current" { return Track { name: f.kept(remote, whole)?, remote, merge: "" } }
+    if how == "upstream" || how == "tracking" || up.name is .Err(_) { return Track { remote: up.remote.clone(), merge: "", name: up.name.clone() } }
     let here = f.kept(remote, whole)?
     if here is .Ok(a) && up.name is .Ok(b) && a != b { return Track { remote, merge: "", name: .Err("cannot resolve 'simple' push to a single destination") } }
-    Track { remote, merge: whole, name: here }
+    Track { remote, merge: "", name: here }
 }
 
 priv fn Finder.lost(f: Finder, why: str) -> Option<str> fails { bgit.Refusal } {
@@ -237,11 +239,10 @@ pub fn Finder.spell(mut f: Finder, text: str) -> Option<str> needs { std.sys.Fs 
             return f.lost("no such branch: '$name'")?
         } else {
             branch = name.clone()
-            if f.store.id("refs/heads/$name")?.is_none() && !f.lines.any({ l => l.section == "branch.$name" && l.key == "merge" }) { return f.lost("no such branch: '$name'")? }
         }
         let t = if kind == 1 { f.upstream(branch)? } else { f.push(branch)? }
         match t.name {
-            .Err(why) => return f.lost(why)?,
+            .Err(why) => return f.lost(if why.starts_with("no upstream configured") && f.store.id("refs/heads/$branch")?.is_none() { "no such branch: '$branch'" } else { why })?,
             .Ok(to) => now = "$to$rest",
         }
         i = 0
@@ -496,10 +497,11 @@ pub struct Tagged {
     pub name: str
     pub when: bgit.when.Moment
     pub body: u64
+    pub to: bgit.Id
 }
 
 pub fn tagged(data: [u8]) -> Tagged {
-    let out = Tagged { name: "", when: bgit.when.Moment { time: 0, zone: 0 }, body: data.len() }
+    let out = Tagged { name: "", when: bgit.when.Moment { time: 0, zone: 0 }, body: data.len(), to: bgit.NONE }
     let at: u64 = 0
     while at < data.len() {
         let end = std.bytes.find_byte(data, at, data.len(), '\n')
@@ -508,6 +510,7 @@ pub fn tagged(data: [u8]) -> Tagged {
             break
         }
         let line = data[at..end]
+        if line.starts_with("object ") { out.to = bgit.Id.from_hex(std.text.from_utf8_lossy(line[7..line.len()])) ?? bgit.NONE }
         if line.starts_with("tag ") { out.name = std.text.from_utf8_lossy(line[4..line.len()]) }
         if line.starts_with("tagger ") { out.when = bgit.pretty.person(data, at + 7, end).when }
         at = end + 1
@@ -579,7 +582,7 @@ priv fn Finder.peel(mut f: Finder, v: bgit.vault.Vault, text: str, want: Want) -
     let .Some(id) = f.one(v, head, hint)? else { return .Some(.None) }
     if !f.has(v, id)? { return .Some(.None) }
     if what == "object" { return .Some(.Some(id)) }
-    if what == "tag" { return .Some(if f.r.load(v, id)? == bgit.vault.TAG { .Some(id) } else { .None }) }
+    if what == "tag" && f.r.load(v, id)? == bgit.vault.TAG { return .Some(.Some(id)) }
     let .Some((end, found)) = f.deref(v, id)? else { return .Some(.None) }
     let kind = found
     if what.is_empty() { return .Some(.Some(end)) }
@@ -606,6 +609,9 @@ pub fn Finder.one(mut f: Finder, v: bgit.vault.Vault, text: str, want: Want) -> 
         if tail.len() > 9 { return .None }
         let n = if tail.is_empty() { 1 } else { bgit.count(tail, 0) }
         let head: str = text[0..cut - 1].clone()
+        let hush = f.quiet
+        f.quiet = false
+        defer { f.quiet = hush }
         let .Some(id) = f.one(v, head, .Committish)? else { return .None }
         let .Some((at, kin)) = f.parents(v, id)? else { return .None }
         if text.byte(cut - 1) == '^' { return if n == 0 { .Some(at) } else if n <= kin.len() { .Some(kin[n - 1]) } else { .None } }
@@ -658,7 +664,7 @@ priv fn split(text: str) -> u64 {
 
 priv fn Finder.disk(f: Finder, path: str) -> bool needs { std.sys.Fs } {
     if f.home.repo.root.is_empty() { return false }
-    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${f.home.repo.root}/$path")
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${if f.home.outside() { f.home.here } else { f.home.repo.root }}/$path")
     st.is_some()
 }
 

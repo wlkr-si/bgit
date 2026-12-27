@@ -12,7 +12,15 @@ bgit is a library in `core/`, the reading commands in `view/` and the full comma
 
 **Paths follow only the branches that matter.** `log -- path` works out the file's id at every commit along a whole branch in parallel, then steps into a merged branch only where the merge changed the path. That gives the simplification Git does, in the same order.
 
-**Blame compares ahead of time.** The versions of a file that differ from their parents are known once its path has been followed, so `blame` makes all of those comparisons in parallel and then hands lines back through history in one pass.
+**An order that needs the whole range is woven first.** `choose` hands commits out as they are met, which is enough for the plain order. `--topo-order`, `--graph`, `--boundary`, `--left-right`, `--cherry-pick`, `--ancestry-path` and the fuller histories go through `weave`: it walks the range, paints each commit with the side it came from and whether it is hidden, simplifies the parents by path, and gives the list in the order asked for. `lanes` draws the graph beside whatever a commit prints, and knows nothing of what that is.
+
+**Blame compares ahead of time.** The versions of a file that differ from their parents are known once its path has been followed, so `blame` makes all of those comparisons in parallel and then hands lines back through history in one pass. With `-M` and `-C` a line can come from another place, so there `hunt` goes commit by commit over all files at once. `log -L` follows its lines the same way back, in `spans`.
+
+**Objects are listed as one walk would meet them.** `rev-list --objects` gives stretches of commits to many workers. Each lists what is new to it, tree before content, and leaves out what an earlier round has shown. The lists are put together in order, and the first mention of a piece wins, so the names and the order are those of a single walk. A folder is set beside the one last seen at the same path, and only the entries that differ are read.
+
+**Two parts and folded folders are one index.** `index.read` puts a split index together from both files, and opens the folders a sparse index keeps whole from their trees, so nothing else has to know. `status` and `diff` ask `state.opened` instead, which leaves those folders shut until something staged lies in one or one is on the disk. bgit writes a split index whole, and Git splits it again. A command that would change a sparse index is refused by `add.take`, because Git names its folded folders in what it prints and folds them again itself.
+
+**What a submodule holds is asked once.** `state.messes` says of each whether tracked files changed and whether new ones are there, as deep as they are nested, and heeds `submodule.X.ignore`, `.gitmodules`, `diff.ignoreSubmodules` and `--ignore-submodules` in that order. Leaving new files out, as `-uno` and the plumbing do, does not outweigh a submodule's own `ignore`, and a submodule's own `status.showUntrackedFiles` counts inside it. What cannot be told is a refusal.
 
 **Status visits each folder once.** Folders are shared between workers. Each one lists the folder, checks the files Git tracks there and looks for new ones, and reads ignore files only when it meets a name Git does not know.
 
@@ -28,10 +36,13 @@ bgit is a library in `core/`, the reading commands in `view/` and the full comma
 
 - **`view/ask` has the list and hands each name to its file.** `desk` checks the folder, its owner, the settings and the variables once for all of them. `home` finds the repository as Git does, with the same words when there is none.
 - **Names have one reader.** `revs` turns every way of naming a version into an id, with Git's warnings and errors, and `tips` reads branches and tags without listing them all. `paths` reads path patterns with their magic.
-- **Two kinds of ending.** Where Git itself says no, these print Git's own words and end with Git's code. Inside the program that is the code `git N`, which `view/run` prints as it stands. Where bgit does not know, it refuses with its own words and 2 or 3, as everywhere, before it reads standard input or prints anything. Two things come to light only on the way: a line of a batch that bgit does not know, and a damaged file. Both end with 3, so that a script can hand the case to Git.
+- **Two kinds of ending.** Where Git itself says no, these print Git's own words and end with Git's code. Inside the program that is the code `git N`, which `view/run` prints as it stands. Where bgit does not know, it refuses with its own words and 2 or 3, as everywhere, before it reads standard input or prints anything. `grep` holds 8 MiB before its first byte and the others 64 KiB, so a refusal that comes to light later finds nothing printed yet when the answer is short. Two things come to light only on the way: a line of a batch that bgit does not know, and a damaged file. Both end with 3, so that a script can hand the case to Git.
 - **`config`, `remote`, `tag`, `reflog` and `symbolic-ref` have a half that writes.** `setting.reads`, `far.reads`, `refs.lists` and `flog.reads` say which half a command line belongs to. `cli/stand` takes the half that writes, and that of `symbolic-ref` is refused.
 - **`grep` runs on every core.** Files, or the pieces of a version, go out to workers and `crew` puts the answers back in order. `pattern` turns Git's three pattern languages into the ones Blood's engine reads, finds the letters a match must hold, and looks only at files that have them. What it cannot translate exactly it refuses. Git drops the first line of its output when it uses threads and shows context, and so does this.
-- **`plumb` compares without tidying.** `diff-files` and `diff-index` go by the times and sizes in the index, as Git does, and list a file whose time has moved even if it holds the same text.
+- **`plumb` compares without tidying.** `diff-files` and `diff-index` go by the times and sizes in the index, as Git does, and list a file whose time has moved even if it holds the same text. A count leaves out a file that holds again what the version holds.
+- **What differs has one answer.** `drift.local` says which files differ from the index and `drift.since` which differ from a version. `diff-files`, `diff-index`, `describe --dirty` and `ls-files -m` all ask there, so attributes Git warns about, files that go through a filter and what a submodule holds are judged once.
+- **`grep --untracked` does not look at the index,** as Git does not: a tracked file that is ignored is left out.
+- **Inside `.git`, or in a bare repository,** `.mailmap` is read where Git reads it: from the folder the command runs in, or from `HEAD`.
 - **The pager comes only where Git starts one**: for `grep`, `shortlog`, `reflog`, `whatchanged`, a list of tags and a list of settings, and for the rest when `pager.NAME` asks for it.
 
 ## What every reading command keeps to
@@ -178,9 +189,11 @@ The guess is then proved. The first section starts at a known place, so its chai
 | | |
 | --- | --- |
 | `vault` `history` `choose` `same` `names` | Packs, commits, which commits, which paths, what a name means |
+| `weave` `lanes` `spans` `reach` | Orders and sides of a range, the graph, following lines, every piece of a range |
 | `compare` `renames` `lines` `patch` `combine` `attrs` `blame` `pretty` | Trees, renamed files, text, patches, merges and what they look like |
 | `merge` `merge_base` `merge_walk` `merge_renames` `merge_mix` `merge_text` `merge_sub` `merge_shift` | Merging: the whole, bases, folders, renames, contents, lines, submodules, subtrees |
 | `index` `state` `spec` `dress` | The index, the working folder, path patterns, line endings |
+| `nested` `columns` | What a submodule gained and lost, names laid out in columns |
 | `lock` `mark` `refs` | Git's locks, what this run made, moving branches |
 | `turn` `sparse` `plant` | The plan for a change of the working folder, which files a sparse checkout has, writing them |
 | `stow` `stage` `tree` `guard` `ledger` | Writing pieces, staging, trees, holding a new pack, what a clone made |

@@ -162,8 +162,18 @@ pub fn filed(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, text: str, first
     if wild(text) || on_disk(f.home, text) { return }
     if !first { fail bgit.view.home.stop(128, "fatal: $text: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.\n") }
     let magic = text.starts_with(":") && !(text.len() > 1 && ((text.byte(1) >= '0' && text.byte(1) <= '9') || (text.byte(1) >= 'a' && text.byte(1) <= 'z') || (text.byte(1) >= 'A' && text.byte(1) <= 'Z')))
-    if !magic { let _ = f.find(v, text, .Any, true)? }
+    if !magic {
+        let hush = f.quiet
+        f.quiet = true
+        defer { f.quiet = hush }
+        let _ = f.find(v, text, .Any, true)?
+    }
     fail bgit.view.revs.unknown(text)
+}
+
+priv fn odd(mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, id: bgit.Id) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { bgit.Refusal } {
+    if f.deref(v, id)? is .Some((_, kind)) { std.sys.Stdio.eprintln("error: object ${id.hex()} is a ${bgit.view.revs.kind_name(kind)}, not a commit") }
+    false
 }
 
 priv fn Run.span(mut r: Run, mut out: Vec<u8>, mut f: bgit.view.revs.Finder, v: bgit.vault.Vault, text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { bgit.Refusal } {
@@ -179,7 +189,8 @@ priv fn Run.span(mut r: Run, mut out: Vec<u8>, mut f: bgit.view.revs.Finder, v: 
     r.rev(mut out, mut f, .Some(v), false, b.id, right)?
     r.rev(mut out, mut f, .Some(v), !three, a.id, left)?
     if three {
-        let (.Some((x, _)), .Some((y, _))) = (f.kin(v, a.id)?, f.kin(v, b.id)?) else { return true }
+        let .Some((x, _)) = f.kin(v, a.id)? else { return odd(mut f, v, a.id)? }
+        let .Some((y, _)) = f.kin(v, b.id)? else { return odd(mut f, v, b.id)? }
         let h = bgit.history.History.new()
         h.shallow(v, f.home.repo.common_dir)?
         let seen: Vec<u32> = []
@@ -205,7 +216,7 @@ priv fn Run.family(mut r: Run, mut out: Vec<u8>, mut f: bgit.view.revs.Finder, v
     }
     let name: str = text[0..cut].clone()
     let .Some(hit) = f.find(v, name, .Committish, false)? else { return false }
-    let .Some((_, kin)) = f.kin(v, hit.id)? else { return false }
+    let .Some((_, kin)) = f.kin(v, hit.id)? else { return odd(mut f, v, hit.id)? }
     if only > kin.len() { return false }
     if own { r.rev(mut out, mut f, .Some(v), false, hit.id, name)? }
     for i in 0..kin.len() {
@@ -246,18 +257,20 @@ priv fn Run.path(r: Run, h: bgit.view.home.Home, path: str, usual: u8) -> str ne
     far
 }
 
+priv fn shared_dir(h: bgit.view.home.Home) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("GIT_COMMON_DIR") ?? (if h.repo.git_dir == h.repo.common_dir { h.shown.clone() } else { h.repo.common_dir.clone() }) }
+
 pub fn git_path(h: bgit.view.home.Home, sub: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if sub == "hooks" || sub.starts_with("hooks/") {
         let own = bgit.config.get(if h.text.is_empty() { bgit.config.all(h.repo) } else { h.text.clone() }, "core", "hookspath") ?? ""
         if own.starts_with("~/") { own = "${std.sys.Env.var("HOME") ?? ""}${own[1..own.len()]}" }
         if !own.is_empty() { return "$own${sub[5..sub.len()]}" }
     }
-    let common = if h.repo.git_dir == h.repo.common_dir { h.shown.clone() } else { h.repo.common_dir.clone() }
+    let common = shared_dir(h)
     let part: str = sub[0..(sub.find("/") ?? sub.len())].clone()
     if std.path.normalize(sub) == "info/grafts" && std.sys.Env.var_non_empty("GIT_GRAFT_FILE") is .Some(own) { return own }
     if sub == "index" && std.sys.Env.var_non_empty("GIT_INDEX_FILE") is .Some(own) { return own }
     if part == "objects" && std.sys.Env.var_non_empty("GIT_OBJECT_DIRECTORY") is .Some(own) { return if sub.len() > 7 { "$own${sub[7..sub.len()]}" } else { own } }
-    if h.repo.git_dir == h.repo.common_dir { return join(common, sub) }
+    if h.repo.git_dir == h.repo.common_dir && std.sys.Env.var_non_empty("GIT_COMMON_DIR").is_none() { return join(common, sub) }
     let mine = sub.starts_with("logs/refs/bisect") || sub.starts_with("logs/refs/worktree") || sub.starts_with("logs/refs/rewritten") || sub == "logs/HEAD" || sub.starts_with("refs/bisect") || sub.starts_with("refs/worktree") || sub.starts_with("refs/rewritten") || sub == "info/sparse-checkout"
     let shared = ["branches", "common", "hooks", "info", "lost-found", "modules", "objects", "refs", "remotes", "rr-cache", "svn", "worktrees", "logs"].any({ one => one == part }) || ["config", "gc.pid", "packed-refs", "shallow"].any({ one => one == sub })
     if shared && !mine { join(common, sub) } else { join(h.shown, sub) }
@@ -415,8 +428,8 @@ priv fn Run.option(mut r: Run, mut out: Vec<u8>, mut d: bgit.view.ask.Desk, v: O
         },
         "--sq" => r.sq = true,
         "--not" => r.turned = !r.turned,
-        "--symbolic" => r.names = .Same,
-        "--symbolic-full-name" => r.names = .Full,
+        "--symbolic" => if !(r.names is .Short { .. }) { r.names = .Same },
+        "--symbolic-full-name" => if !(r.names is .Short { .. }) { r.names = .Full },
         "--abbrev-ref" => r.names = .Short { strict: d.find.warns },
         "--abbrev-ref=strict" => r.names = .Short { strict: true },
         "--abbrev-ref=loose" => r.names = .Short { strict: false },
@@ -444,12 +457,15 @@ priv fn Run.option(mut r: Run, mut out: Vec<u8>, mut d: bgit.view.ask.Desk, v: O
             r.show_plain(mut out, r.path(h, if r.absolute.is_some() { h.repo.git_dir.clone() } else { to }, 'k'))
         },
         "--absolute-git-dir" => r.show_plain(mut out, h.repo.git_dir),
-        "--git-common-dir" => r.show_plain(mut out, r.path(h, if h.repo.git_dir == h.repo.common_dir { h.shown.clone() } else { h.repo.common_dir.clone() }, 'r')),
+        "--git-common-dir" => r.show_plain(mut out, r.path(h, shared_dir(h), 'r')),
         "--is-inside-git-dir" => r.show_plain(mut out, truth(h.within)),
         "--is-inside-work-tree" => r.show_plain(mut out, truth(!h.repo.root.is_empty() && !h.outside())),
         "--is-bare-repository" => r.show_plain(mut out, truth(h.naked)),
         "--is-shallow-repository" => r.show_plain(mut out, truth(std.sys.Fs.exists("${h.repo.common_dir}/shallow") ?? false)),
-        "--shared-index-path" => { let _ = bgit.index.read_at(h.index)? },
+        "--shared-index-path" => {
+            let _ = bgit.index.read_at(h.index)?
+            if bgit.index.base(h.index)? is .Some(id) { r.show_plain(mut out, r.path(h, git_path(h, "sharedindex.${id.hex()}"), 'r')) }
+        },
         "--show-object-format" | "--show-object-format=storage" | "--show-object-format=input" | "--show-object-format=output" => r.show_plain(mut out, "sha1"),
         "--show-ref-format" => r.show_plain(mut out, "files"),
         "--path-format=absolute" => r.absolute = .Some(true),

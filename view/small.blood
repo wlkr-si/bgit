@@ -11,11 +11,13 @@ pub struct Lines {
     priv at: u64
     priv cut: u8
     priv done: bool
+    priv soft: bool
+    pub cropped: bool
 }
 
-pub fn Lines.torn(l: Lines) -> bool { l.done && l.at > l.have.len() }
+pub fn Lines.torn(l: Lines) -> bool { l.cropped || (l.done && l.at > l.have.len()) }
 
-pub fn Lines.new(cut: u8) -> Lines { Lines { have: std.bytes.Bytes.new(), at: 0, cut, done: false } }
+pub fn Lines.new(cut: u8, soft: bool = false) -> Lines { Lines { have: std.bytes.Bytes.new(), at: 0, cut, done: false, soft, cropped: false } }
 
 pub fn Lines.next(mut l: Lines, mut out: Vec<u8>) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { bgit.Refusal } {
     while true {
@@ -24,6 +26,10 @@ pub fn Lines.next(mut l: Lines, mut out: Vec<u8>) -> Option<Vec<u8>> needs { std
             if end < l.have.len() || l.done {
                 let line = l.have.view_of()[l.at..end].to_vec()
                 l.at = end + 1
+                if l.soft && end < l.have.len() && line.len() > 0 && line[line.len() - 1] == '\r' { line.truncate(line.len() - 1) }
+                let full = std.bytes.find_byte(line, 0, line.len(), 0)
+                l.cropped = full < line.len()
+                line.truncate(full)
                 return .Some(line)
             }
         }
@@ -41,12 +47,29 @@ pub fn Lines.next(mut l: Lines, mut out: Vec<u8>) -> Option<Vec<u8>> needs { std
     .None
 }
 
+pub fn split(text: [u8], soft: bool) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let to = if soft && end < text.len() && end > at && text[end - 1] == '\r' { end - 1 } else { end }
+        out.push(text[at..to].to_vec())
+        at = end + 1
+    }
+    out
+}
+
+pub fn poured() -> Vec<u8> needs { std.sys.Stdio } {
+    let have = std.bytes.Bytes.new()
+    while (try { std.sys.Stdio.read_in(mut have)? } catch { std.sys.IoError { .. } => 0 }) > 0 {}
+    std.bytes.Bytes.into_vec(move have)
+}
+
 pub fn told(line: Vec<u8>, raw: bool) -> str fails { bgit.Refusal } {
     let one = line.clone()
     if !raw && one.len() > 0 && one[0] == '"' {
         let at: u64 = 0
         let .Some(got) = bgit.view.traits.unquoted(line, mut at) else { fail die("line is badly quoted") }
-        if at != line.len() { fail die("line is badly quoted") }
         one = got
     }
     bgit.text_of(one) ?? fail no("a name on standard input is not UTF-8 text")
@@ -69,6 +92,7 @@ pub fn ignored(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, st
     if every && !loud { fail die("--non-matching is only valid with --verbose") }
     let free = g.flags.any({ f => f.name == "--index" && f.off })
     let x = if free { bgit.index.Index.new() } else { bgit.index.read_at(h.index)? }
+    if x.folded { fail no("this repository keeps folders folded in its index, which Git unfolds here with a hint") }
     let book = bgit.view.shun.Book.new(h.repo.root, bgit.config.yes(h.text, "core", "ignorecase", false))
     book.usual(h)?
     book.lend(h, x)?
@@ -86,13 +110,13 @@ pub fn ignored(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, st
             said = g.words[i].clone()
             i += 1
         }
-        let path = placed(h, said)?
+        let spec = bgit.view.paths.make(h, [said.clone()], false, bgit.view.paths.TOP)?
+        let path = spec.items[0].text.clone()
         beyond(h, x, said, path)?
         let bare = if path.len() > 0 && path[path.len() - 1] == '/' { path.view_range(0, path.len() - 1).to_vec() } else { path.clone() }
         let known = tracked(x, bare)
         if !known && !free && bgit.view.paths.special(bare, 0) < bare.len() {
-            let one = bgit.view.paths.make(h, [said.clone()], false)?
-            for k in 0..x.entries.len() { if !known && one.has(x.path(k)) { known = true } }
+            for k in 0..x.entries.len() { if !known && spec.has(x.path(k)) { known = true } }
         }
         let found: Option<(str, u64, Vec<u8>, bool)> = .None
         if !known && bare.len() > 0 {
@@ -138,20 +162,6 @@ pub fn ignored(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, st
         out.push(end)
     }
     if hits > 0 { 0 } else { 1 }
-}
-
-priv fn placed(h: bgit.view.home.Home, given: str) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refusal } {
-    if given.is_empty() { fail die("empty string is not a valid pathspec. please use . instead if you meant to match all paths") }
-    let path = given.clone()
-    let lead = h.repo.prefix.clone()
-    if path.starts_with(":(top)") {
-        path = path[6..path.len()].clone()
-        lead = ""
-    } else if path.starts_with(":/") {
-        path = path[2..path.len()].clone()
-        lead = ""
-    } else if path.starts_with(":") { fail no("path magic such as '$given' is something bgit check-ignore does not follow") }
-    bgit.view.paths.whole(h, "$given: ", lead, path)?
 }
 
 priv fn tracked(x: bgit.index.Index, path: [u8]) -> bool {
@@ -225,7 +235,8 @@ pub fn traits(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std
     }
     let d = bgit.view.ask.opened(["check-attr"])?
     let h = d.home.clone()
-    if !h.repo.root.is_empty() && h.treeless() { fail die("this operation must be run in a work tree") }
+    if h.treeless() && !h.naked && std.sys.Env.var_non_empty("GIT_COMMON_DIR").is_some() { fail no("GIT_COMMON_DIR is set and there is no work tree here") }
+    if h.treeless() && !h.naked { fail die("this operation must be run in a work tree") }
     let x = bgit.index.read_at(h.index)?
     let spare: Vec<(Vec<u8>, Vec<u8>)> = []
     let books = false
@@ -243,16 +254,10 @@ pub fn traits(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std
             books_of(v, mut r, top, "", mut spare)?
         } else if g.has("--source") { fail die("${named}: not a valid tree-ish source") }
     }
-    if books && !planted {
+    if books && !planted && (g.has("--cached") || !h.naked) {
         let v = d.vault()?
         defer bgit.vault.close(move v)
-        if g.has("--cached") {
-            for i in 0..x.entries.len() {
-                if !x.path(i).ends_with(".gitattributes") || x.entries[i].stage() > 1 { continue }
-                d.find.r.expect(v, x.entries[i].id, bgit.vault.BLOB)?
-                spare.push((x.path(i).to_vec(), d.find.r.data.clone()))
-            }
-        } else { spare = d.spare(v, x)? }
+        spare = if g.has("--cached") { bgit.plant.books(v, x, [])? } else { d.spare(v, x)? }
     }
     let t = bgit.view.traits.open(h, names, g.has("--cached") || planted, spare)?
     let quote = bgit.config.yes(h.text, "core", "quotepath", true)
@@ -306,6 +311,7 @@ pub fn formed(args: [str], mut out: Vec<u8>) -> u8 needs { bgit.view.Owners, std
         let name = args[1].clone()
         if name.contains("@{") && !name.starts_with("@{-") { fail die("'$name' is not a valid branch name") }
         if name.contains("@{") {
+            if bgit.view.home.seek()? is .Err(_) { fail die("'$name' is not a valid branch name") }
             let d = bgit.view.ask.opened(["asking"])?
             let .Some(to) = d.find.spell(name)? else { fail die("'$name' is not a valid branch name") }
             name = if to.starts_with("refs/heads/") { to[11..to.len()].clone() } else if to.starts_with("refs/remotes/") { to[13..to.len()].clone() } else { to }
