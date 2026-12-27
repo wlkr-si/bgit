@@ -75,7 +75,7 @@ bgit is a library in `core/`, the reading commands in `view/` and the full comma
 - What it cannot reach is not in the file. `nm -D` on Linux lists what it was linked with: no rename, unlink, mkdir, link, fsync, chmod, lock or socket. `ftruncate` is there, brought in by the standard library, and no file is ever open for writing.
 - It starts one other program, the pager, on a terminal, as Git does. The pager is chosen by the person's own settings and can do anything. `--no-pager` leaves it out.
 - Its name stands in one place, `NAME` in `reader/main.blood`: help, version and every refusal take it from there.
-- `version` names the build: the first 12 digits of the SHA-256 of the program itself, which `sha256sum` shows too.
+- `version` names the commit it was built from. `tools/stamped` takes it from Git, or from `tools/commit`, which `git archive` fills in, so a build from an archive knows it too.
 
 ## Comparing text
 
