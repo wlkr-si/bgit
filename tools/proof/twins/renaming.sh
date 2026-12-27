@@ -265,3 +265,6 @@ seed; git branch -q other; for c in '-c main' '-C main main' '-d main' '-D main'
 
 === check carried-put-back state
 seed; mkdir d; echo 1 > d/x; echo 1 > k; git add .; git commit -qm d; git branch other; echo 2 > d/x; echo 2 > k; chmod +x k; git add .; echo 1 > d/x; for c in checkout 'checkout main' 'switch other' 'checkout HEAD' 'switch -d'; do (cd d; $G $c 2>/dev/null; echo "$c rc=$?"); done; git rm -q --cached k; $G checkout; rm d/x; $G checkout
+
+=== check status-where-a-file-was state
+git init -q -b main .; echo 1 > d; echo 2 > z; git add .; git commit -qm x; rm d; mkdir -p d/e; echo 3 > d/b; for at in d d/e; do for c in 'status' 'status -s' 'status --porcelain=v2' 'commit -m x' 'status -z'; do (cd $at; $G $c 2>&1); echo "$at $c rc=$?"; done; done
