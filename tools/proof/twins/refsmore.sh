@@ -44,3 +44,11 @@ seed; export B; hook post-commit "\$B branch from-hook && echo made"; echo n>f; 
 
 === check post-commit-adds state
 seed; export B; hook post-commit "echo z>z; \$B add z && echo added"; echo n>f; git add f; timeout 20 $G commit -qm n 2>&1
+
+=== check names-in-a-file-wrongly-called-sorted
+seed; id=$(git rev-parse HEAD); { echo "# pack-refs with: peeled fully-peeled sorted "; echo "$id refs/tags/v1"; echo "$id refs/heads/middle"; echo "$id refs/heads/other"; } > .git/packed-refs
+for n in refs/heads/middle refs/heads/other refs/tags/v1 refs/heads/none; do $G rev-parse -q --verify $n; echo $?; $G show-ref --verify -q $n; echo $?; done; $G cat-file -t refs/heads/middle
+
+=== hold replaced-in-a-file-wrongly-called-sorted
+seed; id=$(git rev-parse HEAD); { echo "# pack-refs with: peeled fully-peeled sorted "; echo "$id refs/tags/v1"; echo "$id refs/replace/$id"; echo "$id refs/heads/other"; } > .git/packed-refs
+for c in "log --oneline" "cat-file -t HEAD" "show HEAD" "rev-list HEAD" "status"; do ! $B $c > ../said 2> ../why || { echo "$c went ahead"; cat ../said; exit 1; }; grep -q '^bgit: ' ../why; [ ! -s ../said ]; done
