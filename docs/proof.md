@@ -3,8 +3,9 @@
 This page is for deciding whether to trust bgit with your work: what was checked, how, what still differs from Git, what nobody has tried, and what was wrong before.
 
 - **0.3.0 and everything before it can lose work.** They were announced as safe, and they were not. If you have one, replace it. [What was wrong](#what-was-wrong-before) is at the end.
-- **0.4.0 can give a stored password to the wrong server,** and lose work in the rare cases [listed at the end](#what-was-wrong-in-040). Use 0.4.1.
-- 0.4.0 had more and harder checks than 0.3.0, and its last review found no way in which it loses work. Reading the whole program once more found some all the same, and a leak of passwords. The repairs in 0.4.1 went through five more reviews by a model of another company; three of them said no, and the last of each part found nothing that should hold it back. Read this page before you believe that, and keep a copy of anything you cannot replace.
+- **0.4.0 can give a stored password to the wrong server,** and lose work in the rare cases [listed at the end](#what-was-wrong-in-040). Use 0.4.2.
+- **0.4.1 can commit or unstage more than was named** when a list of names holds an empty line, and has [ten other faults](#what-was-wrong-in-041) that 0.4.2 repairs.
+- 0.4.0 had more and harder checks than 0.3.0, and its last review found no way in which it loses work. Reading the whole program once more found some all the same, and a leak of passwords. The repairs in 0.4.1 went through five more reviews by a model of another company; three of them said no, and the last of each part found nothing that should hold it back. The changes in 0.4.2 that write, delete or decide what is sent were read by such a model too. It sent five of them back before it let them through. A sixth went in against its word: it feared a wrong answer about two commits of the same second, and 38,496 questions beside Git showed none. Read this page before you believe that, and keep a copy of anything you cannot replace.
 - No outside person has reviewed bgit. The author and the reviewers were AI models. The reviewers of 0.4.0 came from other companies than the author, and none had made the repairs it checked.
 - Git's suite, the tools and the times are from Linux, taken on 2026-12-27 with the program of commit `0dda5eb`, unless a line says otherwise. The last review and what it tried were at `a3fad6b`, before its two findings were repaired and `diff` learned to answer while a conflict is open. Those changes went through the tools and the suite, and nobody has reviewed them.
 
@@ -237,6 +238,22 @@ The merges above, with four jobs at once and both programs writing to memory: 26
 A small merge is slower because bgit waits until what it wrote is on the disk, and Git does not. Small commits can be slower for the same reason: with 0.3.0 `commit -a` of one file in the kernel took 143 ms against 115. Other commands that stop after a few results were up to 45 times slower than Git in 0.3.0. The worst of them is the second line here, twice as slow now. The rest have not been timed again.
 
 The tables for 0.2.3 and 0.3.0, with a commit-graph and on sixteen threads, are in [this page as it was](https://github.com/wlkr-si/bgit/blob/9f380f1/docs/proof.md#speed).
+
+## What was wrong in 0.4.1
+
+Found on 2026-12-28, by reading the program again and by checks that can fail, and repaired in 0.4.2.
+
+1. **`commit`, `reset`, `checkout` and `add` with `--pathspec-from-file`** took a list that holds only an empty line for "everything". `commit` committed all that was staged and `reset` unstaged all of it. Git refuses.
+2. **`pull`, `merge`, `rebase`, `cherry-pick`, `revert`, `stash apply` and `apply`** took a version in which `.gitmodules` is a link, in any of its spellings. Git refuses it, and so did bgit's `switch`, `reset` and `clone`.
+3. **A forced push of several branches to `bgit serve`** could replace a branch though the disk had refused to store the name that keeps the old version, and said that all was well.
+4. **`fetch` by Git from bgit** with `fetch.fsckObjects` could end with "appears twice in the pack": 15 of 1,200 fetches over odd histories. Nothing was stored.
+5. **Hooks that were turned off** with an empty `core.hooksPath` ran.
+6. **`recover VERSION a/b`** where `a` is a file now stored a damaged folder before it refused. The branch and the files stayed as they were.
+7. **`deploy/keep-out`** let a machine in again that was shut out before, each time another one was shut out. If you ran it more than once, run it again: without an address it prints who is shut out.
+8. **A healthy repository was called damaged** after Git had written its commit-graph in several parts with changed paths.
+9. **A stopped command** could make its lock again after taking it away, so that the next one was refused.
+10. **Twelve crashes** on odd dates, numbers and files. One, `commit --date` with a letter that does not belong there, left `index.lock` behind.
+11. **Another answer than Git:** `describe --tags` with merges between, `--stat` of a file that became a link, the first and not the last of a repeated flag, and `rebase --autosquash` with the name of a tag or a branch.
 
 ## What was wrong in 0.4.0
 
