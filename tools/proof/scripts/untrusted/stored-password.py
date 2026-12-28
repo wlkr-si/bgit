@@ -26,6 +26,8 @@ if subprocess.run(['git', 'rev-parse', '--git-dir'], cwd=T, capture_output=True)
 ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'ssh_askpass')}
 ENV.update(HOME=T + '/home', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=T + '/home/.gitconfig', GIT_CEILING_DIRECTORIES=T, GIT_TERMINAL_PROMPT='0', GIT_SSL_CAINFO=T + '/cert.pem', LC_ALL='C')
 ENV.update({f'GIT_{w}_{x}': 'x@example.invalid' for w in ('AUTHOR', 'COMMITTER') for x in ('NAME', 'EMAIL')})
+APPLE = 'Apple' in subprocess.run(['git', '--version'], capture_output=True, text=True).stdout
+ASKS_ELSE = ('a Location with a name', '.netrc with a macdef with CRLF', 'useHttpPath and ..', 'a helper for a folder and ..') if APPLE else ()
 WORD = re.compile(r'w-[a-z0-9]+')
 seen = {}
 routes = []
@@ -244,7 +246,7 @@ def judge(row):
                 want = {w for w in gseen.get(tag, {}).get(kind, ()) if tag in mine.get(w, ())}
                 if got.get(tag, {}).get(kind, set()) != want:
                     wrong.append(f'{kind} to {tag} gave {sorted(got.get(tag, {}).get(kind, ()))}, and git {sorted(want)}')
-    if talk != gtalk and (row.get('asks') or (gcode == 0 and not any(row.get(k) for k in ('refused', 'quiet', 'free')))):
+    if talk != gtalk and row['name'] not in ASKS_ELSE and (row.get('asks') or (gcode == 0 and not any(row.get(k) for k in ('refused', 'quiet', 'free')))):
         wrong.append(f'the helpers were asked {talk}, and by git {gtalk}')
     print(f'{"FAIL" if wrong else "ok"} {ROAD}: {row["name"]}{": " if wrong else ""}{"; ".join(wrong)}', flush=True)
     return bool(wrong)

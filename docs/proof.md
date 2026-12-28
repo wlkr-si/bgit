@@ -4,7 +4,7 @@ This page is for deciding whether to trust bgit with your work: what was checked
 
 - **0.3.0 and everything before it can lose work.** They were announced as safe, and they were not. If you have one, replace it. [What was wrong](#what-was-wrong-before) is at the end.
 - **0.4.0 can give a stored password to the wrong server,** and lose work in the rare cases [listed at the end](#what-was-wrong-in-040). Use 0.4.1.
-- 0.4.0 has had more and harder checks, and the last review found no way in which it loses work. The reviews before 0.3.0 said the same, so read this page before you believe it, and keep a copy of anything you cannot replace.
+- 0.4.0 had more and harder checks than 0.3.0, and its last review found no way in which it loses work. Reading the whole program once more found some all the same, and a leak of passwords. The repairs in 0.4.1 went through five more reviews by a model of another company; three of them said no, and the last of each part found nothing that should hold it back. Read this page before you believe that, and keep a copy of anything you cannot replace.
 - No outside person has reviewed bgit. The author and the reviewers were AI models. The reviewers of 0.4.0 came from other companies than the author, and none had made the repairs it checked.
 - Git's suite, the tools and the times are from Linux, taken on 2026-12-27 with the program of commit `0dda5eb`, unless a line says otherwise. The last review and what it tried were at `a3fad6b`, before its two findings were repaired and `diff` learned to answer while a conflict is open. Those changes went through the tools and the suite, and nobody has reviewed them.
 
@@ -48,6 +48,8 @@ The pulls, the merges and the server were checked on the builds in which those p
 - The five large projects above were read with 16 commands each, all the same.
 
 **On a Mac** with Apple's Git 2.54, the same build gave 57 of 59 in `tools/compare`, 1,513 of 1,514 in `tools/twins`, and nothing lost in 386 kills. The three that differ are `blame`, where [Git before 2.56 prints one more digit](#known-differences) of each id. Git's suite was not run there.
+
+**0.4.1** was checked again with the program of commit `8673c89`. Git's suite gives the same as before, 32,191 of 32,333, and the 142 that differ are the same ones. On Linux `tools/compare` gives 59 of 59, `tools/twins` 1,547 of 1,547, `tools/kill` 338 kills with nothing lost, and `tools/faults` found nothing bad. On the Mac it is 57 of 59, 1,543 of 1,544, the `blame` of before, and 401 kills with nothing lost. A table of 1,082 addresses, settings and redirects over http and https watches which server gets which password, header and cookie: no server got one that was not its own. The rest of this page and all times are from 0.4.0 and were not measured again.
 
 You can run `tools/compare`, `tools/twins` and `tools/kill` yourself. [CONTRIBUTING.md](../CONTRIBUTING.md#prove-it) says how.
 
@@ -164,7 +166,7 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 **Other versions of Git**
 
 - Git 2.55 and earlier print one more digit of each id in `blame` than 2.56 and bgit do, unless a line shown comes from the first commit. On flask and requests 2 of the 59 commands in `tools/compare` differ for this, and more with Git 2.43 and earlier.
-- Apple's Git 2.54 reads `today` in `--since` as this moment, not midnight, and in the morning takes `noon` after a date for the day before. It has fewer and older rules for hunk headings.
+- Apple's Git 2.54 reads `today` in `--since` as this moment, not midnight, and in the morning takes `noon` after a date for the day before. It has fewer and older rules for hunk headings. With an address that has `..` in it, a redirect that names a user, or a `.netrc` with Windows line endings it puts another question to the credential helper than Git 2.56 and bgit do.
 - Git 2.43 and earlier (2.34, 2.39 and 2.43 were tried) write `+00:00` where newer ones write `Z` for a time in UTC, in `%aI` and `%cI`, and can give a renamed file one percent more or less. On one public project 5 of the 59 commands in `tools/compare` differed for this. With Git 2.47, 2.53 and 2.55 none of those five did.
 - Git 2.53 and earlier can show more changed lines with `histogram`.
 - Git 2.98 has another hint in `status` during a merge, and leaves out some tags in a `clone` of a folder with `--single-branch` or `--depth`.
