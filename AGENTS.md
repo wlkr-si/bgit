@@ -1,6 +1,6 @@
 # bgit
 
-Git's everyday commands in Blood, on every core, with Git's own flags and output. Read [docs/design.md](docs/design.md) before changing how anything works and [docs/proof.md](docs/proof.md) before claiming anything.
+Many of Git's commands in Blood, with the big reading jobs split between the cores, and with Git's own flags and output. Read [docs/design.md](docs/design.md) before changing how anything works and [docs/proof.md](docs/proof.md) before claiming anything.
 
 - **The same bytes as Git, or a clear refusal.** Output that is nearly right is a bug. A flag or command bgit does not know exits 2, and a kind of repository, setting or file it does not handle exits 3. Both say so and change nothing.
 - **Pure Blood.** Never run `git` from the program. Use it beside the program to check the work.
