@@ -98,3 +98,26 @@ seed; git branch base; git branch -q -u base main; echo 2>f; git commit -qam 2; 
 
 === check new-from-a-branch-and-a-tag
 git init -q -b main .; echo a > f; git add f; git commit -qm one; git branch both; echo b > f; git commit -qam two; git tag both; $G worktree add -b new ../wt-both both; echo rc=$?; git for-each-ref; $G worktree add ../wt-both both; echo rc=$?; cat ../wt-both/f
+
+=== refuse add-reset-with-a-filter
+seed; git switch -qc old; echo w > w; git add w; git commit -qm 'work on old'; git switch -q main; echo 'f filter=x' > .gitattributes; git add .; git commit -qm attr; git config filter.x.smudge cat; git config filter.x.clean cat
+--- then
+$G worktree add -B old ../wt main
+
+=== refuse add-new-with-a-filter
+seed; echo 'f filter=x' > .gitattributes; git add .; git commit -qm attr; git config filter.x.smudge cat; git config filter.x.clean cat; git config branch.autoSetupMerge always
+--- then
+$G worktree add -b new ../wt main
+
+=== refuse add-new-in-a-shut-folder notroot
+seed; git branch old; echo n > n; git add n; git commit -qm n; mkdir ../shut; chmod 555 ../shut
+--- then
+$G worktree add -B old ../shut/wt main
+
+=== refuse add-reset-with-a-lock
+seed; git branch old; echo n > n; git add n; git commit -qm n; git worktree add -q ../gone; rm -rf ../gone; touch .git/refs/heads/old.lock
+--- then
+$G worktree add --relative-paths -f -B old ../gone main
+
+=== check add-with-a-branch state
+seed; echo n > n; git add n; git commit -qm n; git branch old main~1; git clone -q . ../far; git remote add o ../far; git fetch -q o; git config branch.autoSetupMerge always; for c in "-b a ../a" "-B old ../b main" "-B old2 ../c main~1" "--no-track -b d ../d o/main" "--track -b e ../e o/main" "../f o/main" "--relative-paths -b g ../g" "--no-checkout -b h ../h" "-q -b i ../i" "-f -B old ../j" "-b a ../k"; do $G worktree add $c 2>&1; echo rc=$?; done; git worktree list; cat .git/config; for b in a old g; do git reflog $b; done; git -C ../b status; cat .git/worktrees/b/logs/HEAD | cut -d' ' -f1-2,6-; ls .git/worktrees
