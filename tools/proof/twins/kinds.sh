@@ -3,206 +3,208 @@ export LC_ALL=C TZ=UTC GIT_AUTHOR_NAME=T GIT_COMMITTER_NAME=T GIT_AUTHOR_EMAIL=t
 unset GIT_EDITOR GIT_CONFIG_COUNT XDG_CONFIG_HOME
 seed() { git init -q -b main .; echo base > f; git add f; git commit -qm base; }
 hook() { mkdir -p .git/hooks; printf '#!/bin/sh\n%s\n' "$2" > .git/hooks/$1; chmod +x .git/hooks/$1; }
+s256() { git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f; }
+reft() { git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f; }
 export -f seed hook
 
 
 === refuse s256-commit--m-x
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G commit -m x
 
 === refuse s256-commit--am-x
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G commit -am x
 
 === refuse s256-commit---amend--m-x
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G commit --amend -m x
 
 === refuse s256-branch-x
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G branch x
 
 === refuse s256-branch--d-side
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G branch -d side
 
 === refuse s256-branch--m-side-z
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G branch -m side z
 
 === refuse s256-switch-side
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G switch side
 
 === refuse s256-switch--c-y
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G switch -c y
 
 === refuse s256-checkout-side
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G checkout side
 
 === refuse s256-fetch
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G fetch
 
 === refuse s256-fetch--p
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G fetch -p
 
 === refuse s256-pull
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G pull
 
 === refuse s256-push
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G push
 
 === refuse s256-push-origin-side
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G push origin side
 
 === refuse s256-status
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G status
 
 === refuse s256-log
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G log
 
 === refuse s256-add-f
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G add f
 
 === refuse s256-gc
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G gc
 
 === refuse s256-restore-f
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G restore f
 
 === refuse s256-branch
-git init -q -b main --object-format=sha256 .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git remote add origin "host:$(dirname "$PWD")/far.git"; git init -q --bare --object-format=sha256 -b main ../far.git; git push -q origin main; echo n>f; git add f
+s256
 --- then
 $G branch
 
 === refuse reft-commit--m-x
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G commit -m x
 
 === refuse reft-commit--am-x
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G commit -am x
 
 === refuse reft-commit---amend--m-x
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G commit --amend -m x
 
 === refuse reft-branch-x
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G branch x
 
 === refuse reft-branch--d-side
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G branch -d side
 
 === refuse reft-branch--m-side-z
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G branch -m side z
 
 === refuse reft-switch-side
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G switch side
 
 === refuse reft-switch--c-y
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G switch -c y
 
 === refuse reft-checkout-side
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G checkout side
 
 === refuse reft-fetch
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G fetch
 
 === refuse reft-fetch--p
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G fetch -p
 
 === refuse reft-pull
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G pull
 
 === refuse reft-push
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G push
 
 === refuse reft-push-origin-side
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G push origin side
 
 === refuse reft-status
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G status
 
 === refuse reft-log
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G log
 
 === refuse reft-add-f
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G add f
 
 === refuse reft-gc
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G gc
 
 === refuse reft-restore-f
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G restore f
 
 === refuse reft-branch
-git init -q -b main --ref-format=reftable .; echo base>f; git add f; git commit -qm base; git branch side; git tag t1; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; echo n>f; git add f
+reft
 --- then
 $G branch
 

@@ -1,7 +1,7 @@
 import sys, os, shlex
 from lib import *
 from concurrent.futures import ThreadPoolExecutor
-r = messy("m", extras=False)
+r = messy("m")
 INNER = {"bgit gc": BGIT + " gc --all", "git repack": "git repack -Adq"}
 OPS = [["log", "--stat"], ["log", "--oneline", "--all"], ["log", "--", "d0/f0"], ["show", "HEAD~3"], ["diff", "HEAD~5"], ["status"], ["blame", "HEAD", "--", "d0/f0"], ["branch", "-v"], ["diff", "--cached"], ["log", "-S", "two1"], ["show", "HEAD~6:d1/f1"]]
 put(r, "d0/f0", "changed\n"); put(r, "d1/f1", "changed\n"); git(r, "add", "d1/f1")

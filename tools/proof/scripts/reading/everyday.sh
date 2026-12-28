@@ -1,26 +1,9 @@
 #!/bin/bash
 set -uo pipefail
-[ $# -ge 1 ] || { echo "usage: proofs.sh BGIT FOLDER, FOLDER may hold public clones named jq django curl git redis linux" >&2; exit 2; }
+[ $# -ge 1 ] || { echo "usage: everyday.sh BGIT FOLDER, FOLDER may hold public clones named jq django curl git redis linux" >&2; exit 2; }
 b=$1; real=${2:-/nonexistent}; here=$(cd "$(dirname "$0")" && pwd); g=${GIT_BIN:-git}
-t=$(mktemp -d "${TMPDIR:-/tmp}"/bgit-reading.XXXXXX); trap 'rm -rf "$t"' EXIT
-export GIT_CEILING_DIRECTORIES=$t:$real GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_OPTIONAL_LOCKS=0 GIT_PAGER=cat LC_ALL=C.UTF-8 TERM=xterm-256color TZ=America/Chicago
-export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@example.com GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@example.com
-unset COLUMNS PAGER
-same=0 wrong=0 refused=0
-judge() {
-  if cmp -s "$t/g" "$t/b" && { [ $x = $y ] || { [ $x != 0 ] && [ $y != 0 ]; }; }; then same=$((same+1)); echo "same     $label"; return; fi
-  if [ $y != 0 ] && [ $x = 0 ] && [ ! -s "$t/b" ] && ! grep -q "blood trap" "$t/be"; then refused=$((refused+1)); echo "refused  $label: $(head -1 "$t/be" | cut -c1-120)"; return; fi
-  wrong=$((wrong+1)); echo "DIFFERS  $label  (exit $x and $y, $(wc -l < "$t/g" | tr -d ' ') and $(wc -l < "$t/b" | tr -d ' ') lines)"
-  diff -a "$t/g" "$t/b" | grep -a '^[<>]' | awk '/^</&&!a{print;a=1} /^>/&&!c{print;c=1}' | cut -c1-160 | cat -v | sed 's/^</    git  /; s/^>/    bgit /'
-  grep -a "blood trap" "$t/be" | head -1 | cut -c1-120 | sed 's/^/    /'
-}
-two() { label="$*"; "$g" "$@" > "$t/g" 2> "$t/ge"; x=$?; "$b" "$@" > "$t/b" 2> "$t/be"; y=$?; judge; }
-term() { local c=$1; shift; label="[terminal $c wide] $*"; python3 "$here/term.py" $c "$g" "$@" > "$t/g"; x=$?; python3 "$here/term.py" $c "$b" "$@" > "$t/b"; y=$?; : > "$t/be"; judge; }
+. "$here/lib.sh"
 code() { label="exit code of $*"; PAGER='head -50' GIT_PAGER='head -50' python3 "$here/term.py" 80 "$g" "$@" > /dev/null; x=$?; PAGER='head -50' GIT_PAGER='head -50' python3 "$here/term.py" 80 "$b" "$@" > /dev/null; y=$?; if [ $x = $y ] || { [ $x -gt 1 ] && [ $y -gt 1 ]; }; then same=$((same+1)); echo "same     $label: $x"; else wrong=$((wrong+1)); echo "DIFFERS  $label: $x and $y"; fi; }
-at() { export GIT_AUTHOR_DATE="$1" GIT_COMMITTER_DATE="$1"; }
-new() { mkdir -p "$t/$1"; cd "$t/$1"; "$g" init -q -b main .; }
-save() { "$g" add -A; "$g" commit -q --allow-empty -m "$1"; }
-now=$(date +%s)
 
 echo "# a path of . and .."
 new dot; at "1700000000 +0000"; echo 1 > a; mkdir d; echo 1 > d/x; save one; "$g" switch -q -c side; at "1700000100 +0000"; echo 2 > a; save two; "$g" switch -q main; at "1700000200 +0000"; "$g" merge -q --no-ff -m merge side; at "1700000300 +0000"; save empty; at "1700000400 +0000"; echo 3 > d/x; save three

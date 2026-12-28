@@ -14,7 +14,7 @@ E
 where() { git show-index < "$1" | awk -v h="$2" '$2==h{print $1}'; }
 
 
-gcc -w -shared -fPIC -o "$W/f.so" "$C/fault.c" -ldl
+gcc -w -shared -fPIC -o "$W/f.so" "$C/../../faults/fault.c" -ldl
 echo "## a push of 200 files to bgit serve, while git repack -a -d runs on the server's copy"
 new a; for i in $(seq 200); do echo n$i > n$i; done; git add .; git commit -qm many
 port=$((20000 + RANDOM % 20000))

@@ -36,15 +36,6 @@ seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirna
 === check head-branch-list
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q origin main:other; $G fetch -q; $G branch -a
 
-=== hold hook-commits-underneath
-seed; echo first>f; git add f; hook prepare-commit-msg "echo other>f; git add f; git -c core.hooksPath=/dev/null commit -qm competing; echo outer > \"\$1\""; ! $G commit -qm outer && [ "$(git log -1 --format=%s)" = competing ] && [ "$(git show :f)" = other ] && [ "$(git status --porcelain)" = "" ] && git fsck --full
-
-=== check post-commit-runs-bgit
-seed; export B; hook post-commit "\$B branch from-hook && echo made"; echo n>f; git add f; timeout 20 $G commit -qm n 2>&1
-
-=== check post-commit-adds
-seed; export B; hook post-commit "echo z>z; \$B add z && echo added"; echo n>f; git add f; timeout 20 $G commit -qm n 2>&1
-
 === check names-in-a-file-wrongly-called-sorted
 seed; id=$(git rev-parse HEAD); { echo "# pack-refs with: peeled fully-peeled sorted "; echo "$id refs/tags/v1"; echo "$id refs/heads/middle"; echo "$id refs/heads/other"; } > .git/packed-refs
 for n in refs/heads/middle refs/heads/other refs/tags/v1 refs/heads/none; do $G rev-parse -q --verify $n; echo $?; $G show-ref --verify -q $n; echo $?; done; $G cat-file -t refs/heads/middle

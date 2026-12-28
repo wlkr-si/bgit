@@ -1,5 +1,5 @@
 #!/bin/bash
-. "$(dirname "$0")/lib.sh"; cc -shared -fPIC -o $Z/s.so $HERE/../refs/signal.c -ldl
+. "$(dirname "$0")/lib.sh"; cc -shared -fPIC -o $Z/s.so $HERE/../../faults/signal.c -ldl
 mkdir $Z/base; cd $Z/base; seed; echo 2 > f; git commit -qam two; git config branch.main.remote origin; git config branch.main.merge refs/heads/main; cd ..
 rm -rf r; cp -a base r; lines=$(cd r; git branch -M trunk; wc -l < .git/logs/refs/heads/trunk)
 for k in $(seq 90); do rm -rf r; cp -a base r; cd r; LD_PRELOAD=$Z/s.so SIGNAL_AT=$k SIGNAL_NO=2 $B branch -M trunk; rc=$?

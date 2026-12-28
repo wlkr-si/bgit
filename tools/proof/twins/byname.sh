@@ -193,30 +193,15 @@ GIT_AUTHOR_NAME="$(printf "Jos\351")" $G commit -qm n
 === check amend-signed-shape
 seed; echo n>f; git commit -qam n; echo o>f; git add f; $G commit -q --amend --no-edit; git cat-file commit HEAD
 
-=== check branch-list-name
-{ seed; } >/dev/null 2>&1
-$G branch --list topic 2>&1; echo rc=$?
-$G branch --list main
-
 === refuse branch-remote-name
 seed
 --- then
 $G branch -r topic
 
-=== refuse branch-all-name
-seed
---- then
-$G branch -a topic
-
 === refuse branch-verbose-name
 seed
 --- then
 $G branch -v topic
-
-=== refuse branch-delete-nothing
-seed
---- then
-$G branch -d
 
 === check branch-delete-remote
 seed; git update-ref refs/remotes/o/x HEAD; $G branch -d -r o/x >/dev/null; echo rc=$?

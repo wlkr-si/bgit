@@ -9,7 +9,7 @@ env = dict(os.environ, HOME=top, GIT_CEILING_DIRECTORIES=top, GIT_CONFIG_GLOBAL=
 if subprocess.run(['git', '-C', top, 'rev-parse', '--git-dir'], env=env, capture_output=True).returncode == 0:
     sys.exit('refusing to run inside a repository')
 shim, log, served = top + '/fault.so', top + '/log', top + '/served'
-subprocess.run(['cc', '-shared', '-fPIC', '-o', shim, here + '/../broken/fault.c', '-ldl'], check=True)
+subprocess.run(['cc', '-shared', '-fPIC', '-o', shim, here + '/../../faults/fault.c', '-ldl'], check=True)
 bad = 0
 
 
