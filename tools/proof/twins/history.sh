@@ -300,3 +300,12 @@ for i in 4 5 6 7 8; do echo $i > g$i; git add .; git commit -qm d$i; git commit-
 [ $(wc -l < .git/objects/info/commit-graphs/commit-graph-chain) = 6 ]
 $G log --oneline --graph; $G log --oneline -- f2; $G status; $G merge-base main main~4; $G branch --contains main~3; $G describe --always main~2; $G commit --allow-empty -qm last
 git commit-graph verify
+
+=== check describe-when-every-name-is-found
+seed() { git init -q -b main .; tree=$(git write-tree); }
+c() { n=$1; shift; GIT_AUTHOR_DATE="$((1700000000 + n * 60)) +0000" GIT_COMMITTER_DATE="$((1700000000 + n * 60)) +0000" git commit-tree $tree -m $n "$@"; }
+seed
+c0=$(c 0); c1=$(c 1 -p $c0); c2=$(c 2 -p $c1 -p $c0); c3=$(c 3 -p $c1 -p $c2); c4=$(c 4 -p $c1 -p $c3); c5=$(c 5 -p $c0); c6=$(c 6 -p $c4); c7=$(c 7 -p $c4 -p $c3); c8=$(c 8 -p $c5 -p $c7)
+git update-ref refs/heads/main $c8; git tag t0 $c5; git tag t1 $c2
+all() { $G describe --tags; $G describe --tags --long; $G describe --all --match 't*'; $G describe --tags --candidates=1; $G describe --tags --candidates=2; $G describe --tags --first-parent; $G describe --tags --abbrev=0 $c7; $G for-each-ref --format='%(refname) %(describe:tags)'; $G describe; echo rc=$?; }
+all; git tag t2 $c1; all; git tag -d t2; git tag t2 $c6; all; git tag -a -m x a0 $c3; all; git tag -a -m x a1 $c5; all
