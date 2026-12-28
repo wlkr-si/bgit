@@ -251,10 +251,16 @@ priv const LONG: u32 = 4000
 priv const WHOLE: u8 = 0
 priv const AGAIN: u8 = 1
 priv const FRESH: u8 = 2
+priv const LATER: u8 = 3
+priv const STRAY: u8 = 4
+
+priv const NOWHERE: u32 = 4_294_967_295
+priv const BEYOND: u32 = 4_294_967_294
 
 @derive(Copy)
 priv struct Link {
     how: u8
+    older: u32
     depth: u32
     state: u8
     kept: bool
@@ -269,6 +275,13 @@ priv fn stored(v: bgit.vault.Vault, id: bgit.Id) -> Option<bgit.Id> fails { bgit
     if h.code == 7 { .Some(h.base) } else { v.named(p.0, offset - h.back) }
 }
 
+priv fn stored_whole(v: bgit.vault.Vault, id: bgit.Id) -> u64 fails { bgit.Refusal } {
+    let .Some(p) = v.place(id) else { return std.u64.MAX }
+    let offset = v.pack(p.0).offset(p.1)
+    let h = bgit.vault.head(v.pack(p.0).bytes(), offset)?
+    if h.code < 5 && whole_at(v, p.0, offset, h.body) { v.span(p.0, offset) } else { std.u64.MAX }
+}
+
 priv fn whole_at(v: bgit.vault.Vault, pack: u64, offset: u64, body: u64) -> bool {
     let size = v.span(pack, offset)
     size > 0 && offset + size >= body && v.sound(pack, offset)
@@ -280,23 +293,68 @@ priv fn together(v: bgit.vault.Vault, a: bgit.Id, b: bgit.Id) -> bool {
     x.0 == y.0
 }
 
-priv fn linked(v: bgit.vault.Vault, list: Vec<Row>, thin: bool) -> Vec<Link> needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn far_ends(links: Vec<Link>) -> Vec<u32> {
+    let ends: Vec<u32> = std.Vec.filled(links.len(), 0)
+    for i in 0..links.len() {
+        if links[i].how != LATER && links[i].how != STRAY { continue }
+        let line: Vec<u64> = []
+        let at = i
+        let end = NOWHERE
+        while true {
+            if ends[at] != 0 {
+                end = ends[at]
+                break
+            }
+            ends[at] = NOWHERE
+            line.push(at)
+            let next = links[at].older
+            if next == BEYOND { end = at.to_u32() + 1 }
+            if next >= BEYOND { break }
+            at = next.to_u64()
+        }
+        for k in line { ends[k] = end }
+    }
+    ends
+}
+
+priv fn linked(v: bgit.vault.Vault, mut list: Vec<Row>, thin: bool) -> Vec<Link> needs { std.sys.Fs, std.tasks.Tasks } {
     let inside = Seats.new(v, list)
-    let links: Vec<Link> = std.Vec.filled(list.len(), Link { how: WHOLE, depth: 0, state: 0, kept: false, base: bgit.NONE })
+    let links: Vec<Link> = std.Vec.filled(list.len(), Link { how: WHOLE, older: NOWHERE, depth: 0, state: 0, kept: false, base: bgit.NONE })
     std.tasks.par_for_chunks_mut(mut links.slice_mut(0, list.len()), 512) { c, mut some =>
         for k in 0..some.len() {
             let one = list[c * 512 + k]
             let was: Option<Option<bgit.Id>> = try stored(v, one.id)
+            if !one.base.is_none() && one.base != one.id {
+                if inside.lookup(v, one.base) is .Some(n) { some[k].older = n.to_u32() } else if thin && v.has(one.base) { some[k].older = BEYOND }
+            }
             if (was ?? .None) is .Some(base) && inside.lookup(v, base).is_some() {
                 some[k].how = AGAIN
                 some[k].kept = true
                 some[k].base = base
-            } else if !one.base.is_none() && one.base != one.id && !together(v, one.id, one.base) && (inside.lookup(v, one.base).is_some() || (thin && v.has(one.base))) {
+            } else if some[k].older == BEYOND || (some[k].older != NOWHERE && !together(v, one.id, one.base)) {
                 some[k].how = FRESH
                 some[k].base = one.base
+            } else if some[k].older != NOWHERE {
+                some[k].how = if (was ?? .None).is_some() { STRAY } else { LATER }
             } else { some[k].kept = v.place(one.id).is_some() }
         }
     }
+    let ends = far_ends(links)
+    for i in 0..list.len() {
+        if links[i].how != LATER && links[i].how != STRAY { continue }
+        if ends[i] != NOWHERE {
+            links[i].base = list[ends[i].to_u64() - 1].base
+            links[i].how = FRESH
+        } else if links[i].how == STRAY {
+            links[i].base = list[i].base
+            links[i].how = FRESH
+        } else {
+            links[i].how = WHOLE
+            links[i].kept = true
+        }
+    }
+    let order: Vec<u64> = Vec.with_capacity(list.len())
+    let beyond = false
     for i in 0..list.len() {
         let line: Vec<u64> = []
         let at = i
@@ -304,7 +362,10 @@ priv fn linked(v: bgit.vault.Vault, list: Vec<Row>, thin: bool) -> Vec<Link> nee
             links[at].state = 1
             line.push(at)
             if links[at].how == WHOLE { break }
-            let .Some(next) = inside.lookup(v, links[at].base) else { break }
+            let .Some(next) = inside.lookup(v, links[at].base) else {
+                beyond = true
+                break
+            }
             if links[next].state == 1 {
                 links[at].how = WHOLE
                 break
@@ -313,12 +374,21 @@ priv fn linked(v: bgit.vault.Vault, list: Vec<Row>, thin: bool) -> Vec<Link> nee
         }
         while line.try_pop() is .Some(k) {
             links[k].state = 2
+            order.push(k)
             if links[k].how == WHOLE { continue }
             let under = if inside.lookup(v, links[k].base) is .Some(b) { links[b].depth } else { 0u32 }
             if under + 1 > (if links[k].how == FRESH { DEEP } else { LONG }) { links[k].how = WHOLE } else { links[k].depth = under + 1 }
         }
     }
-    links
+    if !beyond { return links }
+    let rows: Vec<Row> = Vec.with_capacity(list.len())
+    let turned: Vec<Link> = Vec.with_capacity(list.len())
+    for k in order {
+        rows.push(list[k])
+        turned.push(links[k])
+    }
+    list = move rows
+    turned
 }
 
 priv struct Bench {
@@ -347,10 +417,14 @@ priv fn one_entry(v: bgit.vault.Vault, one: Row, link: Link, mut b: Bench, mut o
         if read == .Some(kind) && b.base.data.len() <= bgit.LARGE && b.base.data.len() >= size / 32 {
             b.index.fill(b.base.data)
             if bgit.delta.make(b.index, b.base.data, b.r.data, size / 2 - 20, mut b.made) {
+                let start = out.len()
                 named(mut out, b.made.len(), link.base)
                 let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(b.made, 6, mut b.s, mut out)
-                b.fresh += 1
-                return
+                if out.len() - start < stored_whole(v, one.id)? {
+                    b.fresh += 1
+                    return
+                }
+                out.truncate(start)
             }
         }
     }
@@ -393,7 +467,7 @@ pub struct Press {
 }
 
 pub fn press(v: bgit.vault.Vault, move list: Vec<Row>, thin: bool) -> Press needs { std.sys.Fs, std.tasks.Tasks } {
-    let links = linked(v, list, thin)
+    let links = linked(v, mut list, thin)
     let benches: Vec<Bench> = []
     for _ in 0..std.num.clamp(list.len() / CHUNK, 1, std.tasks.Tasks.width()) {
         benches.push(Bench { r: bgit.vault.Reader.modest(LIGHT), base: bgit.vault.Reader.modest(LIGHT), index: bgit.delta.Index.new(), made: [], s: std.compress.deflate.CompressScratch.new(), again: 0, fresh: 0, copied: 0, parts: [], trouble: .None })
