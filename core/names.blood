@@ -166,6 +166,36 @@ pub fn Shelf.id(s: Shelf, i: u64) -> bgit.Id fails { bgit.Refusal } {
     id
 }
 
+priv fn Shelf.from(s: Shelf, name: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = s.rows.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if std.bytes.cmp(s.name(mid), name) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Shelf.crowds(s: Shelf, name: str) -> Option<str> {
+    let below: str = "$name/"
+    if !s.sorted {
+        for i in 0..s.rows.len() { if s.name(i).starts_with(below) || (s.name(i).len() < name.len() && name.byte(s.name(i).len()) == '/' && name.starts_with(std.text.from_utf8_lossy(s.name(i)))) { return .Some(std.text.from_utf8_lossy(s.name(i))) } }
+        return .None
+    }
+    let hits: Vec<u64> = []
+    for i in 5..name.len() {
+        if name.byte(i) != '/' { continue }
+        let at = s.from(name[0..i])
+        if at < s.rows.len() && s.name(at).eq(name[0..i]) { hits.push(at) }
+    }
+    let at = s.from(below)
+    if at < s.rows.len() && s.name(at).starts_with(below) { hits.push(at) }
+    if hits.len() == 0 { return .None }
+    let first = hits[0]
+    for one in hits { first = std.num.min(first, one) }
+    .Some(std.text.from_utf8_lossy(s.name(first)))
+}
+
 pub fn Shelf.find(s: Shelf, name: str) -> Option<bgit.Id> fails { bgit.Refusal } {
     if !s.sorted {
         for i in 0..s.rows.len() { if s.name(i).eq(name) { return .Some(s.id(i)?) } }
@@ -241,10 +271,14 @@ priv fn packed(repo: git.Repo) -> Vec<u8> needs { std.sys.Fs } fails { bgit.Refu
         if kind is .NotFound { return [] }
         fail unread("$path cannot be read (${kind.message()}), so nothing was changed")
     } }
+    whole(raw, path)?
+    raw
+}
+
+priv fn whole(raw: [u8], path: str) fails { bgit.Refusal } {
     if std.bytes.find_byte(raw, 0, raw.len(), 0) < raw.len() { fail bgit.damaged(path, "holds a zero byte") }
     if raw.len() > 0 && raw[raw.len() - 1] != '\n' { fail bgit.damaged(path, "ends in the middle of a line") }
     std.bytes.validate_utf8(raw) catch { std.Malformed { .. } => fail unread("a branch or tag name in packed-refs is not UTF-8 text, which bgit cannot read; use git for this one") }
-    raw
 }
 
 pub fn shelf(repo: git.Repo) -> Shelf needs { std.sys.Fs } fails { bgit.Refusal } { shelved("${repo.common_dir}/packed-refs", packed(repo)?)? }
@@ -256,7 +290,11 @@ priv fn resolved(repo: git.Repo, move first: Told, start: str) -> Option<bgit.Id
         match said {
             .At { id } => return .Some(id),
             .Aim { name: to } => name = to.clone(),
-            .Nothing => return if name.starts_with("refs/") { on_shelf(repo, name)? } else { .None },
+            .Nothing => {
+                let got: Option<bgit.Id> = if name.starts_with("refs/") { on_shelf(repo, name)? } else { .None }
+                if got.is_none() && start == "HEAD" { let _ = shelf(repo)? }
+                return got
+            },
             .Broken => fail broken("${bgit.refs.home(repo, name)}/$name"),
         }
         if !bgit.refs.sound(name) { return .None }
@@ -265,7 +303,74 @@ priv fn resolved(repo: git.Repo, move first: Told, start: str) -> Option<bgit.Id
     .None
 }
 
+priv fn ordered(raw: [u8]) -> u64 {
+    if raw.len() == 0 || raw[raw.len() - 1] != '\n' || !raw.starts_with("# pack-refs with: ") { return 0 }
+    let end = std.bytes.find_byte(raw, 0, raw.len(), '\n')
+    if std.bytes.find(raw, 0, end, " sorted ") < end { end + 1 } else { 0 }
+}
+
+priv fn bound(raw: [u8], want: [u8]) -> Option<u64> {
+    let lo = ordered(raw)
+    if lo == 0 { return .None }
+    let hi = raw.len()
+    while lo < hi {
+        let at = lo + ((hi - lo) >> 1)
+        while at > lo && raw[at - 1] != '\n' { at -= 1 }
+        while at > lo && raw[at] == '^' {
+            at -= 1
+            while at > lo && raw[at - 1] != '\n' { at -= 1 }
+        }
+        let end = std.bytes.find_byte(raw, at, raw.len(), '\n')
+        if end < at + 47 || raw[at + 40] != ' ' || !raw[at + 41..at + 46].eq("refs/") { return .None }
+        if std.bytes.cmp(raw[at + 41..end], want) is .Less {
+            lo = end + 1
+            while lo < hi && raw[lo] == '^' { lo = std.bytes.find_byte(raw, lo, raw.len(), '\n') + 1 }
+        } else { hi = at }
+    }
+    .Some(lo)
+}
+
+pub enum Glance { Unsure, Missing, Here { id: bgit.Id } }
+
+priv fn glanced(raw: [u8], name: [u8], lead: bool) -> Glance {
+    let .Some(at) = bound(raw, name) else { return .Unsure }
+    if at == raw.len() { return .Missing }
+    let end = std.bytes.find_byte(raw, at, raw.len(), '\n')
+    if end < at + 47 || raw[at + 40] != ' ' { return .Unsure }
+    let there = raw[at + 41..end]
+    if !(if lead { there.starts_with(name) } else { there.eq(name) }) { return .Missing }
+    if bgit.Id.from_hex(raw[at..at + 40]) is .Some(id) { .Here { id } } else { .Unsure }
+}
+
+pub fn glance(common: str, name: str, lead: bool) -> Glance needs { std.sys.Fs } {
+    let path = std.path.OsPath.from_str(bgit.join(common, "packed-refs"))
+    let plain = try { std.sys.Fs.stat_follow_os(path)?.kind is .File } catch { std.sys.IoError { kind, .. } => if kind is .NotFound { return .Missing } else { false } }
+    if !plain { return .Unsure }
+    let map = std.sys.Fs.mmap_ro_os(path) catch { std.sys.IoError { .. } => return .Unsure }
+    let told = glanced(map.view_of(), name, lead)
+    let _ = try std.ReadMap.close(move map)
+    told
+}
+
+priv fn tidy(repo: git.Repo) -> bool needs { std.sys.Fs } fails { bgit.Refusal } {
+    let path = bgit.join(repo.common_dir, "packed-refs")
+    let at = std.path.OsPath.from_str(path)
+    let plain = try { std.sys.Fs.stat_follow_os(at)?.kind is .File } catch { std.sys.IoError { kind, .. } => if kind is .NotFound { return true } else { false } }
+    if !plain { return false }
+    let map = std.sys.Fs.mmap_ro_os(at) catch { std.sys.IoError { .. } => return false }
+    let sorted = ordered(map.view_of()) > 0
+    let sound: Result<(), bgit.Refusal> = try { if sorted { whole(map.view_of(), path)? } }
+    let _ = try std.ReadMap.close(move map)
+    sound?
+    sorted
+}
+
 priv fn on_shelf(repo: git.Repo, name: str) -> Option<bgit.Id> needs { std.sys.Fs } fails { bgit.Refusal } {
+    match glance(repo.common_dir, name, false) {
+        .Here { id } => return .Some(id),
+        .Missing => return .None,
+        .Unsure => {},
+    }
     let raw = packed(repo)?
     let want = " $name\n"
     let at = std.bytes.find(raw, 0, raw.len(), want)
@@ -299,6 +404,7 @@ pub fn full(repo: git.Repo, short: str) -> Option<str> needs { std.sys.Fs } fail
     }
     let name = "refs/remotes/$short/HEAD"
     if read(repo, name)? is .Some(_) { return .Some(name) }
+    let _ = shelf(repo)?
     .None
 }
 
@@ -325,9 +431,7 @@ pub fn other_heads(repo: git.Repo, order: Vec<str> = []) -> Vec<bgit.Id> needs {
 priv fn unread(why: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", message: why.clone() } }
 
 pub fn spellable(repo: git.Repo) needs { std.sys.Fs } fails { bgit.Refusal } {
-    let raw = packed(repo)?
-    let first = raw.view_range(0, std.bytes.find_byte(raw, 0, raw.len(), '\n'))
-    if raw.len() > 0 && !(first.starts_with("# pack-refs with: ") && std.bytes.find(first, 0, first.len(), " sorted ") < first.len()) { let _ = shelved("${repo.common_dir}/packed-refs", move raw)? }
+    if !tidy(repo)? { let _ = shelf(repo)? }
     let left: Vec<str> = [bgit.join(repo.common_dir, "refs")]
     if repo.git_dir != repo.common_dir { left.push(bgit.join(repo.git_dir, "refs")) }
     while left.len() > 0 {
@@ -371,7 +475,7 @@ pub fn census(repo: git.Repo) -> Survey needs { std.sys.Fs } fails { bgit.Refusa
 }
 
 pub fn gathered(repo: git.Repo, prefix: str) -> Survey needs { std.sys.Fs } fails { bgit.Refusal } {
-    let raw = packed(repo)?
+    let raw: Vec<u8> = if prefix != "refs/" && glance(repo.common_dir, prefix, true) is .Missing { [] } else { packed(repo)? }
     let s = if prefix == "refs/" || std.bytes.find(raw, 0, raw.len(), " $prefix") < raw.len() { laid_out("${repo.common_dir}/packed-refs", move raw)? } else { Shelf { raw: [], rows: [], sorted: true, twisted: false } }
     let out = Survey { refs: [], broken: [], links: Map.new(), strange: [], twisted: s.twisted }
     let loose: Vec<str> = []
