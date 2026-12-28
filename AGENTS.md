@@ -12,7 +12,8 @@ Git's everyday commands in Blood, on every core, with Git's own flags and output
 - Every command works without a person: no prompts, and a refusal code with its own exit code.
 - No comments in code and no automated test suites. Prove a change with real commands on real repositories.
 - Say only what is measured. A speed claim comes from `tools/bench`, on a quiet machine, next to the numbers for `git`.
-- Try anything that writes on a made-up repository first.
+- Try anything that writes, `gc` and `fetch` too, on a made-up repository first, where no repository lies above it: `git rev-parse --git-dir` has to fail there. Then try it inside a second made-up repository, which has to stay as it was: a faulty bgit has gone up and changed the one above.
+- Repair the mistake, not the example. Look for it in the other commands and the other ways to ask for the same thing, repair those too, and say where you looked.
 - Never commit addresses, machine names or anyone's data.
 
 Blood is pinned to 0.0.21. `core/` is the library, `view/` the reading commands, `cli/` the full command and the server, and `reader/` the program that only reads.
