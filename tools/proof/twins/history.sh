@@ -293,3 +293,10 @@ eval "$other"; git config alias.p '!$G push -q'; git -c remote.origin.pushurl="$
 
 === check fetch-refused-says-nothing-changed
 seed; far; git push -q origin main:a 2>/dev/null; git fetch -q; git clone -q ../far ../w; (cd ../w; echo 2 > f; git commit -qam two; git push -q origin :a; git push -q origin main:a/b; git push -q origin main:Z main:0) 2>/dev/null; $G fetch >/dev/null 2>&1; git for-each-ref --format="%(refname)" refs/remotes
+
+=== check graph-in-parts-with-changed-paths
+seed; for i in 1 2 3; do echo $i > f$i; git add .; git commit -qm c$i; done; git commit-graph write --split=no-merge --changed-paths --reachable
+for i in 4 5 6 7 8; do echo $i > g$i; git add .; git commit -qm d$i; git commit-graph write --split=no-merge --changed-paths --reachable; done
+[ $(wc -l < .git/objects/info/commit-graphs/commit-graph-chain) = 6 ]
+$G log --oneline --graph; $G log --oneline -- f2; $G status; $G merge-base main main~4; $G branch --contains main~3; $G describe --always main~2; $G commit --allow-empty -qm last
+git commit-graph verify
