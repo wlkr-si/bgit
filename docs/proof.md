@@ -108,9 +108,12 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 - When the other branch holds a file name too long for the disk, `switch -f` fails in both programs after some files are rewritten. Git ends on the other branch and bgit stays on yours.
 - `receive` and `recover` stop at an ignored file they would have to replace. `pull` and `restore` replace it, as Git does.
 - A `fetch` that would move a branch through a symbolic tracking name is refused, and a `push` that deletes a branch on the server does not delete one here through such a name. Git does both.
-- When the branch you are on cannot be moved because its lock is there, `pull` leaves the files as they were. Git has already changed them, or has moved the branch and left the files behind. `merge` leaves the files as they were too, where Git leaves a merge to be committed.
+- When the branch you are on cannot be moved because its lock is there, `pull` leaves the files as they were. Git has already changed them, or has moved the branch and left the files behind. A `merge` that makes a commit leaves them as they were too, where Git leaves a merge to be committed. A fast-forward by `merge` leaves the files staged, as in Git.
 - `stash drop` and `stash pop` stop when another program changed the list meanwhile. Git drops what has that number by then.
-- `rebase --autostash` that cannot print puts the edits back and stops. Git leaves them in `.git/rebase-merge/autostash`. When a merge or a rebase stops and the edits can go neither back into the folder nor into the list of stashes, the note that names them stays. Git removes it.
+- `stash drop` believes the list of stashes. If its newest line is damaged, it can take the wrong one.
+- `merge --autostash` and `rebase --autostash` that cannot print put the edits back and stop. Git merges first, or leaves the edits in `.git/rebase-merge/autostash`. When a merge or a rebase stops and the edits can go neither back into the folder nor into the list of stashes, the note that names them stays. Git removes it.
+- `merge --quit` while another program holds the list of stashes keeps the note of the edits, and `merge --abort` does not work after it. Another `merge --quit` puts them in the list.
+- When a rebase ends while its edits do not fit and another program holds the list of stashes, only the id of the edits is printed, as in Git.
 - An address on the web that can be read in more than one way is refused: `?` or `#` right after the server, `..` above the first folder, a server name with other letters than ASCII.
 - After a redirect to another server bgit sends only what belongs there. Git goes on to send that server the headers `Authorization` and `Cookie` from `http.extraHeader`, headers set for the first server alone, and what `.netrc` holds for it before it has asked. The proxy and the certificates are those set for the server bgit is talking to. A name and a password written into a redirect are ignored.
 - When a server on `https`, or behind a proxy, lets anyone list the branches and asks for a password only after that, bgit stops.
@@ -222,9 +225,9 @@ Work could be lost or a command went ahead where Git refuses:
 2. **`fetch`** without force could move a name outside `refs/tags` backwards when an annotated tag was involved.
 3. **`merge`** with the branch locked by another program left the merged files behind without a sign of the merge, so the next commit forgot it.
 4. **`stash drop` and `stash pop`** could lose a stash another program stored at the same moment.
-5. **`rebase --autostash`** whose output was closed or could not be written lost its note of the edits. They were still in the repository, without a name.
+5. **`merge --autostash` and `rebase --autostash`** whose output was closed or could not be written lost the note of the edits. They were still in the repository, without a name.
 6. **`notes edit`** lost the typed text when the notes were locked.
-7. **`worktree add -B`** that refused had already moved the branch.
+7. **`worktree add`** that refused had already moved the branch with `-B`, and with `-f` removed the record of a worktree that is gone.
 8. **A push** into a branch that was being rebased or bisected went through.
 9. **`rm`** of a submodule with `..` in its name moved its repository out of the project.
 10. **`tag -v`** accepted an ssh signature it had to reject when `gpg.minTrustLevel` was not written in small letters.
