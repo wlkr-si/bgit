@@ -95,6 +95,8 @@ COPIES/2026-12-26T03-42-11Z/notes.git
 
 `tools/deploy` puts two units beside the server. `deploy/backup-pre.sh` is for whatever runs your nightly backup: call it first, and then copy `COPIES` to another place. It ends with 0 when there is a whole new copy, also if an earlier copy is damaged or a repository has gone, so that the rest of your backup goes on. It fails when there is no whole new copy.
 
+It also packs the newest copy into one file, `/srv/bgit/backup/latest.tar`, for a backup that takes single files. Unpack it and use the folder inside as below.
+
 What needs a person is then in `/srv/bgit/backup/needs-a-person`, one line for each `LOST:` or `DAMAGED:`. As long as that file has a line in it, `bgit-backup.service` fails, and `systemctl --failed` lists it. A timer looks every hour and after every start of the machine.
 
 ```sh
