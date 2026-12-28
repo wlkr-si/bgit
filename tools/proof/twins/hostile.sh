@@ -218,3 +218,33 @@ grep -qF "git-upload-pack '/it'\\''s;touch pwned'" ssh-ran
 git init -q -b main .; echo hello > a.txt; git add a.txt; git commit -qm first
 n=$(printf 'e\033]0;x\007\033[2Jz'); echo 1 > "$n"; git add -A; git commit -qm "$(printf 'msg \033[31m red')"; echo 2 >> "$n"; echo 3 > "u$n"
 for words in "status" "status -s" "status --porcelain" "diff" "diff --stat" "log --stat -1" "log -p -1" "show HEAD"; do $G $words; done
+
+=== hold a-planted-link-by-every-road
+one_road() {
+  local road=$1 name=$2 d=r r=0 x a bad
+  rm -rf o r w c p; fresh o; x=$(blob a.txt o); a=$(git -C o rev-parse HEAD:a.txt)
+  if [[ $name < a.txt ]]; then bad=$(tree o 120000 "$name" "$x" 100644 a.txt "$a"); else bad=$(tree o 100644 a.txt "$a" 120000 "$name" "$x"); fi
+  bad=$(commit_of o "$bad"); git clone -q o r; git -C o update-ref refs/heads/main "$bad"; git -C r fetch -q
+  case $road in merge-aside | rebase | cherry-pick) echo own > r/own; git -C r add own; git -C r commit -qm own ;; esac
+  case $road in
+    apply*) git -C r diff HEAD origin/main > p; (cd r && $G $road ../p) || r=$? ;;
+    revert) git -C r update-ref refs/heads/main "$(git -C r commit-tree 'HEAD^{tree}' -p "$bad" -m gone)"; (cd r && $G revert --no-edit HEAD) || r=$? ;;
+    stash) git -C r update-ref refs/stash "$(git -C r commit-tree "$bad^{tree}" -p HEAD -p "$(git -C r commit-tree 'HEAD^{tree}' -p HEAD -m index)" -m stash)" -m stash --create-reflog; (cd r && $G stash apply) || r=$? ;;
+    pull) (cd r && $G pull) || r=$? ;;
+    merge | merge-aside) (cd r && $G merge --no-edit origin/main) || r=$? ;;
+    cherry-pick) (cd r && $G cherry-pick origin/main) || r=$? ;;
+    switch) (cd r && $G switch --detach origin/main) || r=$? ;;
+    worktree) (cd r && $G worktree add ../w origin/main) || r=$?; d=w ;;
+    clone) $G clone o c || r=$?; d=c ;;
+    checkout) (cd r && $G checkout origin/main -- .) || r=$? ;;
+    restore*) (cd r && $G $road --source=origin/main .) || r=$? ;;
+    *) (cd r && $G $road origin/main) || r=$? ;;
+  esac
+  local there=no; if [ -L "$d/$name" ] || git -C "$d" ls-files 2> /dev/null | grep -qxF "$name"; then there=yes; fi
+  if [ "$name" = linked ]; then [ $r = 0 ] && [ $there = yes ]; else [ $r != 0 ] && [ $r -le 128 ] && [ $there = no ]; fi || { echo "WRONG $road $name: $r, there: $there"; return 1; }
+}
+wrong=0
+for road in pull merge merge-aside rebase cherry-pick revert stash switch checkout restore 'restore --staged' 'reset --hard' 'reset --keep' 'reset --mixed' apply 'apply --index' 'apply --cached' worktree clone; do
+  for name in linked .GitModules 'GITMOD~1'; do one_road "$road" "$name" || wrong=1; done
+done
+[ $wrong = 0 ]
