@@ -54,6 +54,7 @@ for url in $https/renamed $https/postonly $https/elsewhere $http/s $http/renamed
         limited 30 "$c" clone -q "$url" got > out 2>&1 || rc=$?
         echo "${url#*//} $n: exit $rc $( [ -d got ] && echo folder || echo 'no folder' ): $(head -1 out | cut -c1-100)"
         sed 's/^/        /' log | cut -c1-110
+        [ "$url" != $http/s ] || [ "$(cat got/a.txt 2>/dev/null)" = hello ] || fail "$n: the ordinary clone (exit $rc)"
         if [ $n != git ]; then
             grep -q '"other", "POST"' log && fail "$n sent its POST on to another server"
             [ $rc != 0 ] && [ -d got ] && fail "$n refused and left a folder"

@@ -5,28 +5,28 @@ seed() { git init -q -b main .; echo base > f; git add f; git commit -qm base; }
 rc() { local x=$?; [ $x = 0 ] && echo rc=0 || echo rc=bad; }
 
 
-=== check autocrlf-switch state 
+=== check autocrlf-switch
 seed; git branch o; printf "a\nb\n" > t; git add t; git commit -qm t; git switch -q o; git config core.autocrlf true; "$G" switch main >/dev/null 2>&1; rc
 
-=== check autocrlf-restore state 
+=== check autocrlf-restore
 seed; git config core.autocrlf true; echo x > f; "$G" restore f >/dev/null 2>&1; rc
 
-=== check autocrlf-add state 
+=== check autocrlf-add
 seed; git config core.autocrlf true; printf "a\r\nb\r\n" > t; "$G" add t >/dev/null 2>&1; rc
 
-=== check autocrlf-input-add state 
+=== check autocrlf-input-add
 seed; git config core.autocrlf input; printf "a\r\nb\r\n" > t; "$G" add t >/dev/null 2>&1; rc
 
-=== check eol-config state 
+=== check eol-config
 seed; git config core.eol crlf; echo "*.t text" > .gitattributes; git add .gitattributes; printf "a\n" > a.t; git add a.t; git commit -qm a; echo z > a.t; "$G" restore a.t >/dev/null 2>&1; rc
 
-=== check auto-keeps-crlf state 
+=== check auto-keeps-crlf
 seed; printf "a\r\nb\r\n" > t; git add t; git commit -qm crlf; echo "* text=auto" > .gitattributes; git add .gitattributes; printf "a\r\nc\r\n" > t; "$G" add t >/dev/null 2>&1; rc
 
-=== check auto-lone-cr state 
+=== check auto-lone-cr
 seed; echo "* text=auto" > .gitattributes; git add .gitattributes; printf "a\r\nb\rc\n" > t; "$G" add t >/dev/null 2>&1; rc
 
-=== check auto-mixed-out state 
+=== check auto-mixed-out
 seed; printf "a\r\nb\n" > t; git -c core.autocrlf=false add t; git commit -qm m; echo "t text=auto eol=crlf" > .gitattributes; git add .gitattributes; echo z > t; "$G" restore t >/dev/null 2>&1; rc
 
 === refuse filter-smudge
@@ -49,28 +49,28 @@ seed; git config filter.up.smudge "tr a-z A-Z"; git config filter.up.clean "tr A
 --- then
  "$G" restore x
 
-=== check attr-global state 
+=== check attr-global
 seed; echo "*.t eol=crlf" > ../ga; git config core.attributesfile "$PWD/../ga"; echo a > a.t; git add .; git commit -qm x; echo z > a.t; "$G" restore a.t >/dev/null 2>&1; rc
 
-=== check attr-worktree state 
+=== check attr-worktree
 seed; echo "*.t eol=crlf" > .git/info/attributes; echo a > a.t; git add .; git commit -qm x; git worktree add -qb w ../w >/dev/null 2>&1; cd ../w; echo z > a.t; "$G" restore a.t >/dev/null 2>&1; rc; od -c a.t
 
-=== check attr-case state 
+=== check attr-case
 seed; git config core.ignorecase true; echo "*.t eol=crlf" > .gitattributes; echo a > A.T; git add .; git commit -qm x; echo z > A.T; "$G" restore A.T >/dev/null 2>&1; rc
 
-=== check autocrlf-true-status state 
+=== check autocrlf-true-status
 seed; git config core.autocrlf true; printf "a\nb\n" > t; "$G" add t >/dev/null 2>&1; rc; rm t; "$G" restore t; rc; "$G" status --porcelain
 
-=== check autocrlf-true-switch state 
+=== check autocrlf-true-switch
 seed; git config core.autocrlf true; git switch -qc o; printf "a\nb\n" > t; git add t 2>/dev/null; git commit -qm t; git switch -q main; "$G" switch o >/dev/null 2>&1; rc; "$G" status --porcelain
 
-=== check autocrlf-mixed state 
+=== check autocrlf-mixed
 seed; printf "a\r\nb\n" > m; git add m; git commit -qm m; git config core.autocrlf true; rm m; "$G" restore m; rc
 
-=== check autocrlf-mixed-add state 
+=== check autocrlf-mixed-add
 seed; printf "a\r\nb\n" > m; git add m; git commit -qm m; git config core.autocrlf true; printf "a\r\nb\r\nc\r\n" > m; "$G" add m >/dev/null 2>&1; rc
 
-=== check autocrlf-binary state 
+=== check autocrlf-binary
 seed; git config core.autocrlf true; printf "a\r\n\0b\n" > z; "$G" add z >/dev/null 2>&1; rc; rm z; "$G" restore z; rc
 
 === refuse safecrlf
@@ -78,16 +78,16 @@ seed; git config core.autocrlf true; git config core.safecrlf true; printf "a\n"
 --- then
  "$G" add t
 
-=== check eol-attr-over-autocrlf state 
+=== check eol-attr-over-autocrlf
 seed; git config core.autocrlf true; echo "t eol=lf" > .gitattributes; printf "a\n" > t; git add . 2>/dev/null; git commit -qm a; echo z > t; "$G" restore t; rc
 
-=== check old-crlf-attr state 
+=== check old-crlf-attr
 seed; echo "t crlf" > .gitattributes; git config core.eol crlf; printf "a\n" > t; git add . 2>/dev/null; git commit -qm a; echo z > t; "$G" restore t; rc
 
-=== check attrs-arrive state 
+=== check attrs-arrive
 seed; git switch -qc o; echo "*.t eol=crlf" > .gitattributes; printf "a\n" > a.t; git add . 2>/dev/null; git commit -qm a; git switch -q main; "$G" switch o >/dev/null 2>&1; rc
 
-=== check attrs-leave state 
+=== check attrs-leave
 seed; git branch o; echo "*.t eol=crlf" > .gitattributes; git add .; git commit -qm a; git switch -q o; printf "a\n" > a.t; git add a.t; git commit -qm t; git switch -q main; git checkout -q o; git switch -q main; "$G" switch o >/dev/null 2>&1; rc
 
 === refuse filter-arrives
@@ -95,7 +95,7 @@ seed; git config filter.up.smudge "tr a-z A-Z"; git config filter.up.clean "tr A
 --- then
  "$G" switch o
 
-=== check filter-unconfigured state 
+=== check filter-unconfigured
 seed; git branch o; echo "x filter=none" > .gitattributes; echo abc > x; git add .; git commit -qm x; git switch -q o; "$G" switch main >/dev/null 2>&1; rc; echo def > x; "$G" add x; rc
 
 === refuse filter-status

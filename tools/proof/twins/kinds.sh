@@ -250,31 +250,31 @@ seed; mkdir s; echo n>s/n
 mkdir -p sub
 --- then
 GIT_DIR=$PWD/sub/g.git $G init -q
-=== check plain state 
+=== check plain
 $G init -q -b main .; ls -a; cat .git/HEAD
 
-=== check named state 
+=== check named
 $G init -q -b main sub; cat sub/.git/HEAD
 
-=== check dash-C state 
+=== check dash-C
 mkdir d; $G -C d init -q -b main sub; ls . d; cat d/sub/.git/HEAD
 
-=== check again state 
-seed; echo n>f; $G init -q; git status --porcelain
+=== check again
+seed; echo n>f; $G init; git status --porcelain
 
-=== check again-branch state 
-seed; $G init -q -b other; cat .git/HEAD
+=== check again-branch
+seed; $G init -b other; cat .git/HEAD
 
 === refuse bare-full
 printf "[user]\n\tname = MyName\n" > config; echo notes > description
 --- then
 $G init --bare -q
 
-=== check template state
+=== check template
 { mkdir -p ../tpl/hooks; printf "#!/bin/sh\nexit 1\n" > ../tpl/hooks/pre-commit; chmod +x ../tpl/hooks/pre-commit; } >/dev/null 2>&1
 GIT_TEMPLATE_DIR=$(dirname "$PWD")/tpl $G init -q 2>&1; echo rc=$?
 
-=== check template-config state
+=== check template-config
 { printf "[init]\n\ttemplateDir = /nowhere\n" > ../cfg; } >/dev/null 2>&1
 GIT_CONFIG_GLOBAL=$(dirname "$PWD")/cfg $G init -q 2>&1; echo rc=$?
 

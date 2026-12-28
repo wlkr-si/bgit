@@ -82,12 +82,12 @@ for name, row, off, copy in cases:
     said = (r.stdout + r.stderr).decode().replace(T + "/", "").strip().splitlines()
     after = run(["git", "fsck", "--full"], d)
     good = all(run(["git", "cat-file", "blob", i], d).stdout == want[i] for i in want)
-    if copy:
-        ok = r.returncode == 0 and after.returncode == 0 and good
-    else:
-        ok = r.returncode != 0 and sorted(os.listdir(pdir)) == before
+    kept = r.returncode != 0 and b"bgit: " in r.stderr and sorted(os.listdir(pdir)) == before and open(p, "rb").read() == raw
+    mended = r.returncode == 0 and after.returncode == 0
+    ok = (kept or mended) and good if copy else kept
     wrong += 0 if ok else 1
     print("%s %s: %s, %s; bgit gc rc %d%s; then git fsck rc %d, every version %s" % (
-        "ok  " if ok else "BAD ", name, seen[0], seen[1], r.returncode, "" if r.returncode == 0 else " (" + said[0][:90] + ")", after.returncode, "reads" if good else "does NOT read"))
+        "ok  " if ok else "FAIL", name, seen[0], seen[1], r.returncode, "" if r.returncode == 0 else " (" + said[0][:90] + ")", after.returncode, "reads" if good else "does NOT read"))
 print("wrong:", wrong)
 shutil.rmtree(T)
+sys.exit(1 if wrong else 0)

@@ -16,7 +16,7 @@ judge() {
 }
 two() { label="$*"; "$g" "$@" > "$t/g" 2> "$t/ge"; x=$?; "$b" "$@" > "$t/b" 2> "$t/be"; y=$?; judge; }
 term() { local c=$1; shift; label="[terminal $c wide] $*"; python3 "$here/term.py" $c "$g" "$@" > "$t/g"; x=$?; python3 "$here/term.py" $c "$b" "$@" > "$t/b"; y=$?; : > "$t/be"; judge; }
-code() { local p; for p in "$g" "$b"; do PAGER='head -50' GIT_PAGER='head -50' python3 "$here/term.py" 80 "$p" "$@" > /dev/null; x=$?; echo "    $(basename "$p") $*: exit $x"; done; }
+code() { label="exit code of $*"; PAGER='head -50' GIT_PAGER='head -50' python3 "$here/term.py" 80 "$g" "$@" > /dev/null; x=$?; PAGER='head -50' GIT_PAGER='head -50' python3 "$here/term.py" 80 "$b" "$@" > /dev/null; y=$?; if [ $x = $y ] || { [ $x -gt 1 ] && [ $y -gt 1 ]; }; then same=$((same+1)); echo "same     $label: $x"; else wrong=$((wrong+1)); echo "DIFFERS  $label: $x and $y"; fi; }
 at() { export GIT_AUTHOR_DATE="$1" GIT_COMMITTER_DATE="$1"; }
 new() { mkdir -p "$t/$1"; cd "$t/$1"; "$g" init -q -b main .; }
 save() { "$g" add -A; "$g" commit -q --allow-empty -m "$1"; }
@@ -67,3 +67,4 @@ echo "# the public repositories"
 [ -d "$real/redis" ] && cd "$real/redis" && two show -m ebd3a0e1f
 [ -d "$real/linux" ] && cd "$real/linux" && two show 2cde51fbd0f3
 echo "$same same, $refused refused, $wrong differ"
+[ -d "$real" ] || [ $refused -le 16 ] || echo "FAIL $refused refused where 16 are known"

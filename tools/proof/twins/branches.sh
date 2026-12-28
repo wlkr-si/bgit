@@ -6,15 +6,15 @@ hook() { mkdir -p .git/hooks; printf '#!/bin/sh\n%s\n' "$2" > .git/hooks/$1; chm
 export -f seed hook
 
 
-=== check symref-commit state
+=== check symref-commit
 { seed; git symbolic-ref refs/heads/alias refs/heads/main; git symbolic-ref HEAD refs/heads/alias; echo n>f; git add f; } >/dev/null 2>&1
 $G commit -qm n 2>&1; echo rc=$?
 
-=== check symref-branch-f state
+=== check symref-branch-f
 { seed; git branch o; git symbolic-ref refs/heads/alias refs/heads/o; echo n>f; git commit -qam n; } >/dev/null 2>&1
 $G branch -f alias main 2>&1; echo rc=$?
 
-=== check symref-delete state 
+=== check symref-delete
 seed; git symbolic-ref refs/heads/alias refs/heads/main; $G branch -d alias
 
 === refuse head-empty
@@ -32,47 +32,47 @@ seed; echo n>f; git add f; echo junk > .git/refs/heads/main
 --- then
 $G commit -qm n
 
-=== check ab-delete-then-a state 
-seed; git branch a/b; $G branch -d a/b; $G branch a; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check ab-delete-then-a
+seed; git branch a/b; $G branch -d a/b; $G branch a; echo rc=$?
 
-=== check a-delete-then-ab state 
-seed; git branch a; $G branch -d a; $G branch a/b; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check a-delete-then-ab
+seed; git branch a; $G branch -d a; $G branch a/b; echo rc=$?
 
-=== check ab-bgit-then-a state 
-seed; $G branch a/b; $G branch -d a/b; $G branch a; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check ab-bgit-then-a
+seed; $G branch a/b; $G branch -d a/b; $G branch a; echo rc=$?
 
-=== check ab-switch state 
-seed; $G switch -qc a/b; $G switch -q main; $G branch -D a/b >/dev/null; $G switch -qc a; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check ab-switch
+seed; $G switch -qc a/b; $G switch -q main; $G branch -D a/b >/dev/null; $G switch -qc a; echo rc=$?
 
 === refuse a-then-ab
 seed; git branch a
 --- then
 $G branch a/b
 
-=== check rename-a-into-itself state
+=== check rename-a-into-itself
 { seed; git branch a; } >/dev/null 2>&1
 $G branch -m a a/b 2>&1; echo rc=$?
 
-=== check rename-self-forced state 
-seed; git switch -qc x; echo n>f; git commit -qam only-on-x; git switch -q main; $G branch -f -m x x; [ $? = 0 ] && echo rc=0 || echo rc=bad; git log -1 --format=%s x
+=== check rename-self-forced
+seed; git switch -qc x; echo n>f; git commit -qam only-on-x; git switch -q main; $G branch -f -m x x; echo rc=$?; git log -1 --format=%s x
 
-=== check rename-self state 
-seed; git branch x; $G branch -m x x; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check rename-self
+seed; git branch x; $G branch -m x x; echo rc=$?
 
-=== check rename-self-current state 
-seed; $G branch -m main main; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check rename-self-current
+seed; $G branch -m main main; echo rc=$?
 
-=== check rename state 
-seed; git branch x; git config branch.x.remote origin; $G branch -m x y; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check rename
+seed; git branch x; git config branch.x.remote origin; $G branch -m x y; echo rc=$?
 
-=== check rename-current state 
-seed; git config branch.main.remote origin; $G branch -m trunk; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check rename-current
+seed; git config branch.main.remote origin; $G branch -m trunk; echo rc=$?
 
-=== check rename-onto-forced state 
-seed; git branch x; git branch y; $G branch -f -m x y; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check rename-onto-forced
+seed; git branch x; git branch y; $G branch -f -m x y; echo rc=$?
 
-=== check new-case state 
-seed; $G branch Main 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check new-case
+seed; $G branch Main 2>/dev/null; echo rc=$?
 
 === refuse rename-case mac
 seed; git switch -qc foo; echo n>f; git commit -qam only-on-foo; git switch -q main
@@ -189,18 +189,18 @@ seed
 --- then
 $G switch -c '-x'
 
-=== check delete-config state 
-seed; git branch a; git config branch.a.remote origin; git config branch.a.merge refs/heads/a; git config branch.main.remote origin; $G branch -D a >/dev/null; $G branch a; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check delete-config
+seed; git branch a; git config branch.a.remote origin; git config branch.a.merge refs/heads/a; git config branch.main.remote origin; $G branch -D a >/dev/null; $G branch a; echo rc=$?
 
-=== check delete-multi state 
-seed; git branch a; git branch b; $G branch -d a nothere b; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check delete-multi
+seed; git branch a; git branch b; $G branch -d a nothere b; echo rc=$?
 
 === refuse delete-held-by-update-refs
-seed; echo 1>g; git add g; git commit -qm 1; git branch mid; echo 2>g; git commit -qam 2; GIT_SEQUENCE_EDITOR="sed -i.bak 1s/^pick/edit/" git rebase -q -i --update-refs main~2
+seed; echo 1 >g; git add g; git commit -qm 1; git branch mid; echo 2 >g; git commit -qam 2; GIT_SEQUENCE_EDITOR="sed -i.bak 1s/^pick/edit/" git rebase -q -i --update-refs main~2
 --- then
 $G branch -D mid
 
-=== check delete-removes-history state 
+=== check delete-removes-history
 seed; git branch a; $G branch -d a; git reflog exists refs/heads/a; echo $?
 
 === check sorted-and-in-columns
@@ -208,6 +208,6 @@ seed; i=0; for b in c a b dd eee; do i=$((i+1)); git switch -q main; git switch 
 for s in committerdate -committerdate authordate -authordate creatordate -creatordate -refname; do $G branch -a --sort=$s; done; git switch -q --detach; git config branch.sort -committerdate; $G branch -a
 for w in 13 14 15 21 22 28 29 40 80; do echo "== $w"; COLUMNS=$w $G -c column.ui=always branch -a | sed 's/$/|/'; done; $G branch --column; $G -c column.ui=always -c column.branch=plain branch; $G -c column.ui=auto branch; $G branch --column=never
 
-=== check edit-description state
+=== check edit-description
 seed; git branch q; export GIT_EDITOR='sh -c "cat \$1; echo hello > \$1; echo two >> \$1" x'
 $G branch --edit-description; $G branch --edit-description; $G branch --edit-description q; GIT_EDITOR='sh -c ": > \$1" x' $G branch --edit-description; $G branch --edit-description nope 2>&1; echo rc=$?; git switch -q --detach; $G branch --edit-description 2>&1; echo rc=$?; cat .git/config

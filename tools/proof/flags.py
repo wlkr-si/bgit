@@ -112,10 +112,10 @@ def run(box, repository, count, seed):
         a = make()
         gc, go, _ = ask(['git', *a])
         bc, bo, be = ask([box.bgit, *a])
-        if bc == 2 or bc not in (0, 1, 'timeout') and b'(unsupported)' in be:
+        if bc == 2 and be.startswith(b'bgit: ') or bc not in (0, 1, 'timeout') and b'(unsupported)' in be:
             refused += 1
             why[be.decode(errors='replace').strip()[:90]] += 1
-        elif 'timeout' not in (gc, bc) and (gc == 0) == (bc == 0) and (gc != 0 or go == bo):
+        elif 'timeout' not in (gc, bc) and (gc == 0) == (bc == 0) and go == bo:
             same += 1
         else:
             wrong.append(a)

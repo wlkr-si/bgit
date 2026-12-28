@@ -51,6 +51,17 @@ The pulls, the merges and the server were checked on the builds in which those p
 
 **0.4.1** was checked again with the program of commit `8673c89`. Git's suite gives the same as before, 32,191 of 32,333, and the 142 that differ are the same ones. On Linux `tools/compare` gives 59 of 59, `tools/twins` 1,547 of 1,547, `tools/kill` 338 kills with nothing lost, and `tools/faults` found nothing bad. On the Mac it is 57 of 59, 1,543 of 1,544, the `blame` of before, and 401 kills with nothing lost. A table of 1,082 addresses, settings and redirects over http and https watches which server gets which password, header and cookie: no server got one that was not its own. The rest of this page and all times are from 0.4.0 and were not measured again.
 
+**The checks themselves were faulty until 2026-12-28.** Many could not fail, or did not look at what they are named after. Every number for `tools/twins` above, 1,547 of 1,547 too, was made with them and is worth less than it says:
+
+- A program called bgit that does nothing at all passed 113 of the 1,577 old steps and checks. It passes 6 of the repaired ones, all of which only prepare a repository for the steps after them.
+- Messages, exit codes and the files in `.git` were compared in a small part of the checks. Now they are compared in every one that sets the two programs side by side. Where Git says `error:` or `fatal:`, bgit may refuse in its own words and with its own code.
+- A check with a mistake in its own shell text counted as passed. Now it counts against bgit.
+- `tools/compare` did not look at exit codes and also passed where Git had failed. `tools/kill` believed a commit that said it was made. `tools/faults` passed when it had broken no step at all.
+
+We also broke bgit on purpose in 13 ways, such as a hook that is not run, a lock that stays or an edit that `switch` writes over. The old checks noticed 11 and the repaired ones notice 12. The last one takes out the second of two looks for a `.keep` file in `gc`, which matters only when that file appears while `gc` is at work.
+
+With the repaired checks, `tools/twins` gave 1,530 of 1,550 the same or refused where a refusal is expected, on Linux with Git 2.56.1 and the program as it was after 0.4.1. 19 differ in ways that [Known differences](#known-differences) describes, and the tool counts them apart. One is a fault of bgit that the old form of the check could not see, and it is not repaired yet: with it `tools/twins` ends `NOT PROVEN`. `tools/compare` gave 59 of 59, `tools/kill` lost nothing in 288 kills, and `tools/faults` found nothing bad. The long cases of `tools/twins --slow` have one failure more, for the commit-graph in several parts described below. The repaired checks have not been run on a Mac.
+
 You can run `tools/compare`, `tools/twins` and `tools/kill` yourself. [CONTRIBUTING.md](../CONTRIBUTING.md#prove-it) says how.
 
 ## What can still go wrong
@@ -102,6 +113,9 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 - When a server will not answer, or the network fails, `curl`'s own words come before bgit's, and they are not always the ones Git's library gives.
 - `GIT_TRACE_CURL`, `GIT_CURL_VERBOSE` and the `trace2` traces print nothing. `GIT_TRACE_PACKET` and `GIT_TRACE_PACKFILE` work.
 - On a Mac, on a branch that holds two names the disk takes for one, `switch` can list the changed files differently.
+- When signing a commit fails, an empty line stands between the words of the signing program and `failed to write commit object`.
+- Git warns when `.gitattributes` is a link and when a folder cannot be read. bgit says nothing, and does with the files what Git does.
+- `fetch -p` past a broken or dangling name says a line more or fewer than Git, and a hook that is a broken link gets the hint Git gives for a hook that is not executable.
 - `merge.stat=compact` is ignored, and `color.advice` outside `fetch`, `pull` and `push`.
 
 **What is done**
@@ -134,9 +148,14 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 - `clone -c remote.NAME.fetch=...` with one name and not a pattern is refused together with `--single-branch`, `--depth` or `--revision`, and with a short name.
 - `clone --shared` of a folder that borrows from another through more than five more is refused. Git makes a copy that it cannot read.
 - A `reference-transaction` hook here is refused before a name moves.
+- `push` does not read `.git/info/grafts` and sends the whole history. Git leaves out what the grafts cut off, and the other side refuses it.
+- `add` of a named pipe says that nothing matches and ends with 128. Git says nothing and ends with 0. Neither stores it.
+- `COMMIT_EDITMSG`, the note Git keeps of the last message, can hold other text after `commit -s` with nothing but a sign-off, and the older message after a commit whose pieces could not be stored.
+- When the reflog of a branch cannot be written, `branch -m` says so after the branch has its new name, where Git keeps the old one, and `commit --amend` leaves its line out of the reflog of `HEAD` too.
 - `gc` never removes anything, and packs what nothing points to as well. It makes no cruft pack, leaves empty folders and writes no dates of the second kind into the commit-graph. `clone --dissociate` may leave two packs. Git reads all of it.
 - A damaged piece that is about to be pushed is found before it is sent, and the push stops. Git sends it and the other side refuses.
-- Where a damaged piece has a good copy at hand, the answer is right and Git's complaint can be missing.
+- Where a damaged piece has a good copy at hand, the answer is right and Git's complaint can be missing, or `show` and `gc` stop and name the damage. Git goes on with the good copy.
+- A commit-graph in several parts that also lists changed paths, as `git commit-graph write --split --changed-paths` writes it, can be taken for a damaged one. Commands that read history then stop and say so. `git commit-graph write` makes it anew.
 - A piece the commit-graph names and the disk no longer has is always missed, as in Git with `GIT_COMMIT_GRAPH_PARANOIA`.
 - `clone` writes files that go through a filter, such as large file storage, as they are stored, and says how many.
 - When a server offers other addresses for parts of a clone, bgit takes everything from the server itself.

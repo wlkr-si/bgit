@@ -27,7 +27,7 @@ untouched() {
   [ ! -e "$R/.git/hooks/post-checkout" ] && [ ! -e ran ] && [ ! -e escaped ] && [ ! -e ../escaped ] && [ ! -e ../../escaped ] && [ ! -e "$R/.GitModules" ] &&
   [ -z "$(cd "$R" && git status --porcelain --untracked-files=all)" ]
 }
-ends() { local r=0; "$@" || r=$?; [ $r -lt 128 ]; }
+ends() { local r=0; "$@" > ../said 2>&1 || r=$?; cat ../said; [ $r -lt 128 ] && [ -s ../said ]; }
 long=$(printf 'a%.0s' $(seq 200)); stars=$(printf '*a%.0s' $(seq 12))
 
 === hold a-config-that-includes-itself seconds=30

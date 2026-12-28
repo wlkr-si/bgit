@@ -20,6 +20,11 @@ import sandbox
 CASES = os.path.join(HERE, 'twins')
 HEADING = re.compile(r'^=== (setup|step|check|refuse|hold)\b *(\S*) *(.*)$')
 THEN = '\n--- then\n'
+BROKEN = re.compile(rb'^bash: (?:line \d+|-c): .*(?:syntax error|unexpected|unbound|unary operator|not found|usage:).*', re.M)
+PASSING = ('gc.log', 'bgit.lock', 'index', 'config', 'packed-refs', 'description')
+OWN_CODES = (1, 2, 3, 4, 5, 6)
+CODE = re.compile(rb'((?:.*\b)?rc[ =]|\[exit )(\d+)\]?$')
+FAILED = re.compile(rb'^(?:error|fatal): ', re.M)
 
 
 COVERS = """what a default run covers:
@@ -38,15 +43,15 @@ COVERS = """what a default run covers:
 With --slow: very deep folders, many damaged repositories, many packs, edits within one clock tick
 and the long races. tools/faults breaks every single step, sends signals and cuts the power.
 Left out on purpose: anything that needs root, user namespaces or a full disk.
-A check named in docs/proof.md as a known difference still counts as one here.
 """
 
 OWN = """A set of your own is a file of blocks of shell, where $G is git or bgit; see tools/proof/twins/.
   === setup          run before every block
-  === check NAME     fresh twins; the output must be the same ("check NAME state": the repositories too)
+  === check NAME     fresh twins; output, messages, exit codes and repositories must be the same
   === step NAME      one story across the steps; output and repositories must be the same
   === refuse NAME    what follows "--- then" must be refused by bgit and change nothing
   === hold NAME      run with $G as bgit; every command in it must succeed
+  known=PART,PART after the NAME of a check: it may differ in these, and docs/proof.md says how
 """
 
 
@@ -113,13 +118,18 @@ class Twins:
         self.total = 0
         self.skipped = {}
         self.wrong = []
+        self.known = []
         self.file = ''
 
-    def result(self, name, problems, body='', detail=''):
+    def result(self, name, problems, body='', detail='', known=()):
         self.total += 1
         label = f'{self.file}: {name}'
         if not problems:
             print(f'same    {label}', flush=True)
+            return
+        if all(x in known for x in problems):
+            self.known.append(label)
+            print(f'known   {label}: {", ".join(problems)}', flush=True)
             return
         self.wrong.append(label)
         print(f'DIFFERS {label}: {", ".join(problems)}')
@@ -143,10 +153,10 @@ class Twins:
         return dict(self.box.env, G=program, B=self.box.bgit, PROOF=HERE, GIT_AUTHOR_DATE=f'{when} +0300', GIT_COMMITTER_DATE=f'{when} +0300')
 
     def script(self, side, place, setup, body, when, merge, limit):
-        code, out, _ = self.box.run(['bash', '-c', setup + '\n' + body], place, self.environment(side, when), timeout=limit, merge=merge)
+        code, out, err = self.box.run(['bash', '-c', setup + '\n' + body], place, self.environment(side, when), timeout=limit, merge=merge)
         if code == 'timeout':
-            return out + b'[timed out]\n'
-        return out + (f'[exit {code}]\n'.encode() if merge else b'')
+            return out + b'[timed out]\n', err
+        return out + f'[exit {code}]\n'.encode(), err
 
     def queries(self, repo, wanted):
         env = dict(self.box.env, GIT_OPTIONAL_LOCKS='0')
@@ -194,12 +204,24 @@ class Twins:
 
     def left(self, repo, bare):
         found = []
-        for folder, dirs, names in os.walk(repo if bare else os.path.join(repo, '.git')):
-            dirs[:] = [d for d in dirs if d != 'objects']
+        own = repo if bare else os.path.join(repo, '.git')
+        for folder, dirs, names in os.walk(own):
+            if folder == own:
+                dirs[:] = [d for d in dirs if d not in ('objects', 'refs', 'logs', 'hooks', 'reftable')]
+            else:
+                dirs[:] = [d for d in dirs if d != 'objects']
             for name in names:
-                if name.endswith('.lock') and name != 'bgit.lock' or (name.endswith('_HEAD') and name != 'FETCH_HEAD') or name.startswith('MERGE_') or name == 'SQUASH_MSG':
-                    found.append(os.path.relpath(os.path.join(folder, name), repo))
-        return ''.join(line + '\n' for line in sorted(found)).encode()
+                path = os.path.join(folder, name)
+                line = os.path.relpath(path, repo)
+                if name.startswith('sharedindex.'):
+                    line = 'sharedindex'
+                elif name not in PASSING and not os.path.islink(path):
+                    with open(path, 'rb') as f:
+                        line += ' ' + f.read(2000).decode(errors='replace').replace('\n', '|')
+                elif folder == own:
+                    continue
+                found.append(line)
+        return ''.join(line + '\n' for line in sorted(set(found))).encode(errors='replace')
 
     def state(self, top, name, names, files=True, fsck=True):
         repo = os.path.join(top, name)
@@ -223,7 +245,7 @@ class Twins:
             parts['fsck'] = self.unsound(parts['fsck'])
         if files and not bare:
             parts['files'] = self.files(repo, {os.path.join(top, n) for n in names if n != name})
-        return {k: v.replace(top.encode(), b'TWIN') for k, v in parts.items()}
+        return parts
 
     def fsck(self, repo):
         return self.unsound(self.queries(repo, [['fsck', '--full', '--strict']])[0])
@@ -237,7 +259,7 @@ class Twins:
         writable(top)
         names = self.repositories(top)
         bare = {os.path.join(top, n) for n in names if not os.path.exists(os.path.join(top, n, '.git'))}
-        parts = {('', 'files'): self.files(top, bare).replace(top.encode(), b'TWIN')}
+        parts = {('', 'files'): self.files(top, bare)}
         for name in names:
             for part, value in self.state(top, name, names, files=False).items():
                 parts[name, part] = value
@@ -252,14 +274,16 @@ class Twins:
                 detail = detail or self.show(mine.get(key, b''), theirs.get(key, b''))
         return problems, detail
 
-    def compare_state(self, g, b, seen):
+    def told(self, top, fsck):
+        names = self.repositories(top)
+        return {name: self.state(top, name, names, fsck=fsck) for name in names}
+
+    def compare_state(self, git, bgit, seen):
         problems, detail = [], ''
-        names = self.repositories(g)
-        others = self.repositories(b)
-        if names != others:
-            return ['repositories'], f'    git : {names}\n    bgit: {others}\n'
-        for name in names:
-            mine, theirs = self.state(g, name, names, fsck=False), self.state(b, name, names)
+        if list(git) != list(bgit):
+            return ['repositories'], f'    git : {list(git)}\n    bgit: {list(bgit)}\n'
+        for name, mine in git.items():
+            theirs = bgit[name]
             for part in mine:
                 differs = None if mine[part] == theirs.get(part) else (mine[part], theirs.get(part, b''))
                 if differs != seen.pop((name, part), None) and differs:
@@ -272,44 +296,76 @@ class Twins:
                 detail += ''.join(f'    fsck: {line[:200]}\n' for line in theirs['fsck'].decode().splitlines()[:5])
         return problems, detail
 
+    def same_but_for_codes(self, git, bgit):
+        a, b = git.splitlines(), bgit.splitlines()
+        if len(a) != len(b):
+            return False
+        for x, y in zip(a, b):
+            m, n = CODE.match(x), CODE.match(y)
+            if x != y and not (m and n and m[1] == n[1] and int(m[2]) and int(n[2]) in OWN_CODES):
+                return False
+        return True
+
+    def both_refuse(self, git, bgit):
+        known = set(git.splitlines())
+        said = [line for line in bgit.splitlines() if line not in known]
+        return bool(FAILED.search(git)) and bool(said) and all(line.startswith(b'bgit: ') for line in said)
+
     def one(self, kind, flags, place, setup, body, when, seen):
-        sides, out = [], []
+        out, err, states = [], [], []
+        top = os.path.join(place, 'twin')
+        here = os.path.join(top, 'in')
         for side in ('g', 'b'):
-            top = os.path.join(place, side)
-            here = os.path.join(top, 'in')
+            if os.path.exists(os.path.join(place, side)):
+                os.rename(os.path.join(place, side), top)
             os.makedirs(here, exist_ok=True)
-            sides.append(top)
-            out.append(self.script(side, here, setup, body, when, kind == 'step', seconds(flags)).replace(top.encode(), b'TWIN'))
+            said = self.script(side, here, setup, body, when, kind == 'step', seconds(flags))
+            out.append(said[0])
+            err.append(said[1])
+            states.append(self.told(top, side == 'b') if kind == 'step' else self.snapshot(top))
+            os.rename(top, os.path.join(place, side))
         problems, detail = [], ''
-        if out[0] != out[1]:
-            problems, detail = ['output'], self.show(out[0], out[1])
+        broken = BROKEN.search(out[0] + err[0])
+        if broken:
+            problems, detail = ['the check itself is broken'], '    ' + broken[0].decode(errors='replace')[:200] + '\n'
+        if not self.same_but_for_codes(*out):
+            problems, detail = [*problems, 'output'], detail + self.show(*out)
             for side, said in zip('gb', out):
                 with open(os.path.join(place, f'said-{when}-{side}'), 'wb') as f:
                     f.write(said)
+        if err[0] != err[1] and not self.both_refuse(*err):
+            problems.append('messages')
+            detail += self.show(*err)
         if b'[timed out]' in out[0] + out[1]:
             problems.append('timed out')
-        if kind == 'step':
-            more, extra = self.compare_state(*sides, seen)
-        elif 'state' in flags:
-            more, extra = self.differences(self.snapshot(sides[0]), self.snapshot(sides[1]))
-        else:
-            more, extra = [], ''
+        more, extra = self.compare_state(*states, seen) if kind == 'step' else self.differences(*states)
         return problems + more, detail + extra
 
     def refuse(self, flags, place, setup, body, when):
         if THEN not in body:
             return ['a refuse block needs a "--- then" line'], ''
         before, command = body.split(THEN, 1)
-        tops = []
+        states = []
         code, said = 0, b''
+        top = os.path.join(place, 'twin')
+        here = os.path.join(top, 'in')
+        prepared = os.path.join(place, 'prepared')
         for side, then in (('a', 'true'), ('b', 'G="$B"\n' + command)):
-            top = os.path.join(place, side)
-            here = os.path.join(top, 'in')
             os.makedirs(here)
-            tops.append(top)
-            text = f'{setup}\n{{\n{before}\n}} >/dev/null 2>&1\n{then}'
+            text = f'{setup}\n{{\n{before}\n}} >{shlex.quote(prepared)} 2>&1\n{then}'
             code, _, said = self.box.run(['bash', '-c', text], here, self.environment('g', when), timeout=seconds(flags), merge=False)
-        problems, detail = self.differences(self.snapshot(tops[0]), self.snapshot(tops[1]))
+            state = self.snapshot(top)
+            for key in state:
+                if key[1] == 'leftovers':
+                    state[key] = b''.join(line for line in state[key].splitlines(True) if not re.match(rb'\S*(COMMIT_EDITMSG|FETCH_HEAD) ', line))
+            states.append(state)
+            os.rename(top, os.path.join(place, side))
+        problems, detail = self.differences(*states)
+        with open(prepared, 'rb') as f:
+            broken = BROKEN.search(f.read() + b'\n' + said)
+        if broken:
+            problems.insert(0, 'the check itself is broken')
+            detail = '    ' + broken[0].decode(errors='replace')[:200] + '\n' + detail
         if code == 'timeout' or not 0 < code <= 128:
             problems.insert(0, f'did not refuse (exit {code})')
         if problems:
@@ -359,16 +415,16 @@ class Twins:
             if kind == 'step':
                 if steps is None:
                     steps = concurrent.futures.ThreadPoolExecutor(1)
-                waiting.append((name, body, steps.submit(self.case, kind, flags, story, setup, body, when, seen)))
+                waiting.append((name, flags, body, steps.submit(self.case, kind, flags, story, setup, body, when, seen)))
             else:
                 place = os.path.join(self.box.root, str(number), str(i))
-                waiting.append((name, body, pool.submit(self.alone, kind, flags, place, setup, body, when)))
+                waiting.append((name, flags, body, pool.submit(self.alone, kind, flags, place, setup, body, when)))
         def collect():
             self.file = label
             wrong = len(self.wrong)
-            for name, body, future in waiting:
+            for name, flags, body, future in waiting:
                 problems, detail = future.result()
-                self.result(name, problems, body if problems else '', detail)
+                self.result(name, problems, body if problems else '', detail, [x for f in flags if f.startswith('known=') for x in f[6:].replace('-', ' ').split(',')])
             if len(self.wrong) == wrong:
                 self.drop(story)
 
@@ -490,10 +546,12 @@ def main():
         box.keep = True
         print(f'NOT PROVEN: {len(twins.wrong)} of {twins.total} steps and checks differ from {version}: {", ".join(twins.wrong)}')
         return 1
+    if twins.known:
+        print(f'{len(twins.known)} differ in the way docs/proof.md says: {", ".join(twins.known)}')
     if not twins.total:
         print('NOT PROVEN: nothing was run')
         return 1
-    print(f'PROVEN: bgit did the same as {version} in all {twins.total} steps and checks of {", ".join(os.path.splitext(os.path.basename(p))[0] for p in chosen)}, on made-up repositories. It says nothing about commands or cases that are not in them.')
+    print(f'PROVEN: bgit did the same as {version} in {twins.total - len(twins.known)} of {twins.total} steps and checks{" and differs in the others as docs/proof.md says" if twins.known else ""}: {", ".join(os.path.splitext(os.path.basename(p))[0] for p in chosen)}, on made-up repositories. It says nothing about commands or cases that are not in them.')
     return 0
 
 

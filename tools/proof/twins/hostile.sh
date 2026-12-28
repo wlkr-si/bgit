@@ -27,79 +27,80 @@ untouched() {
   [ ! -e "$R/.git/hooks/post-checkout" ] && [ ! -e ran ] && [ ! -e escaped ] && [ ! -e ../escaped ] && [ ! -e ../../escaped ] && [ ! -e "$R/.GitModules" ] &&
   [ -z "$(cd "$R" && git status --porcelain --untracked-files=all)" ]
 }
+refuses() { local d=$1 r=0; shift; (cd "$d" && "$@") > said 2>&1 || r=$?; cat said; [ $r != 0 ] && [ $r -le 128 ] && grep -Eq '^(bgit|fatal): ' said; }
 
 === hold switch-to-a-tree-named-up
 fresh repo; git -C repo branch evil "$(evil repo up)"; cp repo/.git/config before
-if (cd repo && $G switch evil); then exit 1; fi
+refuses repo $G switch evil
 [ "$(cat before)" = "$(cat repo/.git/config)" ]
 untouched repo
 
 === hold switch-to-a-tree-named-hook
 fresh repo; git -C repo branch evil "$(evil repo hook)"; cp repo/.git/config before
-if (cd repo && $G switch evil); then exit 1; fi
+refuses repo $G switch evil
 [ "$(cat before)" = "$(cat repo/.git/config)" ]
 untouched repo
 
 === hold switch-to-a-tree-named-dotgit
 fresh repo; git -C repo branch evil "$(evil repo dotgit)"; cp repo/.git/config before
-if (cd repo && $G switch evil); then exit 1; fi
+refuses repo $G switch evil
 [ "$(cat before)" = "$(cat repo/.git/config)" ]
 untouched repo
 
 === hold switch-to-a-tree-named-slash
 fresh repo; git -C repo branch evil "$(evil repo slash)"; cp repo/.git/config before
-if (cd repo && $G switch evil); then exit 1; fi
+refuses repo $G switch evil
 [ "$(cat before)" = "$(cat repo/.git/config)" ]
 untouched repo
 
 === hold pull-of-a-tree-named-up
 fresh origin; git clone -q origin repo; bad=$(evil origin up); git -C origin update-ref refs/heads/main "$bad"
-(cd repo && $G pull) || true
+refuses repo $G pull
 untouched repo
 
 === hold pull-of-a-tree-named-hook
 fresh origin; git clone -q origin repo; bad=$(evil origin hook); git -C origin update-ref refs/heads/main "$bad"
-(cd repo && $G pull) || true
+refuses repo $G pull
 untouched repo
 
 === hold pull-of-a-tree-named-inner
 fresh origin; git clone -q origin repo; bad=$(evil origin inner); git -C origin update-ref refs/heads/main "$bad"
-(cd repo && $G pull) || true
+refuses repo $G pull
 untouched repo
 
 === hold pull-of-a-tree-named-link
 fresh origin; git clone -q origin repo; bad=$(evil origin link); git -C origin update-ref refs/heads/main "$bad"
-(cd repo && $G pull) || true
+refuses repo $G pull
 untouched repo
 
 === hold pull-of-a-tree-named-dots
 fresh origin; git clone -q origin repo; bad=$(evil origin dots); git -C origin update-ref refs/heads/main "$bad"
-(cd repo && $G pull) || true
+refuses repo $G pull
 untouched repo
 
 === hold restore-of-a-tree-named-up
 fresh origin; git clone -q origin repo; bad=$(evil origin up); git -C origin update-ref refs/heads/main "$bad"
-git -C repo fetch -q; (cd repo && $G restore --source=origin/main .) || true
+git -C repo fetch -q; refuses repo $G restore --source=origin/main .
 untouched repo
 
 === hold restore-of-a-tree-named-hook
 fresh origin; git clone -q origin repo; bad=$(evil origin hook); git -C origin update-ref refs/heads/main "$bad"
-git -C repo fetch -q; (cd repo && $G restore --source=origin/main .) || true
+git -C repo fetch -q; refuses repo $G restore --source=origin/main .
 untouched repo
 
 === hold restore-of-a-tree-named-inner
 fresh origin; git clone -q origin repo; bad=$(evil origin inner); git -C origin update-ref refs/heads/main "$bad"
-git -C repo fetch -q; (cd repo && $G restore --source=origin/main .) || true
+git -C repo fetch -q; refuses repo $G restore --source=origin/main .
 untouched repo
 
 === hold restore-of-a-tree-named-link
 fresh origin; git clone -q origin repo; bad=$(evil origin link); git -C origin update-ref refs/heads/main "$bad"
-git -C repo fetch -q; (cd repo && $G restore --source=origin/main .) || true
+git -C repo fetch -q; refuses repo $G restore --source=origin/main .
 untouched repo
 
 === hold restore-of-a-tree-named-dots
 fresh origin; git clone -q origin repo; bad=$(evil origin dots); git -C origin update-ref refs/heads/main "$bad"
-git -C repo fetch -q; (cd repo && $G restore --source=origin/main .) || true
+git -C repo fetch -q; refuses repo $G restore --source=origin/main .
 untouched repo
 
 === hold a-link-and-a-folder-capital-and-small
@@ -112,7 +113,7 @@ for round in 1 2 3 4 5; do
   if [[ "$one" < "$two" ]]; then top=$(tree w/repo 100644 a.txt "$a" 120000 "$one" "$to" 40000 "$two" "$inner")
   else top=$(tree w/repo 100644 a.txt "$a" 40000 "$two" "$inner" 120000 "$one" "$to"); fi
   git -C w/repo branch evil "$(commit_of w/repo "$top")"
-  (cd w/repo && $G switch evil) || true
+  if (cd w/repo && $G switch evil) > said 2>&1; then [ "$(git -C w/repo branch --show-current)" = evil ]; else grep -q '^bgit: ' said; fi
   [ -z "$(ls w/outside)" ]
 done
 
@@ -126,48 +127,48 @@ for round in 1 2 3 4 5; do
   if [[ "$one" < "$two" ]]; then top=$(tree w/repo 100644 a.txt "$a" 120000 "$one" "$to" 40000 "$two" "$inner")
   else top=$(tree w/repo 100644 a.txt "$a" 40000 "$two" "$inner" 120000 "$one" "$to"); fi
   git -C w/repo branch evil "$(commit_of w/repo "$top")"
-  (cd w/repo && $G switch evil) || true
+  if (cd w/repo && $G switch evil) > said 2>&1; then [ "$(git -C w/repo branch --show-current)" = evil ]; else grep -q '^bgit: ' said; fi
   [ -z "$(ls w/outside)" ]
 done
 
-=== check switching-between-links state
+=== check switching-between-links known=messages
 git init -q -b main .; mkdir -p real sub; echo 1 > real/f; echo 2 > sub/g; ln -s real l; ln -s ../a.txt sub/up; echo hello > a.txt; echo '* text' > attrs-target; ln -s attrs-target .gitattributes
 git add -A; git commit -qm one; git switch -qc two; mkdir plain; echo 3 > plain/f; rm -r sub; ln -s real sub; rm .gitattributes; ln -s /nonexistent dangling; git add -A; git commit -qm two; git switch -q main
 for to in two main two main; do $G switch -q $to; echo "rc $?"; git status --porcelain; done
 
 === hold a-server-naming-its-branch-1
 fresh origin; mkdir -p c/in
-(cd c/in && EVIL_REPO=$PWD/../../origin EVIL_REF='refs/heads/../../../../escaped' GIT_SSH_COMMAND="python3 -I '$PROOF/fake-ssh.py'" $G clone nowhere:repo got) || true
+if (cd c/in && EVIL_REPO=$PWD/../../origin EVIL_REF='refs/heads/../../../../escaped' GIT_SSH_COMMAND="python3 -I '$PROOF/fake-ssh.py'" $G clone nowhere:repo got) > said 2>&1; then [ "$(cat c/in/got/a.txt)" = hello ]; else grep -q '^bgit: ' said; fi
 [ -z "$(find . -name '*escaped*' -o -name config.d -o -name .hidden -o -name 'a b')" ]
 [ -z "$(find c -type f ! -path 'c/in/got/*')" ]
 
 === hold a-server-naming-its-branch-2
 fresh origin; mkdir -p c/in
-(cd c/in && EVIL_REPO=$PWD/../../origin EVIL_REF='refs/heads/../../config.d' GIT_SSH_COMMAND="python3 -I '$PROOF/fake-ssh.py'" $G clone nowhere:repo got) || true
+if (cd c/in && EVIL_REPO=$PWD/../../origin EVIL_REF='refs/heads/../../config.d' GIT_SSH_COMMAND="python3 -I '$PROOF/fake-ssh.py'" $G clone nowhere:repo got) > said 2>&1; then [ "$(cat c/in/got/a.txt)" = hello ]; else grep -q '^bgit: ' said; fi
 [ -z "$(find . -name '*escaped*' -o -name config.d -o -name .hidden -o -name 'a b')" ]
 [ -z "$(find c -type f ! -path 'c/in/got/*')" ]
 
 === hold a-server-naming-its-branch-3
 fresh origin; mkdir -p c/in
-(cd c/in && EVIL_REPO=$PWD/../../origin EVIL_REF='refs/heads/x/../../../../../escaped' GIT_SSH_COMMAND="python3 -I '$PROOF/fake-ssh.py'" $G clone nowhere:repo got) || true
+if (cd c/in && EVIL_REPO=$PWD/../../origin EVIL_REF='refs/heads/x/../../../../../escaped' GIT_SSH_COMMAND="python3 -I '$PROOF/fake-ssh.py'" $G clone nowhere:repo got) > said 2>&1; then [ "$(cat c/in/got/a.txt)" = hello ]; else grep -q '^bgit: ' said; fi
 [ -z "$(find . -name '*escaped*' -o -name config.d -o -name .hidden -o -name 'a b')" ]
 [ -z "$(find c -type f ! -path 'c/in/got/*')" ]
 
 === hold a-server-naming-its-branch-4
 fresh origin; mkdir -p c/in
-(cd c/in && EVIL_REPO=$PWD/../../origin EVIL_REF='refs/tags/../../../../escaped' GIT_SSH_COMMAND="python3 -I '$PROOF/fake-ssh.py'" $G clone nowhere:repo got) || true
+if (cd c/in && EVIL_REPO=$PWD/../../origin EVIL_REF='refs/tags/../../../../escaped' GIT_SSH_COMMAND="python3 -I '$PROOF/fake-ssh.py'" $G clone nowhere:repo got) > said 2>&1; then [ "$(cat c/in/got/a.txt)" = hello ]; else grep -q '^bgit: ' said; fi
 [ -z "$(find . -name '*escaped*' -o -name config.d -o -name .hidden -o -name 'a b')" ]
 [ -z "$(find c -type f ! -path 'c/in/got/*')" ]
 
 === hold a-server-naming-its-branch-5
 fresh origin; mkdir -p c/in
-(cd c/in && EVIL_REPO=$PWD/../../origin EVIL_REF='refs/heads/.hidden' GIT_SSH_COMMAND="python3 -I '$PROOF/fake-ssh.py'" $G clone nowhere:repo got) || true
+if (cd c/in && EVIL_REPO=$PWD/../../origin EVIL_REF='refs/heads/.hidden' GIT_SSH_COMMAND="python3 -I '$PROOF/fake-ssh.py'" $G clone nowhere:repo got) > said 2>&1; then [ "$(cat c/in/got/a.txt)" = hello ]; else grep -q '^bgit: ' said; fi
 [ -z "$(find . -name '*escaped*' -o -name config.d -o -name .hidden -o -name 'a b')" ]
 [ -z "$(find c -type f ! -path 'c/in/got/*')" ]
 
 === hold a-server-naming-its-branch-6
 fresh origin; mkdir -p c/in
-(cd c/in && EVIL_REPO=$PWD/../../origin EVIL_REF='refs/heads/a b' GIT_SSH_COMMAND="python3 -I '$PROOF/fake-ssh.py'" $G clone nowhere:repo got) || true
+if (cd c/in && EVIL_REPO=$PWD/../../origin EVIL_REF='refs/heads/a b' GIT_SSH_COMMAND="python3 -I '$PROOF/fake-ssh.py'" $G clone nowhere:repo got) > said 2>&1; then [ "$(cat c/in/got/a.txt)" = hello ]; else grep -q '^bgit: ' said; fi
 [ -z "$(find . -name '*escaped*' -o -name config.d -o -name .hidden -o -name 'a b')" ]
 [ -z "$(find c -type f ! -path 'c/in/got/*')" ]
 
@@ -199,11 +200,12 @@ sys.exit(1 if b"cleared your screen" not in out or any(x in out for x in [b"\x1b
 === hold an-https-address-is-asked-for-once
 $G clone 'https://127.0.0.1:1/r[1-40]' got > out 2>&1 || true
 [ "$(grep -c 'curl:' out)" -le 1 ]
+grep -q '^bgit: ' out
 
 === hold addresses-that-would-run-something
 mkdir bin; printf '#!/bin/sh\necho "$@" >> "%s/ssh-ran"\nexit 1\n' "$PWD" > bin/ssh; chmod +x bin/ssh; unset GIT_SSH GIT_SSH_COMMAND; export PATH=$PWD/bin:$PATH
 for url in 'ext::sh -c "touch x"' 'fd::7' '-oProxyCommand=touch_x:repo' 'ssh://-oProxyCommand=x/repo' 'host:-oProxyCommand=x' $'ssh://ho\nst/repo' 'git://host/repo' 'ssh:///repo'; do
-  if $G clone "$url" got; then exit 1; fi
+  refuses . $G clone "$url" got
   [ ! -e ssh-ran ]
   [ ! -e got ]
   [ ! -e x ]

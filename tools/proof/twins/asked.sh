@@ -4,10 +4,10 @@ unset GIT_EDITOR GIT_CONFIG_COUNT XDG_CONFIG_HOME
 export HOME=$(dirname "$PWD")/home; mkdir -p "$HOME"
 on() { d=$((1600000000 + $1 * 90000)); export GIT_AUTHOR_DATE="$d +0200" GIT_COMMITTER_DATE="$d -0500"; shift; git commit -q "$@"; }
 story() { git init -q -b main .; mkdir docs src; printf 'one\ntwo\nthree\n' > docs/f1; echo hi > README; echo 'int main(){}' > src/m.c; git add -A; on 1 -m first; echo four >> docs/f1; on 2 -am second; git tag -a v1 -m 'version one'; git switch -q -c side; echo s > src/side; git add -A; on 3 -m side; git switch -q main; echo five >> docs/f1; on 4 -am third; GIT_AUTHOR_DATE='1600500000 +0000' GIT_COMMITTER_DATE='1600500000 +0000' git merge -q --no-ff side -m merged; echo six >> README; on 6 -am fourth; git tag light; }
-all() { for a in "$@"; do echo "== $a"; eval "\"\$G\" $a"; [ $? = 0 ] && echo rc=0 || echo rc=bad; done 2>/dev/null; }
+all() { for a in "$@"; do echo "== $a"; eval "\"\$G\" $a"; echo rc=$?; done 2>/dev/null; }
 export -f on story all
 
-=== check aliases state
+=== check aliases
 story
 git config alias.l 'log --oneline'; git config alias.two 'l -2'; git config alias.lg "log --pretty=format:'%h %s (%an)'"
 git config alias.dq 'log "--format=%h  [%s]" -3'; git config alias.bs 'log --format=%h\ %s -3'; git config alias.st 'status -sb'
@@ -17,12 +17,12 @@ printf '[alias]\n\tglobal = log --oneline -1\n\tl = log -1\n' > "$HOME/.gitconfi
 all l 'l -1' two L 'LG -3' dq bs st d1 'log -1 --oneline' Mixed mixed twice global 'l --format=%s -2 -- docs' '-C docs l -2 -- f1' 'two -- README'
 cd docs; all 'l -2 -- f1' d1
 
-=== check alias-given state
+=== check alias-given
 story
 all '-c alias.x="log --oneline -1" x' '-c alias.x=log -c alias.y="x -2" y --oneline' '-c alias.a.command="log --oneline -1" a'
 GIT_CONFIG_PARAMETERS="'alias.p=log --oneline -2'" "$G" p
 
-=== check alias-of-asking-elsewhere state
+=== check alias-of-asking-elsewhere
 story; mkdir s; git config alias.in 'rev-parse --git-dir --show-prefix --is-inside-work-tree'; git config alias.two in; git config alias.st 'status -s'; git config alias.lt 'ls-tree --name-only HEAD'
 git clone -q --bare . ../bare.git; git -C ../bare.git config alias.lt 'ls-tree HEAD'; echo z >> README; git config alias.lg 'log --oneline -1'; top=$(basename "$PWD"); cd ..
 all "--git-dir=$top/.git two" "--git-dir=$top/.git --work-tree=$top two" "-C $top/s two" "-C $top --git-dir=.git two" "--git-dir=$top/.git --work-tree=$top st" "--git-dir=$top/.git lg" '--git-dir=bare.git lt' "--git-dir=bare.git --work-tree=$top lt" "-c alias.d=diff --git-dir=$top/.git --work-tree=$top d -- README" "-c 'alias.rp=rev-parse --git-dir' --git-dir=$top/.git rp"
@@ -43,23 +43,23 @@ story; git config alias.a 'log "'
 --- then
 $G a
 
-=== check settings-given state
+=== check settings-given
 story
 all '-c core.abbrev=12 log --oneline -2' '-c log.date=short log -2' '-c color.ui=always log --oneline -2' '-c core.quotePath=false status -sb' \
   '-c log.showSignature=false log -1' '-c diff.noprefix=true diff HEAD~1' '-c log.decorate=full log -3 --oneline' '-c format.pretty=oneline log -2' \
   '-c user.name="it'\''s ! odd" -c log.abbrevCommit=true log -1' '--no-optional-locks status -sb' '--no-pager -c core.quotePath=false log -1' '-c a.b= log -1 --oneline'
 
-=== check named-folders state
+=== check named-folders
 story; echo x >> README; top=$(basename "$PWD")
 all '--git-dir=.git log -1 --oneline' '--git-dir .git --work-tree . status -sb' '--git-dir=.git --work-tree=. diff --stat HEAD~2' '--work-tree=. log -1 --oneline'
 cd docs; all '--git-dir=../.git --work-tree=.. log --oneline -2 -- f1' '--git-dir=../.git --work-tree=.. diff --stat HEAD~2'
 cd ../..; here=$top; all "--git-dir=$here/.git --work-tree=$here log --oneline -2" "--git-dir=$here/.git --work-tree=$here status -sb" "--git-dir $here/.git --work-tree $here diff --stat HEAD~2" "--git-dir=$here/.git --work-tree=$here log --oneline -2 -- README" "--git-dir=$here/.git --work-tree=$here show --stat HEAD" "-C $here --git-dir=.git --work-tree=. log -1 --oneline"
 
-=== check commit-given state
+=== check commit-given
 story; echo x >> README
 "$G" -c user.name=Given -c user.email=g@x commit -qam given; echo rc=$?; git log -1 --format='%an <%ae> %s'
 
-=== check hook-sees-given state
+=== check hook-sees-given
 story; printf '#!/bin/sh\necho "[$GIT_CONFIG_PARAMETERS]" >&2\ngit config user.name >&2\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; echo x >> README
 "$G" -c user.name=Given commit -qam given 2>&1; echo rc=$?
 
@@ -91,7 +91,7 @@ for r in '^HEAD~2 HEAD' 'HEAD ^HEAD~2' '^HEAD~2' '^HEAD' 'HEAD^!' 'HEAD~2^!' 'v1
 all "diff $r" "diff --stat $r" "diff --name-status $r -- docs" "diff --cached $r"
 done
 
-=== check versions-at-a-date state
+=== check versions-at-a-date
 story
 for d in yesterday '2020-09-15' '2020-09-16' '2020-09-17' '2020-09-18' '2 weeks ago' now '2030-01-01' '2019-01-01'; do
 for n in '' main HEAD side; do all "log -1 --oneline '$n@{$d}'"; done
@@ -115,7 +115,6 @@ $G log --cached && exit; $G show --staged && exit; $G diff --all && exit; $G dif
 
 === check quiet-and-last-of-two
 story; echo x >> README; git add README
---- then
 $G rev-list --quiet HEAD; echo $?; $G show -q; $G show --quiet; $G log -q -2; $G log --pretty= --name-only; $G show --pretty= --name-only; $G log --oneline --decorate --no-decorate -1; $G log --oneline --no-decorate --decorate=full -1; $G log --color=always --no-color -1; $G diff --cached --no-color --color; $G log --oneline --abbrev=10 --abbrev=12 -1; $G show :README; $G show :0:README
 
 === refuse empty-values
@@ -136,7 +135,7 @@ story
 --- then
 $G log --date=format:%Q
 
-=== check colours-chosen state
+=== check colours-chosen
 story; git update-ref refs/remotes/origin/main HEAD~1; git update-ref refs/stash HEAD; printf 'seven  \n\n' >> README; echo u > new
 printf '[color "diff"]\n meta = 11\n frag = magenta bold\n func = 146 bold\n commit = yellow bold\n old = red bold\n new = green bold\n context = blue\n whitespace = red reverse\n[color "diff-highlight"]\n oldNormal = red\n[color "decorate"]\n branch = cyan\n remoteBranch = blue reverse\n tag = black yellow\n stash = dim\n HEAD = white blue bold\n[color "grep"]\n match = black green\n[color "status"]\n added = blue\n changed = magenta\n untracked = cyan\n[color "branch"]\n current = yellow\n' >> .git/config
 all 'log --color=always -p --stat -4' 'log --color=always --oneline --decorate' 'log --color=always --grep=e -3' "log --color=always --format='%C(auto)%h%d %s'" 'show --color=always v1' 'diff --color=always' 'diff --color=always HEAD~3 --stat' '-c color.ui=always status' '-c color.ui=always status -sb' '-c color.ui=always branch -v'

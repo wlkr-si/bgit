@@ -23,7 +23,7 @@ git mv g g2; { block charlie; cat g2; block bravo | tr -d ' '; } > i; cat i > g2
 git add -A; git commit -qm third
 { ctx 1 8; block alpha; ctx 9 24; } > f
 }
-all() { for a in "$@"; do echo "== $a"; eval "\"\$G\" $a"; [ $? = 0 ] && echo rc=0 || echo rc=bad; done 2>/dev/null; }
+all() { for a in "$@"; do echo "== $a"; eval "\"\$G\" $a"; echo rc=$?; done 2>/dev/null; }
 export -f block ctx same story all
 
 === check moved-modes

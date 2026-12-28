@@ -4,15 +4,17 @@ bgit=${BGIT:-$(cd "$(dirname "$0")/.." && pwd)/build/bgit}
 [ $# -ge 1 ] || { echo "usage: tools/compare REPOSITORY [ARGS...], runs git and bgit on the same thing and compares every byte; FRESH=1 forgets what git said before" >&2; exit 2; }
 cd "$1" || exit 2
 shift
+git rev-parse -q --verify HEAD >/dev/null || { echo "tools/compare: $PWD is no repository with a commit; nothing was compared" >&2; exit 2; }
+[ -x "$bgit" ] || { echo "tools/compare: there is no program at $bgit" >&2; exit 2; }
 export GIT_CONFIG_GLOBAL=${GIT_CONFIG_GLOBAL:-/dev/null} GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_PAGER=cat LC_ALL=C.UTF-8
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-same=0 differ=0 told=0 kept=
+same=0 differ=0 told=0 kept= alone=
 sum() { sha256sum | cut -c1-64; }
 keep() {
   command -v sha256sum >/dev/null || return 0
   local state
-  state=$( { git --version; command -v git; git rev-parse --show-toplevel --git-common-dir; git rev-parse HEAD; git symbolic-ref -q HEAD; git for-each-ref; git config --list
+  state=$( { echo 2; git --version; command -v git; git rev-parse --show-toplevel --git-common-dir; git rev-parse HEAD; git symbolic-ref -q HEAD; git for-each-ref; git config --list
     env | grep -E '^(GIT_|LC_|LANG|TZ|COLUMNS)' | sort
     (cd "$(git rev-parse --show-cdup)." && git ls-files -co -z -- .mailmap .gitattributes '*/.gitattributes' | xargs -0 cat --)
     cat "$(git rev-parse --git-path shallow)" "$(git rev-parse --git-path info/attributes)" "$(git rev-parse --git-path info/grafts)"; } 2>/dev/null | sum)
@@ -20,39 +22,48 @@ keep() {
   mkdir -p "$kept" || kept=
 }
 try() {
-  local a b c note= was ms
+  local a b c note= was ms x y
   if [ -n "$kept" ] && [[ $1 = log || $1 = rev-list ]] && [[ $* != *--since* ]]; then note=$kept/$(printf '%s\n' "$@" | sum); fi
   if [ -n "$note" ] && read -r was ms 2>/dev/null <"$note"; then
     b=$(date +%s%N)
     "$bgit" "$@" >"$out/bgit" 2>"$out/err"
+    y=$?
     c=$(date +%s%N)
-    if [ "$(sum <"$out/bgit")" = "$was" ]; then
+    if [ $y = 0 ] && [ "$(sum <"$out/bgit")" = "$was" ]; then
       same=$((same + 1)) told=$((told + 1))
       printf 'same    %7d ms %7d ms  %s\n' "$ms" $(((c - b) / 1000000)) "$*"
       return
     fi
   fi
   a=$(date +%s%N)
-  git "$@" >"$out/git" 2>/dev/null
+  git "$@" >"$out/git" 2>"$out/said"
+  x=$?
   b=$(date +%s%N)
   "$bgit" "$@" >"$out/bgit" 2>"$out/err"
+  y=$?
   c=$(date +%s%N)
-  [ -z "$note" ] || echo "$(sum <"$out/git") $(((b - a) / 1000000))" >"$note"
-  if cmp -s "$out/git" "$out/bgit"; then
+  [ -z "$note" ] || [ $x != 0 ] || echo "$(sum <"$out/git") $(((b - a) / 1000000))" >"$note"
+  if [ $x != 0 ] && [ -z "$alone" ]; then
+    differ=$((differ + 1))
+    printf 'BROKEN  git itself ended with %d: %s\n' $x "$*"
+    head -2 "$out/said"
+  elif cmp -s "$out/git" "$out/bgit" && [ $((x != 0)) = $((y != 0)) ]; then
     same=$((same + 1))
     printf 'same    %7d ms %7d ms  %s\n' $(((b - a) / 1000000)) $(((c - b) / 1000000)) "$*"
   else
     differ=$((differ + 1))
-    printf 'DIFFERS %7d ms %7d ms  %s (%s lines)\n' $(((b - a) / 1000000)) $(((c - b) / 1000000)) "$*" "$(diff -a "$out/git" "$out/bgit" | grep -ac '^[<>]')"
+    printf 'DIFFERS %7d ms %7d ms  %s (%s lines, exit codes %d and %d)\n' $(((b - a) / 1000000)) $(((c - b) / 1000000)) "$*" "$(diff -a "$out/git" "$out/bgit" | grep -ac '^[<>]')" $x $y
     diff -a "$out/git" "$out/bgit" | head -4
     head -2 "$out/err"
   fi
 }
 if [ $# -gt 0 ]; then
+  alone=1
   try "$@"
   exit $((differ > 0))
 fi
 file=$(git log --format= --name-only -2000 | grep -v '^$' | sort | uniq -c | sort -rn | awk 'NR==1{print $2}')
+[ -n "$file" ] || { echo "tools/compare: no file in the last 2000 commits; nothing was compared" >&2; exit 2; }
 dir=$(dirname "$file")
 [ "$dir" = . ] && dir=$file
 total=$(git rev-list --count HEAD)

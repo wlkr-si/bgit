@@ -21,4 +21,6 @@ touch ../stop
 wait $loop
 echo "$bad of ${ROUNDS:-600} adds failed"
 sed 's/bgit_[0-9_]*/bgit_N/g;s,/objects/[0-9a-f][0-9a-f]/,/objects/NN/,' ../errs | sort | uniq -c | head -3
-git fsck --full 2>&1 | head -3
+git fsck --full 2>&1 | { grep -v ^notice || true; } | head -3
+[ $bad -le $((${ROUNDS:-600} / 100)) ] || echo "FAIL $bad adds failed; more than one in a hundred is too many, and git fails in two or three"
+[ "$(git ls-files | wc -l)" -ge 90 ] || echo "FAIL nothing was added"

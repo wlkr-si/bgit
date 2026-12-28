@@ -166,19 +166,19 @@ git init -q -b main .
 c status --porcelain; c add -A
 after
 
-=== check f-untracked-in-way state
+=== check f-untracked-in-way
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; git switch -qc o; echo n > n; mkdir e; echo e > e/e; git add .; git commit -qm o; git switch -q main; echo MINE > n; echo MINE > e
 } >/dev/null 2>&1
 "$G" checkout -f o 2>&1; echo rc=$?
 
-=== check f-untracked-dir-in-way state
+=== check f-untracked-dir-in-way
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; git switch -qc o; echo n > n; git add .; git commit -qm o; git switch -q main; mkdir n; echo MINE > n/mine
 } >/dev/null 2>&1
 "$G" checkout -f o 2>&1; echo rc=$?
 
-=== check f-parent-is-file state
+=== check f-parent-is-file
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; rm -r d; echo MINE > d
 } >/dev/null 2>&1
@@ -198,7 +198,7 @@ git init -q -b main .
 c checkout -f; git fsck --lost-found | wc -l
 after
 
-=== check f-conflict state
+=== check f-conflict
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; git switch -qc o; echo o > f; git commit -qam o; git switch -q main; echo b > f; git commit -qam m; git merge o
 } >/dev/null 2>&1
@@ -218,13 +218,13 @@ git init -q -b main .
 c checkout -f; ls -l f | cut -c1-10
 after
 
-=== check f-folder-of-ignored state
+=== check f-folder-of-ignored
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; echo '*.o' > .gitignore; git add .; git commit -qm i; rm f; mkdir f; echo obj > f/a.o
 } >/dev/null 2>&1
 "$G" checkout -f 2>&1; echo rc=$?
 
-=== check ignored-dir-in-way state
+=== check ignored-dir-in-way
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; git switch -qc o; echo n > build; git add .; git commit -qm o; git switch -q main; echo build > .gitignore; mkdir build; echo obj > build/x
 } >/dev/null 2>&1
@@ -244,15 +244,16 @@ git init -q -b main .
 c switch o; cat d/a.o
 after
 
-=== check odd-add-a-b
+=== check odd-add-backslashes
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one
 } >/dev/null 2>&1
 echo 1 > "./$N"; c add -- "$N"; c status --porcelain; c restore --staged -- "$N"; c add -- "./$N"; git commit -qm odd; echo 2 > "./$N"; c restore -- "./$N"; cat "./$N"; c switch --detach HEAD~1; c switch main
 after
 
-=== check odd-add-nl
-x
+=== check odd-add-line-break
+N="a
+b"
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one
 } >/dev/null 2>&1
@@ -293,30 +294,31 @@ git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; mkdir void
 } >/dev/null 2>&1
 c add void
+echo new > n; c add n
 after
 
-=== check add-fifo
+=== check add-fifo known=output,messages
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; mkfifo p
 } >/dev/null 2>&1
-timeout 5 "$([ $who = git ] && echo git || echo "$B")" add p; echo rc $?; timeout 5 "$([ $who = git ] && echo git || echo "$B")" add -A; echo rc $?
+echo new > n; "$G" add n; timeout 5 "$G" add p; echo rc $?; timeout 5 "$G" add -A; echo rc $?
 after
 
-=== refuse add-unreadable
+=== refuse add-unreadable notroot
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; echo 1 > n; chmod 000 n; echo 2 > m
 } >/dev/null 2>&1
 --- then
 "$G" add -A
 
-=== check add-unreadable-dir
+=== check add-unreadable-dir known=messages notroot
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; mkdir u; echo 1 > u/n; chmod 000 u; echo 2 > m
 } >/dev/null 2>&1
 c add -A; c status --porcelain; chmod 755 u
 after
 
-=== refuse tracked-in-unreadable
+=== refuse tracked-in-unreadable notroot
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; chmod 000 d
 } >/dev/null 2>&1
@@ -365,7 +367,7 @@ git init -q -b main .
 c restore --source=o .; c status --porcelain; c restore .; c checkout o -- .; c checkout main -- .; c switch -f o; c switch main
 after
 
-=== check attrs-becomes-link
+=== check attrs-becomes-link known=messages
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; echo '*.t eol=crlf' > .gitattributes; printf 'a\nb\n' > r.t; git add .; git commit -qm t; git switch -qc o; ln -sfn f .gitattributes; printf 'c\nd\n' > r.t; git add -A; git commit -qm o; git switch -q main
 } >/dev/null 2>&1
@@ -402,19 +404,18 @@ git init -q -b main .
 --- then
 "$G" switch o
 
-=== step submodule-in
+=== check submodule-in
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; git init -q ../s; git -C ../s commit -q --allow-empty -m s; git switch -qc o; git -c protocol.file.allow=always submodule add -q ../s sm; git commit -qm sm; git switch -q main
 } >/dev/null 2>&1
 c switch o; c status --porcelain; echo dirt > sm/dirt
---- then
 "$G" status --porcelain
 
 === check pull-ff
 git init -q -b main .
 { echo a > f; echo k > k; mkdir d; echo x > d/x; git add .; git commit -qm one; git clone -q . ../c; echo n > n; echo f2 > f; ln -s d l; git add .; git commit -qm two
 } >/dev/null 2>&1
-cd ../c; echo mine > k; c pull -q --ff-only; cat k f; echo n2 > n; git -C ../r rm -q n; git -C ../r commit -qm gone; c pull -q --ff-only; cat n
+cd ../c; echo mine > k; c pull -q --ff-only; cat k f; echo n2 > n; git -C "$R/in" rm -q n; git -C "$R/in" commit -qm gone; c pull -q --ff-only; cat n
 after
 
 === refuse pull-untracked

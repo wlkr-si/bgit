@@ -16,7 +16,6 @@ judge() {
 }
 two() { label="$*"; "$g" "$@" > "$t/g" 2> "$t/ge"; x=$?; "$b" "$@" > "$t/b" 2> "$t/be"; y=$?; judge; }
 term() { local c=$1; shift; label="[terminal $c wide] $*"; python3 "$here/term.py" $c "$g" "$@" > "$t/g"; x=$?; python3 "$here/term.py" $c "$b" "$@" > "$t/b"; y=$?; : > "$t/be"; judge; }
-code() { local p; for p in "$g" "$b"; do PAGER='head -50' GIT_PAGER='head -50' python3 "$here/term.py" 80 "$p" "$@" > /dev/null; x=$?; echo "    $(basename "$p") $*: exit $x"; done; }
 at() { export GIT_AUTHOR_DATE="$1" GIT_COMMITTER_DATE="$1"; }
 new() { mkdir -p "$t/$1"; cd "$t/$1"; "$g" init -q -b main .; }
 save() { "$g" add -A; "$g" commit -q --allow-empty -m "$1"; }
@@ -27,8 +26,8 @@ echo "# a folder that is not there, after -C"
 new here; at "1700000000 +0000"; echo a > a; save one; echo b >> a; echo n > n
 two -C nope status --short; two -C nope log --oneline
 "$g" -C nope add -A 2> /dev/null; echo "    git -C nope add -A: exit $?, staged: $("$g" diff --cached --name-only | tr '\n' ' ')"
-"$b" -C nope add -A; echo "    bgit -C nope add -A: exit $?, staged: $("$g" diff --cached --name-only | tr '\n' ' ')"
-"$b" -C nope commit -q -m oops > /dev/null; echo "    bgit -C nope commit: exit $?, commits here now: $("$g" rev-list --count HEAD)"
+"$b" -C nope add -A; y=$?; [ $y != 0 ] && [ -z "$("$g" diff --cached --name-only)" ] || echo "FAIL bgit -C nope add -A: exit $y, staged: $("$g" diff --cached --name-only | tr '\n' ' ')"
+"$b" -C nope commit -q -m oops > /dev/null; y=$?; [ $y != 0 ] && [ "$("$g" rev-list --count HEAD)" = 1 ] || echo "FAIL bgit -C nope commit: exit $y, commits here now: $("$g" rev-list --count HEAD)"
 two -C a log --oneline
 echo "# two patterns"
 new pat; for i in $(seq 1 400); do at "$((1700000000 + i * 60)) +0000"; mkdir -p d$((i % 7)); echo $i > d$((i % 7))/f$((i % 5)).$([ $((i % 3)) = 0 ] && echo js || { [ $((i % 3)) = 1 ] && echo md || echo txt; }); "$g" add -A; "$g" commit -q -m "c$i"; done
@@ -58,3 +57,4 @@ echo "# the public repositories"
 [ -d "$real/php-src" ] && cd "$real/php-src" && { two blame Zend/zend_build.h; two blame ext/standard/tests/serialize/bug31442.phpt; }
 [ -d "$real/perl5" ] && cd "$real/perl5" && two log --format=%aN --author=Dintelmann
 echo "$same same, $refused refused, $wrong differ"
+[ -d "$real" ] || [ $refused -le 9 ] || echo "FAIL $refused refused where 9 are known"

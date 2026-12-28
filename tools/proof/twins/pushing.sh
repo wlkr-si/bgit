@@ -9,139 +9,139 @@ bare() { git init -q --bare -b main ../far.git; git -C ../far.git config receive
 export -f seed hook many there bare
 
 
-=== check mixed state
+=== check mixed
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git fetch -q
 $G push -q origin +topic:topic main:main
 
-=== check mixed-fresh state
+=== check mixed-fresh
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic)
 $G push -q origin +topic:topic main:main
 
-=== check mixed-rev state
+=== check mixed-rev
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git fetch -q
 $G push -q origin main +topic
 
-=== check lease-stale state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); $G push -q --force-with-lease origin main; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check lease-stale
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); $G push -q --force-with-lease origin main; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check lease-fresh state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git fetch -q; $G push -q --force-with-lease origin main topic; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check lease-fresh
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git fetch -q; $G push -q --force-with-lease origin main topic; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check lease-force state
+=== check lease-force
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic)
 $G push -q --force-with-lease -f origin main
 
-=== check lease-gone state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git --git-dir=../far.git branch -q -D topic; $G push -q --force-with-lease origin topic; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check lease-gone
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git --git-dir=../far.git branch -q -D topic; $G push -q --force-with-lease origin topic; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check lease-untracked state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); git update-ref -d refs/remotes/origin/main; $G push -q --force-with-lease origin main; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check lease-untracked
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); git update-ref -d refs/remotes/origin/main; $G push -q --force-with-lease origin main; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check lease-delete-stale state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); $G push -q --force-with-lease -d origin topic; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check lease-delete-stale
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); $G push -q --force-with-lease -d origin topic; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check lease-delete-ok state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; $G push -q --force-with-lease -d origin topic; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check lease-delete-ok
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; $G push -q --force-with-lease -d origin topic; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check lease-tag state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git tag v; git push -q origin v; echo n>f; git commit -qam n; git tag -f v >/dev/null; $G push -q --force-with-lease origin v; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check lease-tag
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git tag v; git push -q origin v; echo n>f; git commit -qam n; git tag -f v >/dev/null; $G push -q --force-with-lease origin v; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check delete state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; $G push -q origin :topic; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git branch -r
+=== check delete
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; $G push -q origin :topic; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git branch -r
 
-=== check delete-d state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; $G push -q -d origin topic; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check delete-d
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; $G push -q -d origin topic; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check delete-nothing state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo n>f; git commit -qam n; $G push -q -d origin; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check delete-nothing
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo n>f; git commit -qam n; $G push -q -d origin; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check delete-tags state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git tag v; $G push -q --tags -d origin topic; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check delete-tags
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git tag v; $G push -q --tags -d origin topic; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check delete-head state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; $G push -q origin :main; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check delete-head
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; $G push -q origin :main; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check tag-move state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git tag v; git push -q origin v; echo n>f; git commit -qam n; git tag -f v >/dev/null; $G push -q origin v; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check tag-move
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git tag v; git push -q origin v; echo n>f; git commit -qam n; git tag -f v >/dev/null; $G push -q origin v; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check tag-move-tags state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git tag v; git push -q origin v; echo n>f; git commit -qam n; git tag -f v >/dev/null; $G push -q --tags origin; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check tag-move-tags
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git tag v; git push -q origin v; echo n>f; git commit -qam n; git tag -f v >/dev/null; $G push -q --tags origin; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check tag-move-plus state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git tag v; git push -q origin v; echo n>f; git commit -qam n; git tag -f v >/dev/null; $G push -q origin +v; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check tag-move-plus
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git tag v; git push -q origin v; echo n>f; git commit -qam n; git tag -f v >/dev/null; $G push -q origin +v; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check tag-annotated state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git tag -a -m a a1; $G push -q origin a1 --tags; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check tag-annotated
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git tag -a -m a a1; $G push -q origin a1 --tags; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check move-between state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git clone -q "host:$(dirname "$PWD")/far.git" ../other; hook pre-push "cd ../other; unset GIT_DIR; echo late>g; git add g; git commit -qm late; git push -q origin main"; $G push -q origin +main; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check move-between
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git clone -q "host:$(dirname "$PWD")/far.git" ../other; hook pre-push "cd ../other; unset GIT_DIR; echo late>g; git add g; git commit -qm late; git push -q origin main"; $G push -q origin +main; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check move-between-lease state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git clone -q "host:$(dirname "$PWD")/far.git" ../other; hook pre-push "cd ../other; unset GIT_DIR; echo late>g; git add g; git commit -qm late; git push -q origin main"; $G push -q --force-with-lease origin main; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check move-between-lease
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git clone -q "host:$(dirname "$PWD")/far.git" ../other; hook pre-push "cd ../other; unset GIT_DIR; echo late>g; git add g; git commit -qm late; git push -q origin main"; $G push -q --force-with-lease origin main; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check prepush-env state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo n>f; git commit -qam n; git tag v; hook pre-push "echo \$1; sort; echo GIT_DIR=\$GIT_DIR"; $G push -q origin main v :topic; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check prepush-env
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo n>f; git commit -qam n; git tag v; hook pre-push "echo \$1; sort; echo GIT_DIR=\$GIT_DIR"; $G push -q origin main v :topic; echo rc=$?
 
-=== check prepush-uptodate state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; hook pre-push "echo called; cat"; $G push -q origin main; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check prepush-uptodate
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; hook pre-push "echo called; cat"; $G push -q origin main; echo rc=$?
 
-=== check pushurl state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git init -q --bare ../mirror.git; git config remote.origin.pushurl "host:$(dirname "$PWD")/mirror.git"; echo n>f; git commit -qam n; $G push -q origin main; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git --git-dir=../mirror.git for-each-ref
+=== check pushurl
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git init -q --bare ../mirror.git; git config remote.origin.pushurl "host:$(dirname "$PWD")/mirror.git"; echo n>f; git commit -qam n; $G push -q origin main; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git --git-dir=../mirror.git for-each-ref
 
-=== check pushremote state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git init -q --bare ../mine.git; git remote add mine "host:$(dirname "$PWD")/mine.git"; git config branch.main.pushRemote mine; echo n>f; git commit -qam n; $G push -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git --git-dir=../mine.git for-each-ref
+=== check pushremote
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git init -q --bare ../mine.git; git remote add mine "host:$(dirname "$PWD")/mine.git"; git config branch.main.pushRemote mine; echo n>f; git commit -qam n; $G push -q; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git --git-dir=../mine.git for-each-ref
 
-=== check pushdefaultremote state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git init -q --bare ../mine.git; git remote add mine "host:$(dirname "$PWD")/mine.git"; git config remote.pushDefault mine; echo n>f; git commit -qam n; $G push -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git --git-dir=../mine.git for-each-ref
+=== check pushdefaultremote
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git init -q --bare ../mine.git; git remote add mine "host:$(dirname "$PWD")/mine.git"; git config remote.pushDefault mine; echo n>f; git commit -qam n; $G push -q; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git --git-dir=../mine.git for-each-ref
 
-=== check pushInsteadOf state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git init -q --bare ../mirror.git; git config url."host:$(dirname "$PWD")/mirror.git".pushInsteadOf "host:$(dirname "$PWD")/far.git"; echo n>f; git commit -qam n; $G push -q origin main; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git --git-dir=../mirror.git for-each-ref
+=== check pushInsteadOf
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git init -q --bare ../mirror.git; git config url."host:$(dirname "$PWD")/mirror.git".pushInsteadOf "host:$(dirname "$PWD")/far.git"; echo n>f; git commit -qam n; $G push -q origin main; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git --git-dir=../mirror.git for-each-ref
 
-=== check insteadOf state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git init -q --bare ../mirror.git; git config url."host:$(dirname "$PWD")/mirror.git".insteadOf "host:$(dirname "$PWD")/far.git"; echo n>f; git commit -qam n; $G push -q origin main; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git --git-dir=../mirror.git for-each-ref
+=== check insteadOf
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git init -q --bare ../mirror.git; git config url."host:$(dirname "$PWD")/mirror.git".insteadOf "host:$(dirname "$PWD")/far.git"; echo n>f; git commit -qam n; $G push -q origin main; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git --git-dir=../mirror.git for-each-ref
 
-=== check push-nothing state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.default nothing; echo n>f; git commit -qam n; $G push -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check push-nothing
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.default nothing; echo n>f; git commit -qam n; $G push -q; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check push-matching state
+=== check push-matching
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.default matching; echo n>f; git commit -qam n
 $G push -q
 
-=== check push-noupstream state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git switch -qc new; echo n>f; git commit -qam n; $G push -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check push-noupstream
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git switch -qc new; echo n>f; git commit -qam n; $G push -q; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check push-noupstream-o state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git switch -qc new; echo n>f; git commit -qam n; $G push -q origin; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check push-noupstream-o
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git switch -qc new; echo n>f; git commit -qam n; $G push -q origin; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check push-current state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.default current; git switch -qc new; echo n>f; git commit -qam n; $G push -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check push-current
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.default current; git switch -qc new; echo n>f; git commit -qam n; $G push -q; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check push-head state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git switch -qc new; echo n>f; git commit -qam n; $G push -q origin HEAD; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check push-head
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git switch -qc new; echo n>f; git commit -qam n; $G push -q origin HEAD; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check push-u state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git switch -qc new; echo n>f; git commit -qam n; $G push -u origin new >/dev/null 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check push-u
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git switch -qc new; echo n>f; git commit -qam n; $G push -u origin new >/dev/null 2>&1; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check push-mirrorcfg state
+=== check push-mirrorcfg
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config remote.origin.mirror true; git branch extra
 $G push -q
 
-=== check push-remotepush state
+=== check push-remotepush
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config remote.origin.push refs/heads/main:refs/heads/review; echo n>f; git commit -qam n
 $G push -q origin
 
-=== check push-detached state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git switch -q --detach; echo n>f; git commit -qam n; $G push -q origin HEAD:side; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check push-detached
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git switch -q --detach; echo n>f; git commit -qam n; $G push -q origin HEAD:side; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check push-dry state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo n>f; git commit -qam n; $G push -q -n origin main; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git branch -rv
+=== check push-dry
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; echo n>f; git commit -qam n; $G push -q -n origin main; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git branch -rv; $G push --porcelain -n origin main
 
-=== check push-reject-one state
+=== check push-reject-one
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git clone -q "host:$(dirname "$PWD")/far.git" ../other; (cd ../other; echo theirs>f; git commit -qam theirs; git push -q origin main; git switch -q topic; echo tt>f; git commit -qam tt; git push -q origin topic); echo mine>f; git commit -qam mine; git switch -q topic; echo tm>f; git commit -qam tm; git switch -q main; git branch third
 $G push -q origin main third
 
-=== check name-of-remote-tag state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git tag v; git push -q origin v; echo n>f; git commit -qam n; $G push -q origin +main:v; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check name-of-remote-tag
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git tag v; git push -q origin v; echo n>f; git commit -qam n; $G push -q origin +main:v; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
 === refuse ambiguous-source
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git branch dup; git tag dup
@@ -158,16 +158,16 @@ seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirna
 --- then
 $G push -q origin main topic:main
 
-=== check push-upstream-mode state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.default upstream; echo n>f; git commit -qam n; $G push -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check push-upstream-mode
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.default upstream; echo n>f; git commit -qam n; $G push -q; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check push-auto-setup state 
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.autoSetupRemote true; git switch -qc new; echo n>f; git commit -qam n; $G push -q >/dev/null 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git config branch.new.merge
+=== check push-auto-setup
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.autoSetupRemote true; git switch -qc new; echo n>f; git commit -qam n; $G push -q >/dev/null 2>&1; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; git config branch.new.merge
 
-=== check push-follow-tags state
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.followTags true; echo n>f; git commit -qam n; git tag -a -m t follow; git tag light; $G push -q origin main >/dev/null 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
+=== check push-follow-tags
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.followTags true; echo n>f; git commit -qam n; git tag -a -m t follow; git tag light; $G push -q origin main >/dev/null 2>&1; echo rc=$?; git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"
 
-=== check push-into-linked-worktree-hook state
+=== check push-into-linked-worktree-hook
 seed; git config receive.denyCurrentBranch updateInstead; git worktree add -q -b feat ../linked 2>/dev/null; hook push-to-checkout 'git read-tree -u -m HEAD "$1"'
 git clone -q . ../client; cd ../client; for b in feat main; do git switch -q $b; echo $b > only-$b; echo $b >> f; git add .; git commit -qm $b; git push -q --receive-pack="$G receive-pack" origin $b; echo $?; done
 cd ../linked; git status --porcelain; ls; cd - >/dev/null; git -C "$(git config remote.origin.url)" status --porcelain
@@ -207,7 +207,7 @@ seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirna
 --- then
 $G push -q origin main
 
-=== check push-annotated-backwards state
+=== check push-annotated-backwards
 seed; git init -q -b main ../src; (cd ../src; echo 1 > g; git add g; git commit -qm one; git branch c1; git tag -am t1 t1; echo 2 > g; git commit -qam two; git branch c2; git tag -am t2 t2; git tag -am tt2 tt2 t2 2>/dev/null; git switch -qc cs c1; echo s > g; git commit -qam side; git tag -am ts ts; git tag -am tb tb HEAD:g; git tag tl HEAD:g; git tag -am te te HEAD^{tree}); git fetch -q ../src 'refs/heads/*:refs/had/*' 'refs/tags/*:refs/had/*'; git init -q --bare ../dst; git push -q ../dst 'refs/had/*:refs/had/*'; git remote add d ../dst; for to in refs/foo/x refs/notes/x; do for a in c1 c2 t1 t2 tt2 ts tb te; do for b in c1 c2 t1 t2 tt2 ts tb te; do git -C ../dst update-ref $to refs/had/$a; echo "$to $a $b"; $G push -q ../dst refs/had/$b:$to >/dev/null 2>&1 && echo went; git -C ../dst rev-parse $to; done; done; done
 
 === check remote-show-annotated

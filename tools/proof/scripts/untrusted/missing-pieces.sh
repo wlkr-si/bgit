@@ -19,6 +19,8 @@ for c in git "$BGIT"; do
         rc=0; (cd "$T/$n" && limited 60 "$c" gc) > "$T/out" 2>&1 || rc=$?; echo "        then $n gc: exit $rc $(tail -1 "$T/out")"
     else ok "$n fetch refused (exit $rc): $(tail -1 "$T/out")"; fi
     rc=0; limited 60 "$c" clone -q h:x "$T/$n-clone" > "$T/out" 2>&1 || rc=$?
+    [ -s "$T/out" ] || fail "$n clone said nothing"
+    (unset FAKE_LEAVE_OUT; limited 60 "$c" clone -q h:x "$T/$n-sound") && [ "$(git -C "$T/$n-sound" rev-parse HEAD)" = "$want" ] || fail "$n: a clone from a sound server"
     [ $rc = 0 ] && fail "$n clone took a history with a piece missing" || ok "$n clone refused (exit $rc): $(tail -1 "$T/out")"
 done
 done_

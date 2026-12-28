@@ -6,7 +6,7 @@ git(r, "repack", "-adq")
 o = W + "/other"; subprocess.run(["cp", "-a", r, o], check=True)
 for i in range(40): commit(o, "news%d" % i)
 with open(W + "/ssh", "w") as f: f.write('#!/bin/sh\nfor a; do l=$a; done\nunset LD_PRELOAD\nexec sh -c "$l"\n')
-os.chmod(W + "/ssh", 0o755); ENV["GIT_SSH_COMMAND"] = W + "/ssh"; ENV["GIT_SSH_VARIANT"] = "simple" if False else "ssh"
+os.chmod(W + "/ssh", 0o755); ENV["GIT_SSH_COMMAND"] = W + "/ssh"; ENV["GIT_SSH_VARIANT"] = "ssh"
 git(r, "remote", "add", "origin", "ssh://nowhere" + o); git(r, "fetch", "-q", "origin"); git(r, "branch", "-q", "-u", "origin/main")
 for i in range(40): commit(o, "later%d" % i)
 os.mkdir(r + "/many")
@@ -32,7 +32,7 @@ for op, args in OPS.items():
         log = W + "/steps-w"
         if os.path.exists(log): os.unlink(log)
         run(c, prog, *args, env=fault(0, log=log, prog=tool, arg=args[0]), ok=False)
-        if not os.path.exists(log) or not open(log).read(): print(op, tool, "makes no steps of its own"); continue
+        if not os.path.exists(log) or not open(log).read(): print("FAIL" if tool == "bgit" else "    ", op, tool, "makes no steps of its own"); continue
         n = max([int(l.split()[0]) for l in open(log)] or [0]); names = {l.split()[0]: l for l in open(log)}
         if tool == "bgit": print("   the end of", op, "|", " ; ".join(l.strip().replace(W + "/count", "")[:110] for l in open(log).read().splitlines()[-26:]))
         for name, cmd in CMDS.items():
@@ -48,6 +48,7 @@ for op, args in OPS.items():
             with ThreadPoolExecutor(8) as ex: got = list(ex.map(one, sorted(set(range(1, n + 1, max(1, n // 40))) | set(range(max(1, n - 60), n + 1)))))
             broken = [(k, rc, said[:2]) for k, rc, b, said in got if b]
             silent = [x for x in broken if x[1] == 0]
+            if tool == "bgit" and silent and name != "prune-now": print("FAIL", op, "with", name, "said it worked and the repository is broken after", len(silent), "steps")
             if os.environ.get("ALL"): print("      steps broken:", [x[0] for x in broken], "refused:", [(k, rc) for k, rc, b, s in got if rc])
             print("%-16s %-4s with %-12s %3d steps: broken after %d, and it had said it worked in %d %s" % (op, tool, name, len(got), len(broken), len(silent), "" if not broken else "at " + names[str(broken[0][0])].strip().replace(W, "")[-70:] + " " + str(broken[0])[:170]), flush=True)
 done()

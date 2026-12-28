@@ -16,7 +16,6 @@ judge() {
 }
 two() { label="$*"; "$g" "$@" > "$t/g" 2> "$t/ge"; x=$?; "$b" "$@" > "$t/b" 2> "$t/be"; y=$?; judge; }
 term() { local c=$1; shift; label="[terminal $c wide] $*"; python3 "$here/term.py" $c "$g" "$@" > "$t/g"; x=$?; python3 "$here/term.py" $c "$b" "$@" > "$t/b"; y=$?; : > "$t/be"; judge; }
-code() { local p; for p in "$g" "$b"; do PAGER='head -50' GIT_PAGER='head -50' python3 "$here/term.py" 80 "$p" "$@" > /dev/null; x=$?; echo "    $(basename "$p") $*: exit $x"; done; }
 at() { export GIT_AUTHOR_DATE="$1" GIT_COMMITTER_DATE="$1"; }
 new() { mkdir -p "$t/$1"; cd "$t/$1"; "$g" init -q -b main .; }
 save() { "$g" add -A; "$g" commit -q --allow-empty -m "$1"; }
@@ -44,3 +43,4 @@ echo "# the public repositories"
 [ -d "$real/libgit2" ] && cd "$real/libgit2" && two diff --stat HEAD~200 HEAD
 if [ -d "$real/boost" ]; then cd "$real/boost"; for p in "$g" "$b"; do s=$(date +%s%N); timeout 200 "$p" log --stat --oneline -1000 | sha1sum | cut -c1-12 | tr '\n' ' '; echo "$(basename "$p") boost log --stat -1000: $((($(date +%s%N) - s) / 1000000)) ms"; done; fi
 echo "$same same, $refused refused, $wrong differ"
+[ -d "$real" ] || [ $refused -le 8 ] || echo "FAIL $refused refused where 8 are known"

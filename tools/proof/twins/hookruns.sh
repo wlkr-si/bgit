@@ -6,52 +6,52 @@ hook() { mkdir -p .git/hooks; printf '#!/bin/sh\n%s\n' "$2" > .git/hooks/$1; chm
 export -f seed hook
 export dump='echo "$(basename "$0") index=$GIT_INDEX_FILE args=$#"; pwd'
 
-=== check env-pre-commit state 
+=== check env-pre-commit
 seed; hook pre-commit "$dump"; echo n>f; git add f; $G commit -qm n 2>&1
 
-=== check env-a-pre-commit state 
+=== check env-a-pre-commit
 seed; hook pre-commit "$dump"; echo n>f; $G commit -qam n 2>&1
 
-=== check env-worktree-pre-commit state 
+=== check env-worktree-pre-commit
 seed; git worktree add -qb t ../w; hook pre-commit "$dump"; cd ../w; echo n>f; git add f; $G commit -qm n 2>&1; cd ../in
 
-=== check env-prepare-commit-msg state 
+=== check env-prepare-commit-msg
 seed; hook prepare-commit-msg "$dump"; echo n>f; git add f; $G commit -qm n 2>&1
 
-=== check env-a-prepare-commit-msg state 
+=== check env-a-prepare-commit-msg
 seed; hook prepare-commit-msg "$dump"; echo n>f; $G commit -qam n 2>&1
 
-=== check env-worktree-prepare-commit-msg state 
+=== check env-worktree-prepare-commit-msg
 seed; git worktree add -qb t ../w; hook prepare-commit-msg "$dump"; cd ../w; echo n>f; git add f; $G commit -qm n 2>&1; cd ../in
 
-=== check env-commit-msg state 
+=== check env-commit-msg
 seed; hook commit-msg "$dump"; echo n>f; git add f; $G commit -qm n 2>&1
 
-=== check env-a-commit-msg state 
+=== check env-a-commit-msg
 seed; hook commit-msg "$dump"; echo n>f; $G commit -qam n 2>&1
 
-=== check env-worktree-commit-msg state 
+=== check env-worktree-commit-msg
 seed; git worktree add -qb t ../w; hook commit-msg "$dump"; cd ../w; echo n>f; git add f; $G commit -qm n 2>&1; cd ../in
 
-=== check env-post-commit state 
+=== check env-post-commit
 seed; hook post-commit "$dump"; echo n>f; git add f; $G commit -qm n 2>&1
 
-=== check env-a-post-commit state 
+=== check env-a-post-commit
 seed; hook post-commit "$dump"; echo n>f; $G commit -qam n 2>&1
 
-=== check env-worktree-post-commit state 
+=== check env-worktree-post-commit
 seed; git worktree add -qb t ../w; hook post-commit "$dump"; cd ../w; echo n>f; git add f; $G commit -qm n 2>&1; cd ../in
 
-=== check hook-output-goes-to-stderr state 
+=== check hook-output-goes-to-stderr
 seed; hook pre-commit "echo from-hook"; hook post-commit "echo after"; echo n>f; git add f; $G commit -qm n
 
-=== check post-checkout state 
+=== check post-checkout
 seed; hook post-checkout "echo \$*"; $G switch -qc o
 
-=== check hook-adds-a-file state 
+=== check hook-adds-a-file
 seed; echo w>f; hook pre-commit "echo made>g; git add g"; $G commit -qam a; git ls-tree -r HEAD
 
-=== check hook-stages-after state 
+=== check hook-stages-after
 seed; echo s>f; git add f; hook prepare-commit-msg "echo p>g; git add g; echo later>g"; $G commit -qm first; git show :g; cat g
 
 === hold hook-commits-underneath
@@ -73,7 +73,7 @@ seed; git branch o; hook reference-transaction "exit 1"
 --- then
 $G switch o
 
-=== check reference-transaction-listing state 
+=== check reference-transaction-listing
 seed; hook reference-transaction "exit 1"; $G branch
 
 === refuse hooks-path-included
@@ -81,11 +81,11 @@ seed; mkdir h; printf "#!/bin/sh\nexit 1\n" > h/pre-commit; chmod +x h/pre-commi
 --- then
 echo "bgit: probe" >/dev/null; $G commit -qm n || { echo "bgit: the hook said no" >&2; false; }
 
-=== check post-commit-runs-bgit state 
+=== check post-commit-runs-bgit
 seed; export B; hook post-commit "\$B branch from-hook && echo made"; echo n>f; git add f; $G commit -qm n 2>&1
 
-=== check post-commit-adds state 
+=== check post-commit-adds
 seed; export B; hook post-commit "echo z>z; \$B add z && echo added"; echo n>f; git add f; $G commit -qm n 2>&1
 
-=== check post-rewrite-while-rebasing state 
-seed; echo 1>g; git add g; git commit -qm 1; echo 2>g; git commit -qam 2; hook post-rewrite "echo post-rewrite \$1; cat"; GIT_SEQUENCE_EDITOR="sed -i.bak 1s/^pick/edit/" git rebase -q -i main~2 >/dev/null 2>&1; echo x>x; git add x; $G commit -q --amend -m ed 2>&1; git rebase --continue >/dev/null 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check post-rewrite-while-rebasing
+seed; echo 1 >g; git add g; git commit -qm 1; echo 2 >g; git commit -qam 2; hook post-rewrite "echo post-rewrite \$1; cat"; GIT_SEQUENCE_EDITOR="sed -i.bak 1s/^pick/edit/" git rebase -q -i main~2 >/dev/null 2>&1; echo x>x; git add x; $G commit -q --amend -m ed 2>&1; git rebase --continue >/dev/null 2>&1; echo rc=$?

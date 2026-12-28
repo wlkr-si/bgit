@@ -41,7 +41,7 @@ for i in $(seq 1 7 300); do echo "more $i" >> m/f$i; done; $G add m; $G commit -
 cd m; echo q>q; $G add q; $G commit -m "from below"; cd ..; $G status
 
 === step glob
-echo 1>one.txt; echo 2>two.txt; echo 3>three.md; $G add "*.txt"; $G status -s
+echo 1 >one.txt; echo 2 >two.txt; echo 3 >three.md; $G add "*.txt"; $G status -s
 
 === step dry
 $G add -n .
@@ -80,7 +80,7 @@ git checkout -q -b side HEAD~3; echo side>a; $G commit -qam side; git checkout -
 git checkout -q --detach; echo v>>a; $G commit -am "detached one"; $G status | head -3; git checkout -q main
 
 === step spaces
-echo 1>"a b"; echo 2>"$(printf "t\tab")"; echo 3>ünï; $G add -A; $G status; $G commit -m "odd names"
+echo 1 >"a b"; echo 2 >"$(printf "t\tab")"; echo 3 >ünï; $G add -A; $G status; $G commit -m "odd names"
 
 === step root
 git checkout -q --orphan fresh; git rm -rqf .; $G status; echo n>n; $G add n; $G status; $G commit -m "new root"

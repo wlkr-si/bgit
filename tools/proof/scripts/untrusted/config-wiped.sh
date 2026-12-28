@@ -25,7 +25,8 @@ for how in track branch init push; do
         push)   git -C "$R" config remote.origin.url "ssh://h$R.git"; (cd "$R" && GIT_SSH_COMMAND="$T/ssh" limited 30 "$c" push -u origin topic) > "$T/out" 2>&1 || rc=$? ;;
         esac
         after=$(wc -c < "$R/.git/config")
-        if LC_ALL=C grep -aq 'helper = mine' "$R/.git/config"; then ok "$n $how kept the settings ($before -> $after bytes, exit $rc) $(head -1 "$T/out")"
+        if [ $rc = 0 ] && [ "$after" -le "$before" ] || [ $rc != 0 ] && [ ! -s "$T/out" ]; then fail "$n $how wrote nothing and said nothing (exit $rc)"
+        elif LC_ALL=C grep -aq 'helper = mine' "$R/.git/config"; then ok "$n $how kept the settings ($before -> $after bytes, exit $rc) $(head -1 "$T/out")"
         else fail "$n $how erased the settings ($before -> $after bytes, exit $rc); left: $(tr '\n\t' '  ' < "$R/.git/config" | cut -c1-120)"; fi
     done
 done

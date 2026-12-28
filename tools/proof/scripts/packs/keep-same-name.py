@@ -22,31 +22,36 @@ def git(*a,**k):
     return p.stdout
 bad=0
 for what in (['repack','-a','-d','-q'],['repack','-d','-l','-q','--cruft','--cruft-expiration=2.weeks.ago'],['repack','-A','-d','-q']):
-    shutil.rmtree(r,ignore_errors=True); os.makedirs(r); [os.path.exists(T+x) and os.remove(T+x) for x in ('/at','/go')]
-    git('init','-q','-b','main')
-    for i in range(30): open(f'{r}/f{i%7}','a').write(f'{i}\n'*20); git('add','-A'); git('commit','-qm',f'{i}')
-    packs=r+'/.git/objects/pack'
-    for turn in range(8):
-        had={f for f in os.listdir(packs) if f.endswith('.pack')} if os.path.isdir(packs) else set()
-        run([B,'gc','--all'])
-        if had=={f for f in os.listdir(packs) if f.endswith('.pack')}: break
-    ids=git('cat-file','--batch-all-objects','--batch-check=%(objectname)').split()
-    was=[f for f in os.listdir(packs) if f.endswith('.pack')]
-    g=subprocess.Popen([real,*what],cwd=r,env=dict(E,GIT_EXEC_PATH=T+'/exec'),stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
-    for _ in range(500):
-        if os.path.exists(T+'/at') or g.poll() is not None: break
-        time.sleep(.01)
-    if not os.path.exists(T+'/at'): sys.exit('git did not pause where expected')
-    p=subprocess.Popen([B,'gc','--all'],cwd=r,env=E,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
-    held=False
-    while p.poll() is None:
-        if any(f.endswith('.keep') for f in os.listdir(packs)): os.kill(p.pid,signal.SIGSTOP); held=True; break
-    open(T+'/go','w').close(); g.communicate()
-    if held: os.kill(p.pid,signal.SIGCONT)
-    err=p.communicate()[1]
-    out=run([real,'cat-file','--batch-check=%(objectname)'],input=''.join(h+'\n' for h in ids)).stdout.splitlines()
-    gone=sum(l.endswith('missing') for l in out); f=run([real,'fsck','--full']).returncode
-    bad+=gone>0 or f!=0
-    print('ok   ' if not gone and not f else 'LOST ', 'git', ' '.join(what), f'already under way while bgit gc --all wrote the same pack again (held at its .keep: {held}): git {g.returncode}, bgit {p.returncode} {err.strip()[:100]}, {gone} of {len(ids)} pieces gone, fsck {f}')
+    for attempt in range(20):
+        shutil.rmtree(r,ignore_errors=True); os.makedirs(r); [os.path.exists(T+x) and os.remove(T+x) for x in ('/at','/go')]
+        git('init','-q','-b','main')
+        for i in range(30): open(f'{r}/f{i%7}','a').write(f'{i}\n'*20); git('add','-A'); git('commit','-qm',f'{i}')
+        packs=r+'/.git/objects/pack'
+        for turn in range(8):
+            had={f for f in os.listdir(packs) if f.endswith('.pack')} if os.path.isdir(packs) else set()
+            run([B,'gc','--all'])
+            if had=={f for f in os.listdir(packs) if f.endswith('.pack')}: break
+        spare=git('rev-parse','HEAD:f0')
+        subprocess.run([real,'pack-objects','-q',packs+'/pack'],cwd=r,env=E,input=spare,text=True,stdout=subprocess.DEVNULL,check=True)
+        ids=git('cat-file','--batch-all-objects','--batch-check=%(objectname)').split()
+        was=[f for f in os.listdir(packs) if f.endswith('.pack')]
+        g=subprocess.Popen([real,*what],cwd=r,env=dict(E,GIT_EXEC_PATH=T+'/exec'),stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
+        for _ in range(500):
+            if os.path.exists(T+'/at') or g.poll() is not None: break
+            time.sleep(.01)
+        if not os.path.exists(T+'/at'): sys.exit('git did not pause where expected')
+        p=subprocess.Popen([B,'gc','--all'],cwd=r,env=E,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        held=False
+        while p.poll() is None:
+            if any(f.endswith('.keep') for f in os.listdir(packs)): os.kill(p.pid,signal.SIGSTOP); held=True; break
+        open(T+'/go','w').close(); g.communicate()
+        if held: os.kill(p.pid,signal.SIGCONT)
+        said,err=p.communicate(); tidy='Already tidy' in said
+        out=run([real,'cat-file','--batch-check=%(objectname)'],input=''.join(h+'\n' for h in ids)).stdout.splitlines()
+        gone=sum(l.endswith('missing') for l in out); f=run([real,'fsck','--full']).returncode
+        bad+=gone>0 or f!=0 or p.returncode not in (0, 1)
+        print('ok   ' if not gone and not f else 'FAIL ', 'git', ' '.join(what), f'already under way while bgit gc --all wrote the same pack again (held at its .keep: {held}): git {g.returncode}, bgit {p.returncode} {err.strip()[:100]}, {gone} of {len(ids)} pieces gone, fsck {f}')
+        if held or tidy or bad: break
+    if not held and not tidy: bad+=1; print('FAIL bgit gc was never caught holding its .keep, and never said that nothing was left to pack')
 shutil.rmtree(T)
 sys.exit(1 if bad else 0)

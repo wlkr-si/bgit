@@ -40,13 +40,13 @@ seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x
 --- then
  "$G" restore /etc
 
-=== check status-glob state 
+=== check status-glob
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; "$G" status --porcelain -- "*.c"; rc
 
-=== check status-dir-slash state 
+=== check status-dir-slash
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; "$G" status --porcelain -- d/; rc
 
-=== check status-from-sub state 
+=== check status-from-sub
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; cd d; "$G" status --porcelain -- ..; "$G" status --porcelain -- .; "$G" status --short -- "*.c"; "$G" status; cd ..
 
 === refuse status-file-slash
@@ -54,55 +54,55 @@ seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x
 --- then
  "$G" status --porcelain -- f/
 
-=== check add-glob state 
+=== check add-glob
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; "$G" add "*.c" >/dev/null 2>&1; rc
 
-=== check add-glob-sub state 
+=== check add-glob-sub
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; cd d; "$G" add "*.c" >/dev/null 2>&1; rc; cd ..
 
-=== check add-question state 
+=== check add-question
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; "$G" add "d/?.c" >/dev/null 2>&1; rc
 
-=== check add-class state 
+=== check add-class
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; "$G" add "d/[ae]*" >/dev/null 2>&1; rc
 
-=== check add-none state 
+=== check add-none
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; "$G" add d "no*match" >/dev/null 2>&1; rc
 
-=== check add-up state 
+=== check add-up
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; cd d/e; "$G" add .. >/dev/null 2>&1; rc; cd ../..
 
-=== check add-dot-sub state 
+=== check add-dot-sub
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; cd d; "$G" add . >/dev/null 2>&1; rc; cd ..
 
-=== check add-all-sub state 
+=== check add-all-sub
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; cd d; "$G" add -A >/dev/null 2>&1; rc; cd ..
 
-=== check add-update-sub state 
+=== check add-update-sub
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; cd d; "$G" add -u >/dev/null 2>&1; rc; cd ..
 
-=== check restore-glob state 
+=== check restore-glob
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; "$G" restore "*.c" >/dev/null 2>&1; rc
 
-=== check restore-glob-sub state 
+=== check restore-glob-sub
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; cd d; "$G" restore "*.c" >/dev/null 2>&1; rc; cd ..
 
-=== check restore-dot-sub state 
+=== check restore-dot-sub
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; cd d; "$G" restore . >/dev/null 2>&1; rc; cd ..
 
-=== check restore-up state 
+=== check restore-up
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; cd d/e; "$G" restore ../.. >/dev/null 2>&1; rc; cd ../..
 
-=== check restore-star state 
+=== check restore-star
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; cd d; "$G" restore "*" >/dev/null 2>&1; rc; cd ..
 
-=== check literal-glob-name state 
+=== check literal-glob-name
 seed; echo 1 > "a[1]"; echo 2 > a1; git add .; git commit -qm b; echo e >> "a[1]"; echo e >> a1; "$G" restore "a[1]" >/dev/null 2>&1; rc
 
-=== check backslash-glob state 
+=== check backslash-glob
 seed; echo 1 > "a*b"; echo 2 > axb; git add .; git commit -qm b; echo e >> "a*b"; echo e >> axb; "$G" restore "a\*b" >/dev/null 2>&1; rc
 
-=== check backslash-glob-add state 
+=== check backslash-glob-add
 seed; echo 1 > "a*b"; echo 2 > axb; "$G" add "a\*b" >/dev/null 2>&1; rc
 
 === refuse status-outside
@@ -120,10 +120,10 @@ seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x
 --- then
  "$G" status --porcelain -- "*.c"
 
-=== check status-untracked-dir state 
+=== check status-untracked-dir
 seed; mkdir -p d/e; echo 1 > d/a.c; echo 2 > d/e/b.c; echo 3 > d/h.h; echo 4 > x.c; git add .; git commit -qm b; for f in f d/a.c d/e/b.c d/h.h x.c; do echo edit >> $f; done; echo n > d/new.c; echo n > new.c; mkdir un; echo 1 > un/y.c; "$G" status --porcelain -- un; rc; "$G" status --porcelain -- d
 
-=== check status-literal-glob state 
+=== check status-literal-glob
 seed; echo 1 > "a[1]"; echo 2 > a1; git add .; git commit -qm b; echo e >> "a[1]"; echo e >> a1; "$G" status --porcelain -- "a[1]"; rc
 
 === refuse status-rename-half
