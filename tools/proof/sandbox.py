@@ -124,6 +124,12 @@ class Sandbox:
         atexit.register(self.close)
         threading.Thread(target=self.watch, daemon=True).start()
 
+    def beside(self):
+        self.groups = {}
+        self.lock = threading.Lock()
+        self.numbers = (f'{os.getpid()}-{n}' for n in itertools.count())
+        threading.Thread(target=self.watch, daemon=True).start()
+
     def configure(self, settings):
         for k in [k for k in self.env if k.startswith('GIT_CONFIG_KEY_') or k.startswith('GIT_CONFIG_VALUE_')]:
             del self.env[k]

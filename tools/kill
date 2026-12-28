@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import argparse
+import concurrent.futures
 import hashlib
+import multiprocessing
 import os
 import random
 import re
@@ -14,6 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pro
 import sandbox
 
 PARTS = ('commit', 'switch', 'gc', 'arrange', 'server', 'sync')
+BESIDE = ('commit', 'switch', 'gc', 'arrange')
 ORDINARY = re.compile(r'(index|config|description|packed-refs|shallow|[A-Z_]+|(info|hooks|logs|refs)/.*|worktrees/[^/]+/(index|gitdir|commondir|locked|config\.worktree|[A-Z_]+|(logs|refs)/.*)|objects/([0-9a-f]{2}/[0-9a-f]{38}|info/.*|pack/pack-[0-9a-f]{40}\.(pack|idx|rev|bitmap|mtimes)))$')
 HELD = re.compile(r'(.*\.lock|gc\.pid|packed-refs\.new|logs/refs/\.tmp-renamed-log|objects/pack/pack-[0-9a-f]{40}\.keep)$')
 DRAFTS = re.compile(r'(objects/([0-9a-f]{2}|pack|info)/tmp_\w+|objects/pack/\.tmp-.*|objects/pack/tmp_.*|objects/tmp_objdir-incoming-\w{6}(/.*)?|info/\w+_\w{6}|objects/info/\w+_\w{6})$')
@@ -179,16 +182,14 @@ class Kills:
             self.git(repo, 'commit', '-qm', f'c{i}', '--allow-empty')
         return repo
 
-    def each(self, part):
-        said = []
-        for program, rounds in ((self.box.bgit, self.rounds), ('git', max(self.rounds // 3, 5))):
-            before, self.left[program] = self.killed, 0
-            what = part(program, rounds, 'git' if program == 'git' else 'bgit')
-            said.append(f'{"git" if program == "git" else "bgit"} {what}, {self.killed - before} killed, {self.left[program]} locks left and taken away by hand')
-        return '\n'.join(said)
+    def each(self, part, name):
+        program, rounds = ('git', max(self.rounds // 3, 5)) if name == 'git' else (self.box.bgit, self.rounds)
+        self.left[program] = 0
+        what = part(program, rounds, name)
+        return f'{name} {what}, {self.killed} killed, {self.left[program]} locks left and taken away by hand'
 
-    def commit(self):
-        return self.each(self.commits)
+    def commit(self, name):
+        return self.each(self.commits, name)
 
     def commits(self, program, rounds, name):
         repo = self.repository(f'commit-{name}')
@@ -258,8 +259,8 @@ echo 'my own edit' >> mine; echo more >> staged; git add staged; echo untracked 
                         found[os.path.relpath(path, repo)] = (bool(os.stat(path).st_mode & 0o111), f.read())
         return found
 
-    def switch(self):
-        return self.each(self.switches)
+    def switch(self, name):
+        return self.each(self.switches, name)
 
     def switches(self, program, rounds, name):
         repo = self.two_branches(name)
@@ -299,8 +300,8 @@ echo 'my own edit' >> mine; echo more >> staged; git add staged; echo untracked 
             raise Lost(f'{name} switch moved a branch in {repo}')
         return f'switch: {rounds} rounds, {finished} finished at once or by running it again, edits kept'
 
-    def gc(self):
-        return self.each(self.tidies)
+    def gc(self, name):
+        return self.each(self.tidies, name)
 
     def tidies(self, program, rounds, name):
         repo = self.repository(f'gc-{name}', 3)
@@ -323,8 +324,8 @@ echo 'my own edit' >> mine; echo more >> staged; git add staged; echo untracked 
         self.fsck(repo)
         return f'gc: {rounds} rounds, 0 of {len(everything)} pieces lost'
 
-    def arrange(self):
-        return self.each(self.arranges)
+    def arrange(self, name):
+        return self.each(self.arranges, name)
 
     def arranged(self, repo):
         steps = """set -e
@@ -542,6 +543,24 @@ for i in $(seq 1 60); do echo "junk $i" > loose$i; done; mkdir heap; for i in $(
         return f'save and receive: {self.rounds} rounds, {self.killed - before_kills} killed, {len(confirmed)} confirmed versions, 0 lost'
 
 
+def begin(box):
+    global shared
+    shared = box
+    box.beside()
+
+
+def follow(line, rounds, seed, tidying):
+    said = []
+    for part, name in line:
+        one = Kills(shared, rounds, f'{seed} {part} {name}', tidying)
+        try:
+            said.append((part, getattr(one, part)(*([name] if name else [])), False, one.killed, one.again))
+        except Lost as e:
+            said.append((part, str(e), True, one.killed, one.again))
+            break
+    return said
+
+
 def main():
     ap = argparse.ArgumentParser(
         prog='tools/kill',
@@ -550,6 +569,7 @@ def main():
     )
     ap.add_argument('parts', nargs='*', metavar='part', help='what to kill (default: all six)')
     ap.add_argument('--rounds', type=int, default=50, help='rounds of each part (default 50)')
+    ap.add_argument('--jobs', '-j', type=int, default=min(9, os.cpu_count() or 1), help='parts run side by side, bgit and git apart (default: up to 9)')
     ap.add_argument('--seed', type=int, help='repeat the files and choices of a run; the moment of each kill still varies')
     ap.add_argument('--git-tidying', action='store_true', help='let git commit start git gc in the background, as it does by default, so that two tidyings can meet')
     ap.add_argument('--bgit', help='the program to check (default: $BGIT, or build/bgit)')
@@ -564,24 +584,34 @@ def main():
     box = sandbox.Sandbox('kill', a.bgit, a.memory, a.keep)
     if a.git_tidying:
         box.configure({'gc.auto': '1', 'gc.autoPackLimit': '2', 'gc.autoDetach': 'true', 'maintenance.auto': 'true', 'maintenance.strategy': 'gc'})
-    kills = Kills(box, a.rounds, seed, a.git_tidying)
     version = box.git_version()
     print(f'{version}, seed {seed}, in {box.root}', flush=True)
     os.chdir(box.root)
-    part = ''
-    try:
-        for part in a.parts or PARTS:
-            print(getattr(kills, part)(), flush=True)
-    except Lost as e:
-        box.keep = True
-        print(e)
-        print(f'NOT PROVEN: {part} failed after {kills.killed} kills. Repeat with: tools/kill {part} --rounds {a.rounds} --seed {seed}{" --git-tidying" if a.git_tidying else ""}')
-        return 1
-    if not kills.killed:
+    parts = list(dict.fromkeys(a.parts or PARTS))
+    lines = [[(part, name)] for part in parts if part in BESIDE for name in ('bgit', 'git')]
+    lines += [[(part, '') for part in parts if part not in BESIDE]]
+    killed = again = 0
+    fork = multiprocessing.get_context('fork')
+    with concurrent.futures.ProcessPoolExecutor(max(a.jobs, 1), fork, begin, (box,)) as pool:
+        try:
+            waiting = [pool.submit(follow, line, a.rounds, seed, a.git_tidying) for line in lines if line]
+            for future in waiting:
+                for part, text, lost, k, n in future.result():
+                    killed, again = killed + k, again + n
+                    print(text, flush=True)
+                    if lost:
+                        box.keep = True
+                        print(f'NOT PROVEN: {part} failed after {k} kills. Repeat with: tools/kill {part} --rounds {a.rounds} --seed {seed}{" --git-tidying" if a.git_tidying else ""}', flush=True)
+                        return 1
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+            for p in multiprocessing.active_children():
+                p.terminate()
+    if not killed:
         print('NOT PROVEN: every command finished before it could be killed; try more rounds')
         return 1
-    seen = f' {kills.again} pieces were missed once while git was tidying and were there on a second look.' if kills.again else ''
-    print(f'PROVEN: in {kills.killed} kills of {", ".join(a.parts or PARTS)} on made-up repositories, git found nothing confirmed missing, and bgit left nothing that a killed git does not leave.{seen} It does not try a power cut.')
+    seen = f' {again} pieces were missed once while git was tidying and were there on a second look.' if again else ''
+    print(f'PROVEN: in {killed} kills of {", ".join(parts)} on made-up repositories, git found nothing confirmed missing, and bgit left nothing that a killed git does not leave.{seen} It does not try a power cut.')
     return 0
 
 
