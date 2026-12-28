@@ -3,7 +3,7 @@ namespace bgit.cli.keys
 pub struct Key {
     pub user: str
     pub pass: str
-    pub found: bool
+    pub url: str
     pub filed: bool = false
 }
 
@@ -17,17 +17,17 @@ priv fn shop(settings: str, url: str) -> Shop {
     let cut = url.find("://") ?? 0
     let end = url.find_from("/", cut + 3) ?? url.len()
     let path: str = if end < url.len() && set(settings, url, "usehttppath") is .Some(v) && bgit.config.truth(v) == .Some(true) { url[end + 1..url.len()].clone() } else { "" }
-    Shop { protocol: url[0..cut].clone(), host: bgit.cli.pipe.host_of(url), path }
+    Shop { protocol: url[0..cut].clone(), host: bgit.cli.belong.site(url).host, path }
 }
 
 priv fn set(settings: str, url: str, key: str) -> Option<str> {
-    let all = bgit.cli.pipe.matching(settings, "credential", url, key)
+    let all = bgit.cli.belong.contexts(settings, url, key)
     if all.len() == 0 { .None } else { .Some(all[all.len() - 1].clone()) }
 }
 
 priv fn helpers(settings: str, url: str) -> Vec<str> {
     let out: Vec<str> = []
-    for one in bgit.cli.pipe.matching(settings, "credential", url, "helper") { if one.is_empty() { out.clear() } else { out.push(one.clone()) } }
+    for one in bgit.cli.belong.contexts(settings, url, "helper") { if one.is_empty() { out.clear() } else { out.push(one.clone()) } }
     out
 }
 
@@ -89,49 +89,62 @@ priv fn escaped(text: str) -> str {
     out
 }
 
-pub fn kept(url: str) -> Option<Key> needs { std.sys.Fs, std.sys.Env } {
-    let text = bgit.disk.maybe("${std.sys.home_dir() ?? ""}/.netrc") ?? return .None
-    let host = shop("", url).host
-    if host.contains(":") { host = host[0..host.find(":") ?? 0].clone() }
-    let words: Vec<str> = []
+priv fn tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
     for line in text.lines() {
-        if line.trim().starts_with("#") { continue }
-        for w in line.replace("\t", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
-    }
-    let ours = false
-    let k = Key { user: "", pass: "", found: false }
-    let i: u64 = 0
-    while i < words.len() {
-        let next = words.get_cloned(i + 1) ?? ""
-        match words[i] {
-            "machine" => {
-                if ours { break }
-                ours = next == host
+        let d: [u8] = line
+        let i: u64 = 0
+        let first = true
+        while true {
+            while i < d.len() && bgit.blank(d[i]) { i += 1 }
+            if i == d.len() || (first && d[i] == '#') { break }
+            first = false
+            let word: Vec<u8> = []
+            if d[i] == '"' {
                 i += 1
-            },
-            "default" => {
-                if ours { break }
-                ours = true
-            },
-            "login" => {
-                if ours { k.user = next }
+                while i < d.len() && d[i] != '"' {
+                    if d[i] == '\\' && i + 1 < d.len() {
+                        i += 1
+                        word.push(if d[i] == 'n' { '\n' } else if d[i] == 'r' { '\r' } else if d[i] == 't' { '\t' } else { d[i] })
+                    } else { word.push(d[i]) }
+                    i += 1
+                }
+                i = std.num.min(i + 1, d.len())
+            } else { while i < d.len() && !bgit.blank(d[i]) {
+                word.push(d[i])
                 i += 1
-            },
-            "password" => {
-                if ours { k.pass = next }
-                i += 1
-            },
-            _ => {},
+            } }
+            out.push(std.text.from_utf8_lossy(word))
         }
-        i += 1
     }
-    if ours && !k.user.is_empty() { .Some(Key { filed: true, ..k }) } else { .None }
+    out
+}
+
+pub fn kept(url: str, user: str) -> Option<Key> needs { std.sys.Fs, std.sys.Env } {
+    let text = bgit.disk.maybe("${std.sys.home_dir() ?? ""}/.netrc") ?? return .None
+    let at = bgit.cli.belong.placed(url) ?? return .None
+    let words = tokens(text)
+    let ours = false
+    let k = Key { user: "", pass: "", url: url.clone(), filed: true }
+    let i: u64 = 0
+    while i <= words.len() {
+        let word = words.get_cloned(i) ?? "default"
+        let next = words.get_cloned(i + 1) ?? ""
+        if word == "machine" || word == "default" {
+            if ours && !k.user.is_empty() && (user.is_empty() || k.user == user) { return .Some(k) }
+            ours = word == "default" || std.text.lower(next) == at.host
+            k.user = ""
+            k.pass = ""
+        } else if word == "login" { k.user = next } else if word == "password" { k.pass = next }
+        i += if ["machine", "login", "password", "account", "macdef"].any({ one => one == word }) { 2u64 } else { 1 }
+    }
+    .None
 }
 
 pub fn get(settings: str, url: str, user: str) -> Option<Key> needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
     let s = shop(settings, url)
     let guard = guarded(settings, url)
-    let k = Key { user: if user.is_empty() { set(settings, url, "username") ?? "" } else { user.clone() }, pass: "", found: false }
+    let k = Key { user: if user.is_empty() { set(settings, url, "username") ?? "" } else { user.clone() }, pass: "", url: url.clone() }
     for helper in helpers(settings, url) {
         let told = helped(helper, "get", described(s, k, guard)?)?
         let stop = false
@@ -140,10 +153,7 @@ pub fn get(settings: str, url: str, user: str) -> Option<Key> needs { std.sys.Pr
             if line.starts_with("password=") { k.pass = until(line[9..line.len()].clone(), b"\0") }
             if line == "quit=1" || line == "quit=true" { stop = true }
         }
-        if !k.user.is_empty() && !k.pass.is_empty() {
-            k.found = true
-            return .Some(k)
-        }
+        if !k.user.is_empty() && !k.pass.is_empty() { return .Some(k) }
         if stop { fail bgit.Refusal { code: "fatal", message: "credential helper '$helper' told us to quit" } }
     }
     let asks = std.text.lower(set(settings, url, "interactive") ?? "true")
@@ -157,9 +167,9 @@ pub fn get(settings: str, url: str, user: str) -> Option<Key> needs { std.sys.Pr
     if k.user.is_empty() && k.pass.is_empty() { .None } else { .Some(k) }
 }
 
-pub fn settle(settings: str, url: str, k: Key, good: bool) needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
-    let all = helpers(settings, url)
-    if all.len() == 0 { return }
-    let said = described(shop(settings, url), k, guarded(settings, url))?
+pub fn settle(settings: str, k: Key, good: bool) needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
+    let all = helpers(settings, k.url)
+    if k.filed || all.len() == 0 { return }
+    let said = described(shop(settings, k.url), k, guarded(settings, k.url))?
     for helper in all { let _ = try helped(helper, if good { "store" } else { "erase" }, said) }
 }

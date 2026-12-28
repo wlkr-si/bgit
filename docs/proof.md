@@ -111,7 +111,9 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 - When the branch you are on cannot be moved because its lock is there, `pull` leaves the files as they were. Git has already changed them, or has moved the branch and left the files behind. `merge` leaves the files as they were too, where Git leaves a merge to be committed.
 - `stash drop` and `stash pop` stop when another program changed the list meanwhile. Git drops what has that number by then.
 - `rebase --autostash` that cannot print puts the edits back and stops. Git leaves them in `.git/rebase-merge/autostash`. When a merge or a rebase stops and the edits can go neither back into the folder nor into the list of stashes, the note that names them stays. Git removes it.
-- An address on the web with `?` or `#` right after the name of the server is refused, and so is one that a server sends bgit on to with a name in it.
+- An address on the web that can be read in more than one way is refused: `?` or `#` right after the server, `..` above the first folder, a server name with other letters than ASCII.
+- After a redirect to another server bgit sends only what belongs there. Git goes on to send that server the headers `Authorization` and `Cookie` from `http.extraHeader`, headers set for the first server alone, and what `.netrc` holds for it before it has asked. The proxy and the certificates are those set for the server bgit is talking to. A name and a password written into a redirect are ignored.
+- When a server on `https`, or behind a proxy, lets anyone list the branches and asks for a password only after that, bgit stops.
 - When a disk fills while files are being written, `pull` and `switch` name the files that were already written. The branch and the index stay as they were.
 - `upload-pack` does not speak for a repository with SHA-256 names or in the `reftable` format, and a name longer than a file path can be is not read.
 - Which commits a fetch names to the server can differ in number or order, so `warning: no common commits` can be missing with versions 0 and 1 of the protocol.
@@ -212,7 +214,7 @@ The tables for 0.2.3 and 0.3.0, with a commit-graph and on sixteen threads, are 
 
 Found on 2026-12-27 by reading the whole program once more, and repaired in 0.4.1.
 
-**A stored password could go to the wrong server.** An address made for the purpose could get bgit to hand a password from your credential helper, from `.netrc` or from another address to a server it was not meant for. It concerns you if you used `clone`, `fetch`, `pull` or `push` over `http` or `https` with an address from someone you do not trust, and submodules count. Update. If you did use such an address, change the passwords your helper holds.
+**A stored password could go to the wrong server.** An address made for the purpose, or a server that sends bgit on to another, could get bgit to hand over a password from your credential helper, from `.netrc` or from the address, or a header or a cookie from your settings. What `.netrc` holds for a server was also sent without being asked for. It concerns you if you used `clone`, `fetch`, `pull` or `push` over `http` or `https` with an address from someone you do not trust, and submodules count. Update. If you did use such an address, change the passwords and tokens that were set up on that machine.
 
 Work could be lost or a command went ahead where Git refuses:
 
