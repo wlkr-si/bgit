@@ -161,14 +161,13 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 - When a merge fails after an autostash was noted, Git can leave the note behind and bgit does not. The edits stay in the folder. `merge --abort` that cannot reset keeps the waiting autostash, where Git drops it.
 - After a merge that fails over staged changes Git brings back a file you had deleted, or takes away an empty folder. bgit leaves both as they were.
 - When an ignore or attributes list is there but cannot be read, commands that would store or write by it refuse. Git often warns and goes on. `log` and `show` go on and say nothing.
-- Where `/bin/sh` is dash, as on Debian and Ubuntu, Ctrl-C while an editor that ignores it is open makes `commit` stop and say that nothing was committed. Git goes on when the editor closes. In `vim` Ctrl-C works as it does with Git.
 - The list of untracked files and the table of offsets that Git can keep in the index only save time. bgit leaves them out when it writes the index, and Git makes them again.
 - `core.compression` and `core.fsync` change nothing: bgit compresses in one way and always waits for the disk.
 - Git warns about line endings also for a file written in the same second as the index. bgit does so only when the file is newer.
 - On a Mac, `restore` keeps the folder's spelling of a name, `Foo` for a saved `foo`. Git also changes the spelling.
 - Where a link stands in a submodule's place, `status` answers and Git stops.
 - With a failing disk or an unreadable `HEAD`, a command can say that nothing was changed after its work was done. Nothing was broken in 7,056 such runs, and none said it had worked when it had not.
-- `branch -m` keeps the branch at every step when it is killed. Git, killed at 7 to 10 of its 25 to 29 steps, leaves it without the branch under either name.
+- `branch -m` keeps the branch at every step when it is killed. Git, killed at 7 to 10 of its 25 to 29 steps, leaves it without the branch under either name. Where one name is a folder of the other, as with `a` and `a/b`, both can leave it without the branch.
 - `commit` does not start `git maintenance` in the background.
 - `mv -k` of a folder into something that is not a folder leaves it where it is. Git 2.56.1 loses the files and says all is well.
 - `remote rename` that fails because a branch is in the way changes nothing. Git leaves the settings renamed.
