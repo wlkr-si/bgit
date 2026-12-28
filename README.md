@@ -11,7 +11,7 @@ bgit stash                            # put changes aside
 bgit pull                             # fetch, then merge or rebase
 ```
 
-**It is young.** The version before this one, 0.3.0, could lose work: `restore` could overwrite a file in another folder, and some mistyped commands went ahead where Git refuses. It was withdrawn the day it came out, and much of bgit has been rebuilt since. [docs/proof.md](docs/proof.md) says what was wrong, what was checked this time and what nobody has tried. Keep a copy of anything you cannot replace.
+**It is young.** An earlier version, 0.3.0, could lose work: `restore` could overwrite a file in another folder, and some mistyped commands went ahead where Git refuses. It was withdrawn the day it came out, and much of bgit has been rebuilt since. [docs/proof.md](docs/proof.md) says what was wrong, what was checked this time and what nobody has tried. Keep a copy of anything you cannot replace.
 
 ## How it compares with Git
 

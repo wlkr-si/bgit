@@ -3,6 +3,7 @@
 This page is for deciding whether to trust bgit with your work: what was checked, how, what still differs from Git, what nobody has tried, and what was wrong before.
 
 - **0.3.0 and everything before it can lose work.** They were announced as safe, and they were not. If you have one, replace it. [What was wrong](#what-was-wrong-before) is at the end.
+- **0.4.0 can give a stored password to the wrong server,** and lose work in the rare cases [listed at the end](#what-was-wrong-in-040). Use 0.4.1.
 - 0.4.0 has had more and harder checks, and the last review found no way in which it loses work. The reviews before 0.3.0 said the same, so read this page before you believe it, and keep a copy of anything you cannot replace.
 - No outside person has reviewed bgit. The author and the reviewers were AI models. The reviewers of 0.4.0 came from other companies than the author, and none had made the repairs it checked.
 - Git's suite, the tools and the times are from Linux, taken on 2026-12-27 with the program of commit `0dda5eb`, unless a line says otherwise. The last review and what it tried were at `a3fad6b`, before its two findings were repaired and `diff` learned to answer while a conflict is open. Those changes went through the tools and the suite, and nobody has reviewed them.
@@ -107,7 +108,10 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 - When the other branch holds a file name too long for the disk, `switch -f` fails in both programs after some files are rewritten. Git ends on the other branch and bgit stays on yours.
 - `receive` and `recover` stop at an ignored file they would have to replace. `pull` and `restore` replace it, as Git does.
 - A `fetch` that would move a branch through a symbolic tracking name is refused, and a `push` that deletes a branch on the server does not delete one here through such a name. Git does both.
-- When the branch you are on cannot be moved because its lock is there, `pull` leaves the files as they were. Git has already changed them, or has moved the branch and left the files behind.
+- When the branch you are on cannot be moved because its lock is there, `pull` leaves the files as they were. Git has already changed them, or has moved the branch and left the files behind. `merge` leaves the files as they were too, where Git leaves a merge to be committed.
+- `stash drop` and `stash pop` stop when another program changed the list meanwhile. Git drops what has that number by then.
+- `rebase --autostash` that cannot print puts the edits back and stops. Git leaves them in `.git/rebase-merge/autostash`. When a merge or a rebase stops and the edits can go neither back into the folder nor into the list of stashes, the note that names them stays. Git removes it.
+- An address on the web with `?` or `#` right after the name of the server is refused, and so is one that a server sends bgit on to with a name in it.
 - When a disk fills while files are being written, `pull` and `switch` name the files that were already written. The branch and the index stay as they were.
 - `upload-pack` does not speak for a repository with SHA-256 names or in the `reftable` format, and a name longer than a file path can be is not read.
 - Which commits a fetch names to the server can differ in number or order, so `warning: no common commits` can be missing with versions 0 and 1 of the protocol.
@@ -203,6 +207,26 @@ The merges above, with four jobs at once and both programs writing to memory: 26
 A small merge is slower because bgit waits until what it wrote is on the disk, and Git does not. Small commits can be slower for the same reason: with 0.3.0 `commit -a` of one file in the kernel took 143 ms against 115. Other commands that stop after a few results were up to 45 times slower than Git in 0.3.0. The worst of them is the second line here, twice as slow now. The rest have not been timed again.
 
 The tables for 0.2.3 and 0.3.0, with a commit-graph and on sixteen threads, are in [this page as it was](https://github.com/wlkr-si/bgit/blob/9f380f1/docs/proof.md#speed).
+
+## What was wrong in 0.4.0
+
+Found on 2026-12-27 by reading the whole program once more, and repaired in 0.4.1.
+
+**A stored password could go to the wrong server.** An address made for the purpose could get bgit to hand a password from your credential helper, from `.netrc` or from another address to a server it was not meant for. It concerns you if you used `clone`, `fetch`, `pull` or `push` over `http` or `https` with an address from someone you do not trust, and submodules count. Update. If you did use such an address, change the passwords your helper holds.
+
+Work could be lost or a command went ahead where Git refuses:
+
+1. **`reset --hard typo-g1234567`** and every other command that reads a name took any word before `-g` and an id for that commit.
+2. **`fetch`** without force could move a name outside `refs/tags` backwards when an annotated tag was involved.
+3. **`merge`** with the branch locked by another program left the merged files behind without a sign of the merge, so the next commit forgot it.
+4. **`stash drop` and `stash pop`** could lose a stash another program stored at the same moment.
+5. **`rebase --autostash`** whose output was closed or could not be written lost its note of the edits. They were still in the repository, without a name.
+6. **`notes edit`** lost the typed text when the notes were locked.
+7. **`worktree add -B`** that refused had already moved the branch.
+8. **A push** into a branch that was being rebased or bisected went through.
+9. **`rm`** of a submodule with `..` in its name moved its repository out of the project.
+10. **`tag -v`** accepted an ssh signature it had to reject when `gpg.minTrustLevel` was not written in small letters.
+11. **`config --file=`** without a name wrote into the settings of the repository, and `--global` with an empty `GIT_CONFIG_GLOBAL` into `~/.gitconfig`.
 
 ## What was wrong before
 
