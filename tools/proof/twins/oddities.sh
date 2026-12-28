@@ -425,3 +425,37 @@ git init -q -b main .
 cd ../c; echo MINE > n; c pull -q --ff-only; cat n; echo NEW > n; git add n
 --- then
 "$G" pull -q --ff-only
+
+=== check letters-cut-in-two
+unset GIT_EDITOR; git init -q -b main .; echo a > f; git add f; git commit -qm one; git branch 日本; echo b > f; git commit -qam two; git config rerere.enabled true
+for t in '日日日日日日日日日日日日日日\tf\0' '0123456789012345678901234567890123456789日\tf\0' 'zz23456789012345678901234567890123456789\tf\0' 'é\tf\0'; do printf "$t" > .git/MERGE_RR; $G rerere status 2>/dev/null && echo went || echo stopped; done; rm .git/MERGE_RR
+for t in '日日日日日日日日日日日日日日日日日日日日日' '-日日日日日日日日日日日日日日日日日日日日日' "$(git rev-parse HEAD)日" "$(git rev-parse HEAD)" 'é'; do printf "# v2 git bundle\n$t\n\nPACK" > ../b.bundle; $G fetch ../b.bundle 2>/dev/null; echo rc=$?; done
+for t in 'merge 日本 # x' 'fixup 日本' 'merge -日本' 'merge -C 日本 日本'; do GIT_SEQUENCE_EDITOR="printf 'pick HEAD\n%s\n' '$t' >" GIT_EDITOR=true $G rebase -i HEAD~1 >/dev/null 2>&1; echo rc=$?; $G rebase --abort 2>/dev/null; git reset -q --hard main; done
+git checkout -q --detach; python3 -c "open('.git/logs/HEAD','w').write('é'*45+' x\tcheckout: moving from a to b\n')"; $G status; $G branch
+
+=== check numbers-too-large
+git init -q -b main .; echo a > f; git add f; git commit -qm one; echo b > f; git commit -qam two
+mkdir -p .git/rr-cache/0123456789012345678901234567890123456789; echo x > .git/rr-cache/0123456789012345678901234567890123456789/preimage; $G -c gc.rerereResolved=99999999 -c gc.rerereUnresolved=99999999 rerere gc; echo rc=$?; rm -r .git/rr-cache
+for n in 18446744073709551615 99999999999999999999 2147483648 2147483647; do $G format-patch --stdout -n --start-number=$n HEAD~1 | grep Subject; echo rc=$?; done
+[ -f "$HOME/key-odd" ] || ssh-keygen -q -t ed25519 -N '' -C t -f "$HOME/key-odd"; echo "t@e $(cat "$HOME/key-odd.pub")" > "$HOME/odd-ok"; git config gpg.format ssh; git config user.signingkey "$HOME/key-odd.pub"; git config gpg.ssh.allowedSignersFile "$HOME/odd-ok"; git tag -s v1 -m v1; git update-ref refs/tags/far $(git cat-file tag v1 | sed 's/^tagger .*/tagger a <a@x> 99999999999 +0000/' | git hash-object -t tag -w --stdin); $G tag -v far 2>/dev/null; echo rc=$?
+
+=== check pull-of-a-tag-on-a-file
+git init -q -b main ../far; git -C ../far commit -q --allow-empty -m a; echo a > ../far/f; git -C ../far tag blobtag $(git -C ../far hash-object -w f); git clone -q ../far .; for a in '--no-rebase' '--rebase' '--ff-only'; do $G pull $a origin tag blobtag; echo rc=$?; $G pull $a origin refs/tags/blobtag 2>/dev/null; echo rc=$?; done; git status
+
+=== refuse date-with-a-letter-in-its-zone
+git init -q -b main .; git commit -q --allow-empty -m a; echo b > f; git add f
+--- then
+$G commit -m x --date='1700000000 +1é2'
+
+=== refuse date-before-all-dates
+git init -q -b main .; git commit -q --allow-empty -m a
+--- then
+$G log --since='20000 weeks ago'
+
+=== refuse grep-with-a-count-past-all-counts
+git init -q -b main .; seq 9 > f; git add f
+--- then
+$G grep -A 18446744073709551615 3
+
+=== hold snapshot-that-keeps-very-many
+git init -q -b main r; cd r; git commit -q --allow-empty -m a; mkdir ../home; git clone -q --bare . ../home/r.git; $G snapshot --root ../home --to ../copies --keep 100000 >/dev/null; git commit -q --amend --allow-empty -m other; git push -qf ../home/r.git main; $G snapshot --root ../home --to ../copies --keep 100000 > ../out 2>&1; cat ../out; grep -q 'no name does now' ../out

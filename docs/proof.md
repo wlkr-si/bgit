@@ -152,6 +152,7 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 - `add` of a named pipe says that nothing matches and ends with 128. Git says nothing and ends with 0. Neither stores it.
 - `COMMIT_EDITMSG`, the note Git keeps of the last message, can hold other text after `commit -s` with nothing but a sign-off, and the older message after a commit whose pieces could not be stored.
 - When the reflog of a branch cannot be written, `branch -m` says so after the branch has its new name, where Git keeps the old one, and `commit --amend` leaves its line out of the reflog of `HEAD` too.
+- `rerere gc` keeps everything when `gc.rerereResolved` and `gc.rerereUnresolved` reach back before 1970, about 20,800 days. Git removes everything then.
 - `gc` never removes anything, and packs what nothing points to as well. It makes no cruft pack, leaves empty folders and writes no dates of the second kind into the commit-graph. `clone --dissociate` may leave two packs. Git reads all of it.
 - A damaged piece that is about to be pushed is found before it is sent, and the push stops. Git sends it and the other side refuses.
 - Where a damaged piece has a good copy at hand, the answer is right and Git's complaint can be missing, or `show` and `gc` stop and name the damage. Git goes on with the good copy.
