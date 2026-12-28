@@ -77,3 +77,19 @@ $G diff HEAD~1
 two "a" "b"
 --- then
 $G diff --diff-algorithm=fastest HEAD~1
+
+=== check attributes-of-both-sides
+seed; rows 1 2 3 4 5 6 7 8 9 > f; cp f h; ln -s target k; cp f m; git add .; git commit -qm one
+sed 's/5/five/' f > g; rm f; rm h; ln -s target h; rm k; rows a b c > k; mv m n; git add -A; git commit -qm two
+all() { for o in --stat --numstat --shortstat --dirstat=lines --compact-summary '--stat --no-renames' -p '-p -w' '-p -R' '--stat -R' '-p --text' '-p --word-diff' --check '-S5 --stat' '-Gfive --stat'; do echo "== $o"; $G diff $o HEAD~1 HEAD; echo rc=$?; done; $G log --stat --format=%s; $G show --format=%s; $G diff --cached --numstat HEAD~1; }
+for a in '* -diff' 'f -diff' 'g -diff' 'h -diff' 'k -diff' 'f diff' 'g diff'; do echo "$a" > .git/info/attributes; echo "== $a"; all; done
+
+=== refuse textconv-under-the-old-name
+two "a b c d e f g h" "a b c d x f g h"; git mv f g; git commit -qm three; git config diff.up.textconv cat; echo 'f diff=up' > .git/info/attributes
+--- then
+$G show
+
+=== refuse textconv-under-the-old-name-with-an-edit
+two "a b c d e f g h" "a b c d x f g h"; git mv f g; rows a b c d e f g h > g; git commit -qam three; git config diff.up.textconv cat; echo 'f diff=up' > .git/info/attributes
+--- then
+$G show
