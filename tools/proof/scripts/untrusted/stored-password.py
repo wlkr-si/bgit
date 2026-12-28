@@ -26,8 +26,14 @@ if subprocess.run(['git', 'rev-parse', '--git-dir'], cwd=T, capture_output=True)
 ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'ssh_askpass')}
 ENV.update(HOME=T + '/home', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=T + '/home/.gitconfig', GIT_CEILING_DIRECTORIES=T, GIT_TERMINAL_PROMPT='0', GIT_SSL_CAINFO=T + '/cert.pem', LC_ALL='C')
 ENV.update({f'GIT_{w}_{x}': 'x@example.invalid' for w in ('AUTHOR', 'COMMITTER') for x in ('NAME', 'EMAIL')})
-APPLE = 'Apple' in subprocess.run(['git', '--version'], capture_output=True, text=True).stdout
-ASKS_ELSE = ('a Location with a name', '.netrc with a macdef with CRLF', 'useHttpPath and ..', 'a helper for a folder and ..') if APPLE else ()
+
+
+def before(program, *version):
+    said = subprocess.run([program, '--version'], capture_output=True, text=True).stdout
+    return tuple(int(n) for n in re.search(r'(\d+)\.(\d+)', said).groups()) < version
+
+
+ASKS_ELSE = (('a Location with a name', '.netrc with a macdef with CRLF') if before('curl', 8, 23) else ()) + (('useHttpPath and ..', 'a helper for a folder and ..') if before('git', 2, 56) else ())
 WORD = re.compile(r'w-[a-z0-9]+')
 seen = {}
 routes = []
