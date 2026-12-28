@@ -203,9 +203,9 @@ seed; git switch -qc side; echo s > s; git add s; git commit -qm s; git switch -
 === check list-of-names-with-an-empty-line
 export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'
 top=$PWD; mkdir r; cd r; seed; git branch other; touch qx k; git add qx k; git commit -qm more; echo staged > f; git add f; echo unsaved > k; echo n > new; cd ..
-say() { for l in '\n' 'f\n\n' '\nf\n' '""\n' '\r\n' '"\\qx"\n' '"\\389"\n' '"f\n' '"f"\n' '"f"x\n' '"\\146"\r\n' 'f' ''; do printf "$l" > list; try "$@" --pathspec-from-file=../list; done; for l in '\0' 'f\0\0' 'f\0' '"f"\0'; do printf "$l" > list; try "$@" --pathspec-from-file=../list --pathspec-file-nul; done; }
+say() { for l in '\n' 'f\n\n' '\nf\n' '""\n' '\r\n' '"\\qx"\n' '"\\389"\n' '"f\n' '"f"\n' '"f"x\n' '"\\146"\r\n' 'f' 'f\r' '\r' ''; do printf "$l" > list; try "$@" --pathspec-from-file=../list; done; for l in '\0' 'f\0\0' 'f\0' '"f"\0'; do printf "$l" > list; try "$@" --pathspec-from-file=../list --pathspec-file-nul; done; }
 try() { rm -rf x; cp -r r x; cd x; echo "== $(tr '\n\r\0' 'NRZ' < ../list) $*"; "$G" "$@" 2>/dev/null && echo went || echo stopped; git status --porcelain; git log --format=%s --name-status; git stash list; cat f k 2>/dev/null; git branch --show-current; cd "$top"; }
-for c in 'add' 'add -u' 'add -A' 'checkout' 'checkout HEAD' 'checkout other' 'restore' 'restore --staged' 'commit -qm z' 'commit -qm z -i' 'reset -q' 'rm -qf' 'rm -q --cached -f' 'stash push' 'stash push -u'; do say $c; done; rm -rf x
+for c in 'add' 'add -u' 'add -A' 'checkout' 'checkout HEAD' 'checkout other' 'checkout f' 'checkout f k' 'checkout other f' 'checkout --ours f' 'restore' 'restore --staged' 'commit -qm z' 'commit -qm z -i' 'reset -q' 'rm -qf' 'rm -q --cached -f' 'stash push' 'stash push -u'; do say $c; done; rm -rf x
 
 === check list-of-names-and-what-is-said
 seed; for l in '\n' '""\n' '"\\qx"\n' '"f\n'; do printf "$l" > ../list; for c in add 'add -u' checkout 'checkout HEAD' restore 'commit -m z' reset 'rm -f' 'stash push'; do $G $c --pathspec-from-file=../list; echo rc=$?; done; done
