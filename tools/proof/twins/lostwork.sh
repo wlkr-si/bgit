@@ -7,6 +7,19 @@ seed; git repack -adq; for p in .git/objects/pack/*.pack; do touch "${p%.pack}.k
 === hold gc-all
 seed; for i in 1 2 3 4 5 6; do echo $i > f; git commit -qam $i; done; git rev-list --objects --all | sort > ../before; for i in 1 2 3; do $G gc --all >/dev/null; git fsck --full; git rev-list --objects --all | sort | cmp - ../before; done; [ $(git log --format=%s | wc -l) = 7 ]; ls .git/objects/pack/*.pack; [ -z "$(git count-objects | grep -v ^0)" ]
 
+=== refuse recover-below-a-file
+git init -q -b main; mkdir a; echo b > a/b; echo c > a/c; echo k > k; git add .; git commit -qm one; git rm -rqf a; echo a > a; git add a; git commit -qm two
+--- then
+$G recover HEAD~1 a/b
+
+=== refuse recover-below-a-link
+git init -q -b main; mkdir -p a/d; echo b > a/d/b; echo k > k; git add .; git commit -qm one; git rm -rqf a; ln -s k a; git add a; git commit -qm two
+--- then
+$G recover HEAD~1 k a/d/b
+
+=== hold recover-writes-nothing-before-it-looks
+git init -q -b main; mkdir a; echo b > a/b; echo c > a/c; echo k > k; git add .; git commit -qm one; git rm -rqf a; echo a > a; git add a; git commit -qm two; git count-objects > ../before; for c in "HEAD~1 a/b" "--dry-run HEAD~1 a/b" "HEAD~1 k a/c"; do if $G recover $c 2>../err; then exit 1; fi; grep -q 'a is a file now' ../err; done; git count-objects | cmp - ../before; [ -z "$(git fsck --full 2>&1)" ]; [ "$(git log -1 --format=%s)" = two ]; $G recover HEAD~1 a >/dev/null; [ "$(cat a/b a/c k | tr '\n' ' ')" = "b c k " ]; $G recover HEAD~1 a >/dev/null; [ "$(cat a)" = a ]; $G recover HEAD~1 a a/b >/dev/null; [ "$(cat a/b)" = b ]; [ -z "$(git status --porcelain)" ]; [ -z "$(git fsck --full 2>&1)" ]
+
 === check restore-link
 seed; mkdir d; echo base > d/a; git add d; git commit -qm dir; mv d ../ext; ln -s ../ext d; echo draft > d/a; $G restore --source=HEAD~ -- d; echo rc=$?; cat ../ext/a; $G status --porcelain
 
