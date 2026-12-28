@@ -103,6 +103,7 @@ class Sandbox:
         os.chmod(ssh, 0o755)
         kept = ('PATH', 'TERM', 'SYSTEMROOT')
         self.env = {k: v for k, v in os.environ.items() if k in kept}
+        self.past_the_stand_in()
         self.env.update(
             HOME=os.path.join(self.root, 'home'),
             XDG_CONFIG_HOME=os.path.join(self.root, 'home', '.config'),
@@ -129,6 +130,19 @@ class Sandbox:
             signal.signal(s, self.interrupted)
         atexit.register(self.close)
         threading.Thread(target=self.watch, daemon=True).start()
+
+    def past_the_stand_in(self):
+        if sys.platform != 'darwin' or shutil.which('git') != '/usr/bin/git':
+            return
+        found = subprocess.run(['/usr/bin/xcrun', '-f', 'git'], capture_output=True, text=True).stdout.strip()
+        if not os.access(found, os.X_OK):
+            return
+        there = os.path.dirname(os.path.dirname(found))
+        here = os.path.join(self.root, 'git')
+        os.makedirs(os.path.join(here, 'bin'))
+        for name in ['libexec', 'share'] + [os.path.join('bin', n) for n in os.listdir(os.path.join(there, 'bin')) if n == 'git' or n.startswith('git-')]:
+            os.symlink(os.path.join(there, name), os.path.join(here, name))
+        self.env['PATH'] = os.path.join(here, 'bin') + os.pathsep + self.env['PATH']
 
     def beside(self):
         self.groups = {}
