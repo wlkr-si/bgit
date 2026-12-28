@@ -272,6 +272,7 @@ def one(name,tool,strict=False):
     with ThreadPoolExecutor(6) as ex:
         for (i,op,a,b,model,returned),bad in ex.map(judge,jobs):
             for w in bad: found.setdefault((model,re.sub(r'[0-9a-f]{40}|[0-9a-f]{38}|\d+','N',w)),[0,f'after step {i+1}{" (returned)" if returned else ""}, {op} {a or ""} {b or ""}: {w}'])[0]+=1
+    if len(steps)<2 or not jobs: found['none','']=[1,'no step was recorded']
     print(f'{"ok   " if not found else "WRONG"} {label}: {len(steps)} steps, {len(jobs)} different states',flush=True)
     for (model,_),(n,ex) in sorted(found.items())[:10]: print(f'        [{model}] {n} states, first {ex[:260]}',flush=True)
     if MUTATE and not found:

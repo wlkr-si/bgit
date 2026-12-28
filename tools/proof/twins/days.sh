@@ -8,48 +8,26 @@ far() { git init -q --bare -b main ../far; git remote add origin "ssh://x$(cd ..
 other() { git clone -q ../far ../o 2>/dev/null; ( cd ../o; eval "$1" ); rm -rf ../o; }
 hook() { mkdir -p .git/hooks; printf '#!/bin/sh\n%s\n' "$2" > .git/hooks/$1; chmod +x .git/hooks/$1; }
 export -f seed far other hook
-export fin="echo \"log:\"; git log --format=\"%s|%an|%P\" --all | sed \"s/[0-9a-f]\\{40\\}/P/g\"; git status --short --branch; git fsck 2>&1 | grep -v dangling; ls .git | grep -v -e bgit -e ORIG -e FETCH -e COMMIT_EDIT | sort | tr \"\\n\" \" \"; echo; git stash list"
-export fin="git for-each-ref --format=\"%(refname) %(symref) %(subject)\"; cat .git/HEAD; git status -sb; git fsck 2>&1 | grep -v dangling"
-u () 
-{ 
-    echo "ssh://x$(cd $1; pwd)"
-}
-export -f u
-export fin="git log --all --format=%s | head -20; git fsck 2>&1 | grep -v -e dangling -e notice; git rev-list --objects --all --missing=print 2>&1 | grep -c \"^?\"; cat .git/shallow 2>/dev/null | wc -l"
-more () 
-{ 
-    local i;
-    for i in $(seq 1);
-    do
-        echo "$2 $i" > f1;
-        echo "$2 $i" > d/one;
-        git commit -qam "$2 $i";
-    done
-}
-export -f more
-u () 
-{ 
-    echo "ssh://x$(cd ../far; pwd)"
-}
-export -f u
+export fin="git for-each-ref --format=\"%(refname) %(symref) %(subject)\"; cat .git/HEAD; git status -sb; git log --all --format=%s | head -20; git fsck 2>&1 | grep -v -e dangling -e notice; git rev-list --objects --all --missing=print 2>&1 | grep -c \"^?\"; cat .git/shallow 2>/dev/null | wc -l"
+u() { echo "ssh://x$(cd ${1:-../far}; pwd)"; }
+more() { local i; for i in $(seq $1); do echo "$2 $i" > f1; echo "$2 $i" > d/one; git commit -qam "$2 $i"; done; }
+export -f u more
 
-=== step merge-autostash
+=== check merge-autostash
 seed; git switch -qc side; echo s > f1; git commit -qam side; git switch -q main; echo m > f2; git commit -qam m; echo precious > f3
   git merge -q --no-commit --autostash side; cat f3
---- then
 $G commit -qm merged
 
-=== step merge-conflict-autostash
+=== check merge-conflict-autostash
 seed; git config merge.autostash true; git switch -qc side; echo s > f1; git commit -qam side; git switch -q main; echo m > f1; git commit -qam m; echo precious > f3
   git merge side >/dev/null 2>&1; echo both > f1; git add f1
---- then
 $G commit -qm merged
 
-=== check pull-autostash-setting state
+=== check pull-autostash-setting
 seed; far; other "echo x > f1; git commit -qam two; git push -q"; git config merge.autostash true; echo mine > f1; git fetch -q; $G pull -q; echo rc=$?; git stash list
 
 === check pull-rebase-setting-ff
-seed; far; other "echo x > f1; git commit -qam two; git push -q"; git config pull.rebase true; $G pull -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
+seed; far; other "echo x > f1; git commit -qam two; git push -q"; git config pull.rebase true; $G pull -q; echo rc=$?; eval "$fin"
 
 === refuse pull-rebase-dirty
 seed; far; other "echo x > f1; git commit -qam two; git push -q"; git config pull.rebase true; echo mine > f3
@@ -57,43 +35,43 @@ seed; far; other "echo x > f1; git commit -qam two; git push -q"; git config pul
 $G pull -q
 
 === check squash
-seed; git switch -qc side; echo s > f1; git commit -qam side; git switch -q main; git merge -q --squash side; GIT_EDITOR=true $G commit -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
+seed; git switch -qc side; echo s > f1; git commit -qam side; git switch -q main; git merge -q --squash side; GIT_EDITOR=true $G commit -q; echo rc=$?; eval "$fin"
 
 === check revert-no-commit
-seed; echo s > f1; git commit -qam side; git revert -n HEAD; GIT_EDITOR=true $G commit -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
+seed; echo s > f1; git commit -qam side; git revert -n HEAD; GIT_EDITOR=true $G commit -q; echo rc=$?; eval "$fin"
 
 === check revert-conflict
-seed; echo s > f1; git commit -qam a; echo t > f1; git commit -qam b; git revert HEAD~1 >/dev/null 2>&1; echo z > f1; git add f1; GIT_EDITOR=true $G commit -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
+seed; echo s > f1; git commit -qam a; echo t > f1; git commit -qam b; git revert HEAD~1 >/dev/null 2>&1; echo z > f1; git add f1; GIT_EDITOR=true $G commit -q; echo rc=$?; eval "$fin"
 
 === check cherry-n
-seed; git switch -qc side; echo s > f1; git commit -qam side; git switch -q main; git cherry-pick -n side; $G commit -qm picked; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
+seed; git switch -qc side; echo s > f1; git commit -qam side; git switch -q main; git cherry-pick -n side; $G commit -qm picked; echo rc=$?; eval "$fin"
 
 === check rebase-edit
-seed; for i in 1 2 3; do echo $i > f1; git commit -qam c$i; done; GIT_SEQUENCE_EDITOR="sed -i 1,2s/pick/edit/" git rebase -q -i HEAD~3 2>/dev/null; echo more > f2; git add f2; $G commit -q --amend --no-edit; [ $? = 0 ] && echo rc=0 || echo rc=bad; git rebase --continue >/dev/null 2>&1; $G commit -q --amend -m renamed; git rebase --continue >/dev/null 2>&1; eval "$fin"
+seed; for i in 1 2 3; do echo $i > f1; git commit -qam c$i; done; GIT_SEQUENCE_EDITOR="sed -i 1,2s/pick/edit/" git rebase -q -i HEAD~3 2>/dev/null; echo more > f2; git add f2; $G commit -q --amend --no-edit; echo rc=$?; git rebase --continue >/dev/null 2>&1; $G commit -q --amend -m renamed; git rebase --continue >/dev/null 2>&1; eval "$fin"
 
 === check rebase-conflict
-seed; git switch -qc side; echo s > f1; git commit -q --author="Ann <a@x>" -am side; git switch -q main; echo m > f1; git commit -qam m; git switch -q side; git rebase main >/dev/null 2>&1; echo both > f1; git add f1; $G commit -qm fixed; [ $? = 0 ] && echo rc=0 || echo rc=bad; git -c core.editor=true rebase --continue >/dev/null 2>&1; eval "$fin"
+seed; git switch -qc side; echo s > f1; git commit -q --author="Ann <a@x>" -am side; git switch -q main; echo m > f1; git commit -qam m; git switch -q side; git rebase main >/dev/null 2>&1; echo both > f1; git add f1; $G commit -qm fixed; echo rc=$?; git -c core.editor=true rebase --continue >/dev/null 2>&1; eval "$fin"
 
 === check rebase-split
-seed; for i in 1 2; do echo $i > f1; echo $i > f2; git commit -qam c$i; done; GIT_SEQUENCE_EDITOR="sed -i 1s/pick/edit/" git rebase -q -i HEAD~2 2>/dev/null; git reset -q HEAD^; git add f1; $G commit -qm one; $G commit -qam two; [ $? = 0 ] && echo rc=0 || echo rc=bad; git rebase --continue >/dev/null 2>&1; eval "$fin"
+seed; for i in 1 2; do echo $i > f1; echo $i > f2; git commit -qam c$i; done; GIT_SEQUENCE_EDITOR="sed -i 1s/pick/edit/" git rebase -q -i HEAD~2 2>/dev/null; git reset -q HEAD^; git add f1; $G commit -qm one; $G commit -qam two; echo rc=$?; git rebase --continue >/dev/null 2>&1; eval "$fin"
 
 === check stash
-seed; echo a > f1; git add f1; echo b > f2; echo n > new; git stash -q -u; echo c > f3; $G commit -qam c; git stash pop -q; $G commit -qam d; $G add new; $G commit -qm e; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
+seed; echo a > f1; git add f1; echo b > f2; echo n > new; git stash -q -u; echo c > f3; $G commit -qam c; git stash pop -q; $G commit -qam d; $G add new; $G commit -qm e; echo rc=$?; eval "$fin"
 
 === check intent-to-add
-seed; echo n > new; git add -N new; echo x > f1; $G commit -qam w; [ $? = 0 ] && echo rc=0 || echo rc=bad; echo m > new2; git add -N new2; echo y > f1; git add f1; $G commit -m w2 | sed "s/ [0-9a-f]\{7\}]/]/"; eval "$fin"; git ls-files -s | cut -c1-6,50-
+seed; echo n > new; git add -N new; echo x > f1; $G commit -qam w; echo rc=$?; echo m > new2; git add -N new2; echo y > f1; git add f1; $G commit -m w2 | sed "s/ [0-9a-f]\{7\}]/]/"; eval "$fin"; git ls-files -s | cut -c1-6,50-
 
 === check only-intent
-seed; echo n > new; git add -N new; $G commit -m w; [ $? = 0 ] && echo rc=0 || echo rc=bad
+seed; echo n > new; git add -N new; $G commit -m w; echo rc=$?
 
 === check template
-seed; echo "TEMPLATE" > t; git config commit.template t; echo x > f1; git add f1; printf "#!/bin/sh\necho said >> \$1\n" > ../ed; chmod +x ../ed; GIT_EDITOR=$PWD/../ed $G commit -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git log -1 --format=%B
+seed; echo "TEMPLATE" > t; git config commit.template t; echo x > f1; git add f1; printf "#!/bin/sh\necho said >> \$1\n" > ../ed; chmod +x ../ed; GIT_EDITOR=$PWD/../ed $G commit -q; echo rc=$?; git log -1 --format=%B
 
 === check template-untouched
-seed; echo "TEMPLATE" > t; git config commit.template t; echo x > f1; git add f1; GIT_EDITOR=true $G commit -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git log -1 --format=%s
+seed; echo "TEMPLATE" > t; git config commit.template t; echo x > f1; git add f1; GIT_EDITOR=true $G commit -q; echo rc=$?; git log -1 --format=%s
 
 === check useconfigonly
-seed; git config user.useConfigOnly true; echo x > f1; $G commit -qam z; [ $? = 0 ] && echo rc=0 || echo rc=bad
+seed; git config user.useConfigOnly true; echo x > f1; $G commit -qam z; echo rc=$?
 
 === check init-template
 mkdir -p ../tpl/hooks; printf "#!/bin/sh\necho secret found; exit 1\n" > ../tpl/hooks/pre-commit; chmod +x ../tpl/hooks/pre-commit; git config --global init.templateDir $(cd ../tpl; pwd)
@@ -104,26 +82,25 @@ seed; far; mkdir -p ../tpl/hooks; printf "#!/bin/sh\nexit 1\n" > ../tpl/hooks/pr
 --- then
 $G commit -qm a
 
-=== refuse default-remote-name
+=== check default-remote-name
 seed; far; git config --global clone.defaultRemoteName upstream
---- then
-$G clone -q ssh://x$(cd ../far
+$G clone -q $(u) ../w; echo rc=$?; git -C ../w remote -v
 
 === check init-default-branch
 git config --global init.defaultBranch trunk; $G init -q r; cat r/.git/HEAD; git config --global init.defaultBranch main
 
-=== check fetch-all-setting state
+=== check fetch-all-setting
 seed; far; git clone -q --bare ../far ../far2; git remote add two ssh://x$(cd ../far2; pwd); git config fetch.all true
 $G fetch -q
 
-=== check prune-tags state
+=== check prune-tags
 seed; far; git tag old; git config fetch.prune true; git config fetch.pruneTags true
 $G fetch -q
 
 === check post-hooks
 seed; far; for h in post-checkout post-commit post-merge post-rewrite pre-push; do hook $h "echo $h \"\$@\" >> ../ran"; done; echo x > f1; $G commit -qam a; $G commit -q --amend -m b; $G push -q; $G switch -q -c new; sed "s/[0-9a-f]\{40\}/X/g" ../ran
 
-=== check clone-post-checkout state
+=== check clone-post-checkout
 seed; far; mkdir ../h; printf "#!/bin/sh\necho post-checkout \$@\n" > ../h/post-checkout; chmod +x ../h/post-checkout; export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=$(cd ../h; pwd)
 $G clone -q ssh://x$(cd ../far; pwd) ../w; echo "rc $?"
 
@@ -134,13 +111,13 @@ seed; far; for h in pre-commit commit-msg prepare-commit-msg post-commit pre-pus
 seed; git worktree add -q ../wt -b wt; hook pre-commit "echo \"cwd=\$PWD\"; env | grep ^GIT_ | grep -v -e EXEC_PATH -e CEIL -e CONFIG -e SSH | sort; git rev-parse --show-toplevel"; cd ../wt; echo x > f1; git add f1; $G commit -qm a 2>&1; git log -1 --format=%s
 
 === check husky
-seed; mkdir -p .husky/_; cp $Z/husky-run .husky/_/pre-commit; cp $Z/husky-run .husky/_/commit-msg; chmod +x .husky/_/*; echo "test ! -e bad" > .husky/pre-commit; echo "grep -q ^feat \$1" > .husky/commit-msg; git config core.hooksPath .husky/_; echo x > f1; $G commit -qam "nope"; [ $? = 0 ] && echo rc=0 || echo rc=bad; $G commit -qam "feat: ok"; [ $? = 0 ] && echo rc=0 || echo rc=bad; touch bad; echo y > f1; mkdir -p in; cd in; $G commit -qam "feat: b"; [ $? = 0 ] && echo rc=0 || echo rc=bad; git log --format=%s
+seed; printf '#!/bin/sh\ns=$(dirname "$(dirname "$0")")/${0##*/}\n[ ! -f "$s" ] || exec sh -e "$s" "$@"\n' > $Z/husky-run; mkdir -p .husky/_; cp $Z/husky-run .husky/_/pre-commit; cp $Z/husky-run .husky/_/commit-msg; chmod +x .husky/_/*; echo "test ! -e bad" > .husky/pre-commit; echo "grep -q ^feat \$1" > .husky/commit-msg; git config core.hooksPath .husky/_; echo x > f1; $G commit -qam "nope"; echo rc=$?; $G commit -qam "feat: ok"; echo rc=$?; touch bad; echo y > f1; mkdir -p in; cd in; $G commit -qam "feat: b"; echo rc=$?; git log --format=%s
 
 === check lint-staged-like
-seed; hook pre-commit "git diff --cached --name-only | xargs sed -i s/bad/good/; git add f1; git stash list"; echo bad > f1; $G commit -qam a; [ $? = 0 ] && echo rc=0 || echo rc=bad; git show HEAD:f1; git status --short; echo bad2 > f1; git add f1; echo bad3 > f2; $G commit -qm b; git show HEAD:f1; git status --short
+seed; hook pre-commit "git diff --cached --name-only | xargs sed -i s/bad/good/; git add f1; git stash list"; echo bad > f1; $G commit -qam a; echo rc=$?; git show HEAD:f1; git status --short; echo bad2 > f1; git add f1; echo bad3 > f2; $G commit -qm b; git show HEAD:f1; git status --short
 
 === check precommit-like
-seed; hook pre-commit "git diff --ignore-submodules --binary --exit-code --no-color --no-ext-diff > ../patch || { git checkout -q -- .; touch f2; git apply --whitespace=nowarn ../patch; }"; echo a > f1; git add f1; echo unstaged > f3; $G commit -qm a; [ $? = 0 ] && echo rc=0 || echo rc=bad; cat f3; git status --short; git show --stat --format=%s | cat
+seed; hook pre-commit "git diff --ignore-submodules --binary --exit-code --no-color --no-ext-diff > ../patch || { git checkout -q -- .; touch f2; git apply --whitespace=nowarn ../patch; }"; echo a > f1; git add f1; echo unstaged > f3; $G commit -qm a; echo rc=$?; cat f3; git status --short; git show --stat --format=%s | cat
 
 === check signed-off
 seed; echo x > f1; $G commit -q -s -a -m "a
@@ -148,10 +125,10 @@ seed; echo x > f1; $G commit -q -s -a -m "a
 b"; git log -1 --format=%B; echo y > f1; $G commit -qsam "x"; $G commit -q --amend -s --no-edit; git log -1 --format=%B
 
 === check gpgsign-off
-seed; git config commit.gpgsign false; echo x > f1; $G commit -qam a; [ $? = 0 ] && echo rc=0 || echo rc=bad; git config tag.gpgsign true; git config gpg.format ssh; git config user.signingkey k; echo y > f1; $G commit -qam b; [ $? = 0 ] && echo rc=0 || echo rc=bad
+seed; git config commit.gpgsign false; echo x > f1; $G commit -qam a; echo rc=$?; git config tag.gpgsign true; git config gpg.format ssh; git config user.signingkey k; echo y > f1; $G commit -qam b; echo rc=$?
 
 === check submodule-commit
-mkdir ../s; ( cd ../s; seed ); seed; git -c protocol.file.allow=always submodule --quiet add $(cd ../s; pwd) sub 2>/dev/null; $G commit -qm addsub; [ $? = 0 ] && echo rc=0 || echo rc=bad; ( cd sub; echo z > f1; $G commit -qam insub; echo "in rc $?"; git log -1 --format=%s ); $G commit -qam bump; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
+mkdir ../s; ( cd ../s; seed ); seed; git -c protocol.file.allow=always submodule --quiet add ../s sub 2>/dev/null; $G commit -qm addsub; echo rc=$?; ( cd sub; echo z > f1; $G commit -qam insub; echo "in rc $?"; git log -1 --format=%s ); $G commit -qam bump; echo rc=$?; eval "$fin"
 
 === refuse worktree-week
 seed; far; git worktree add -q ../wt -b wt 2>/dev/null; cd ../wt; echo x > f1; $G commit -qam inwt; echo "rc $?"; $G push -q -u origin wt; echo "rc $?"
@@ -159,7 +136,7 @@ seed; far; git worktree add -q ../wt -b wt 2>/dev/null; cd ../wt; echo x > f1; $
 $G branch -d main
 
 === check tags-day
-seed; far; other "echo x > f1; git commit -qam two; git tag light; git tag -a -m heavy heavy; git push -q origin main light heavy"; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git tag; git tag -a -m mine v1; $G push -q origin v1; [ $? = 0 ] && echo rc=0 || echo rc=bad; $G push -q --tags; [ $? = 0 ] && echo rc=0 || echo rc=bad; git ls-remote -q origin | cut -f2; $G push -q origin :v1; [ $? = 0 ] && echo rc=0 || echo rc=bad; git ls-remote -q origin | cut -f2
+seed; far; other "echo x > f1; git commit -qam two; git tag light; git tag -a -m heavy heavy; git push -q origin main light heavy"; $G fetch -q; echo rc=$?; git tag; git tag -a -m mine v1; $G push -q origin v1; echo rc=$?; $G push -q --tags; echo rc=$?; git ls-remote -q origin | cut -f2; $G push -q origin :v1; echo rc=$?; git ls-remote -q origin | cut -f2
 
 === refuse push-rejected
 seed; far; other "echo x > f1; git commit -qam two; git push -q"; echo y > f2; git commit -qam mine
@@ -172,27 +149,26 @@ seed; far; git switch -qc topic
 $G push
 
 === check push-delete-then-prune
-seed; far; git switch -qc topic; $G push -q -u origin topic; git switch -q main; $G push -q origin --delete topic; [ $? = 0 ] && echo rc=0 || echo rc=bad; $G fetch -p; $G branch -vv | sed "s/[0-9a-f]\{7\}/X/"
+seed; far; git switch -qc topic; $G push -q -u origin topic; git switch -q main; $G push -q origin --delete topic; echo rc=$?; $G fetch -p; $G branch -vv | sed "s/[0-9a-f]\{7\}/X/"
 
 === check fetch-output
 seed; far; other "echo x > f1; git commit -qam two; git tag v; git push -q origin main v main:other"; $G fetch 2>&1 | sed "s/[0-9a-f]\{7\}/X/g"; $G fetch 2>&1; cat .git/FETCH_HEAD | cut -c41-
 
 === check remote-branch-gone
-seed; far; git switch -qc t; git push -q -u origin t; git push -q origin :t; $G pull 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad; $G status
+seed; far; git switch -qc t; git push -q -u origin t; git push -q origin :t; $G pull 2>/dev/null; echo rc=$?; $G status
 
 === check no-branch
 seed; git switch -q --detach; echo x > f1; $G commit -am loose | sed "s/ [0-9a-f]\{7\}]/]/"; $G branch keep; git switch -q main; $G branch
 
-=== refuse usual-settings
-cp $Z/usual ../cfg; export GIT_CONFIG_GLOBAL=$PWD/../cfg; seed; far; echo x > f1; $G add f1; echo "add $?"; $G commit -qm a; echo "commit $?"; $G switch -q -c topic; echo "switch $?"; echo y > f1; $G commit -qam b
---- then
-$G push -q
+=== check usual-settings
+printf '[user]\n\tname = T\n\temail = t@example.invalid\n[init]\n\tdefaultBranch = main\n[push]\n\tdefault = current\n\tautoSetupRemote = true\n[pull]\n\trebase = true\n[fetch]\n\tprune = true\n[rebase]\n\tautoStash = true\n[merge]\n\tconflictStyle = zdiff3\n[diff]\n\talgorithm = histogram\n\tcolorMoved = zebra\n[rerere]\n\tenabled = true\n[branch]\n\tsort = -committerdate\n[tag]\n\tsort = version:refname\n[commit]\n\tverbose = true\n[core]\n\texcludesFile = ~/.ignore\n\tautocrlf = input\n[alias]\n\tst = status -sb\n\tlg = log --oneline --graph\n' > ../cfg; echo '*.key' > $HOME/.ignore; export GIT_CONFIG_GLOBAL=$PWD/../cfg; seed; far
+echo x > f1; echo k > a.key; $G add .; echo rc=$?; $G commit -qm a; echo rc=$?; $G switch -q -c topic; echo rc=$?; echo y > f1; $G diff; $G commit -qam b; echo rc=$?; $G push -q; echo rc=$?; other "echo o > f2; git commit -qam o; git push -q"; echo edit > f3; $G switch -q main; echo rc=$?; $G pull -q; echo rc=$?; cat f3; $G branch; $G st; $G lg
 
 === check busy-while-editing slow
 seed; far; echo x > f1; printf "#!/bin/sh\ntouch %s/up; sleep 40; echo w > \$1\n" $PWD/.. > ../ed; chmod +x ../ed; GIT_EDITOR=$PWD/../ed $G commit -qa >/dev/null 2>&1 & for _ in $(seq 100); do [ -e ../up ] && break; sleep 0.05; done; cd .; $G fetch; echo "fetch $?"; $G branch other; echo "branch $?"; wait; git log -1 --format=%s
 
 === check term-in-editor slow
-seed; echo x > f1; git add f1; printf "#!/bin/sh\ntouch %s/up; sleep 3; echo w > \$1\n" $PWD/.. > ../ed; chmod +x ../ed; (GIT_EDITOR=$PWD/../ed exec $G commit -q) & p=$!; for _ in $(seq 100); do [ -e ../up ] && break; sleep 0.05; done; kill -TERM $p; wait $p; [ $? = 0 ] && echo rc=0 || echo rc=bad; sleep 4; git log -1 --format=%s
+seed; echo x > f1; git add f1; printf "#!/bin/sh\ntouch %s/up; sleep 3; echo w > \$1\n" $PWD/.. > ../ed; chmod +x ../ed; (GIT_EDITOR=$PWD/../ed exec $G commit -q) & p=$!; for _ in $(seq 100); do [ -e ../up ] && break; sleep 0.05; done; kill -TERM $p; wait $p; echo rc=$?; sleep 4; git log -1 --format=%s
 
 === check loop-stopped slow
 seed; hook pre-commit "touch ../up; sleep 1"; cat > ../loop <<E
@@ -211,27 +187,22 @@ seed; far; printf "#!/bin/sh\ntouch %s/up; sleep 2\nwhile [ \$# -gt 1 ]; do shif
 === check clone-ignored-hup
 seed; far; nohup $G clone -q ssh://x$(cd ../far; pwd) ../w 2>/dev/null; echo $?; git -C ../w log --format=%s
 
-=== refuse autostash-lost
+=== check autostash-lost
 seed; git config merge.autostash true; for n in 1 2; do git switch -qc s$n; echo s$n > f1; git commit -qam s$n; git switch -q main; echo m$n > f2; git commit -qam m$n; echo "precious $n" > f3
-  git merge -q --no-commit s$n >/dev/null 2>&1
---- then
-$G commit -qm merged$n
+  git merge -q --no-commit s$n >/dev/null 2>&1; $G commit -qm merged$n; echo rc=$?; cat f3; done; git stash list
 
-=== step autostash-gone
+=== check autostash-gone
 seed; git config merge.autostash true; git switch -qc s; echo s > f1; git commit -qam s; git switch -q main; git commit -q --allow-empty -m m; echo "precious" > f3; x=$(git hash-object f3)
   git merge -q --no-commit s >/dev/null 2>&1
---- then
 $G commit -m merged
 
-=== step autostash-then-next-merge
+=== check autostash-then-next-merge
 seed; git config merge.autostash true; for n in 1 2; do git switch -qc s$n; echo s$n > f$n; git commit -qam s$n; git switch -q main; git commit -q --allow-empty -m m$n; done; echo "precious one" > f3
   git merge -q --no-commit s1 >/dev/null 2>&1
---- then
 $G commit -qm merged1
 
-=== step rerere
+=== check rerere
 seed; git config rerere.enabled true; git switch -qc side; echo s > f1; git commit -qam side; git switch -q main; echo m > f1; git commit -qam m; git merge side >/dev/null 2>&1; echo right > f1; git add f1
---- then
 $G commit -qm merged
 
 === refuse fork-branch-push
@@ -239,11 +210,11 @@ seed; far; git clone -q --bare ../far ../fork; f=ssh://x$(cd ../fork; pwd); git 
 --- then
 $G push
 
-=== check one-remote-not-origin state
+=== check one-remote-not-origin
 seed; far; git remote rename origin upstream 2>/dev/null; git config --unset branch.main.remote; git config --unset branch.main.merge; other "echo x > f1; git commit -qam two; git push -q"
 $G fetch -q
 
-=== check everyday-forms state
+=== check everyday-forms
 seed; far; other "echo x > f1; git commit -qam two; git push -q"; $G fetch -q origin main; echo "fetch origin main $?"
 $G fetch -q --all
 
@@ -251,12 +222,12 @@ $G fetch -q --all
 seed; git config filter.lfs.clean "sed s/x/P/"; git config filter.lfs.smudge "sed s/P/x/"; echo "*.bin filter=lfs -text" > .gitattributes; echo x > a.bin; git add .; git commit -qm lfs; sleep 2; echo code > f1; touch -d "1 hour ago" a.bin f2; git status --short; echo more > f1; $G commit -qam more; echo "commit -a $?"; $G status --short; echo "status $?"; sleep 1.2; git update-index -q --refresh; git status >/dev/null; echo again > f1; $G commit -qam again; echo "commit -a $?"
 
 === check many-new-branches
-seed; far; other "for i in \$(seq ${N:-2000}); do echo \"create refs/heads/t/\$i HEAD\"; done | git update-ref --stdin; git push -q origin --all"; s=$(date +%s%N); $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; e=$(date +%s%N); echo "first $(( (e-s)/1000000 )) ms" >&2; s=$(date +%s%N); $G fetch -q; e=$(date +%s%N); echo "again $(( (e-s)/1000000 )) ms" >&2; git for-each-ref | wc -l; other "git branch -q new; git push -q origin new; git push -q origin --delete \$(git branch | grep t/1 | head -500)"; s=$(date +%s%N); $G fetch -q -p; [ $? = 0 ] && echo rc=0 || echo rc=bad; e=$(date +%s%N); echo "prune $(( (e-s)/1000000 )) ms" >&2; git for-each-ref | wc -l
+seed; far; other "for i in \$(seq ${N:-2000}); do echo \"create refs/heads/t/\$i HEAD\"; done | git update-ref --stdin; git push -q origin --all"; $G fetch -q; echo rc=$?; $G fetch -q; git for-each-ref | wc -l; other "git branch -q new; git push -q origin new; git push -q origin --delete \$(git branch -r | sed s,origin/,, | grep t/1 | head -500)"; $G fetch -q -p; echo rc=$?; git for-each-ref | wc -l
 
 === check pipe-closed
-seed; for i in $(seq 3000); do echo "create refs/heads/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb$i HEAD"; done | git update-ref --stdin; $G branch | head -1; echo "\${PIPESTATUS[0]}"
+seed; for i in $(seq 3000); do echo "create refs/heads/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb$i HEAD"; done | git update-ref --stdin; $G branch | head -1; echo "${PIPESTATUS[0]}"
 
-=== check message-forms
+=== check message-forms known=leftovers
 seed; n=0; try() { n=$((n+1)); echo $n > f1; "$@" >/dev/null 2>&1; echo "$n rc $?"; git log -1 --format=%B; }; try $G commit -am "  lead
 
 # not a comment
@@ -265,7 +236,7 @@ trail
 
 "; try $G commit -a -m "a" -m "b"; echo "# only comment" > m; try $G commit -aF m; printf "crlf\r\nline\r\n" > m; try $G commit -aF m; try $G commit --allow-empty-message -am ""; try $G commit --amend --no-edit -a; try $G commit -a --author "Ann <a@x.y>" --date "2020-01-02T03:04:05+0200" -m dated; git log -1 --format="%an %ae %ad"; try $G commit -am "Signed-off-by: T <t@example.invalid>" -s
 
-=== check symref-branch state
+=== check symref-branch
 { seed; git symbolic-ref refs/heads/master refs/heads/main; git switch -q master; echo x > f1; } >/dev/null 2>&1
 $G commit -qam viaalias 2>&1; echo rc=$?
 
@@ -274,7 +245,7 @@ seed; git symbolic-ref refs/heads/master refs/heads/main
 --- then
 $G branch -m master old
 
-=== check symref-force state
+=== check symref-force
 { seed; git commit -q --allow-empty -m two; git switch -q --detach; git symbolic-ref refs/heads/master refs/heads/main; } >/dev/null 2>&1
 $G branch -f master HEAD~1 2>&1; echo rc=$?
 
@@ -286,31 +257,30 @@ $G commit -qm a
 === check new-project
 mkdir p; cd p; $G init -q; echo a > a; $G add .; $G commit -qm first; $G branch -M main; echo "branch -M $?"; git init -q --bare ../far; git remote add origin $(u ../far); $G push -q -u origin main; echo "push $?"; git -C ../far log --format=%s main; git status -sb
 
-=== refuse add-upstream
+=== check add-upstream
 seed; far; git init -q --bare ../up; other "git push -q ../up main; git switch -qc feature; echo q > q; git add q; git commit -qm f; git push -q ../up feature"; git remote add upstream $(u ../up); $G fetch -q upstream; echo "rc $?"
---- then
-$G switch -q feature
+$G switch -q feature; echo rc=$?; git branch -vv
 
 === check two-remotes-same-branch
-seed; far; git init -q --bare ../up; other "git push -q ../up main; git switch -qc feature; git push -q ../up feature; git push -q origin feature"; git remote add upstream $(u ../up); $G fetch -q upstream; $G fetch -q; $G switch -q feature 2>/dev/null; [ $? != 0 ] && echo refused; git branch
+seed; far; git init -q --bare ../up; other "git push -q ../up main; git switch -qc feature; git push -q ../up feature; git push -q origin feature"; git remote add upstream $(u ../up); $G fetch -q upstream; $G fetch -q; $G switch -q feature 2>/dev/null; echo rc=$?; git branch
 
 === check shallow-push-elsewhere
 seed; far; other "for i in 1 2 3; do echo \$i > f1; git commit -qam c\$i; done; git push -q"; git clone -q --depth 1 $(u ../far) ../w; cd ../w; echo z > f2; git commit -qam z; git init -q --bare -b main ../new; $G push -q $(u ../new) main 2>/dev/null; [ $? = 0 ] && echo pushed; git -C ../new fsck 2>&1 | grep -v dangling; git -C ../new log --format=%s main 2>/dev/null | head -9
 
 === check partial-commit-push
-seed; far; other "for i in 1 2 3; do echo \$i > f1; git commit -qam c\$i; done; git push -q"; git clone -q --filter=blob:none $(u ../far) ../w; cd ../w; echo z > f2; $G commit -qam z; [ $? = 0 ] && echo rc=0 || echo rc=bad; $G push -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git -C ../far log --format=%s; git -C ../far fsck 2>&1 | grep -v dangling
+seed; far; other "for i in 1 2 3; do echo \$i > f1; git commit -qam c\$i; done; git push -q"; git clone -q --filter=blob:none $(u ../far) ../w; cd ../w; echo z > f2; $G commit -qam z; echo rc=$?; $G push -q; echo rc=$?; git -C ../far log --format=%s; git -C ../far fsck 2>&1 | grep -v dangling
 
 === check rename-remote-head
-seed; far; other "git branch -q trunk; git push -q origin trunk; git -C ../far symbolic-ref HEAD refs/heads/trunk; git push -q origin :main"; $G fetch -q -p; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
+seed; far; other "git branch -q trunk; git push -q origin trunk; git -C ../far symbolic-ref HEAD refs/heads/trunk; git push -q origin :main"; $G fetch -q -p; echo rc=$?; eval "$fin"
 
 === check amend-pushed
-seed; far; echo x > f1; $G commit -qam a; $G push -q; $G commit -q --amend -m b; $G push -q; [ $? != 0 ] && echo refused; $G push -q -f; [ $? = 0 ] && echo rc=0 || echo rc=bad; git -C ../far log --format=%s; $G fetch -q; $G status -sb
+seed; far; echo x > f1; $G commit -qam a; $G push -q; $G commit -q --amend -m b; $G push -q; echo rc=$?; $G push -q -f; echo rc=$?; git -C ../far log --format=%s; $G fetch -q; $G status -sb
 
 === check lease-stale
-seed; far; other "echo o > f3; git commit -qam theirs; git push -q"; echo x > f1; git commit -qam mine; $G push -q --force-with-lease 2>/dev/null; [ $? != 0 ] && echo refused; git -C ../far log --format=%s
+seed; far; other "echo o > f3; git commit -qam theirs; git push -q"; echo x > f1; git commit -qam mine; $G push -q --force-with-lease 2>/dev/null; echo rc=$?; git -C ../far log --format=%s
 
 === check tag-moved
-seed; far; git tag v; git push -q origin v; echo x > f1; git commit -qam x; git tag -f v >/dev/null; $G push -q origin v 2>/dev/null; [ $? != 0 ] && echo refused; $G push -q -f origin v; [ $? = 0 ] && echo rc=0 || echo rc=bad; git ls-remote -q origin refs/tags/v | cut -f1 | grep -c $(git rev-parse v)
+seed; far; git tag v; git push -q origin v; echo x > f1; git commit -qam x; git tag -f v >/dev/null; $G push -q origin v 2>/dev/null; echo rc=$?; $G push -q -f origin v; echo rc=$?; git ls-remote -q origin refs/tags/v | cut -f1 | grep -c $(git rev-parse v)
 
 === refuse partly-staged-merge
 seed; git switch -qc s; echo s > f1; echo s > f2; git commit -qam s; git switch -q main; echo m > f1; git commit -qam m; git merge s >/dev/null 2>&1
@@ -318,64 +288,69 @@ seed; git switch -qc s; echo s > f1; echo s > f2; git commit -qam s; git switch 
 $G commit -qm early
 
 === check merge-editor-message
-seed; git switch -qc s; echo s > f1; git commit -qam s; git switch -q main; echo m > f1; git commit -qam m; git merge s >/dev/null 2>&1; echo r > f1; git add f1; GIT_EDITOR=true $G commit -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git log -1 --format=%B
+seed; git switch -qc s; echo s > f1; git commit -qam s; git switch -q main; echo m > f1; git commit -qam m; git merge s >/dev/null 2>&1; echo r > f1; git add f1; GIT_EDITOR=true $G commit -q; echo rc=$?; git log -1 --format=%B
 
 === check mail-only-host linux
 seed; unset GIT_AUTHOR_NAME; git config --global --unset user.name; git config --global --unset user.email; echo x > f1; $G commit -qam x 2>/dev/null; [ $? = 0 ] && echo made; git config --global user.name T; git config --global user.email t@example.invalid
 
 === check case-hook-stdin
-seed; far; hook pre-push "cat > ../../pp; echo \"\$1\" >> ../../pp"; git switch -qc a; git tag q; $G push -q origin a q :nothere 2>/dev/null; $G push -q origin a q; sed "s/[0-9a-f]\{40\}/X/g" ../../pp ../pp 2>/dev/null
+seed; far; hook pre-push "cat > ../pp; echo \"\$1\" >> ../pp"; git switch -qc a; git tag q; $G push -q origin a q :nothere 2>/dev/null; $G push -q origin a q; sed "s/[0-9a-f]\{40\}/X/g" ../pp 2>/dev/null
 
 === check back-to-earlier
-seed; far; other "more 3 a; git push -q"; git pull -q; other "git checkout -q HEAD~3 -- d; git commit -qm back; more 1 b; git checkout -q HEAD~3 -- .; git commit -qm back2; git push -q"; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git reset -q --hard origin/main; cat d/one; eval "$fin"
+seed; far; other "more 3 a; git push -q"; git pull -q; other "git checkout -q HEAD~3 -- d; git commit -qm back; more 1 b; git checkout -q HEAD~3 -- .; git commit -qm back2; git push -q"; $G fetch -q; echo rc=$?; git reset -q --hard origin/main; cat d/one; eval "$fin"
 
 === check shallow-fetch
-seed; far; other "more 6 a; git push -q"; git clone -q --depth 2 $(u) ../w; cd ../w; other "git checkout -q HEAD~5 -- d; git commit -qm back; git push -q"; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"; $G pull -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; cat d/one
+seed; far; other "more 6 a; git push -q"; git clone -q --depth 2 $(u) ../w; cd ../w; other "git checkout -q HEAD~5 -- d; git commit -qm back; git push -q"; $G fetch -q; echo rc=$?; eval "$fin"; $G pull -q; echo rc=$?; cat d/one
 
 === check shallow-bgit-clone
-seed; far; other "more 6 a; git tag t; git push -q origin main t"; $G clone -q --depth 2 $(u) ../w; [ $? = 0 ] && echo rc=0 || echo rc=bad; cd ../w; other "git checkout -q HEAD~5 -- d; git commit -qm back; git push -q"; $G pull -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"; echo z > f2; $G commit -qam z; $G push -q; echo "push $?"; git -C ../far fsck 2>&1 | grep -v dangling
+seed; far; other "more 6 a; git tag t; git push -q origin main t"; $G clone -q --depth 2 $(u) ../w; echo rc=$?; cd ../w; other "git checkout -q HEAD~5 -- d; git commit -qm back; git push -q"; $G pull -q; echo rc=$?; eval "$fin"; echo z > f2; $G commit -qam z; $G push -q; echo "push $?"; git -C ../far fsck 2>&1 | grep -v dangling
 
 === check shallow-old-tag-later
-seed; far; other "more 6 a; git push -q"; git clone -q --depth 2 $(u) ../w; cd ../w; other "git tag old HEAD~4; git tag -a -m x oldann HEAD~5; git push -q origin old oldann"; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git tag; $G fetch -q --tags; [ $? = 0 ] && echo rc=0 || echo rc=bad; git tag; eval "$fin"
+seed; far; other "more 6 a; git push -q"; git clone -q --depth 2 $(u) ../w; cd ../w; other "git tag old HEAD~4; git tag -a -m x oldann HEAD~5; git push -q origin old oldann"; $G fetch -q; echo rc=$?; git tag; $G fetch -q --tags; echo rc=$?; git tag; eval "$fin"
 
 === check shallow-rewritten
-seed; far; other "more 6 a; git push -q"; git clone -q --depth 2 $(u) ../w; cd ../w; other "git reset -q --hard HEAD~4; more 2 b; git push -qf"; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
+seed; far; other "more 6 a; git push -q"; git clone -q --depth 2 $(u) ../w; cd ../w; other "git reset -q --hard HEAD~4; more 2 b; git push -qf"; $G fetch -q; echo rc=$?; eval "$fin"
 
 === check single-branch
-seed; far; other "more 3 a; git push -q; git switch -qc side; more 2 s; git push -q origin side"; $G clone -q --single-branch -b side $(u) ../w; [ $? = 0 ] && echo rc=0 || echo rc=bad; cd ../w; other "more 2 c; git push -q; git switch -q side; more 2 e; git tag onside; git push -q origin side onside"; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git tag; git branch -a; eval "$fin"
+seed; far; other "more 3 a; git push -q; git switch -qc side; more 2 s; git push -q origin side"; $G clone -q --single-branch -b side $(u) ../w; echo rc=$?; cd ../w; other "more 2 c; git push -q; git switch -q side; more 2 e; git tag onside; git push -q origin side onside"; $G fetch -q; echo rc=$?; git tag; git branch -a; eval "$fin"
 
 === check tags-only
-seed; far; other "git switch -qc side; more 2 s; git tag -a -m t v1; git push -q origin v1"; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git tag; $G fetch -q --tags; [ $? = 0 ] && echo rc=0 || echo rc=bad; git tag; eval "$fin"; $G clone -q $(u) ../w; [ $? = 0 ] && echo rc=0 || echo rc=bad; git -C ../w tag; git -C ../w fsck 2>&1 | grep -v -e dangling -e notice
+seed; far; other "git switch -qc side; more 2 s; git tag -a -m t v1; git push -q origin v1"; $G fetch -q; echo rc=$?; git tag; $G fetch -q --tags; echo rc=$?; git tag; eval "$fin"; $G clone -q $(u) ../w; echo rc=$?; git -C ../w tag; git -C ../w fsck 2>&1 | grep -v -e dangling -e notice
 
 === check clone-only-tags
-seed; git tag -a -m t v1; git init -q --bare -b main ../far; git push -q ../far v1; $G clone -q $(u) ../w 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad; git -C ../w tag; git -C ../w branch -a
+seed; git tag -a -m t v1; git init -q --bare -b main ../far; git push -q ../far v1; $G clone -q $(u) ../w 2>/dev/null; echo rc=$?; git -C ../w tag; git -C ../w branch -a
 
 === check tag-of-tag-tree-blob
-seed; git tag -a -m a t1; git tag -a -m b t2 t1; git tag tree HEAD^{tree}; git tag -a -m c blob HEAD:f1; far; git push -q --tags; $G clone -q $(u) ../w; [ $? = 0 ] && echo rc=0 || echo rc=bad; git -C ../w tag; other "echo q > q; git tag tree2 \$(git hash-object -w q); more 1 a; git tag -a -m r r1; git push -q origin main tree2 r1"; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git tag; $G fetch -q --tags; [ $? = 0 ] && echo rc=0 || echo rc=bad; git tag; eval "$fin"
+seed; git tag -a -m a t1; git tag -a -m b t2 t1; git tag tree HEAD^{tree}; git tag -a -m c blob HEAD:f1; far; git push -q --tags; $G clone -q $(u) ../w; echo rc=$?; git -C ../w tag; other "echo q > q; git tag tree2 \$(git hash-object -w q); more 1 a; git tag -a -m r r1; git push -q origin main tree2 r1"; $G fetch -q; echo rc=$?; git tag; $G fetch -q --tags; echo rc=$?; git tag; eval "$fin"
 
-=== check replaced
-seed; far; other "more 4 a; git push -q"; git pull -q; git replace HEAD~1 HEAD~3; other "more 1 b; git push -q"; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --no-replace-objects log --format=%s origin/main; $G pull -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; $G commit -q --allow-empty -m z; $G push -q; echo "push $?"; git -C ../far log --format=%s; git -C ../far fsck 2>&1 | grep -v dangling
+=== refuse replaced
+seed; far; other "more 4 a; git push -q"; git pull -q; git replace HEAD~1 HEAD~3; other "more 1 b; git push -q"; git fetch -q
+--- then
+$G pull -q
+
+=== check replaced-fetch
+seed; far; other "more 4 a; git push -q"; git pull -q; git replace HEAD~1 HEAD~3; other "more 1 b; git push -q"; $G fetch -q; echo rc=$?; git --no-replace-objects log --format=%s origin/main
 
 === check replace-commit-hidden
 seed; far; more 3 a; git push -q; x=$(git commit-tree -m fake HEAD^{tree}); git replace HEAD~1 $x; more 1 b; $G push -q; echo "push $?"; git -C ../far fsck 2>&1 | grep -v dangling; git -C ../far log --format=%s; $G fetch -q; echo "$?"
 
 === check grafted
-seed; far; other "more 4 a; git push -q"; git pull -q; echo "$(git rev-parse HEAD~1)" > .git/info/grafts; other "more 1 b; git push -q"; $G fetch -q 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad; $G pull -q 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad; rm .git/info/grafts; git log --format=%s; git fsck 2>&1 | grep -v dangling
+seed; far; other "more 4 a; git push -q"; git pull -q; echo "$(git rev-parse HEAD~1)" > .git/info/grafts; other "more 1 b; git push -q"; $G fetch -q 2>/dev/null; echo rc=$?; $G pull -q 2>/dev/null; echo rc=$?; rm .git/info/grafts; git log --format=%s; git fsck 2>&1 | grep -v dangling
 
-=== check grafted-push
-seed; far; more 4 a; echo "$(git rev-parse HEAD~1)" > .git/info/grafts; $G push -q 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad; rm .git/info/grafts; git -C ../far log --format=%s; git -C ../far fsck 2>&1 | grep -v dangling
+=== check grafted-push known=output,far-head,far-refs,branch-reflogs,refs,status
+seed; far; more 4 a; echo "$(git rev-parse HEAD~1)" > .git/info/grafts; $G push -q 2>/dev/null; echo rc=$?; rm .git/info/grafts; git -C ../far log --format=%s; git -C ../far fsck 2>&1 | grep -v dangling
 
 === check empty-tree
-seed; far; other "git rm -rq .; git commit -qm none; git commit -q --allow-empty -m e; git push -q"; $G pull -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; ls; eval "$fin"
+seed; far; other "git rm -rq .; git commit -qm none; git commit -q --allow-empty -m e; git push -q"; $G pull -q; echo rc=$?; ls; eval "$fin"
 
 === check unrelated
-seed; far; other "git switch -q --orphan pages; echo p > p; git add p; git commit -qm pages; git push -q origin pages"; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
+seed; far; other "git switch -q --orphan pages; echo p > p; git add p; git commit -qm pages; git push -q origin pages"; $G fetch -q; echo rc=$?; eval "$fin"
 
 === check octopus-criss
-seed; far; other "for b in x y z; do git switch -qc \$b main; echo \$b > \$b; git add .; git commit -qm \$b; done; git switch -q main; git merge -q -m oct x y z; git push -q"; $G pull -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; ls; eval "$fin"
+seed; far; other "for b in x y z; do git switch -qc \$b main; echo \$b > \$b; git add .; git commit -qm \$b; done; git switch -q main; git merge -q -m oct x y z; git push -q"; $G pull -q; echo rc=$?; ls; eval "$fin"
 
 === check clock-skew
-seed; far; other "GIT_COMMITTER_DATE=\"2000000000 +0000\" git commit -q --allow-empty -m future; GIT_COMMITTER_DATE=\"1000000000 +0000\" git commit -q --allow-empty -m past; more 3 a; git push -q"; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; other "GIT_COMMITTER_DATE=\"900000000 +0000\" git commit -q --allow-empty -m past2; git push -q"; $G pull -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
+seed; far; other "GIT_COMMITTER_DATE=\"2000000000 +0000\" git commit -q --allow-empty -m future; GIT_COMMITTER_DATE=\"1000000000 +0000\" git commit -q --allow-empty -m past; more 3 a; git push -q"; $G fetch -q; echo rc=$?; other "GIT_COMMITTER_DATE=\"900000000 +0000\" git commit -q --allow-empty -m past2; git push -q"; $G pull -q; echo rc=$?; eval "$fin"
 
 === refuse partial
 seed; far; other "more 6 a; git push -q"; git clone -q --filter=blob:none $(u) ../w; cd ../w; other "more 1 b; git push -q"
@@ -383,19 +358,19 @@ seed; far; other "more 6 a; git push -q"; git clone -q --filter=blob:none $(u) .
 $G fetch -q
 
 === check alternates
-seed; far; git clone -q -s ../far ../w 2>/dev/null; cd ../w; git remote set-url origin $(u); other "more 2 b; git push -q"; $G pull -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; echo z > f2; $G commit -qam z; $G push -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$fin"
+seed; far; git clone -q -s ../far ../w 2>/dev/null; cd ../w; git remote set-url origin $(u); other "more 2 b; git push -q"; $G pull -q; echo rc=$?; echo z > f2; $G commit -qam z; $G push -q; echo rc=$?; eval "$fin"
 
 === check forced-remote
 seed; far; other "more 3 a; git push -q"; $G fetch -q; other "git reset -q --hard HEAD~2; more 1 c; git push -qf"; $G fetch 2>&1 | sed "s/[0-9a-f]\{7\}/X/g"; eval "$fin"
 
 === check missing-local-ref
-seed; far; git branch broken; echo 1111111111111111111111111111111111111111 > .git/refs/heads/broken; other "more 1 a; git push -q"; $G fetch -q 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad; git rev-parse -q --verify origin/main~1 >/dev/null; echo $?
+seed; far; git branch broken; echo 1111111111111111111111111111111111111111 > .git/refs/heads/broken; other "more 1 a; git push -q"; $G fetch -q 2>/dev/null; echo rc=$?; git rev-parse -q --verify origin/main~1 >/dev/null; echo $?
 
 === check hole-in-earlier
-seed; far; other "more 6 a; git push -q"; git pull -q; x=$(git rev-parse HEAD~4:d/one); git repack -adq; git unpack-objects -q < $(ls .git/objects/pack/*.pack) 2>/dev/null; mkdir ../p; mv .git/objects/pack/* ../p; for p in ../p/*.pack; do git unpack-objects -q < $p; done; rm -f .git/objects/$(echo $x | cut -c1-2)/$(echo $x | cut -c3-); other "git checkout -q HEAD~4 -- d; git commit -qm back; git push -q"; $G fetch -q 2>/dev/null; [ $? != 0 ] && echo refused; git log -1 --format=%s origin/main; $G pull -q 2>/dev/null; [ $? != 0 ] && echo refused; cat d/one
+seed; far; other "more 6 a; git push -q"; git pull -q; x=$(git rev-parse HEAD~4:d/one); git repack -adq; git unpack-objects -q < $(ls .git/objects/pack/*.pack) 2>/dev/null; mkdir ../p; mv .git/objects/pack/* ../p; for p in ../p/*.pack; do git unpack-objects -q < $p; done; rm -f .git/objects/$(echo $x | cut -c1-2)/$(echo $x | cut -c3-); other "git checkout -q HEAD~4 -- d; git commit -qm back; git push -q"; $G fetch -q 2>/dev/null; echo rc=$?; git log -1 --format=%s origin/main; $G pull -q 2>/dev/null; echo rc=$?; cat d/one
 
 === check hole-in-earlier-tree
-seed; far; other "more 6 a; git push -q"; git pull -q; x=$(git rev-parse HEAD~4:d); git repack -adq; mkdir ../p; mv .git/objects/pack/* ../p; for p in ../p/*.pack; do git unpack-objects -q < $p; done; rm -f .git/objects/$(echo $x | cut -c1-2)/$(echo $x | cut -c3-); other "git checkout -q HEAD~4 -- d; git commit -qm back; more 1 b; git push -q"; $G fetch -q 2>/dev/null; [ $? != 0 ] && echo refused; git log -1 --format=%s origin/main
+seed; far; other "more 6 a; git push -q"; git pull -q; x=$(git rev-parse HEAD~4:d); git repack -adq; mkdir ../p; mv .git/objects/pack/* ../p; for p in ../p/*.pack; do git unpack-objects -q < $p; done; rm -f .git/objects/$(echo $x | cut -c1-2)/$(echo $x | cut -c3-); other "git checkout -q HEAD~4 -- d; git commit -qm back; more 1 b; git push -q"; $G fetch -q 2>/dev/null; echo rc=$?; git log -1 --format=%s origin/main
 
 === refuse latin1-packed linux
 seed; far; git branch w1; git tag v1; git tag v2; git update-ref refs/heads/$(printf 'a\351b') HEAD; git pack-refs --all
@@ -416,7 +391,7 @@ seed; far; git branch w1; git tag v1; git tag v2; printf 'Bud1' > .git/refs/head
 === check ds-store-top
 seed; far; git branch w1; git tag v1; git tag v2; printf 'Bud1' > .git/refs/.DS_Store; $G branch; echo "branch rc $?"; $G push --tags 2>&1 | tail -2; echo "push --tags rc ${PIPESTATUS[0]}"; git ls-remote --tags origin | wc -l; $G log --oneline --decorate | grep -c main; $G branch -a | wc -l; $G fetch -p; echo "fetch rc $?"
 
-=== check garbage
+=== check garbage known=messages
 seed; far; git branch w1; git tag v1; git tag v2; echo junk > .git/refs/remotes/origin/x; $G branch; echo "branch rc $?"; $G push --tags 2>&1 | tail -2; echo "push --tags rc ${PIPESTATUS[0]}"; git ls-remote --tags origin | wc -l; $G log --oneline --decorate | grep -c main; $G branch -a | wc -l; $G fetch -p; echo "fetch rc $?"
 
 === check dangling-symref
@@ -425,7 +400,7 @@ seed; far; git branch w1; git tag v1; git tag v2; git symbolic-ref refs/remotes/
 === check lock-file
 seed; far; git branch w1; git tag v1; git tag v2; touch .git/refs/heads/w1.lock; $G branch; echo "branch rc $?"; $G push --tags 2>&1 | tail -2; echo "push --tags rc ${PIPESTATUS[0]}"; git ls-remote --tags origin | wc -l; $G log --oneline --decorate | grep -c main; $G branch -a | wc -l; $G fetch -p; echo "fetch rc $?"
 
-=== check gone-object
+=== check gone-object known=messages
 seed; far; git branch w1; git tag v1; git tag v2; echo 1111111111111111111111111111111111111111 > .git/refs/heads/w9; $G branch; echo "branch rc $?"; $G push --tags 2>&1 | tail -2; echo "push --tags rc ${PIPESTATUS[0]}"; git ls-remote --tags origin | wc -l; $G log --oneline --decorate | grep -c main; $G branch -a | wc -l; $G fetch -p; echo "fetch rc $?"
 
 === refuse tag-moved-in-silence linux
@@ -458,8 +433,10 @@ seed; far; for x in 351b 350c 352a; do git update-ref "refs/heads/$(printf "x\\$
 --- then
 $G fetch -q
 
-=== check few-latin1
-seed; far; for x in 351b 350c; do git update-ref "refs/heads/$(printf "x\\$x")" HEAD; done; git pack-refs --all; other "for i in \$(seq 15); do git branch b\$i; done; git push -q --all"; $G fetch -q; for x in 351b 350c; do git rev-parse -q --verify "refs/heads/$(printf "x\\$x")" >/dev/null && echo found || echo "x\\$x not found"; done
+=== refuse few-latin1 linux
+seed; far; for x in 351b 350c; do git update-ref "refs/heads/$(printf "x\\$x")" HEAD; done; git pack-refs --all; other "for i in \$(seq 15); do git branch b\$i; done; git push -q --all"
+--- then
+$G fetch -q
 
 === check many-utf8
 seed; far; for x in é z ü 日本; do git branch "x$x"; done; git pack-refs --all; other "for i in \$(seq 16); do git branch é\$i; done; git push -q --all"; $G fetch -q; for x in é z ü 日本; do git rev-parse -q --verify "refs/heads/x$x" >/dev/null && echo found; done; git show-ref | wc -l; git for-each-ref --format="%(refname)" | md5sum

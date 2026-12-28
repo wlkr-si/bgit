@@ -47,7 +47,7 @@ seed; echo v > "$n"; git add .; git commit -qm n; echo draft > f
 --- then
  "$G" restore --source=HEAD~ -- .
 
-=== check ignored-odd state linux
+=== check ignored-odd linux
 seed; echo "a*" > .gitignore; git add .gitignore; git commit -qm i; echo v > "$n"; echo w > w; "$G" add -A >/dev/null 2>&1; rc
 === refuse nfd-new-add mac
 seed; git config core.precomposeunicode true; echo x > café 
@@ -74,16 +74,16 @@ seed; git config core.precomposeunicode true; mkdir café; echo x > café/x
 --- then
  "$G" add -A
 
-=== check nfd-elsewhere state mac
+=== check nfd-elsewhere mac
 seed; git config core.precomposeunicode true; echo x > café; echo y > f; "$G" add f >/dev/null 2>&1; rc; "$G" add -u >/dev/null 2>&1; rc
 
-=== check nfd-ignored state mac
+=== check nfd-ignored mac
 seed; git config core.precomposeunicode true; echo 'caf*' > .gitignore; echo x > café; "$G" add -A >/dev/null 2>&1; rc; "$G" status --porcelain
 
-=== check nfd-tracked state mac
+=== check nfd-tracked mac
 seed; git config core.precomposeunicode true; echo x > café; git add .; git commit -qm n; mv café café; echo y > café; "$G" status --porcelain; "$G" add -A >/dev/null 2>&1; rc
 
-=== check nfd-switch state mac
+=== check nfd-switch mac
 seed; git config core.precomposeunicode true; git switch -qc o; echo x > café; git add .; git commit -qm n; git switch -q main; "$G" switch o >/dev/null 2>&1; rc; "$G" status --porcelain
 
 === refuse nfd-untracked-in-the-way mac
@@ -101,7 +101,7 @@ seed; echo x > é; git add .; git commit -qm n; mv é É
 --- then
  "$G" status --porcelain
 
-=== check uni-case-elsewhere state mac
+=== check uni-case-elsewhere mac
 seed; echo x > é; git add .; git commit -qm n; echo z > f; "$G" add f >/dev/null 2>&1; rc; "$G" status --porcelain
 
 === refuse uni-case-untracked-switch mac
@@ -109,7 +109,7 @@ seed; git switch -qc o; echo x > É; git add .; git commit -qm n; git switch -q 
 --- then
  "$G" switch o
 
-=== check uni-case-rename-switch state mac
+=== check uni-case-rename-switch mac
 seed; echo x > é; git add .; git commit -qm n; mk é É; "$G" switch o >/dev/null 2>&1; rc
 
 === refuse uni-case-edited-switch mac
@@ -117,7 +117,7 @@ seed; echo x > é; git add .; git commit -qm n; mk é É; echo draft > é
 --- then
  "$G" switch o
 
-=== check case-rename-add state mac
+=== check case-rename-add mac
 seed; mv f F; "$G" add -A >/dev/null 2>&1; rc; git ls-files; "$G" status --porcelain
 
 === refuse case-edited-switch mac
@@ -125,10 +125,10 @@ seed; git switch -qc o; git mv f F; echo y > F; git commit -qam F; git switch -q
 --- then
  "$G" switch o
 
-=== check case-rename-switch state mac
+=== check case-rename-switch mac
 seed; git switch -qc o; git mv f F; git commit -qm F; git switch -q main; "$G" switch o >/dev/null 2>&1; rc; ls; "$G" switch main >/dev/null 2>&1; rc; ls
 
-=== check case-dir-switch state mac
+=== check case-dir-switch mac
 seed; mkdir d; echo 1 > d/a; git add .; git commit -qm d; git switch -qc o; git mv d x; git mv x D; git commit -qm D; git switch -q main; "$G" switch o >/dev/null 2>&1; rc; ls; "$G" switch main >/dev/null 2>&1; rc; ls
 
 === refuse case-dir-untracked-switch mac
@@ -146,7 +146,7 @@ seed; mv f F
 --- then
  "$G" add -f F
 
-=== check case-add-force-dot state mac
+=== check case-add-force-dot mac
 seed; mv f F; "$G" add -f . >/dev/null 2>&1; rc
 
 === refuse case-add-force-dir mac

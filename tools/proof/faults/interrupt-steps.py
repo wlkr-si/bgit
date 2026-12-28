@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-import os, shutil, signal, subprocess, sys, tempfile
+import os, re, shutil, signal, subprocess, sys, tempfile
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import sandbox
 from concurrent.futures import ThreadPoolExecutor
 
 bgit = os.path.abspath(sys.argv[1])
@@ -71,11 +74,13 @@ def start(tag, before):
     code, out = sh(d + '/r', f'git remote set-url origin "x:{d}/far"; {before}\ngit update-index -q --refresh; true')
     return d
 
+KNOWN = re.compile(r'(rebase-merge|sequencer)/.*$')
+
 def left(r):
     out = []
     for root, _, names in os.walk(f'{r}/.git'):
         for f in names:
-            if f.endswith(('.lock', '.keep', '.new', '-log')) or f.startswith(('tmp_', '.tmp')) or f == 'gc.pid' or 'bgit' in f: out.append(os.path.relpath(f'{root}/{f}', r))
+            if f.endswith(('.lock', '.keep', '.new', '-log')) or f.startswith(('tmp_', '.tmp')) or f == 'gc.pid' or 'bgit' in f or not (sandbox.ORDINARY.match(os.path.relpath(f'{root}/{f}', f'{r}/.git')) or KNOWN.match(os.path.relpath(f'{root}/{f}', f'{r}/.git'))): out.append(os.path.relpath(f'{root}/{f}', r))
     return out
 
 def one(op, number, n, end):
@@ -116,7 +121,8 @@ for op in OPS:
     if p.returncode: print(f'FAIL  {op}: the plain run exits {p.returncode}: {p.stderr.decode(errors="replace")[:200]}'); failed = 1; continue
     end = state(d + '/r')
     start(f'{op}-start', before)
-    steps = sum(1 for _ in open(f'{d}/log'))
+    steps = sum(1 for _ in open(f'{d}/log')) if os.path.exists(f'{d}/log') else 0
+    if not steps: print(f'FAIL  {op}: no step was seen'); failed = 1; continue
     picks = range(1, steps + 1) if steps <= 250 else sorted(set(range(1, 120)) | set(range(steps - 80, steps + 1)) | set(range(120, steps - 80, max(1, steps // 80))))
     with ThreadPoolExecutor(6) as pool:
         for number in [int(n) for n in os.environ.get('NUMBERS', f'{int(signal.SIGINT)} {int(signal.SIGTERM)} {int(signal.SIGHUP)}').split()]:

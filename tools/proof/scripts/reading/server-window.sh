@@ -19,10 +19,10 @@ echo "## a push of 200 files to bgit serve, while git repack -a -d runs on the s
 new a; for i in $(seq 200); do echo n$i > n$i; done; git add .; git commit -qm many
 port=$((20000 + RANDOM % 20000))
 for turn in 0 1; do
-  rm -rf ../srv; mkdir ../srv; k=0; [ $turn = 1 ] && k=$(grep -m1 'create.*refs/heads/main.lock\|link.*refs/heads/main.lock' ../log | cut -d' ' -f1) && echo "at step $k"
+  rm -rf ../srv; mkdir ../srv; k=0; [ $turn = 1 ] && k=$(grep -m1 'create.*refs/heads/main.lock\|link.*refs/heads/main.lock' ../log | cut -d' ' -f1) && echo "at step $k"; [ $turn = 0 ] || [ -n "$k" ] || echo 'FAIL no step of the server locks the branch'
   FAULT_PROG=bgit FAULT_ARG=serve FAULT_AT=$k FAULT_HOW=run FAULT_LOG=$W/log$( [ $turn = 1 ] && echo 2 ) FAULT_CMD="git -C $W/srv/r.git repack -adq" LD_PRELOAD=$W/f.so "$B" serve --root "$W/srv" --listen 127.0.0.1:$port > ../out 2>&1 & s=$!
-  sleep 1; git push -q http://127.0.0.1:$port/r.git main 2>&1 | tail -3; echo "push rc ${PIPESTATUS[0]}"; sleep .3; kill $s; wait $s 2>/dev/null
-  git -C ../srv/r.git log --oneline | head -2; git -C ../srv/r.git fsck --full 2>&1 | head -3; port=$((port+1))
+  sleep 1; git push -q http://127.0.0.1:$port/r.git main 2>&1 | tail -3; r=${PIPESTATUS[0]}; echo "push rc $r"; [ $r = 0 ] || echo 'FAIL the push'; sleep .3; kill $s; wait $s 2>/dev/null
+  git -C ../srv/r.git log --oneline | head -2; git -C ../srv/r.git fsck --full 2>&1 | head -3; [ "$(git -C ../srv/r.git log -1 --format=%s main)" = many ] && git -C ../srv/r.git fsck --full >/dev/null 2>&1 || echo 'FAIL the server does not hold what was pushed'; port=$((port+1))
 done
 cat ../out | head -5
 cd /; rm -rf "$W"

@@ -8,41 +8,41 @@ export -f seed hook
 export ED="\$Z/ed"
 export dump="echo \"\$(basename \"\$0\") index=\$GIT_INDEX_FILE args=\$#\"; pwd"
 
-=== check signoff-only state
-seed; echo n>f; git add f; $G commit -q -m "Signed-off-by: T <t@example.invalid>" 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check signoff-only
+seed; echo n>f; git add f; $G commit -q -m "Signed-off-by: T <t@example.invalid>" 2>/dev/null; echo rc=$?
 
-=== check nothing-on-a-new-repository state
+=== check nothing-on-a-new-repository
 git init -q -b main .; $G commit -qm first; echo rc=$?; $G status
 
-=== check push-follow-tags state
+=== check push-follow-tags
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config push.followTags true; echo n>f; git commit -qam n
 $G push -q origin main
 
-=== check head-created state
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q origin main:other; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git symbolic-ref refs/remotes/origin/HEAD
+=== check head-created
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q origin main:other; $G fetch -q; echo rc=$?; git symbolic-ref refs/remotes/origin/HEAD
 
-=== check head-created-args state
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q origin main:other; $G fetch -q -p origin; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check head-created-args
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q origin main:other; $G fetch -q -p origin; echo rc=$?
 
-=== check head-never state
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q origin main:other; git config remote.origin.followRemoteHEAD never; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check head-never
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q origin main:other; git config remote.origin.followRemoteHEAD never; $G fetch -q; echo rc=$?
 
-=== check head-kept state
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q origin main:other; git fetch -q; git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/other; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad; git symbolic-ref refs/remotes/origin/HEAD
+=== check head-kept
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q origin main:other; git fetch -q; git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/other; git push -q origin main:new; git update-ref -d refs/remotes/origin/new; $G fetch -q; echo rc=$?; git symbolic-ref refs/remotes/origin/HEAD
 
-=== check head-always state
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q origin main:other; git fetch -q; git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/other; git config remote.origin.followRemoteHEAD always; $G fetch -q 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad; git symbolic-ref refs/remotes/origin/HEAD
+=== check head-always
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q origin main:other; git fetch -q; git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/other; git config remote.origin.followRemoteHEAD always; $G fetch -q 2>/dev/null; echo rc=$?; git symbolic-ref refs/remotes/origin/HEAD
 
-=== check head-branch-list state
+=== check head-branch-list
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q origin main:other; $G fetch -q; $G branch -a
 
 === hold hook-commits-underneath
 seed; echo first>f; git add f; hook prepare-commit-msg "echo other>f; git add f; git -c core.hooksPath=/dev/null commit -qm competing; echo outer > \"\$1\""; ! $G commit -qm outer && [ "$(git log -1 --format=%s)" = competing ] && [ "$(git show :f)" = other ] && [ "$(git status --porcelain)" = "" ] && git fsck --full
 
-=== check post-commit-runs-bgit state
+=== check post-commit-runs-bgit
 seed; export B; hook post-commit "\$B branch from-hook && echo made"; echo n>f; git add f; timeout 20 $G commit -qm n 2>&1
 
-=== check post-commit-adds state
+=== check post-commit-adds
 seed; export B; hook post-commit "echo z>z; \$B add z && echo added"; echo n>f; git add f; timeout 20 $G commit -qm n 2>&1
 
 === check names-in-a-file-wrongly-called-sorted

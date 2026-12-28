@@ -44,10 +44,10 @@ two "a c b c b c d x" "b d b a b c b d x"; for a in myers histogram patience; do
 === check combined-diff-of-a-merge
 seed; rows 1 a c b c b c d 2 3 4 5 6 > f; git add f; git commit -qm one; git branch side; rows 1 b d b a b c b d 2 3 4 5 6 > f; git commit -qam two; git switch -q side; rows 1 a c b c b c d 2 3 4 5 six > f; git commit -qam three; git switch -q main; git merge -q --no-commit side; rows z 1 b d b a b c b d 2 3 4 5 six > f; git commit -qam four; for a in patience histogram; do git config diff.algorithm $a; $G show HEAD; $G log --cc -p -3; done
 
-=== check summary-of-a-commit state
+=== check summary-of-a-commit
 two "x" "u p p p"; git config diff.algorithm histogram; rows p p p u > f; $G commit -am three
 
-=== check summary-of-a-pull state
+=== check summary-of-a-pull
 two "u p p p" "p p p u"; git clone -q . ../near; git -C ../near config diff.algorithm histogram; git -C ../near reset -q --hard HEAD~1; cd ../near; $G pull 2>/dev/null
 
 === check blame-flags linux

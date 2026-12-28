@@ -9,7 +9,7 @@ make_it() {
 for move in 'one new-one' 'one one/deeper' 'a/two a' 'a/two z'; do
   set -- $move; old=$1; new=$2
   make_it; LD_PRELOAD=$shim FAULT_PROG=bgit FAULT_AT=0 FAULT_LOG=$Z/steps $B branch -m $old $new >/dev/null 2>&1
-  total=$(wc -l < "$Z/steps"); rm "$Z/steps"; bad=0
+  total=$(wc -l < "$Z/steps"); rm "$Z/steps"; bad=0; [ "$total" -gt 0 ] || { bad=1; echo "   no steps were seen"; }
   for n in $(seq 1 $total); do
     make_it; { (LD_PRELOAD=$shim FAULT_PROG=bgit FAULT_AT=$n FAULT_HOW=kill $B branch -m $old $new) >/dev/null 2>&1; } 2>/dev/null
     $B branch after >/dev/null 2>"$Z/err" || { bad=1; echo "   step $n: next bgit: $(head -1 "$Z/err")"; continue; }

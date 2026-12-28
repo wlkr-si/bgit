@@ -13,14 +13,19 @@ new() {
   git update-index --assume-unchanged d/.gitignore
   echo secret > d/key; echo more >> f
 }
+bad=0
 for cmd in "status --short" "add ." "commit -am x" "save -m x" "diff --stat"; do
   new; chmod 000 d/.gitignore
   before="$(git rev-parse HEAD) $(git ls-files | tr '\n' ' ')"
   out=$("$B" $cmd 2>&1); rc=$?
   after="$(git rev-parse HEAD) $(git ls-files | tr '\n' ' ')"
   echo "bgit $cmd: rc $rc, $([ "$before" = "$after" ] && echo nothing changed || echo CHANGED), key tracked: $(git ls-files | grep -c key) | $(printf %s "$out" | head -1 | sed "s,$T/,,g" | cut -c1-140)"
+  tracked=$(git ls-files | grep -c key)
+  case $cmd in status*|add*|save*) [ $rc != 0 ] && [ "$before" = "$after" ] && [[ $out == bgit:* ]] ;; *) [ $rc = 0 ] && [ "$tracked" = 0 ] ;; esac || { echo "FAIL bgit $cmd"; bad=1; }
 done
 echo "-- a .gitignore that is a link, a folder or empty stays as it was"
-new; rm d/.gitignore; ln -s ../f d/.gitignore; "$B" status --short | tr '\n' ' '; echo " rc $?"
-new; rm d/.gitignore; mkdir d/.gitignore; "$B" status --short | tr '\n' ' '; echo " rc $?"
-new; : > d/.gitignore; "$B" status --short | tr '\n' ' '; echo " rc $?"
+plain() { local said; said=$("$B" status --short 2>/dev/null); [ "$said" = "$(printf ' M f\n?? d/key')" ] || { echo "FAIL $1: $said"; bad=1; }; }
+new; rm d/.gitignore; ln -s ../f d/.gitignore; plain "a link"
+new; rm d/.gitignore; mkdir d/.gitignore; plain "a folder"
+new; : > d/.gitignore; plain "an empty file"
+exit $bad

@@ -58,104 +58,100 @@ r=p.wait(); print("ended",signal.Signals(-r).name if r<0 else r)
 export -f stop
 export tool="mkdir -p tools; printf \"#!/bin/sh\\necho ran \$0 >> ../ran\\nexit 1\\n\" > tools/check; chmod +x tools/check"
 
-=== check merge-editor state
+=== check merge-editor
 seed; git switch -qc side; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam m; git merge side >/dev/null 2>&1; echo done > f; git add f; GIT_EDITOR=true $G commit -q
 
-=== check merge-no-edit state
+=== check merge-no-edit
 seed; git switch -qc side; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam m; git merge side >/dev/null 2>&1; echo done > f; git add f; $G commit -q --no-edit
 
-=== check merge-given state
+=== check merge-given
 seed; git switch -qc side; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam m; git merge side >/dev/null 2>&1; echo done > f; git add f; $G commit -qm mine
 
-=== check squash-editor state
+=== check squash-editor
 seed; git switch -qc side; echo s > g; git add g; git commit -qm "side work" -m "why it was done"; git switch -q main; git merge -q --squash side >/dev/null; GIT_EDITOR=true $G commit -q
 
-=== check squash-no-edit state
+=== check squash-no-edit
 seed; git switch -qc side; echo s > g; git add g; git commit -qm "side work" -m "why it was done"; git switch -q main; git merge -q --squash side >/dev/null; $G commit -q --no-edit
 
-=== check squash-given state
+=== check squash-given
 seed; git switch -qc side; echo s > g; git add g; git commit -qm "side work" -m "why it was done"; git switch -q main; git merge -q --squash side >/dev/null; $G commit -qm mine
 
-=== check squash-conflict state
+=== check squash-conflict
 seed; git switch -qc side; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam m; git merge -q --squash side >/dev/null 2>&1; echo done > f; git add f; GIT_EDITOR=true $G commit -q
 
-=== check pick-no-commit state
+=== check pick-no-commit
 seed; git switch -qc side; echo s > g; git add g; git commit -qm "side work" -m "why it was done"; git switch -q main; git cherry-pick -n side; GIT_EDITOR=true $G commit -q
 
-=== check revert-no-commit state
+=== check revert-no-commit
 seed; echo a > f; git commit -qam a; echo g > g; git add g; git commit -qm g; echo b > f; git commit -qam b; git revert -n HEAD >/dev/null; GIT_EDITOR=true $G commit -q
 
-=== check revert-conflict state
+=== check revert-conflict
 seed; echo a > f; git commit -qam a; echo g > g; git add g; git commit -qm g; echo b > f; git commit -qam b; git revert --no-edit HEAD~2 >/dev/null 2>&1; echo r > f; git add f; $G commit -qm done
 
-=== check revert-conflict-editor state
+=== check revert-conflict-editor
 seed; echo a > f; git commit -qam a; echo g > g; git add g; git commit -qm g; echo b > f; git commit -qam b; git revert --no-edit HEAD~2 >/dev/null 2>&1; echo r > f; git add f; GIT_EDITOR=true $G commit -q
 
-=== step revert-several
+=== check revert-several
 seed; echo a > f; git commit -qam a; echo g > g; git add g; git commit -qm g; echo b > f; git commit -qam b; git revert --no-edit HEAD~1 HEAD~2 >/dev/null 2>&1; echo r > f; git add f
---- then
 $G commit -qm done
 
-=== step revert-several-first
+=== check revert-several-first
 seed; echo a > f; git commit -qam a; echo g > g; git add g; git commit -qm g; echo b > f; git commit -qam b; git revert --no-edit HEAD~2 HEAD~1 >/dev/null 2>&1; echo r > f; git add f
---- then
 $G commit -qm done
 
-=== check cherry-pick-conflict state
+=== check cherry-pick-conflict
 { seed; git switch -qc side; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam m; git cherry-pick side >/dev/null 2>&1; echo done > f; git add f; } >/dev/null 2>&1
 $G commit -qm done 2>&1; echo rc=$?
 
-=== step rerere
+=== check rerere
 git init -q -b main . ; git config rerere.enabled true; seed; git switch -qc side; echo side > f; git commit -qam side; git switch -q main; echo main > f; git commit -qam m; git merge side >/dev/null 2>&1; echo done > f; git add f
---- then
 $G commit -qm merged
 
-=== check rerere-on-nothing-waiting state
+=== check rerere-on-nothing-waiting
 seed; git config rerere.enabled true; echo n > f; $G commit -qam n; rm -f .git/MERGE_RR; rmdir .git/rr-cache 2>/dev/null; true
 
-=== step autostash
+=== check autostash
 seed; git switch -qc side; echo s > g; git add g; git commit -qm side; git switch -q main; echo more > h; git add h; git commit -qm h; echo mine >> f; git merge --autostash --no-commit side >/dev/null 2>&1
---- then
 $G commit -qm merged
 
-=== check rebase-edit-amend state
+=== check rebase-edit-amend
 seed; echo a > f; git commit -qam a; echo g > g; git add g; git commit -qm g; echo b > f; git commit -qam b; GIT_SEQUENCE_EDITOR='sed -i.x 1s/pick/edit/' git rebase -q -i HEAD~2 >/dev/null 2>&1; echo more > h; git add h; $G commit -q --amend --no-edit; git rebase --continue >/dev/null 2>&1
 
-=== check am-stopped state
+=== check am-stopped
 seed; echo a > f; git commit -qam a; echo g > g; git add g; git commit -qm g; echo b > f; git commit -qam b; git format-patch -q -1 --stdout > ../p; git reset -q --hard HEAD~1; echo z > f; git commit -qam z; git am ../p >/dev/null 2>&1; echo y > f; git add f; $G commit -qm by-hand
 
-=== check bisect state
+=== check bisect
 seed; echo a > f; git commit -qam a; echo g > g; git add g; git commit -qm g; echo b > f; git commit -qam b; git bisect start >/dev/null 2>&1; git bisect bad >/dev/null 2>&1; git bisect good HEAD~2 >/dev/null 2>&1; echo n > n; git add n; $G commit -qm n
 
-=== check notes-and-fetch state
+=== check notes-and-fetch
 seed; git notes add -m note; git rev-parse HEAD > .git/FETCH_HEAD; git rev-parse HEAD > .git/BISECT_HEAD; echo n > f; $G commit -qam n
 
-=== check auto-merge-left state
+=== check auto-merge-left
 seed; git rev-parse 'HEAD^{tree}' > .git/AUTO_MERGE; echo n > f; $G commit -qam n
 
-=== check push-count state
-seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; echo n>f; git commit -qam n; eval "export $count"; $G push -q origin main; [ $? = 0 ] && echo rc=0 || echo rc=bad; eval "$there"
+=== check push-count
+seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; echo n>f; git commit -qam n; eval "export $count"; $G push -q origin main; echo rc=$?; eval "$there"
 
-=== check fetch-count state
-seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; git -C ../other.git symbolic-ref HEAD >/dev/null; git push -q "host:$(dirname "$PWD")/other.git" main:only-there; eval "export $count"; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check fetch-count
+seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; git -C ../other.git symbolic-ref HEAD >/dev/null; git push -q "host:$(dirname "$PWD")/other.git" main:only-there; eval "export $count"; $G fetch -q; echo rc=$?
 
-=== check clone-count state
-seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; git push -q "host:$(dirname "$PWD")/other.git" main:only-there; cd ..; far=$(pwd)/far.git; GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.host:$(pwd)/other.git.insteadOf GIT_CONFIG_VALUE_0=host:$far $G clone -q host:$far got 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad; git -C got for-each-ref; git -C got config remote.origin.url; git -C got reflog --format=%gs; cd in
+=== check clone-count
+seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; git push -q "host:$(dirname "$PWD")/other.git" main:only-there; cd ..; far=$(pwd)/far.git; GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.host:$(pwd)/other.git.insteadOf GIT_CONFIG_VALUE_0=host:$far $G clone -q host:$far got 2>/dev/null; echo rc=$?; git -C got for-each-ref; git -C got config remote.origin.url; git -C got reflog --format=%gs; cd in
 
-=== check clone-global state
-seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; git push -q "host:$(dirname "$PWD")/other.git" main:only-there; cd ..; printf "[url \"host:$(pwd)/other.git\"]\n\tinsteadOf = short:\n" > cfg; GIT_CONFIG_GLOBAL=$(pwd)/cfg $G clone -q short: got 2>/dev/null; [ $? = 0 ] && echo rc=0 || echo rc=bad; git -C got for-each-ref; git -C got config remote.origin.url; git -C got reflog --format=%gs; rm ../cfg 2>/dev/null; rm cfg; cd in
+=== check clone-global
+seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; git push -q "host:$(dirname "$PWD")/other.git" main:only-there; cd ..; printf "[url \"host:$(pwd)/other.git\"]\n\tinsteadOf = short:\n" > cfg; GIT_CONFIG_GLOBAL=$(pwd)/cfg $G clone -q short: got 2>/dev/null; echo rc=$?; git -C got for-each-ref; git -C got config remote.origin.url; git -C got reflog --format=%gs; rm ../cfg 2>/dev/null; rm cfg; cd in
 
-=== check parameters-commit state
+=== check parameters-commit
 seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; echo n>f; eval "export $params"; $G commit -qm x --allow-empty
 
-=== check parameters-add state
+=== check parameters-add
 seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; echo n>f; eval "export $params"; $G add f
 
-=== check parameters-diff state
+=== check parameters-diff
 seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; echo n>f; eval "export $params"; $G diff
 
-=== check global-sshcommand-fetch state
-seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; printf "[core]\n\tsshCommand = %s\n" "$GIT_SSH_COMMAND" > ../cfg; unset GIT_SSH_COMMAND; export GIT_CONFIG_GLOBAL=$(dirname "$PWD")/cfg; $G fetch -q; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check global-sshcommand-fetch
+seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; printf "[core]\n\tsshCommand = %s\n" "$GIT_SSH_COMMAND" > ../cfg; unset GIT_SSH_COMMAND; export GIT_CONFIG_GLOBAL=$(dirname "$PWD")/cfg; $G fetch -q; echo rc=$?
 
 === hold packed-latin1-branch linux
 seed; git branch loose; echo n > n; git add n; git update-ref refs/heads/$(printf "a\351b") HEAD; git pack-refs --all; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B branch > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
@@ -166,32 +162,32 @@ seed; git branch loose; echo n > n; git add n; git update-ref refs/heads/$(print
 === hold loose-latin1-commit linux
 seed; git branch loose; echo n > n; git add n; git update-ref refs/heads/$(printf "a\351b") HEAD; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B commit -qm n > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
 
-=== hold packed-unreadable
+=== hold packed-unreadable notroot
 seed; git branch loose; echo n > n; git add n; git pack-refs --all; chmod 000 .git/packed-refs; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B commit -qm n > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
 
 === hold packed-garbage
 seed; git branch loose; echo n > n; git add n; git pack-refs --all; echo nonsense >> .git/packed-refs; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B commit -qm n > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
 
-=== hold shallow-unreadable
+=== hold shallow-unreadable notroot
 seed; git branch loose; echo n > n; git add n; git rev-parse HEAD > .git/shallow; chmod 000 .git/shallow; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B log > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
 
-=== hold worktrees-unreadable
+=== hold worktrees-unreadable notroot
 set +e
 seed; git branch loose; echo n > n; git add n; git worktree add -q ../w loose; chmod 000 .git/worktrees; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B branch -d loose > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
 
 === hold worktree-head-latin1
 seed; git branch loose; echo n > n; git add n; git worktree add -q ../w loose; printf 'ref: refs/heads/\351\n' > .git/worktrees/w/HEAD; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B branch -d loose > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
 
-=== hold head-unreadable
+=== hold head-unreadable notroot
 seed; git branch loose; echo n > n; git add n; chmod 000 .git/HEAD; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B commit -qm n > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
 
 === hold merge-message-latin1
 seed; git branch loose; echo n > n; git add n; printf 'caf\351\n' > .git/MERGE_MSG; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B commit -q --no-edit > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
 
-=== hold alternates-unreadable
+=== hold alternates-unreadable notroot
 seed; git branch loose; echo n > n; git add n; mkdir -p .git/objects/info; echo /nowhere > .git/objects/info/alternates; chmod 000 .git/objects/info/alternates; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B log > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
 
-=== hold pack-folder-unreadable
+=== hold pack-folder-unreadable notroot
 set +e
 seed; git branch loose; echo n > n; git add n; git repack -qad; chmod 000 .git/objects/pack; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B log > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
 
@@ -245,33 +241,33 @@ git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > 
 
 === hold clone-stopped-while-writing-files
 set +e
-git init -q -b main ../s; (cd ../s; for i in $(seq 3000); do echo "blob $i" > a$i; done; git add .; git commit -qm many); git clone -q --bare ../s ../far 2>/dev/null; bad=0; for t in 0.05 0.1 0.2 0.3 0.45 0.6; do rm -rf ../w; timeout -s INT $t $B clone -q "ssh://x$(cd ../far; pwd)" ../w 2>/dev/null; r=$?; if [ $r != 0 ] && [ -e ../w ]; then git -C ../w rev-parse -q --verify HEAD >/dev/null && [ -z "$(find ../w/.git -name '*.lock')" ] && git -C ../w restore --source=HEAD --staged --worktree :/ && [ -z "$(git -C ../w status --porcelain)" ] || { echo broken at $t rc $r; bad=1; }; fi; done; [ $bad = 0 ]
+git init -q -b main ../s; (cd ../s; for i in $(seq 3000); do echo "blob $i" > a$i; done; git add .; git commit -qm many); git clone -q --bare ../s ../far 2>/dev/null; bad=0; $B clone -q "ssh://x$(cd ../far; pwd)" ../good && [ -e ../good/a3000 ] || bad=1; for t in 0.05 0.1 0.2 0.3 0.45 0.6; do rm -rf ../w; timeout -s INT $t $B clone -q "ssh://x$(cd ../far; pwd)" ../w 2>/dev/null; r=$?; if [ $r != 0 ] && [ -e ../w ]; then git -C ../w rev-parse -q --verify HEAD >/dev/null && [ -z "$(find ../w/.git -name '*.lock')" ] && git -C ../w restore --source=HEAD --staged --worktree :/ && [ -z "$(git -C ../w status --porcelain)" ] || { echo broken at $t rc $r; bad=1; }; fi; done; [ $bad = 0 ]
 
-=== check linked-hook state
-seed; eval "$tool"; ln -s ../../tools/check .git/hooks/pre-commit; echo n>f; git add f; $G commit -qm n >/dev/null 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad; cat ../ran | sed "s|.*/in/|in/|"
+=== check linked-hook
+seed; eval "$tool"; ln -s ../../tools/check .git/hooks/pre-commit; echo n>f; git add f; $G commit -qm n >/dev/null 2>&1; echo rc=$?; cat ../ran | sed "s|.*/in/|in/|"
 
-=== check link-to-a-link state
-seed; eval "$tool"; ln -s check tools/again; ln -s "$PWD/tools/again" .git/hooks/commit-msg; echo n>f; git add f; $G commit -qm n >/dev/null 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check link-to-a-link
+seed; eval "$tool"; ln -s check tools/again; ln -s "$PWD/tools/again" .git/hooks/commit-msg; echo n>f; git add f; $G commit -qm n >/dev/null 2>&1; echo rc=$?
 
-=== check broken-link state
+=== check broken-link known=messages
 seed; ln -s ../../tools/nothing .git/hooks/pre-commit; echo n>f; git add f; $G commit -qm n; echo rc=$?
 
-=== check link-to-itself state
+=== check link-to-itself
 seed; ln -s pre-commit .git/hooks/pre-commit; echo n>f; git add f; $G commit -qm n 2>/dev/null; echo rc=$?
 
-=== check link-to-a-file-that-cannot-run state
+=== check link-to-a-file-that-cannot-run
 seed; mkdir tools; printf "#!/bin/sh\nexit 1\n" > tools/check; ln -s ../../tools/check .git/hooks/pre-commit; echo n>f; git add f; $G commit -qm n 2>/dev/null; echo rc=$?
 
-=== check linked-pre-push state
-seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; eval "$tool"; ln -s ../../tools/check .git/hooks/pre-push; $G push -q origin main >/dev/null 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad; git --git-dir=../far.git for-each-ref
+=== check linked-pre-push
+seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; eval "$tool"; ln -s ../../tools/check .git/hooks/pre-push; $G push -q origin main >/dev/null 2>&1; echo rc=$?; git --git-dir=../far.git for-each-ref
 
-=== check linked-hooks-folder state
-seed; eval "$tool"; mkdir kept; cp tools/check kept/pre-commit; rm -rf .git/hooks; ln -s ../kept .git/hooks; echo n>f; git add f; $G commit -qm n >/dev/null 2>&1; [ $? = 0 ] && echo rc=0 || echo rc=bad
+=== check linked-hooks-folder
+seed; eval "$tool"; mkdir kept; cp tools/check kept/pre-commit; rm -rf .git/hooks; ln -s ../kept .git/hooks; echo n>f; git add f; $G commit -qm n >/dev/null 2>&1; echo rc=$?
 
 === hold fetch-and-branch-while-editing
 seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; git init -q --bare ../far; git remote add origin "ssh://x$(pwd)/../far"; git push -q origin main; NAP=3 $B commit -qa & for _ in $(seq 200); do [ -e "$UP" ] && break; sleep 0.05; done; $B fetch -q && $B branch other && wait && [ "$(git log -1 --format=%s)" = words ] && git fsck --full
 
-=== check lock-taken-away-while-editing state
+=== check lock-taken-away-while-editing
 seed; echo x > f; export UP=$PWD/../up GIT_EDITOR=$ED; { NAP=3 $G commit -qa 2>&1; echo rc=$?; } & p=$!; for _ in $(seq 200); do [ -e "$UP" ] && break; sleep 0.05; done; rm .git/index.lock; wait $p; ls .git; cat f
 
 === hold branch-moved-while-editing
@@ -296,43 +292,43 @@ seed; echo x > f; hook pre-commit 'echo g > g; git add g; exit 1'; ! $B commit -
 === hold hook-adds
 seed; echo x > f; hook pre-commit 'echo g > g; git add g'; $B commit -qam n && [ "$(git ls-files)" = "$(printf 'f\ng')" ] && [ -z "$(git status --porcelain)" ]
 
-=== check autocrlf-touched state
+=== check autocrlf-touched
 seed; printf "a\nb\nc\n" > t; git add t; git commit -qm t; git config core.autocrlf true; rm t; git checkout -q t; touch t; $G diff; echo rc=$?; $G diff --stat; $G diff --numstat; $G diff --name-only; $G diff --name-status; $G diff --raw; $G diff HEAD; $G diff HEAD~ --stat; $G blame t | sed "s/Yet [0-9-]* [0-9:]*/Yet/; s/^\([0-9a-f]\{7\}\)[0-9a-f]* /\1 /"
 
-=== check autocrlf-edited state
+=== check autocrlf-edited
 seed; printf "a\nb\nc\n" > t; git add t; git commit -qm t; git config core.autocrlf true; rm t; git checkout -q t; printf "a\r\nB\r\nc\r\n" > t; $G diff; echo rc=$?; $G diff --stat; $G diff --numstat; $G diff --name-only; $G diff --name-status; $G diff --raw; $G diff HEAD; $G diff HEAD~ --stat; $G blame t | sed "s/Yet [0-9-]* [0-9:]*/Yet/; s/^\([0-9a-f]\{7\}\)[0-9a-f]* /\1 /"
 
-=== check autocrlf-on-later state
+=== check autocrlf-on-later
 seed; printf "a\nb\nc\n" > t; git add t; git commit -qm t; git config core.autocrlf true; printf "a\r\nb\r\nc\r\n" > t; $G diff; echo rc=$?; $G diff --stat; $G diff --numstat; $G diff --name-only; $G diff --name-status; $G diff --raw; $G diff HEAD; $G diff HEAD~ --stat; $G blame t | sed "s/Yet [0-9-]* [0-9:]*/Yet/; s/^\([0-9a-f]\{7\}\)[0-9a-f]* /\1 /"
 
-=== check autocrlf-same-size state
+=== check autocrlf-same-size
 seed; printf "a\nb\nc\n" > t; git add t; git commit -qm t; git config core.autocrlf input; printf "a\r\nb\nc" > t; $G diff; echo rc=$?; $G diff --stat; $G diff --numstat; $G diff --name-only; $G diff --name-status; $G diff --raw; $G diff HEAD; $G diff HEAD~ --stat; $G blame t | sed "s/Yet [0-9-]* [0-9:]*/Yet/; s/^\([0-9a-f]\{7\}\)[0-9a-f]* /\1 /"
 
-=== check crlf-in-index state
+=== check crlf-in-index
 seed; printf "a\r\nb\r\n" > t; git add t; git commit -qm t; git config core.autocrlf true; printf "a\r\nX\r\n" > t; $G diff; $G diff --stat; $G blame t | sed "s/Yet [0-9-]* [0-9:]*/Yet/; s/^\([0-9a-f]\{7\}\)[0-9a-f]* /\1 /"
 
-=== check eol-attr state
+=== check eol-attr
 seed; printf "a\nb\nc\n" > t; git add t; git commit -qm t; echo "t text eol=crlf" > .gitattributes; printf "a\r\nZ\r\nc\r\n" > t; $G diff; $G blame t | sed "s/Yet [0-9-]* [0-9:]*/Yet/; s/^\([0-9a-f]\{7\}\)[0-9a-f]* /\1 /"
 
-=== check global-attr state
+=== check global-attr
 seed; printf "a\nb\nc\n" > t; git add t; git commit -qm t; echo "t text eol=crlf" > ../ga; git config core.attributesfile "$(dirname "$PWD")/ga"; printf "a\r\nZ\r\nc\r\n" > t; $G diff; $G blame t | sed "s/Yet [0-9-]* [0-9:]*/Yet/; s/^\([0-9a-f]\{7\}\)[0-9a-f]* /\1 /"
 
-=== check global-binary state
+=== check global-binary
 seed; printf "a\nb\nc\n" > t; git add t; git commit -qm t; echo "t binary" > ../ga; git config core.attributesfile "$(dirname "$PWD")/ga"; echo z>>t; $G diff; git commit -qam z; $G log -p -1; $G show
 
-=== check text-auto-deep state
+=== check text-auto-deep
 seed; mkdir d; echo "* text=auto" > d/.gitattributes; printf "a\n" > d/t; git add .; git commit -qm d; printf "a\r\n" > d/t; $G diff; $G blame d/t | sed "s/Yet [0-9-]* [0-9:]*/Yet/; s/^\([0-9a-f]\{7\}\)[0-9a-f]* /\1 /"
 
-=== check ident state
+=== check ident
 seed; echo "t ident" > .gitattributes; echo "\$Id\$" > t; git add .; git commit -qm x; rm t; git checkout -q t; touch t; $G diff; $G blame t | sed "s/Yet [0-9-]* [0-9:]*/Yet/; s/^\([0-9a-f]\{7\}\)[0-9a-f]* /\1 /"
 
-=== check unmerged state
+=== check unmerged
 seed; echo g>g; git add g; git commit -qm g; git switch -qc o; echo o>f; git rm -q g; git commit -qam o; git switch -q main; echo m>f; echo h>g; git commit -qam m; git merge o; for one in "" --stat --raw --name-status --check --color -w -U1 --ours --theirs --base -0 --cc -c --cached HEAD "--cached --raw" "HEAD --stat"; do $G diff $one; echo $?; done; rm f; $G diff; $G diff-files; $G diff-files -p; $G diff-index HEAD; $G diff-index --cached -p HEAD
 
-=== check staged-crlf state
+=== check staged-crlf
 seed; printf "a\nb\nc\n" > t; git add t; git commit -qm t; git config core.autocrlf true; rm t; git checkout -q t; printf "a\r\nQ\r\n" > t; git add t; $G diff; $G diff --cached; $G diff HEAD
 
-=== check switch-carried state
+=== check switch-carried
 seed; printf "a\nb\nc\n" > t; git add t; git commit -qm t; git config core.autocrlf true; rm t; git checkout -q t; git branch o; printf "a\r\nK\r\n" > f; touch t; $G switch o 2>/dev/null
 
 === refuse filter-diff
@@ -340,8 +336,8 @@ seed; git config filter.up.smudge "tr a-z A-Z"; git config filter.up.clean "tr A
 --- then
 $G diff
 
-=== check filter-diff-refreshed state
-seed; git config filter.up.smudge "tr a-z A-Z"; git config filter.up.clean "tr A-Z a-z"; echo "x filter=up" > .gitattributes; echo abc > x; git add .; git commit -qm x; git checkout -q x; sleep 1.1; echo ABC > x; git status >/dev/null; $G diff
+=== check filter-diff-refreshed
+seed; git config filter.up.smudge "tr a-z A-Z"; git config filter.up.clean "tr A-Z a-z"; echo "x filter=up" > .gitattributes; echo abc > x; git add .; git commit -qm x; git checkout -q x; sleep 1.1; echo ABC > x; git status >/dev/null; $G diff; echo more >> f; $G diff
 
 === refuse filter-diff-stat
 seed; git config filter.up.smudge "tr a-z A-Z"; git config filter.up.clean "tr A-Z a-z"; echo "x filter=up" > .gitattributes; echo abc > x; git add .; git commit -qm x; git checkout -q x; echo defgh > x
@@ -358,10 +354,10 @@ seed; echo "x working-tree-encoding=UTF-16LE-BOM eol=lf" > .gitattributes; print
 --- then
 $G diff
 
-=== check filter-other-path state
+=== check filter-other-path
 seed; git config filter.up.smudge "tr a-z A-Z"; git config filter.up.clean "tr A-Z a-z"; echo "x filter=up" > .gitattributes; echo abc > x; git add .; git commit -qm x; git checkout -q x; echo def > x; echo more >> f; $G diff -- f
 
-=== check filter-untouched state
+=== check filter-untouched
 seed; git config filter.up.smudge "tr a-z A-Z"; git config filter.up.clean "tr A-Z a-z"; echo "x filter=up" > .gitattributes; echo abc > x; git add .; git commit -qm x; git checkout -q x; echo more >> f; $G diff; $G diff --cached; $G log -p -1; $G blame f | sed "s/Yet [0-9-]* [0-9:]*/Yet/; s/^\([0-9a-f]\{7\}\)[0-9a-f]* /\1 /"
 
 === refuse textconv-diff
@@ -384,34 +380,34 @@ seed; printf "a\nb\nc\n" > t; git add t; git commit -qm t; echo z>>t
 --- then
 GIT_EXTERNAL_DIFF=false $G diff
 
-=== check template state
+=== check template
 seed; printf 'TEMPLATE\n# gone\n' > t; git config commit.template t; echo n > g; git add g; printf "#!/bin/sh\necho said >> \$1\n" > ../ed; chmod +x ../ed; export GIT_EDITOR=$PWD/../ed; $G commit -q 2>&1
 
-=== check template-untouched state
+=== check template-untouched
 seed; echo TEMPLATE > t; git config commit.template t; echo n > g; git add g; GIT_EDITOR=true $G commit -q; echo rc=$?
 
-=== check template-signed-only state
+=== check template-signed-only
 seed; echo TEMPLATE > t; git config commit.template t; echo n > g; git add g; GIT_EDITOR=true $G commit -qs; echo rc=$?
 
-=== check template-all-comments state
+=== check template-all-comments
 seed; echo '# hint' > t; git config commit.template t; echo n > g; git add g; printf "#!/bin/sh\necho said >> \$1\n" > ../ed; chmod +x ../ed; export GIT_EDITOR=$PWD/../ed; $G commit -q
 
-=== check template-with-message state
+=== check template-with-message
 seed; echo TEMPLATE > t; git config commit.template t; echo n > g; git add g; $G commit -qm mine
 
-=== check template-below state
+=== check template-below
 seed; echo TEMPLATE > t; git config commit.template t; mkdir d; cd d; echo n > g; git add g; printf "#!/bin/sh\necho said >> \$1\n" > ../ed; chmod +x ../ed; export GIT_EDITOR=$PWD/../ed; $G commit -q
 
-=== check rebase-autostash-unstaged state
+=== check rebase-autostash-unstaged
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo x > f1; git commit -qam two; git push -q ../far main); git config pull.rebase true; git config rebase.autoStash true; echo mine > f3; $G pull -q; echo rc=$?; git stash list
 
-=== check rebase-clean state
+=== check rebase-clean
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo x > f1; git commit -qam two; git push -q ../far main); git config pull.rebase true; $G pull -q; echo rc=$?
 
-=== check rebase-off-for-branch state
+=== check rebase-off-for-branch
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo x > f1; git commit -qam two; git push -q ../far main); git config pull.rebase true; git config branch.main.rebase false; echo mine > f3; $G pull -q; echo rc=$?
 
-=== check rebase-staged state
+=== check rebase-staged
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo x > f1; git commit -qam two; git push -q ../far main); git config pull.rebase true; git config rebase.autoStash true; echo mine > f3; git add f3; $G pull -q; echo rc=$?; git stash list
 
 === refuse rebase-unstaged
@@ -419,17 +415,17 @@ git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > 
 --- then
 $G pull -q
 
-=== check all-with-one-remote state
+=== check all-with-one-remote
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; (cd ../s; echo x > f1; git commit -qam two; git push -q ../far main); git config fetch.all true; $G fetch -q; echo rc=$?
 
-=== check prune-tags-without-prune state
+=== check prune-tags-without-prune
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; git tag old; git config fetch.pruneTags true; $G fetch -q; git tag
 
-=== check all-with-two state
+=== check all-with-two
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; git clone -q --bare ../far ../far2; git remote add two "ssh://x$(cd ../far2; pwd)"; git config fetch.all true
 $G fetch -q
 
-=== check prune-tags state
+=== check prune-tags
 git init -q --bare -b main ../far; git init -q -b main ../s; (cd ../s; echo a > f1; echo a > f3; git add .; git commit -qm one; git push -q ../far main); git clone -q "ssh://x$(cd ../far; pwd)" .; git tag old; git config remote.origin.pruneTags true
 $G fetch -q -p
 

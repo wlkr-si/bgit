@@ -62,6 +62,7 @@ git(src, "tag", "-a", "-m", "t", "v1", "HEAD~2")
 git(src, "branch", "old", "HEAD~3")
 ids = [l.split()[0] for l in git(src, "cat-file", "--batch-all-objects", "--batch-check").splitlines()]
 
+wrong = False
 refused = {b: set() for b in bins}
 for i in ids:
     path = "%s/.git/objects/%s/%s" % (src, i[:2], i[2:])
@@ -76,5 +77,10 @@ for b in bins:
 print("refused by one and not another:", len(set().union(*refused.values()) - set.intersection(*refused.values())))
 for b in bins:
     shutil.rmtree(T + "/c", ignore_errors=True)
-    print("whole repository cloned: rc", run([b, "clone", "-q", "--bare", "file://" + src, T + "/c"], T).returncode)
+    whole = run([b, "clone", "-q", "--bare", "file://" + src, T + "/c"], T).returncode
+    print("whole repository cloned: rc", whole)
+    if whole or len(refused[b]) != len(ids):
+        print("FAIL: a clone of a broken repository went through, or a clone of the whole one did not")
+        wrong = True
 shutil.rmtree(T)
+sys.exit(1 if wrong else 0)

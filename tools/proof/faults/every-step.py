@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 import hashlib, os, re, shutil, subprocess, sys, tempfile
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import sandbox
 from concurrent.futures import ThreadPoolExecutor
 bgit, shim = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 only = sys.argv[3:]
@@ -38,11 +41,11 @@ OPS = {
     'fetch': ('', 'fetch -q -p'), 'fetch-many': ('for i in $(seq 1 20); do git -C ../far branch many/b$i main; done', 'fetch -q'), 'pull': ('git reset -q --hard', 'pull -q'), 'push-new': ('git branch fresh', 'push -q -u origin fresh'), 'track': ('', 'branch t origin/main'), 'switch-c': ('', 'switch -q -c t2'),
 }
 if only == ['names']: print(*OPS); sys.exit()
-HELD = re.compile(r'(.*\.lock|gc\.pid|packed-refs\.new|logs/refs/\.tmp-renamed-log|objects/pack/pack-[0-9a-f]{40}\.keep)$')
+KNOWN = re.compile(r'(rebase-merge|sequencer)/.*$')
 
 def held(r):
     out = []
-    for root, _, files in os.walk(f'{r}/.git'): out += [p for p in (os.path.relpath(f'{root}/{f}', f'{r}/.git') for f in files) if HELD.match(p) or 'bgit' in p or 'blood' in p]
+    for root, _, files in os.walk(f'{r}/.git'): out += [p for p in (os.path.relpath(f'{root}/{f}', f'{r}/.git') for f in files) if sandbox.HELD.match(p) or 'bgit' in p or 'blood' in p or not (sandbox.ORDINARY.match(p) or sandbox.DRAFTS.match(p) or KNOWN.match(p))]
     return sorted(out)
 
 os.mkdir(f'{Z}/base'); code, out = sh(f'{Z}/base', 'set -e' + BASE)
@@ -176,7 +179,7 @@ def every(op, how, program):
     d, r, old, code, out, steps = one(op, 'none', 0, program)
     end = look(r)
     shutil.rmtree(d)
-    if code: return code, out, 0, []
+    if code or not steps: return code or 'no steps', out, 0, []
     with ThreadPoolExecutor(6) as pool: got = list(pool.map(lambda n: judge(op, how, n, end, program), range(1, len(steps) + 1)))
     return code, out, len(got), [g for g in got if g[4]]
 

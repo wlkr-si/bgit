@@ -9,50 +9,50 @@ make() {
   git tag -a -m tip tip; git tag light HEAD~1; git gc -q; echo 5 > f; git commit -qam 5; cd ..
 }
 
-=== check single state
+=== check single
 make; $G clone -q --single-branch $PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check folder-depth state
+=== check folder-depth
 make; $G clone -q --depth 1 $PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check depth-1 state
+=== check depth-1
 make; $G clone -q --depth 1 file://$PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check depth-2 state
+=== check depth-2
 make; $G clone -q --depth 2 file://$PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check depth-3 state
+=== check depth-3
 make; $G clone -q --depth 3 file://$PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check depth-past-the-end state
+=== check depth-past-the-end
 make; $G clone -q --depth 99 file://$PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check depth-all-branches state
+=== check depth-all-branches
 make; $G clone -q --depth 2 --no-single-branch file://$PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check depth-branch state
+=== check depth-branch
 make; $G clone -q --depth 1 -b side file://$PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check depth-tag state
+=== check depth-tag
 make; $G clone -q --depth 1 -b tip file://$PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check depth-bare state
+=== check depth-bare
 make; $G clone -q --bare --depth 2 file://$PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check single-url state
+=== check single-url
 make; $G clone -q --single-branch file://$PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check single-ssh state
+=== check single-ssh
 make; $G clone -q --single-branch far:$PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check depth-ssh state
+=== check depth-ssh
 make; $G clone -q --depth 2 far:$PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check bare state
+=== check bare
 make; $G clone -q --bare $PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check bare-single state
+=== check bare-single
 make; $G clone -q --bare --single-branch $PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort
 
-=== check single-named state
+=== check single-named
 make; $G clone -q -b side --single-branch $PWD/o got 2>err; echo "rc $?"; grep -i '^warning' err; rm err; git -C got log --all --format='%H %p %d'; cat got/shallow got/.git/shallow 2>/dev/null | sort

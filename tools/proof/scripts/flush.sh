@@ -31,7 +31,7 @@ cc -shared -fPIC -o "$Z/spy.so" "$Z/spy.c" -ldl || exit 1
 
 judge() {
   local name=$1 before=$2
-  local tip moved missing=
+  local tip moved missing= seen=0
   tip=$(git rev-parse HEAD)
   moved=$(grep -n "^rename .*refs/heads/main.lock " "$Z/log" | head -1 | cut -d: -f1)
   [ -n "$moved" ] || { echo "FAIL  $name: never saw the branch move"; FAILED=1; return; }
@@ -39,6 +39,7 @@ judge() {
   for id in $(git rev-list --objects "$before..$tip" | cut -c1-40); do
     f=".git/objects/${id:0:2}/${id:2}"
     [ -f "$f" ] || continue
+    seen=$((seen + 1))
     ino=$(stat -c %i "$f")
     if ! grep -qx "$id" "$Z/flushed" 2>/dev/null && ! grep -q "^sync .*/$f$" "$Z/first"; then
       src=$(grep "^rename .*/$f$" "$Z/first" | awk '{print $2}' | tail -1)
@@ -46,6 +47,7 @@ judge() {
     fi
     grep -q "^sync .*/.git/objects/${id:0:2}$" "$Z/first" || missing="$missing ${id:0:8}:folder"
   done
+  [ $seen -gt 0 ] || missing=" nothing was looked at"
   [ -z "$missing" ] && echo "ok    $name" || { echo "FAIL  $name: not flushed before the branch moved:$missing"; FAILED=1; }
 }
 
@@ -62,6 +64,6 @@ run "pieces git add wrote" 'echo one>a; mkdir d; echo two>d/b; git add -A' 'comm
 run "pieces git wrote, commit -a" 'echo one>a; git add a; echo two>a' 'commit -qam x'
 run "pieces git wrote, amend" 'echo one>a; git add a' 'commit -q --amend -m x'
 run "pieces git write-tree wrote" 'echo one>a; mkdir d; echo two>d/b; git add -A; git write-tree >/dev/null' 'commit -qm x'
-run "a file already packed by gc is left alone" 'echo one>a; git add a; git commit -qm a; echo two>a; git add a' 'commit -qm x'
+run "a file already packed by gc is left alone" 'echo one>a; git add a; git commit -qm a; git gc -q; echo two>a; git add a' 'commit -qm x'
 run "a file that became a folder" 'rm f; mkdir f; echo draft>f/new; git add -A' 'commit -qm x'
 run "a folder that became a file" 'mkdir d; echo 1>d/a; git add d; git commit -qm d; rm -r d; echo now>d; git add -A' 'commit -qm x'

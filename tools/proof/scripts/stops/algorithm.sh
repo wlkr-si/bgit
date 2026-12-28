@@ -10,6 +10,7 @@ ok=0; bad=0
 for word in "" typo patienc "histogram " MYERS Patience minimal default histogram patience; do for v in "commit -am x" "commit -a --amend -m y" "commit --allow-empty -m e" "commit -q -am x" "pull" "pull -q" "save -m x" "add -A" "switch -c n" "push origin main" "restore a"; do
   case "$v" in *-am*|*-a*--amend*) ;; esac; fresh; [ "$v" != "pull" ] && [ "$v" != "pull -q" ] || git checkout -q a; git config diff.algorithm "$word"; b4=$(all); "$B" $v >"$T/said" 2>&1; rc=$?; now=$(all); same=no; [ "$b4" != "$now" ] || same=yes
   fresh; [ "$v" != "pull" ] && [ "$v" != "pull -q" ] || git checkout -q a; git config diff.algorithm "$word"; g=0; case "$v" in save*) git add -A 2>/dev/null && git commit -qm x >/dev/null 2>&1 || g=$?;; *) git $v >/dev/null 2>&1 || g=$?;; esac
+  case "$word" in minimal|default|histogram|patience) [ $rc = 0 ] || [ $g != 0 ] || { bad=$((bad + 1)); echo "FAIL only bgit stops: '$word' $v"; };; esac
   if [ $rc != 0 ]; then [ $same = yes ] && ok=$((ok + 1)) || { bad=$((bad + 1)); echo "FAIL '$word' $v: refused rc $rc and changed something: $(head -1 "$T/said"): $(diff <(echo "$b4") <(echo "$now") | grep '^[<>]' | cut -c1-70 | head -4 | tr '\n' ' ')"; }; [ $g != 0 ] || echo "only bgit stops: '$word' $v: $(head -1 "$T/said" | cut -c1-110)"
   elif [ $g != 0 ]; then echo "FAIL git stops ($g), bgit goes on: '$word' $v"; else ok=$((ok + 1)); fi
 done; done; echo "right $ok, bad $bad"

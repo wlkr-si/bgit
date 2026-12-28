@@ -49,7 +49,7 @@ commands = [["status"], ["log", "-20"], ["log", "--oneline", "--all"], ["log", "
 def capped():
     resource.setrlimit(resource.RLIMIT_AS, (8 << 30, 8 << 30))
 
-def damage(r, data, inner):
+def damage(r, data):
     data = bytearray(data)
     for _ in range(r.randint(1, 6)):
         if not data:
@@ -74,7 +74,7 @@ def damage(r, data, inner):
     return bytes(data)
 
 bad = []
-counts = {}
+tried = 0
 for seed in range(seeds):
     r = random.Random(seed)
     repo = os.path.join(top, "r")
@@ -88,9 +88,9 @@ for seed in range(seeds):
     raw = open(path, "rb").read()
     inner = "/objects/" in path and "/pack" not in path and "/info" not in path
     if inner and r.random() < 0.6:
-        new = zlib.compress(damage(r, zlib.decompress(raw), True))
+        new = zlib.compress(damage(r, zlib.decompress(raw)))
     else:
-        new = damage(r, raw, False)
+        new = damage(r, raw)
     if path.endswith("index") and r.random() < 0.5:
         import hashlib
         new = new[:-20] + hashlib.sha1(new[:-20]).digest()
@@ -105,7 +105,7 @@ for seed in range(seeds):
         os.killpg(p.pid, signal.SIGKILL)
         _, err = p.communicate()
         code = "timeout"
-    counts[pattern] = counts.get(pattern, 0) + 1
+    tried += 1
     if code == "timeout" or code < 0 or (code > 8 and code != 128) or b"out of memory" in err or b"trap" in err or b"panic" in err:
         lines = err.decode("utf-8", "replace").strip().split("\n")
         bad.append((seed, os.path.relpath(path, repo), " ".join(words), code, lines[0][:200]))
@@ -118,5 +118,5 @@ for b in bad:
 for key, group in sorted(kinds.items(), key=lambda kv: -len(kv[1])):
     b = group[0]
     print("UNSAFE: %d times, first seed %d: %s damaged, bgit %s: exit %s: %s" % (len(group), b[0], b[1], b[2], b[3], b[4]))
-print("%s %d of %d damaged repositories made bgit crash, hang or run out" % ("UNSAFE:" if bad else "ok", len(bad), seeds))
-sys.exit(1 if bad else 0)
+print("%s %d of %d damaged repositories made bgit crash, hang or run out" % ("UNSAFE:" if bad else "ok", len(bad), tried))
+sys.exit(1 if bad or not tried else 0)

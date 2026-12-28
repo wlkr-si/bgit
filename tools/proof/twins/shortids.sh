@@ -24,8 +24,8 @@ mkdir in; cd in; many; cd ..; git clone -q -s in out; cd out; git config core.ab
 === check loose-ids-of-unsaved-files
 many; for i in $(seq 1 700); do echo "x $i" > f$i; done; $G diff
 
-=== check loose-ids-in-a-commit-summary state
+=== check loose-ids-in-a-commit-summary
 many; for i in $(seq 1 60); do echo "y $i" > f$i; $G commit -qam y$i; echo "y again $i" > f$i; $G commit -am z$i; done
 
-=== check loose-ids-on-switching state
+=== check loose-ids-on-switching
 many; for i in $(seq 1 40); do $G switch -q --detach b$i; $G status; $G branch -v | head -2; $G switch main; done 2>&1

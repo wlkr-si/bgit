@@ -17,9 +17,6 @@ import sandbox
 
 PARTS = ('commit', 'switch', 'gc', 'arrange', 'server', 'sync')
 BESIDE = ('commit', 'switch', 'gc', 'arrange')
-ORDINARY = re.compile(r'(index|config|description|packed-refs|shallow|[A-Z_]+|(info|hooks|logs|refs)/.*|worktrees/[^/]+/(index|gitdir|commondir|locked|config\.worktree|[A-Z_]+|(logs|refs)/.*)|objects/([0-9a-f]{2}/[0-9a-f]{38}|info/.*|pack/pack-[0-9a-f]{40}\.(pack|idx|rev|bitmap|mtimes)))$')
-HELD = re.compile(r'(.*\.lock|gc\.pid|packed-refs\.new|logs/refs/\.tmp-renamed-log|objects/pack/pack-[0-9a-f]{40}\.keep)$')
-DRAFTS = re.compile(r'(objects/([0-9a-f]{2}|pack|info)/tmp_\w+|objects/pack/\.tmp-.*|objects/pack/tmp_.*|objects/tmp_objdir-incoming-\w{6}(/.*)?|info/\w+_\w{6}|objects/info/\w+_\w{6})$')
 
 SETTINGS = """[core]
 	repositoryformatversion = 0
@@ -37,6 +34,14 @@ SETTINGS = """[core]
 
 class Lost(Exception):
     pass
+
+
+CASES = [
+    ('tag', ['-f', '-a', '-m', 'made', 't7'], r'', r'refs/tags/t7'), ('tag', ['-d', *[f't{n}' for n in range(1, 30)]], r'refs/tags/t([1-9]|[12]\d)', r''), ('config', ['set', 'far.new', 'value'], r'', r''),
+    ('config', ['rename-section', 'branch.main', 'branch.other'], r'', r''), ('remote', ['rename', 'far', 'near'], r'refs/remotes/far/.*', r''), ('remote', ['remove', 'far'], r'refs/remotes/far/.*', r''),
+    ('notes', ['add', '-f', '-m', 'second'], r'', r'refs/notes/commits'), ('reflog', ['expire', '--expire=now', '--all'], r'', r''), ('rm', ['-r', 'a'], r'', r''), ('mv', ['a', 'z'], r'', r''), ('clean', ['-fdxq'], r'', r''),
+    ('worktree', ['add', 'TREE', 'h3'], r'', r''), ('worktree', ['remove', '--force', 'TREE'], r'', r''), ('apply', ['--index', 'PATCH'], r'', r''), ('format-patch', ['-1', '-o', 'mails'], r'', r''),
+]
 
 
 class Kills:
@@ -86,8 +91,8 @@ class Kills:
         for folder, _, names in os.walk(top):
             for name in names:
                 path = os.path.relpath(os.path.join(folder, name), top)
-                held = HELD.match(path)
-                if not held and not DRAFTS.match(path) and not ORDINARY.match(path):
+                held = sandbox.HELD.match(path)
+                if not held and not sandbox.DRAFTS.match(path) and not sandbox.ORDINARY.match(path):
                     raise Lost(f'{program} {args[0]} left {path} in {repo}, which is nothing Git makes')
                 if held and not killed:
                     raise Lost(f'{program} {args[0]} ended by itself and left {path} in {repo}')
@@ -172,6 +177,25 @@ class Kills:
                     out[os.path.relpath(path, top)] = hashlib.sha1(f.read()).hexdigest()
         return out
 
+    def logs(self, repo):
+        top, out = os.path.join(repo, '.git', 'logs'), {}
+        for folder, _, names in os.walk(top):
+            for name in names:
+                with open(os.path.join(folder, name), errors='replace') as f:
+                    out[os.path.relpath(os.path.join(folder, name), top)] = f.read()
+        return out
+
+    def made(self, repo, before, subject, program):
+        now = self.git(repo, 'log', '-1', '--format=%H %P %s')
+        if now.split(' ', 2)[1:] != [before, subject]:
+            raise Lost(f'{program} said it made {subject} on {before} in {repo}, and there is {now}')
+        return now.split(' ', 1)[0]
+
+    def holds(self, store, wanted, when):
+        now = self.git(store, 'rev-parse', 'refs/heads/main')
+        if now not in wanted:
+            raise Lost(f'{when}, main in {store} is {now} and not {" or ".join(wanted)}')
+
     def repository(self, name, commits=1):
         repo = os.path.join(self.box.root, name)
         os.mkdir(repo)
@@ -199,17 +223,21 @@ class Kills:
                 self.bulk(repo)
             self.change(repo)
             files = self.files(repo)
-            code = self.interrupt(['add', '-A'], repo, .06, program)
+            before = self.git(repo, 'rev-parse', 'HEAD')
+            code, said = self.interrupt(['add', '-A'], repo, .06, program), False
             if code != -9:
                 code = self.interrupt(['commit', '-m', f'v{i}'], repo, .03, program)
+                said = code == 0
             if self.files(repo) != files:
                 raise Lost(f'{name} add -A or {name} commit, killed partway in {repo}, changed the files in the folder')
-            if code == 0:
-                confirmed.append(self.git(repo, 'rev-parse', 'HEAD'))
+            if said:
+                confirmed.append(self.made(repo, before, f'v{i}', name))
             if i % 10 == 0:
                 self.fsck(repo)
             self.run([program, 'add', '-A'], repo)
-            self.run([program, 'commit', '-m', f'w{i}'], repo, (0, 1))
+            before = self.git(repo, 'rev-parse', 'HEAD')
+            if self.run([program, 'commit', '-m', f'w{i}'], repo, (0, 1))[0] == 0:
+                self.made(repo, before, f'w{i}', name)
             left = self.git(repo, 'status', '--porcelain')
             if left:
                 raise Lost(f'{name} add -A and {name} commit after a kill left {repo} unclean: {left[:300]}')
@@ -318,8 +346,8 @@ echo 'my own edit' >> mine; echo more >> staged; git add staged; echo untracked 
             if i % 10 == 0:
                 self.fsck(repo)
         self.quiet(repo)
-        self.run([program, 'gc'], repo)
         everything = sorted(self.objects(repo) | first)
+        self.run([program, 'gc'], repo)
         self.keep(f'pieces after {name} gc', repo, everything, self.absent)
         self.fsck(repo)
         return f'gc: {rounds} rounds, 0 of {len(everything)} pieces lost'
@@ -332,6 +360,7 @@ echo 'my own edit' >> mine; echo more >> staged; git add staged; echo untracked 
 rm -rf ../${PWD##*/}-tree .git/worktrees
 git checkout -qf main; git reset -q --hard "$1"; git clean -fdxq
 git for-each-ref --format='delete %(refname)' refs/tags refs/remotes refs/notes refs/heads | grep -v refs/heads/main$ | git update-ref --stdin
+rm -rf .git/logs/refs/remotes .git/logs/refs/tags .git/logs/refs/notes
 for i in $(seq 1 40); do echo "create refs/remotes/far/b$i $1"; echo "create refs/tags/t$i $1"; echo "create refs/heads/h$i $1"; done | git update-ref --create-reflog --stdin
 printf '%s\\n' "$2" > .git/config
 git notes add -f -m first "$1"
@@ -361,19 +390,14 @@ for i in $(seq 1 60); do echo "junk $i" > loose$i; done; mkdir heap; for i in $(
             f.write(self.git(repo, 'diff', '--full-index') + '\n')
         tree = f'../arrange-{name}-tree'
         config = os.path.join(repo, '.git', 'config')
-        cases = [
-            ('tag', ['-f', '-a', '-m', 'made', 't7'], 'refs/tags/t7'), ('tag', ['-d', *[f't{n}' for n in range(1, 30)]], 'refs/tags/'), ('config', ['set', 'far.new', 'value'], ''),
-            ('config', ['rename-section', 'branch.main', 'branch.other'], ''), ('remote', ['rename', 'far', 'near'], 'refs/remotes/'), ('remote', ['remove', 'far'], 'refs/remotes/'),
-            ('notes', ['add', '-f', '-m', 'second'], 'refs/notes/'), ('reflog', ['expire', '--expire=now', '--all'], ''), ('rm', ['-r', 'a'], ''), ('mv', ['a', 'z'], ''), ('clean', ['-fdxq'], ''),
-            ('worktree', ['add', tree, 'h3'], ''), ('worktree', ['remove', '--force', tree], ''), ('apply', ['--index', patch], ''), ('format-patch', ['-1', '-o', 'mails'], ''),
-        ]
+        cases = [(verb, [{'TREE': tree, 'PATCH': patch}.get(x, x) for x in args], gone, moved) for verb, args, gone, moved in CASES]
         finished = 0
         for i in range(rounds * 3):
-            verb, args, prefix = cases[i % len(cases)]
+            verb, args, gone, moved = cases[i % len(cases)]
             self.arranged(repo)
             if verb == 'worktree' and args[0] == 'remove':
                 self.git(repo, 'worktree', 'add', tree, 'h3')
-            refs, files = self.refs(repo), self.files(repo)
+            refs, files, logs = self.refs(repo), self.files(repo), self.logs(repo)
             with open(config) as f:
                 settings = f.read()
             code = self.interrupt([verb, *args], repo, .05, program)
@@ -381,9 +405,14 @@ for i in $(seq 1 60); do echo "junk $i" > loose$i; done; mkdir heap; for i in $(
             where = f'a killed {name} {verb} {" ".join(args)[:60]} in {repo}'
             now = self.refs(repo)
             for ref, id in refs.items():
-                if now.get(ref) == id or (prefix and ref.startswith(prefix)):
+                if now.get(ref) == id or re.fullmatch(moved, ref) and ref in now or re.fullmatch(gone, ref) and ref not in now:
                     continue
                 raise Lost(f'{where} moved or lost {ref}')
+            if verb != 'reflog':
+                have = self.logs(repo)
+                for path, text in logs.items():
+                    if not have.get(path, '').startswith(text) and not re.fullmatch(gone, path):
+                        raise Lost(f'{where} lost the history in .git/logs/{path}')
             if args[0] == 'rename' and verb == 'remote':
                 for ref, id in refs.items():
                     if ref.startswith('refs/remotes/far/') and id not in (now.get(ref), now.get(ref.replace('/far/', '/near/'))):
@@ -394,7 +423,7 @@ for i in $(seq 1 60); do echo "junk $i" > loose$i; done; mkdir heap; for i in $(
             if verb not in ('config', 'remote', 'worktree') and text != settings:
                 raise Lost(f'{where} changed the settings')
             if verb in ('config', 'remote') and text != settings:
-                halves = [x for x in ('far', 'near') if f'[remote "{x}"]' in text and ('url =' not in text or 'fetch =' not in text)]
+                halves = [x for x in ('far', 'near') if f'[remote "{x}"]' in text and ('url =' not in text or 'fetch =' not in text and not (program == 'git' and args[0] == 'rename'))]
                 if halves or '[core]' not in text or text.count('[') + text.count('extra') < 3:
                     raise Lost(f'{where} left half of the settings: {text}')
             have = self.files(repo)
@@ -419,6 +448,18 @@ for i in $(seq 1 60); do echo "junk $i" > loose$i; done; mkdir heap; for i in $(
                     raise Lost(f'{where} left {spare} drafts')
             if i % len(cases) == len(cases) - 1:
                 self.fsck(repo)
+        for verb, args, _, _ in cases:
+            results = []
+            for one in dict.fromkeys((program, 'git')):
+                self.arranged(repo)
+                if verb == 'worktree' and args[0] == 'remove':
+                    self.git(repo, 'worktree', 'add', tree, 'h3')
+                self.run([one, verb, *args], repo)
+                with open(config) as f:
+                    settings = f.read()
+                results.append((sorted(self.refs(repo)), {k: v for k, v in self.files(repo).items() if not k.startswith('mails/')}, settings, os.path.exists(os.path.join(repo, 'mails')), sorted(self.logs(repo)), os.path.isdir(os.path.join(repo, tree))))
+            if results[0] != results[-1]:
+                raise Lost(f'{name} {verb} {" ".join(args)[:60]}, left alone in {repo}, does not end as git does')
         self.arranged(repo)
         self.fsck(repo)
         return f'arrange: {rounds * 3} rounds of {len({x[0] for x in cases})} commands, {finished} finished, every name, setting and file the old one or the new one'
@@ -483,6 +524,7 @@ for i in $(seq 1 60); do echo "junk $i" > loose$i; done; mkdir heap; for i in $(
             if i % 9 == 0:
                 self.bulk(work, 200)
             self.git(work, 'add', '-A')
+            before = self.git(store, 'rev-parse', '-q', '--verify', 'refs/heads/main')
             self.git(work, 'commit', '-qm', f'k{i}', ok=(0, 1))
             head = self.git(work, 'rev-parse', 'HEAD')
             push = self.box.spawn(['git', 'push', '-q'], work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -501,9 +543,11 @@ for i in $(seq 1 60); do echo "junk $i" > loose$i; done; mkdir heap; for i in $(
             old = port
             process, port = self.serve(root, port)
             self.moved(old, port, [work])
+            self.holds(store, [head] if code == 0 else [before, head], f'after push {i}, which ended with {code}, and a server killed and started again')
             if i % 10 == 0:
                 self.fsck(store)
             self.run(['git', 'push', '-q'], work)
+            self.holds(store, [head], f'after push {i} was sent again')
             confirmed.append(head)
         self.box.finish(process)
         self.fsck(store)
@@ -518,14 +562,19 @@ for i in $(seq 1 60); do echo "junk $i" > loose$i; done; mkdir heap; for i in $(
             self.bgit(x, 'receive')
             self.change(x, 4)
             files = self.files(x)
+            before = self.git(x, 'rev-parse', 'HEAD')
             code = self.interrupt(['save', '-m', f'q{i}'], x, .05)
             if self.files(x) != files:
                 raise Lost(f'bgit save, killed partway in {x}, changed the files in the folder')
-            if code == 0:
-                confirmed.append(self.git(x, 'rev-parse', 'HEAD'))
+            if code == 0 and self.git(x, 'rev-parse', 'HEAD') != before:
+                confirmed.append(self.made(x, before, f'q{i}', 'bgit save'))
             self.bgit(x, 'save', '-m', f'q{i}')
+            left = self.git(x, 'status', '--porcelain')
+            if left:
+                raise Lost(f'bgit save left {x} unclean: {left[:300]}')
             self.bgit(x, 'send')
             confirmed.append(self.git(x, 'rev-parse', 'HEAD'))
+            self.holds(store, confirmed[-1:], f'after bgit send {i}')
             self.interrupt(['receive'], y, .05)
             code, out = self.bgit(y, 'receive', ok=(0, 1, 3, 6))
             if code:

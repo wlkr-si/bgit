@@ -49,8 +49,8 @@ tools/faults steps commit                        # one command broken at every s
 
 - bgit follows Git 2.56. Another `git` can differ in a few places on its own: with Git 2.55 and earlier, `blame` often shows ids one digit longer, and with Git 2.98 `tools/twins` ends `NOT PROVEN` on a few `status` and `clone` cases. [docs/proof.md](docs/proof.md#known-differences) lists them. If something differs, check `git --version` before the code.
 - `tools/compare` only reads. Give it any repository with some history. [git/git](https://github.com/git/git) is a good one, with merges, renames and odd files.
-- It compares what is printed to standard output, not exit codes or messages, so check those yourself.
-- `tools/twins` and `tools/kill` make their own throwaway repositories. Run them when your change writes anything: files, the index, objects or branches. If your command is new, give it steps of its own: a file in `tools/proof/twins/`, where `$G` stands for `git` or `bgit`. `tools/twins FILE` runs just yours, and `tools/twins --slow` adds the long cases.
+- It compares what is printed to standard output, and whether both succeed. It does not compare messages, so check those yourself.
+- `tools/twins` and `tools/kill` make their own throwaway repositories. Run them when your change writes anything: files, the index, objects or branches. If your command is new, give it steps of its own: a file in `tools/proof/twins/`, where `$G` stands for `git` or `bgit`. `tools/twins FILE` runs just yours, and `tools/twins --slow` adds the long cases. A check has to be able to fail: run it once with `--bgit` naming a program that does nothing.
 - `tools/faults` kills (`steps`), interrupts (`signals`) or cuts the power on (`power`) each writing command at every step. It needs Linux and a C compiler, no root; `power` also needs libfuse 3. `tools/faults --help` says what each part does.
 - A speed claim comes from `tools/bench REPOSITORY` on a quiet machine, next to the numbers for `git`.
 

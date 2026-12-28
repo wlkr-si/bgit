@@ -1,6 +1,7 @@
 import atexit
 import itertools
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -67,6 +68,11 @@ def holders(root):
     return found
 
 
+ORDINARY = re.compile(r'(index|config|description|packed-refs|shallow|[A-Z_]+|(info|hooks|logs|refs)/.*|worktrees/[^/]+/(index|gitdir|commondir|locked|config\.worktree|[A-Z_]+|(logs|refs)/.*)|objects/([0-9a-f]{2}/[0-9a-f]{38}|info/.*|pack/pack-[0-9a-f]{40}\.(pack|idx|rev|bitmap|mtimes)))$')
+HELD = re.compile(r'(.*\.lock|gc\.pid|packed-refs\.new|logs/refs/\.tmp-renamed-log|objects/pack/pack-[0-9a-f]{40}\.keep)$')
+DRAFTS = re.compile(r'(objects/([0-9a-f]{2}|pack|info)/tmp_\w+|objects/pack/\.tmp-.*|objects/pack/tmp_.*|objects/tmp_objdir-incoming-\w{6}(/.*)?|info/\w+_\w{6}|objects/info/\w+_\w{6})$')
+
+
 class Sandbox:
     def __init__(self, name, bgit=None, memory=2.0, keep=False):
         program = os.path.abspath(bgit or os.environ.get('BGIT') or os.path.join(ROOT, 'build', 'bgit'))
@@ -90,7 +96,7 @@ class Sandbox:
         for d in ('home', 'tmp', 'out', 'bin'):
             os.mkdir(os.path.join(self.root, d))
         self.bgit = os.path.join(self.root, 'bin', 'bgit')
-        os.symlink(program, self.bgit)
+        shutil.copy2(program, self.bgit)
         ssh = os.path.join(self.root, 'bin', 'ssh')
         with open(ssh, 'w') as f:
             f.write('#!/bin/sh\nshift\nexec sh -c "$*"\n')

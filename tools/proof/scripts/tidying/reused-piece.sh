@@ -13,6 +13,7 @@ for where in loose pack; do for tidy in "git gc -q" "git repack -d -l --cruft --
     FAULT_AT=$k FAULT_ARG=add FAULT_HOW=run FAULT_CMD="cd $W/a; $tidy" PROG=$tool F $P add idea g9 >/dev/null 2>&1; rc=$?
     if [ $rc = 0 ] && ! git cat-file -e :idea 2>/dev/null; then broken=$((broken+1)); first=${first:-$(grep "^$k " ../log | sed "s,$W/,,g" | cut -c1-70)}; fi
   done
+  [ "${n:-0}" -gt 0 ] && { [ $tool = git ] && theirs=$broken || [ $broken -le $theirs ]; } || echo "FAIL $where, $tidy, $tool add: staged file gone at $broken of ${n:-0} steps"
   echo "  $where, $tidy, $tool add: staged file gone and rc 0 at $broken of $n steps  $first"
   rm -rf ../c0
 done; done; done
@@ -31,6 +32,7 @@ for where in loose pack; do for tool in git bgit; do
       FAULT_AT=$k FAULT_ARG=$word FAULT_READS=1 FAULT_HOW=run FAULT_CMD="cd $W/a; [ -e ../once$k ] || { touch ../once$k; $P add idea g9 && $P commit -qm nine && touch ../said$k; }" PROG=git F git gc -q --force >/dev/null 2>&1
       if [ -e ../said$k ] && ! git show HEAD:idea >/dev/null 2>&1; then lost=$((lost+1)); ex=${ex:-$k}; fi; rm -f ../once$k ../said$k
     done
+    [ "${n:-0}" -gt 0 ] && { [ $tool = git ] && theirs[${#word}]=$lost || [ $lost -le ${theirs[${#word}]} ]; } || echo "FAIL $where, $tool inside $prog: HEAD:idea gone at $lost of ${n:-0} steps, with git at ${theirs[${#word}]}"
     echo "  $where, $tool add and commit inside $prog of git gc: rc 0 and HEAD:idea is gone at $lost of ${n:-0} steps ${ex:+(step $ex)}"
   done; rm -rf ../c0
 done; done

@@ -49,6 +49,7 @@ for path in plain moved post; do
         n=$(basename "$c"); : > log; rc=0
         limited 30 "$c" clone -q "https://me:hush@localhost:$port/$path" "$n-$path" > out 2>&1 || rc=$?
         echo "$path $n: exit $rc $(head -1 out | cut -c1-120)"; sed 's/^/        /' log
+        [ $path != plain ] || [ "$(cat "$n-plain/a.txt" 2>/dev/null)" = hello ] || fail "$n: the ordinary clone (exit $rc)"
         if [ $path = post ] && grep -q '"other", "POST"' log; then fail "$n sent its request on to another server when the POST was redirected"; fi
         if grep '"other"' log | grep -q Basic; then fail "$n gave the password to another server"; fi
         [ $path = plain ] && [ $rc = 0 ] && { mine "$T/$n-$path"; (cd "$n-$path" && limited 30 "$c" fetch -q > /dev/null 2>&1 || true); grep -q hush "$n-$path/.git/FETCH_HEAD" && fail "$n wrote the password into FETCH_HEAD: $(cat "$n-$path/.git/FETCH_HEAD")" || ok "$n FETCH_HEAD: $(cat "$n-$path/.git/FETCH_HEAD")"; grep -rq hush "$n-$path/.git/logs" && fail "$n wrote the password into the reflog" || true; }

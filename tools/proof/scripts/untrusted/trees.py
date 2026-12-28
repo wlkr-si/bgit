@@ -137,12 +137,10 @@ for name, tips in plan:
                 shutil.copytree(base, r, symlinks=True)
                 if git(r, "rev-parse", "--absolute-git-dir") != r + "/.git":
                     raise SystemExit("stopped: the copy is not its own repository")
-                before = shot(r + "/.git")
                 for tag in tips:
                     for cmd in make(c, tag):
                         codes.append(run(cmd, r))
             else:
-                before = None
                 codes.append(run([c, "clone", "-q", "-b", tips[-1], src, r]))
             tried += 1
             trouble = []
@@ -175,7 +173,7 @@ for name, tips in plan:
             same += 1
         else:
             differ += 1
-            print(f"differs: {verb}: {name}: git exit {[x[0] for x in g[3]]} {ascii(sorted(g[1]))[:140]}; bgit {ascii(sorted(b[1]))[:140]}")
+            print(f"DIFFERS: {verb}: {name}: git exit {[x[0] for x in g[3]]} {ascii(sorted(g[1]))[:140]}; bgit {ascii(sorted(b[1]))[:140]}")
 print(f"{len(plan)} trees: bgit refused {refused}, same as git {same}, different {differ}, unsafe {bad}")
 shutil.rmtree(T, ignore_errors=True)
-sys.exit(1 if bad else 0)
+sys.exit(1 if bad or differ else 0)
