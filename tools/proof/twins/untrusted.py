@@ -11,6 +11,7 @@ CHECKS = [
     ('local-clone', 'untrusted/local-clone.sh', ''),
     ('missing-pieces', 'untrusted/missing-pieces.sh', ''),
     ('redirect', 'untrusted/redirect.sh', ''),
+    ('stored-password', 'untrusted/stored-password.py', ''),
     ('trees', 'untrusted/trees.py', 'slow'),
     ('clone-killed', 'stops/clone-killed.sh', 'slow linux'),
 ]

@@ -15,13 +15,9 @@ priv struct Shop {
 
 priv fn shop(settings: str, url: str) -> Shop {
     let cut = url.find("://") ?? 0
-    let from = cut + 3
-    let end = url.find_from("/", from) ?? url.len()
-    let host: str = url[from..end].clone()
-    let at = host.find("@") ?? host.len()
-    if at < host.len() { host = host[at + 1..host.len()].clone() }
+    let end = url.find_from("/", cut + 3) ?? url.len()
     let path: str = if end < url.len() && set(settings, url, "usehttppath") is .Some(v) && bgit.config.truth(v) == .Some(true) { url[end + 1..url.len()].clone() } else { "" }
-    Shop { protocol: url[0..cut].clone(), host, path }
+    Shop { protocol: url[0..cut].clone(), host: bgit.cli.pipe.host_of(url), path }
 }
 
 priv fn set(settings: str, url: str, key: str) -> Option<str> {
@@ -35,12 +31,28 @@ priv fn helpers(settings: str, url: str) -> Vec<str> {
     out
 }
 
-priv fn described(s: Shop, k: Key) -> str {
-    let out = "protocol=${s.protocol}\nhost=${s.host}\n"
-    if !s.path.is_empty() { out.push("path=${s.path}\n") }
-    if !k.user.is_empty() { out.push("username=${k.user}\n") }
-    if !k.pass.is_empty() { out.push("password=${k.pass}\n") }
+priv fn guarded(settings: str, url: str) -> bool { bgit.config.truth(set(settings, url, "protectprotocol") ?? "true") != .Some(false) }
+
+priv fn described(s: Shop, k: Key, guard: bool) -> str fails { bgit.Refusal } {
+    let out = ""
+    for one in [("protocol", s.protocol.clone()), ("host", s.host.clone()), ("path", bgit.wire.decoded(s.path)), ("username", k.user.clone()), ("password", k.pass.clone())] {
+        let (name, value) = one
+        if value.is_empty() {
+            if name == "protocol" || name == "host" { fail bgit.cli.pipe.fatal("refusing to work with credential missing $name field") }
+            continue
+        }
+        if value.contains("\n") { fail bgit.cli.pipe.fatal("credential value for $name contains newline") }
+        if std.bytes.of_str(value).any({ c => c == 0 }) { fail bgit.cli.pipe.fatal("credential value for $name contains a zero byte") }
+        if guard && value.contains("\r") { fail bgit.cli.pipe.fatal("credential value for $name contains carriage return\nIf this is intended, set `credential.protectProtocol=false`") }
+        out.push("$name=$value\n")
+    }
     "$out\n"
+}
+
+priv fn until(text: str, stops: [u8]) -> str {
+    let raw = std.bytes.of_str(text)
+    for i in 0..raw.len() { if stops.any({ c => c == raw[i] }) { return text[0..i].clone() } }
+    text.clone()
 }
 
 priv fn heard(words: Vec<str>, said: str) -> str needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
@@ -63,9 +75,7 @@ priv fn helped(helper: str, verb: str, said: str) -> str needs { std.sys.Process
 }
 
 priv fn prompted(program: str, words: str) -> str needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
-    let told = heard([program.clone(), words.clone()], "")?
-    let lines = told.lines()
-    if lines.len() == 0 { "" } else { lines[0].clone() }
+    until(heard([program.clone(), words.clone()], "")?, b"\r\n\0")
 }
 
 priv fn escaped(text: str) -> str {
@@ -120,13 +130,14 @@ pub fn kept(url: str) -> Option<Key> needs { std.sys.Fs, std.sys.Env } {
 
 pub fn get(settings: str, url: str, user: str) -> Option<Key> needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
     let s = shop(settings, url)
+    let guard = guarded(settings, url)
     let k = Key { user: if user.is_empty() { set(settings, url, "username") ?? "" } else { user.clone() }, pass: "", found: false }
     for helper in helpers(settings, url) {
-        let told = helped(helper, "get", described(s, k))?
+        let told = helped(helper, "get", described(s, k, guard)?)?
         let stop = false
         for line in told.lines() {
-            if line.starts_with("username=") { k.user = line[9..line.len()].clone() }
-            if line.starts_with("password=") { k.pass = line[9..line.len()].clone() }
+            if line.starts_with("username=") { k.user = until(line[9..line.len()].clone(), b"\0") }
+            if line.starts_with("password=") { k.pass = until(line[9..line.len()].clone(), b"\0") }
             if line == "quit=1" || line == "quit=true" { stop = true }
         }
         if !k.user.is_empty() && !k.pass.is_empty() {
@@ -146,7 +157,9 @@ pub fn get(settings: str, url: str, user: str) -> Option<Key> needs { std.sys.Pr
     if k.user.is_empty() && k.pass.is_empty() { .None } else { .Some(k) }
 }
 
-pub fn settle(settings: str, url: str, k: Key, good: bool) needs { std.sys.Process, std.sys.Env } {
-    let s = shop(settings, url)
-    for helper in helpers(settings, url) { let _ = try helped(helper, if good { "store" } else { "erase" }, described(s, k)) }
+pub fn settle(settings: str, url: str, k: Key, good: bool) needs { std.sys.Process, std.sys.Env } fails { bgit.Refusal } {
+    let all = helpers(settings, url)
+    if all.len() == 0 { return }
+    let said = described(shop(settings, url), k, guarded(settings, url))?
+    for helper in all { let _ = try helped(helper, if good { "store" } else { "erase" }, said) }
 }
