@@ -6,6 +6,10 @@ hook() { mkdir -p .git/hooks; printf '#!/bin/sh\n%s\n' "$2" > .git/hooks/$1; chm
 many() { for i in $(seq 1 110); do echo "create refs/heads/$1$(printf %03d $i) HEAD"; done | git update-ref --stdin; }
 there() { git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; (cd ../far.git; find . -name '*.lock' -o -name '*.new'; [ ! -d logs ] || find logs -type f | sort | xargs cut -d' ' -f1-3,7-); git --git-dir=../far.git fsck --full; }
 bare() { git init -q --bare -b main ../far.git; git -C ../far.git config receive.autogc false; }
+at_work() {
+  local st=$1 at op deny W to
+  for at in main linked; do for op in main :main main:x; do for deny in none refuse warn ignore updateInstead; do rm -rf ../r ../c ../w; git init -q -b main ../r; (cd ../r; echo a > f; git add f; git commit -qm a; echo 1 > q; git add q; git commit -qm q; git switch -qc side HEAD~1; echo c > f; git commit -qam side; git switch -qc x main; echo b > f; git commit -qam x; git switch -q main; git merge -q --ff-only x; echo top > top; git add top; git commit -qm top); git clone -q ../r ../c; (cd ../c; echo n > n; git add n; git commit -qm more); W=../r; [ $at = main ] || { git -C ../r checkout -q --detach side; git -C ../r worktree add -q ../w main; W=../w; }; [ $deny = none ] || { git -C ../r config receive.denyCurrentBranch $deny; git -C ../r config receive.denyDeleteCurrent $(echo $deny | sed s/updateInstead/refuse/); }; (cd $W; case $st in rebase) git rebase side;; apply) git rebase --apply side;; bisect) git bisect start main main~3;; esac) >/dev/null 2>&1; echo "$st $at $op $deny"; for to in ../r $W; do git -C ../c push --receive-pack="$G receive-pack" ../$(basename $to) $op 2>&1; echo rc=$?; done; git -C ../r for-each-ref; git -C $W status -s; done; done; done
+}
 export -f seed hook many there bare
 
 
@@ -213,5 +217,14 @@ seed; git init -q -b main ../src; (cd ../src; echo 1 > g; git add g; git commit 
 === check remote-show-annotated
 seed; git init -q -b main ../src; (cd ../src; echo 1 > g; git add g; git commit -qm one; git branch c1; git tag -am t1 t1; echo 2 > g; git commit -qam two; git branch c2; git tag -am t2 t2; git tag -am tt2 tt2 t2 2>/dev/null; git switch -qc cs c1; echo s > g; git commit -qam side; git tag -am ts ts; git tag -am tb tb HEAD:g; git tag tl HEAD:g; git tag -am te te HEAD^{tree}); git fetch -q ../src 'refs/heads/*:refs/had/*' 'refs/tags/*:refs/had/*'; git init -q --bare ../dst; git push -q ../dst 'refs/had/*:refs/had/*'; git remote add d ../dst; for a in c1 t1 t2 tt2 ts tb; do for b in c2 t1 t2 ts tb; do git -C ../dst update-ref refs/foo/x refs/had/$a; git config remote.d.push refs/had/$b:refs/foo/x; $G remote show d 2>&1 | tail -1; done; done
 
-=== check push-into-a-branch-at-work seconds=400
-for st in rebase apply bisect attached; do for at in main linked; do for op in main :main main:x; do for deny in none refuse warn ignore updateInstead; do rm -rf ../r ../c ../w; git init -q -b main ../r; (cd ../r; echo a > f; git add f; git commit -qm a; echo 1 > q; git add q; git commit -qm q; git switch -qc side HEAD~1; echo c > f; git commit -qam side; git switch -qc x main; echo b > f; git commit -qam x; git switch -q main; git merge -q --ff-only x; echo top > top; git add top; git commit -qm top); git clone -q ../r ../c; (cd ../c; echo n > n; git add n; git commit -qm more); W=../r; [ $at = main ] || { git -C ../r checkout -q --detach side; git -C ../r worktree add -q ../w main; W=../w; }; [ $deny = none ] || { git -C ../r config receive.denyCurrentBranch $deny; git -C ../r config receive.denyDeleteCurrent $(echo $deny | sed s/updateInstead/refuse/); }; (cd $W; case $st in rebase) git rebase side;; apply) git rebase --apply side;; bisect) git bisect start main main~3;; esac) >/dev/null 2>&1; echo "$st $at $op $deny"; for to in ../r $W; do git -C ../c push --receive-pack="$G receive-pack" ../$(basename $to) $op 2>&1; echo rc=$?; done; git -C ../r for-each-ref; git -C $W status -s; done; done; done; done
+=== check push-into-a-branch-at-work-rebase seconds=400
+at_work rebase
+
+=== check push-into-a-branch-at-work-apply seconds=400
+at_work apply
+
+=== check push-into-a-branch-at-work-bisect seconds=400
+at_work bisect
+
+=== check push-into-a-branch-at-work-attached seconds=400
+at_work attached
