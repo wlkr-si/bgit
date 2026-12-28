@@ -58,3 +58,6 @@ Reviewed-by: R <r@example.invalid>'; git config format.signature end; $G format-
 seed; printf 'a\0b' > bin; git add bin; git commit -qm bin
 --- then
 $G format-patch -1
+
+=== check notes-kept-when-not-stored state
+seed; printf '#!/bin/sh\necho "typed by hand" > "$1"\n' > ../ed; chmod +x ../ed; export GIT_EDITOR=$PWD/../ed; mkdir -p .git/refs/notes; for c in edit add append "add -f"; do touch .git/refs/notes/commits.lock; $G notes $c >/dev/null 2>&1 && echo went; cat .git/NOTES_EDITMSG; rm .git/refs/notes/commits.lock; $G notes $c 2>/dev/null; ls .git | grep NOTES; git notes show; done
