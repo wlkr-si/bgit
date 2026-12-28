@@ -55,7 +55,7 @@ bgit is a library in `core/`, the reading commands in `view/` and the full comma
 
 - What an answer rests on is checked before the answer is given: that a list of ids is in order where it was searched, that a pack is the one its index was made for, that the root folder of the last commit is there, that a tag leads to the kind of piece it promises.
 - Where Git stops, bgit stops. Where Git warns and goes on, bgit says the same words or refuses. Where Git goes on with something no Git writes, such as a folder that lists a name twice, bgit refuses. A commit with no author, two authors or a zero byte in it comes out as Git prints it.
-- A check that costs a few instructions is always made. One that would mean reading everything is not: the checksum over the whole index, an unpacked piece against its own name, and the ids inside a commit-graph are left to `git fsck`, as Git leaves them. A loose piece and what a branch or tag names are held against their names.
+- A check that costs a few instructions is always made. One that would mean reading everything is not: the checksum over the whole index, an unpacked piece against its own name, and the ids inside a commit-graph are left to `git fsck`, as Git leaves them. A loose piece and what a branch or tag names are held against their names when they are read. The kind and the size alone of a loose piece come from its first bytes, as in Git.
 - If one copy of a piece is damaged and another is whole, bgit says so and refuses. Git uses the other.
 
 **Helper files are looked at first.** `vault.open` has `shape` check a commit-graph and a multi-pack-index for every command. Git complains about a damaged one, so bgit refuses it. A piece that a partial clone does not hold is a refusal too, since Git would fetch it.
