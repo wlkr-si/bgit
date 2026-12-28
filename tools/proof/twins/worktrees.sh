@@ -121,3 +121,16 @@ $G worktree add --relative-paths -f -B old ../gone main
 
 === check add-with-a-branch state
 seed; echo n > n; git add n; git commit -qm n; git branch old main~1; git clone -q . ../far; git remote add o ../far; git fetch -q o; git config branch.autoSetupMerge always; for c in "-b a ../a" "-B old ../b main" "-B old2 ../c main~1" "--no-track -b d ../d o/main" "--track -b e ../e o/main" "../f o/main" "--relative-paths -b g ../g" "--no-checkout -b h ../h" "-q -b i ../i" "-f -B old ../j" "-b a ../k"; do $G worktree add $c 2>&1; echo rc=$?; done; git worktree list; cat .git/config; for b in a old g; do git reflog $b; done; git -C ../b status; cat .git/worktrees/b/logs/HEAD | cut -d' ' -f1-2,6-; ls .git/worktrees
+
+=== refuse add-over-a-gone-one-with-a-filter
+seed; echo 'f filter=x' > .gitattributes; git add .; git commit -qm attr; git config filter.x.smudge cat; git config filter.x.clean cat; git branch target HEAD~; git worktree add -q --no-checkout ../gone HEAD~; rm -rf ../gone
+--- then
+$G worktree add -f -B target ../gone main
+
+=== refuse add-over-a-gone-one-in-a-shut-folder notroot
+seed; mkdir ../shut; git worktree add -q ../shut/gone; rm -rf ../shut/gone; chmod 555 ../shut
+--- then
+$G worktree add -f --detach ../shut/gone
+
+=== check add-over-a-gone-one state
+seed; git worktree add -q ../gone; git worktree lock ../gone; rm -rf ../gone; $G worktree add ../gone 2>&1; echo rc=$?; $G worktree add -f ../gone 2>&1; echo rc=$?; $G worktree add -f -f -b other ../gone 2>&1; echo rc=$?; git worktree list; ls .git/worktrees; rm -rf ../gone; $G worktree add -f --detach ../gone 2>&1; echo rc=$?; git worktree list; ls .git/worktrees
