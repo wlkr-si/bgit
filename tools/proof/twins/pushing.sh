@@ -3,7 +3,9 @@ export LC_ALL=C TZ=UTC GIT_AUTHOR_NAME=T GIT_COMMITTER_NAME=T GIT_AUTHOR_EMAIL=t
 unset GIT_EDITOR GIT_CONFIG_COUNT XDG_CONFIG_HOME
 seed() { git init -q -b main .; echo base > f; git add f; git commit -qm base; }
 hook() { mkdir -p .git/hooks; printf '#!/bin/sh\n%s\n' "$2" > .git/hooks/$1; chmod +x .git/hooks/$1; }
-export -f seed hook
+many() { for i in $(seq 1 110); do echo "create refs/heads/$1$(printf %03d $i) HEAD"; done | git update-ref --stdin; }
+there() { git --git-dir=../far.git for-each-ref --format="%(refname) %(objectname:short)"; (cd ../far.git; find . -name '*.lock' -o -name '*.new'; [ ! -d logs ] || find logs -type f | sort | xargs cut -d' ' -f1-3,7-); git --git-dir=../far.git fsck --full; }
+export -f seed hook many there
 
 
 === check mixed state
@@ -168,6 +170,30 @@ seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirna
 seed; git config receive.denyCurrentBranch updateInstead; git worktree add -q -b feat ../linked 2>/dev/null; hook push-to-checkout 'git read-tree -u -m HEAD "$1"'
 git clone -q . ../client; cd ../client; for b in feat main; do git switch -q $b; echo $b > only-$b; echo $b >> f; git add .; git commit -qm $b; git push -q --receive-pack="$G receive-pack" origin $b; echo $?; done
 cd ../linked; git status --porcelain; ls; cd - >/dev/null; git -C "$(git config remote.origin.url)" status --porcelain
+
+=== check many-names state
+seed; git init -q --bare -b main ../far.git; git -C ../far.git config core.logallrefupdates true; many b; git branch b111/deep; git push -q ../far.git main
+git push -q --receive-pack="$G receive-pack" ../far.git --all; echo $?; there
+
+=== check many-names-beside-another-writer state
+seed; git init -q --bare -b main ../far.git; git -C ../far.git config core.packedRefsTimeout 9000; git push -q ../far.git main; many b; git branch df; : > ../far.git/packed-refs.lock
+git push -q --receive-pack="$G receive-pack" ../far.git --all & p=$!; sleep 2; git -C ../far.git update-ref refs/heads/df/child main 2>/dev/null; echo $?; rm ../far.git/packed-refs.lock; wait $p; echo $?; there
+git -C ../far.git update-ref refs/heads/df main; echo $?; git -C ../far.git fetch -q ../here main; echo $?
+
+=== check many-names-over-a-name state
+seed; git init -q --bare -b main ../far.git; many b; git branch df; git push -q ../far.git main:df/child; git push -q --receive-pack="$G receive-pack" ../far.git --all 2>/dev/null; echo $?; there
+git -C ../far.git pack-refs --all; git push -q --receive-pack="$G receive-pack" ../far.git --all 2>/dev/null; echo $?; there
+
+=== check many-names-atomic-first state
+seed; git init -q --bare -b main ../far.git; git -C ../far.git config core.logallrefupdates true; git push -q ../far.git main main:a-sub/x; rm -rf ../far.git/logs/refs/heads/a-sub; echo in the way > ../far.git/logs/refs/heads/a-sub; many br-; echo n > f; git commit -qam n; git branch a-sub/x
+git push -q --atomic --receive-pack="$G receive-pack" ../far.git --all 2>/dev/null; echo $?; there; git -C ../far.git update-ref refs/heads/br-001/child refs/heads/a-sub/x; echo $?
+
+=== check many-names-atomic-last state
+seed; git init -q --bare -b main ../far.git; git -C ../far.git config core.logallrefupdates true; git push -q ../far.git main main:z-sub/x; rm -rf ../far.git/logs/refs/heads/z-sub; echo in the way > ../far.git/logs/refs/heads/z-sub; many br-; echo n > f; git commit -qam n; git branch z-sub/x
+git push -q --atomic --receive-pack="$G receive-pack" ../far.git --all 2>/dev/null; echo $?; there; git -C ../far.git update-ref refs/heads/br-001/child refs/heads/z-sub/x; echo $?
+
+=== check many-names-fetched state
+seed; git init -q --bare -b main ../far.git; many b; git push -q ../far.git --all; git init -q ../new; cd ../new; git remote add o ../far.git; git fetch -q o main; $G fetch -q o; echo $?; git for-each-ref; find .git/logs -type f | sort | xargs cat | cut -d' ' -f1-3,7-; find .git -name '*.lock'
 
 === refuse push-two-addresses
 seed; git init -q --bare -b main ../far.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q -u origin main; git branch topic; git push -q origin topic; git config --add remote.origin.url "host:/elsewhere.git"

@@ -70,8 +70,12 @@ pub struct Change {
 @derive(Copy)
 priv enum What { Write, Tell, Drop, Same }
 
+priv const MANY: u64 = 16
+priv const ABREAST: u64 = 32
+
 priv struct Slot {
     lock: bgit.lock.Lock
+    text: str = ""
     name: str
     what: What
     was: Option<bgit.Id>
@@ -87,6 +91,7 @@ pub struct Reserved {
     priv who: str
     priv set: str
     priv slots: Vec<Slot>
+    priv names: Set<str>
     priv shelf: Option<bgit.lock.Lock>
     priv fewer: bool
 }
@@ -164,7 +169,7 @@ priv fn patience(set: str, key: str, usual: i64) -> i64 {
     try { std.num.parse_i64(text)? } catch { std.Malformed { .. } => usual, std.Overflow { .. } => usual }
 }
 
-priv fn Reserved.holds(r: Reserved, name: str) -> bool { r.slots.any({ one => one.name == name }) }
+priv fn Reserved.holds(r: Reserved, name: str) -> bool { r.names.contains(name) }
 
 priv fn Reserved.add(mut r: Reserved, c: Change, p: bgit.names.Shelf, mut seen: Listed) needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let making = c.new.is_some() || !c.aim.is_empty()
@@ -177,6 +182,7 @@ priv fn Reserved.add(mut r: Reserved, c: Change, p: bgit.names.Shelf, mut seen: 
         if name.starts_with("refs/") && std.os.target() is .MacOs && !spelled_in(r.repo, name, mut seen)? { fail conflict("$name differs only in spelling from a name that is already here, and this disk cannot tell them apart; use git for this one") }
         if making && loose(r.repo, name)? is .Nothing && p.find(name)?.is_none() { room(r.repo, name, p)? }
         let lock = guarded("${home(r.repo, name)}/$name", patience(r.set, "filesreflocktimeout", 100))?
+        let _ = r.names.insert(name.clone())
         r.slots.push(Slot { lock, name: name.clone(), what: .Tell, was: .None, new: c.new, about: c.about.clone(), quiet: c.quiet, logged: false, steps: c.steps.clone() })
         let told = loose(r.repo, name)?
         if told is .Aim { name: to } && !c.itself {
@@ -196,17 +202,51 @@ priv fn Reserved.add(mut r: Reserved, c: Change, p: bgit.names.Shelf, mut seen: 
     } }
     for i in first..k + 1 { r.slots[i].was = was }
     r.slots[k].logged = c.logged
-    let kept = r.slots[k].lock
     if !c.aim.is_empty() {
         r.slots[k].what = .Write
-        kept.fill("ref: ${c.aim}\n")?
+        r.slots[k].text = "ref: ${c.aim}\n"
     } else if c.new is .Some(id) {
         let plain = loose(r.repo, name)?
         r.slots[k].what = if was == .Some(id) && !(plain is .Aim { name: _ }) { .Same } else { .Write }
-        if r.slots[k].what is .Write { kept.fill("${id.hex()}\n")? }
+        if r.slots[k].what is .Write { r.slots[k].text = "${id.hex()}\n" }
     } else {
         r.slots[k].what = .Drop
     }
+}
+
+priv fn flushed(list: Vec<(str, str)>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let hauls = std.tasks.run_workers(std.num.clamp(list.len(), 1, ABREAST)) { _w =>
+        let wrong: Option<(u64, std.sys.IoError)> = .None
+        while wrong.is_none() {
+            let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if i >= list.len() { break }
+            try { if list[i].1.is_empty() { settled(list[i].0)? } else { bgit.lock.Lock { path: list[i].0.clone(), at: list[i].0.clone() }.fill(list[i].1)? } } catch { e => { wrong = .Some((i, e)) } }
+        }
+        wrong
+    }
+    let first: Option<(u64, std.sys.IoError)> = .None
+    for one in move hauls { if one is .Some(found) && (if first is .Some(had) { found.0 < had.0 } else { true }) { first = .Some((found.0, std.sys.IoError { kind: found.1.kind, path: found.1.path.clone() })) } }
+    if first is .Some(one) { fail std.sys.IoError { kind: one.1.kind, path: one.1.path.clone() } }
+}
+
+priv fn settled(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let done: Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, .Ordered)
+    std.sys.Fs.close_quiet(move fd)
+    done?
+}
+
+priv fn Reserved.filled(r: Reserved) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let full: Vec<u64> = []
+    for i in 0..r.slots.len() { if r.slots[i].what is .Write { full.push(i) } }
+    if full.len() < MANY {
+        for i in full { r.slots[i].lock.fill(r.slots[i].text)? }
+        return
+    }
+    let list: Vec<(str, str)> = []
+    for i in full { list.push((r.slots[i].lock.at.clone(), r.slots[i].text.clone())) }
+    flushed(list)?
 }
 
 priv fn Reserved.with_head(mut r: Reserved) needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
@@ -215,6 +255,7 @@ priv fn Reserved.with_head(mut r: Reserved) needs { std.sys.Fs, std.sys.Clock, b
     for i in 0..r.slots.len() {
         if r.slots[i].name != name { continue }
         let lock = guarded("${r.repo.git_dir}/HEAD", patience(r.set, "filesreflocktimeout", 100))?
+        let _ = r.names.insert("HEAD")
         r.slots.push(Slot { lock, name: "HEAD", what: .Tell, was: r.slots[i].was, new: r.slots[i].new, about: r.slots[i].about.clone(), quiet: r.slots[i].quiet, logged: false, steps: r.slots[i].steps.clone() })
         let still = if loose(r.repo, "HEAD")? is .Aim { name: now } { now == name } else { false }
         if !still { fail conflict("HEAD changed since you last looked") }
@@ -263,10 +304,10 @@ priv fn landed(repo: git.Repo) needs { std.sys.Fs, bgit.mark.Mark } fails { std.
     bgit.shelf.durable(repo.common_dir)?
 }
 
-pub fn reserve(repo: git.Repo, who: str, changes: Vec<Change>) -> Reserved needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { reserve_with(repo, bgit.config.all(repo), who, changes)? }
+pub fn reserve(repo: git.Repo, who: str, changes: Vec<Change>) -> Reserved needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { reserve_with(repo, bgit.config.all(repo), who, changes)? }
 
-pub fn reserve_with(repo: git.Repo, set: str, who: str, changes: Vec<Change>) -> Reserved needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    let r = Reserved { repo: repo.clone(), who: who.clone(), set: set.clone(), slots: [], shelf: .None, fewer: false }
+pub fn reserve_with(repo: git.Repo, set: str, who: str, changes: Vec<Change>) -> Reserved needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    let r = Reserved { repo: repo.clone(), who: who.clone(), set: set.clone(), slots: [], names: Set.new(), shelf: .None, fewer: false }
     errdefer r.drop()
     let p = bgit.names.shelf(repo)?
     let seen = Listed { entries: Set.new() }
@@ -275,6 +316,7 @@ pub fn reserve_with(repo: git.Repo, set: str, who: str, changes: Vec<Change>) ->
         r.add(changes[i], p, mut seen)?
     }
     r.with_head()?
+    r.filled()?
     r.off_shelf()?
     for one in r.slots { r.writable(one)? }
     r
@@ -338,19 +380,41 @@ pub fn line(old: Option<bgit.Id>, new: Option<bgit.Id>, who: str, about: str) ->
     out
 }
 
-pub fn append(path: str, bytes: [u8]) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
-    let dir = std.path.parent(path) ?? "/"
-    bgit.mark.raise(dir)?
+pub fn append(path: str, bytes: [u8]) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } { if jotted(path, bytes, true)? { bgit.shelf.sync_dir(std.path.parent(path) ?? "/")? } }
+
+pub fn append_all(list: Vec<(str, Vec<u8>)>) needs { std.sys.Fs, std.tasks.Tasks, bgit.mark.Mark } fails { std.sys.IoError } {
+    let later = Later {}
+    for one in list { later.jot(one.0, one.1)? }
+    later.settle()?
+}
+
+priv struct Later {
+    logs: Vec<(str, str)> = []
+    dirs: Set<str> = Set.new()
+}
+
+priv fn Later.jot(mut l: Later, path: str, bytes: [u8]) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    if jotted(path, bytes, false)? { let _ = l.dirs.insert(std.path.parent(path) ?? "/") }
+    l.logs.push((path.clone(), ""))
+}
+
+priv fn Later.settle(l: Later) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if l.logs.len() > 0 { flushed(l.logs)? }
+    for dir in l.dirs.items_view() { bgit.shelf.sync_dir(dir)? }
+}
+
+priv fn jotted(path: str, bytes: [u8], sure: bool) -> bool needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    bgit.mark.raise(std.path.parent(path) ?? "/")?
     let _ = clear_empty(path)?
     let fresh = !std.sys.Fs.exists(path)?
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o666)?
     let wrote: Result<(), std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, bytes)?
-        std.sys.Fs.sync(fd, .Ordered)?
+        if sure { std.sys.Fs.sync(fd, .Ordered)? }
     }
     std.sys.Fs.close_quiet(move fd)
     wrote?
-    if fresh { bgit.shelf.sync_dir(dir)? }
+    fresh
 }
 
 priv fn prune_above(base: str, name: str) needs { std.sys.Fs } {
@@ -367,7 +431,8 @@ priv fn gone(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { kind, path: at } => if !(kind is .NotFound | .NotDir) { fail std.sys.IoError { kind, path: at.clone() } } }
 }
 
-priv fn Reserved.move_in(r: Reserved, mut done: Vec<str>) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+priv fn Reserved.brought(r: Reserved, mut done: Vec<str>, mut later: Later, mut dirs: Set<str>) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
+    let many = r.slots.len() >= MANY
     for one in r.slots {
         if r.tells(one) {
             let lines: Vec<u8> = []
@@ -377,14 +442,26 @@ priv fn Reserved.move_in(r: Reserved, mut done: Vec<str>) needs { std.sys.Fs, bg
                 was = .Some(each.id)
             }
             lines.push_bytes(line(was, one.new, r.who, one.about))
-            append(log_of(r.repo, one.name), lines)?
+            if many && one.was.is_none() { later.jot(log_of(r.repo, one.name), lines)? } else { append(log_of(r.repo, one.name), lines)? }
         }
         if one.what is .Write {
             bgit.mark.Mark.settle(one.lock.at, one.lock.path)?
             done.push(one.name.clone())
-            bgit.shelf.durable(std.path.parent(one.lock.path) ?? "/")?
+            if many { let _ = dirs.insert(std.path.parent(one.lock.path) ?? "/") } else { bgit.shelf.durable(std.path.parent(one.lock.path) ?? "/")? }
         }
     }
+}
+
+priv fn Reserved.move_in(r: Reserved, mut done: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks, bgit.mark.Mark } fails { std.sys.IoError } {
+    let later = Later {}
+    let raised: Set<str> = Set.new()
+    let brought: Result<(), std.sys.IoError> = try r.brought(mut done, mut later, mut raised)
+    let kept: Result<(), std.sys.IoError> = try {
+        later.settle()?
+        for dir in raised.items_view() { bgit.shelf.durable(dir)? }
+    }
+    brought?
+    kept?
     let dirs: Set<str> = Set.new()
     for one in r.slots {
         if !(one.what is .Drop) { continue }
@@ -401,7 +478,7 @@ priv fn Reserved.move_in(r: Reserved, mut done: Vec<str>) needs { std.sys.Fs, bg
     for dir in dirs.items_view() { bgit.shelf.sync_dir(dir)? }
 }
 
-pub fn Reserved.land(r: Reserved) needs { std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal } {
+pub fn Reserved.land(r: Reserved) needs { std.tasks.Tasks, std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal } {
     let done: Vec<str> = []
     defer r.drop()
     try { r.move_in(mut done)? } catch { std.sys.IoError { kind, path } => {
@@ -420,7 +497,7 @@ pub fn Reserved.drop(r: Reserved) needs { std.sys.Fs, bgit.mark.Mark } {
     }
 }
 
-pub fn move_all(repo: git.Repo, who: str, changes: Vec<Change>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { reserve(repo, who, changes)?.land()? }
+pub fn move_all(repo: git.Repo, who: str, changes: Vec<Change>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } { reserve(repo, who, changes)?.land()? }
 
 pub struct Relabel {
     pub from: str
@@ -450,7 +527,7 @@ priv fn carried(from: str, to: str, copy: bool) needs { std.sys.Fs, bgit.mark.Ma
     draft.land()?
 }
 
-pub fn relabel(repo: git.Repo, who: str, r: Relabel) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+pub fn relabel(repo: git.Repo, who: str, r: Relabel) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let about = "Branch: ${if r.copy { "copied" } else { "renamed" }} ${r.from} to ${r.to}"
     let set = bgit.config.all(repo)
     let from_log = log_of(repo, r.from)
@@ -542,7 +619,7 @@ pub struct Shift {
     pub aim: str = ""
 }
 
-pub fn shift(repo: git.Repo, who: str, word: str, moves: Vec<Shift>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+pub fn shift(repo: git.Repo, who: str, word: str, moves: Vec<Shift>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let all: Vec<Change> = []
     for one in moves {
         all.push(Change { name: one.from.clone(), old: if one.aim.is_empty() { .Some(one.id) } else { .None }, itself: true, quiet: true })
@@ -576,7 +653,7 @@ pub fn shift(repo: git.Repo, who: str, word: str, moves: Vec<Shift>) needs { std
 
 pub fn read(repo: git.Repo, name: str) -> Option<git.Oid> needs { std.sys.Fs } fails { bgit.Refusal } { if bgit.names.read(repo, name)? is .Some(id) { .Some(id.oid()) } else { .None } }
 
-pub fn pack_new(repo: git.Repo, news: Vec<(str, bgit.Id)>) needs { std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+pub fn pack_new(repo: git.Repo, news: Vec<(str, bgit.Id)>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     if !bgit.mark.Mark.mine(repo.common_dir) {
         let all: Vec<Change> = []
         for one in news { all.push(Change { name: one.0.clone(), old: .Some(.None), new: .Some(one.1) }) }
