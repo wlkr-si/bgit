@@ -159,3 +159,20 @@ seed; echo two > g; git add g; git commit -qm g; git switch -qc side HEAD~; echo
 
 === check described-names state
 seed; echo two > f; git commit -qam two; H=$(git rev-parse --short=8 HEAD~); echo draft > f; for n in typo-g$H v1-x-g$H v1-1x-g$H 1-g$H a--g$H @-1-g$H 'a b-1-g'$H .a-1-g$H a.lock-1-g$H a/-1-g$H 'a*-1-g'$H; do for c in "reset --hard" "reset --keep" "checkout" "checkout --detach" "switch --detach" "restore -s" "branch new" "tag new" "merge" "cherry-pick" "revert" "rebase" "log -1" "show" "worktree add ../w" "stash apply" "notes add -m x" "commit -C" "merge-base HEAD" "push . HEAD:refs/heads/x"; do case $c in checkout|restore*) set -- "$n" -- f;; *HEAD:*) set -- ;; *) set -- "$n";; esac; [ $# = 0 ] && set -- "$n:refs/heads/x" && c="push ."; $G $c "$@" >/dev/null 2>&1 </dev/null && echo "$c $n went ahead"; done; done; cat f; git status -s; git for-each-ref; for n in v1-1-g$H a/b-0-g$H v1-rc1-12-g$H refs/tags/v-7-g$H; do $G rev-parse $n; $G log -1 --format=%s $n; $G merge-base HEAD $n; done; $G reset -q --hard v1-1-g$H; cat f; git log -1 --format=%s
+
+=== refuse merge-with-its-branch-locked
+seed; git switch -qc o; echo g > g; git add g; git commit -qm o; git switch -qc p main; echo p > p; git add p; git commit -qm p; git switch -q main; echo two > f; git commit -qam two; git update-ref ORIG_HEAD HEAD; touch .git/refs/heads/main.lock
+--- then
+$G merge --no-edit o
+
+=== hold merge-after-a-lock
+seed; git switch -qc o; echo g > g; git add g; git commit -qm o; git switch -qc p main; echo p > p; git add p; git commit -qm p; git switch -q main; echo two > f; git commit -qam two; for how in "o" "o p" "-s ours o" "--no-ff o" "--autostash o"; do git update-ref ORIG_HEAD HEAD; for lock in refs/heads/main HEAD; do [ "$how" != "--autostash o" ] || echo draft > f; touch .git/$lock.lock; ! $G merge --no-edit $how 2>/dev/null; rm .git/$lock.lock; [ -z "$(git stash list)" ]; [ "$how" != "--autostash o" ] || [ "$(cat f)" = draft ]; [ -e .git/MERGE_HEAD ] || { git checkout -q f; git diff --quiet HEAD; [ -z "$(git ls-files -o)" ]; }; done; git merge --no-edit $how; [ -z "$(git branch --no-merged main | grep -w o)" ]; git reset -q --hard main@{1}; git reset -q --hard "$(git log --format=%H --grep=two -1)"; done
+
+=== check merge-with-hook-and-lock state
+seed; git switch -qc o; echo g > g; git add g; git commit -qm o; git switch -qc p main; echo p > p; git add p; git commit -qm p; git switch -q main; echo two > f; git commit -qam two; mkdir -p .git/hooks; printf '#!/bin/sh\ntouch .git/refs/heads/main.lock\n' > .git/hooks/commit-msg; chmod +x .git/hooks/commit-msg; $G merge --no-edit o >/dev/null 2>&1; echo rc=$([ $? = 0 ] && echo 0 || echo bad); rm .git/refs/heads/main.lock .git/hooks/commit-msg; cat .git/MERGE_HEAD .git/MERGE_MODE .git/MERGE_MSG; $G commit -qm after; git log -1 --format=%p | wc -w; git branch --no-merged
+
+=== check pick-with-hook-and-lock state
+seed; git switch -qc o; echo g > g; git add g; git commit -qm o; git switch -qc p main; echo p > p; git add p; git commit -qm p; git switch -q main; echo two > f; git commit -qam two; mkdir -p .git/hooks; for c in "cherry-pick o" "cherry-pick -e o" "revert --no-edit HEAD" "cherry-pick o p"; do printf '#!/bin/sh\ntouch .git/refs/heads/main.lock\n' > .git/hooks/commit-msg; chmod +x .git/hooks/commit-msg; $G $c >/dev/null 2>&1; echo rc=$([ $? = 0 ] && echo 0 || echo bad); rm -f .git/refs/heads/main.lock .git/hooks/commit-msg; git status; $G commit --no-edit -qam after 2>/dev/null; git log -3 --format='%s %p' ; git reset -q --hard; done
+
+=== check commit-of-a-merge-with-a-lock state
+seed; git switch -qc o; echo g > g; git add g; git commit -qm o; git switch -qc p main; echo p > p; git add p; git commit -qm p; git switch -q main; echo two > f; git commit -qam two; git merge -q --no-commit --no-edit o 2>/dev/null; touch .git/refs/heads/main.lock; $G commit -qm x 2>/dev/null; echo rc=$([ $? = 0 ] && echo 0 || echo bad); rm .git/refs/heads/main.lock; $G commit -qm y; git log -1 --format=%p | wc -w
