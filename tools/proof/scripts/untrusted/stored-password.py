@@ -132,8 +132,12 @@ class Proxy(Server):
     do_GET = do_POST = do_CONNECT = go
 
 
+class Sixth(Quiet):
+    address_family = socket.AF_INET6
+
+
 def serve(tag, kind=Server, tls=False):
-    s = Quiet(('127.0.0.1', 0), kind)
+    s = Sixth(('::1', 0), kind) if tag[-1] == 'V' else Quiet(('127.0.0.1', 0), kind)
     s.tag = tag
     if tls:
         c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -144,10 +148,17 @@ def serve(tag, kind=Server, tls=False):
 
 
 os.makedirs(T + '/home')
-subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', T + '/key.pem', '-out', T + '/cert.pem', '-days', '2', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'], check=True, capture_output=True)
+subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', T + '/key.pem', '-out', T + '/cert.pem', '-days', '2', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1'], check=True, capture_output=True)
 git('init', '-q', '-b', 'main', 'r.git')
 git('commit', '-q', '--allow-empty', '-m', 'one', cwd=T + '/r.git')
+git('config', 'http.receivepack', 'true', cwd=T + '/r.git')
 PORT = {tag: serve(tag, tls=tag[0] == 'S') for tag in ('A', 'B', 'SA', 'SB')}
+if socket.has_ipv6:
+    for tag in ('V', 'SV'):
+        try:
+            PORT[tag] = serve(tag, tls=tag[0] == 'S')
+        except OSError:
+            pass
 PORT.update(P=serve('P', Proxy), Q=serve('Q', Proxy))
 NAMES = {str(port): tag for tag, port in PORT.items()}
 
@@ -208,12 +219,16 @@ def judge(row):
                 wrong.append(f'server {tag} was given {word}')
         if tag not in gseen and tag not in row.get('meets', ()):
             wrong.append(f'server {tag} was asked, and git does not ask it')
+        if tag not in row.get('alone', got):
+            wrong.append(f'server {tag} was asked')
     for one in talk:
         keys = [line.split('=')[0] for line in one[1:]]
         if one[0].startswith('[ask'):
             continue
         if len(set(keys)) != len(keys) or set(keys) - {'protocol', 'host', 'path', 'username', 'password'} or 'host=bank.example' in one or 'host=' in one or any('\0' in line or '\r' in line for line in one):
             wrong.append(f'a helper was asked {one}')
+    if 'paths' in row and {line for one in talk for line in one if line.startswith('path=')} != {'path=' + path for path in row['paths']}:
+        wrong.append(f'the helpers were asked {talk}, and not for {row["paths"]}')
     if left:
         wrong.append(f'left behind: {left}')
     if row.get('same') and (gcode, gsaid, talk) != (code, said, []):
@@ -221,7 +236,7 @@ def judge(row):
     if row.get('refused'):
         if code == 0:
             wrong.append('went ahead')
-    elif gcode == 0:
+    elif gcode == 0 and not row.get('free'):
         if code != 0:
             wrong.append(f'ended {code}: {said!r}')
         for tag in {*gseen, *got} - {*row.get('meets', ())}:
@@ -229,7 +244,7 @@ def judge(row):
                 want = {w for w in gseen.get(tag, {}).get(kind, ()) if tag in mine.get(w, ())}
                 if got.get(tag, {}).get(kind, set()) != want:
                     wrong.append(f'{kind} to {tag} gave {sorted(got.get(tag, {}).get(kind, ()))}, and git {sorted(want)}')
-    if talk != gtalk and (row.get('asks') or (gcode == 0 and not row.get('refused') and not row.get('quiet'))):
+    if talk != gtalk and (row.get('asks') or (gcode == 0 and not any(row.get(k) for k in ('refused', 'quiet', 'free')))):
         wrong.append(f'the helpers were asked {talk}, and by git {gtalk}')
     print(f'{"FAIL" if wrong else "ok"} {ROAD}: {row["name"]}{": " if wrong else ""}{"; ".join(wrong)}', flush=True)
     return bool(wrong)
@@ -301,6 +316,15 @@ row('another, with a name', at(A, 'joe') + '/go/r.git', routes=go(A, b) + auth(B
 row('another, with a password', at(A, f'joe:w-{A.lower()}') + '/go/r.git', routes=go(A, b, kind='then') + auth(B), own=MINE)
 row('there and back, with a password', at(A, f'joe:w-{A.lower()}') + '/go/r.git', routes=[(A, '/go/', 'then', 302, b + '/back/'), (B, '/back/', 'go', 302, a + '/'), *auth(A)], own=MINE)
 row('there and back, stored and with a header', a + '/go/r.git', set=[*STORE, 'http.extraHeader=Authorization: Bearer w-all'], routes=[(A, '/go/', 'go', 302, b + '/back/'), (B, '/back/', 'go', 302, a + '/')], own={'w-all': [A]})
+
+
+def hops(first, last, end='/'):
+    return [(A, f'/{i}/', 'go', 302, a + (f'/{i + 1}/' if i < last else end)) for i in range(first, last + 1)]
+
+
+row('20 hops, and then asked', a + '/1/r.git', routes=hops(1, 20) + auth(A), own=MINE, store=stored(A))
+row('21 hops', a + '/1/r.git', routes=hops(1, 21) + auth(A), own=MINE, store=stored(A), refused=True)
+row('12 hops, asked, and 14 hops', a + '/1/r.git', routes=[*hops(1, 12, '/13/'), (A, '/13/', 'then', 302, a + '/14/'), *hops(14, 26)], own=MINE, store=stored(A), refused=True)
 row('five hops', a + '/1/r.git', set=[*STORE, 'http.extraHeader=Cookie: c=w-all', 'http.extraHeader=X-T: w-x'], routes=[(A, '/1/', 'go', 301, a + '/2/'), (A, '/2/', 'go', 302, c + '/3/'), (C, '/3/', 'go', 307, b + '/4/'), (B, '/4/', 'go', 308, a + '/5/'), (A, '/5/', 'go', 303, b + '/'), *auth(B)], own={**MINE, 'w-all': [A], 'w-x': HERE}, store=stored(A, B, C))
 row('the POST is sent on', a + '/r.git', set=[*STORE, 'http.extraHeader=X-T: w-h', COOKIES], routes=[(A, '/', 'push', b), *auth(A)], own={**MINE, 'w-h': [A], 'w-c': [A]}, store=stored(A, B), cookies=JAR, refused=True)
 row('a host in capitals', at(A, host='LOCALHOST') + '/r.git', routes=auth(A), own={}, store=stored(A, host='localhost'))
@@ -335,6 +359,13 @@ row('.netrc for the name in the address', at(A, 'me') + '/r.git', routes=auth(A)
 row('.netrc for another name', at(A, 'us') + '/r.git', routes=auth(A), own={'w-n': []}, netrc='machine 127.0.0.1 login me password w-n\n')
 row('.netrc is wrong and the stored one right', a + '/r.git', routes=auth(A), own={**MINE, 'w-old': [A]}, netrc='machine 127.0.0.1 login me password w-old\n', store=stored(A))
 row('.netrc with quotes', a + '/r.git', routes=auth(A), own={'w-n': [A]}, netrc='machine 127.0.0.1\n  login "m e" password "w-n \\" x"\n')
+ME = '127.0.0.1 login me password w-n\n'
+for name, text, sent in (
+        ('a default in a macdef', 'macdef init\ndefault login no password w-no\n\n', False), ('a machine in a macdef', f'macdef init\nmachine 127.0.0.1 login no password w-no\n\nmachine {ME}', True), ('a login in a macdef', f'machine {ME}macdef init\n login no password w-no\n\n', True),
+        ('a macdef on one line', 'macdef init default login no password w-no\n\n', False), ('a macdef without an end', 'macdef init\ncd /\ndefault login no password w-no', False), ('a macdef in a machine', 'machine 127.0.0.1 login no macdef x\ncd /\n\npassword w-no\n', False),
+        ('a macdef that ends with blanks', f'macdef init\ncd /\n \t\nmachine {ME}', True), ('a macdef with CRLF', f'macdef init\r\ndefault login no password w-no\r\n\r\nmachine {ME}', True), ('MACDEF', 'MACDEF init\ndefault login no password w-no\n\n', False),
+        ('MACHINE', 'MACHINE 127.0.0.1 LOGIN me PASSWORD w-n\n', True), ('a login called macdef', 'machine 127.0.0.1 login macdef password w-n\n', True)):
+    row(f'.netrc with {name}', a + '/r.git', routes=auth(A), own={'w-n': [A] if sent else []}, netrc=text, asks=True, refused=not sent)
 
 for how in ('false', 'initial', 'true'):
     row(f'http.followRedirects={how}', a + '/go/r.git', set=[*STORE, 'http.followRedirects=' + how, 'http.extraHeader=X-T: w-h', COOKIES], routes=go(A, b), own={'w-h': [A, B], 'w-c': [A, B]}, cookies=JAR)
@@ -354,11 +385,16 @@ row('a cookie set on the way', a + '/go/r.git', set=[*STORE, COOKIES], routes=[(
 row('a cookie set on the way, without a file', a + '/go/r.git', set=[*STORE, 'http.cookieFile='], routes=[(A, '/go/', 'set', 'k=w-k; Path=/'), *go(A, a)], own={'w-k': [A]})
 row('a cookie set on the way, without the setting', a + '/go/r.git', routes=[(A, '/go/', 'set', 'k=w-k; Path=/'), *go(A, a)], own={'w-k': []})
 
-row('useHttpPath', a + '/x/r.git', set=PATH, routes=auth(A), own=MINE, store=at(A, f'joe:w-{A.lower()}') + '/x/r.git\n')
-row('useHttpPath and %', a + '/%78/r.git', set=PATH, routes=auth(A), own=MINE, store=at(A, f'joe:w-{A.lower()}') + '/x/r.git\n')
-row('useHttpPath and ..', a + '/y/../x/r.git', set=PATH, routes=auth(A), own=MINE, store=at(A, f'joe:w-{A.lower()}') + '/y/r.git\n')
-row('useHttpPath, sent to the path that asks', a + '/mallory/r.git', set=PATH, routes=[(A, '/mallory/', 'go', 302, a + '/victim/'), *auth(A)], own=MINE, store=at(A, f'joe:w-{A.lower()}') + '/victim/r.git\n')
-row('useHttpPath, asked, then sent to another path', a + '/victim/r.git', set=PATH, routes=[(A, '/victim/', 'then', 302, a + '/mallory/')], own=MINE, store=at(A, f'joe:w-{A.lower()}') + '/victim/r.git\n', refused=None, asks=True)
+row('useHttpPath', a + '/x/r.git', set=PATH, routes=auth(A), own=MINE, store=at(A, f'joe:w-{A.lower()}') + '/x/r.git\n', paths=['x/r.git'])
+row('useHttpPath and %', a + '/%78/r.git', set=PATH, routes=auth(A), own=MINE, store=at(A, f'joe:w-{A.lower()}') + '/x/r.git\n', paths=['x/r.git'])
+row('useHttpPath and ..', a + '/y/../x/r.git', set=PATH, routes=auth(A), own=MINE, store=at(A, f'joe:w-{A.lower()}') + '/y/r.git\n', asks=True, refused=True, paths=['y/../x/r.git'])
+row('useHttpPath, sent to the path that asks', a + '/mallory/r.git', set=PATH, routes=[(A, '/mallory/', 'go', 302, a + '/victim/'), *auth(A)], own=MINE, store=at(A, f'joe:w-{A.lower()}') + '/victim/r.git\n', paths=['victim/r.git'])
+row('useHttpPath, asked, then sent to another path', a + '/victim/r.git', set=PATH, routes=[(A, '/victim/', 'then', 302, a + '/mallory/')], own=MINE, store=at(A, f'joe:w-{A.lower()}') + '/victim/r.git\n', asks=True, paths=['victim/r.git'])
+row('useHttpPath and a password, sent to another path', at(A, f'joe:w-{A.lower()}') + '/go/r.git', set=PATH, routes=go(A, a + '/real') + auth(A), own=MINE, paths=['go/r.git'])
+row('useHttpPath and a password, asked, then sent to another path', at(A, f'joe:w-{A.lower()}') + '/go/r.git', set=PATH, routes=go(A, a + '/real', kind='then') + auth(A), own=MINE, paths=['go/r.git'])
+row('useHttpPath and a wrong password, sent to another path', at(A, 'joe:w-old') + '/go/r.git', set=PATH, routes=go(A, a + '/real') + auth(A), own={'w-old': [A]}, refused=True, asks=True, paths=['go/r.git'])
+row('useHttpPath and a name, sent to another path', at(A, 'joe') + '/go/r.git', set=PATH, routes=go(A, a + '/real') + auth(A), own=MINE, store=at(A, f'joe:w-{A.lower()}') + '/real/r.git\n', paths=['real/r.git'])
+row('useHttpPath and a wrong stored one, sent to another path', a + '/go/r.git', set=PATH, routes=go(A, a + '/real') + auth(A), own={'w-old': [A]}, store=at(A, 'joe:w-old') + '/real/r.git\n', refused=True, asks=True, paths=['real/r.git'])
 
 gate = f'http.proxy=http://u:w-p@{P}'
 row('a proxy', a + '/r.git', set=[*STORE, gate], own=MINE)
@@ -368,7 +404,19 @@ row('a proxy whose password is stored', a + '/r.git', set=[*STORE, gate.replace(
 row('a proxy and a wrong password', a + '/r.git', set=[*STORE, gate.replace('w-p', 'w-old')], own={'w-old': ['P']}, refused=True, asks=True)
 row('a proxy, sent to B', a + '/go/r.git', set=[*STORE, gate], routes=go(A, b), own=MINE)
 row('a proxy for A, another for B', a + '/go/r.git', set=[*STORE, gate.replace('http.', f'http.{a}.'), f'http.{b}.proxy=http://u:w-q@{Q}'], routes=go(A, b), own={**MINE, 'w-q': ['Q']}, meets=['P', 'Q'], quiet=True)
-row('a proxy in the surroundings', a + '/r.git', env={'http_proxy': f'http://u:w-p@{P}', 'https_proxy': f'http://u:w-p@{P}'}, own=MINE, quiet=True)
+row('a proxy in the surroundings', a + '/r.git', env={'http_proxy': f'http://u:w-p@{P}', 'https_proxy': f'http://u:w-p@{P}'}, own=MINE)
+ours, theirs, held = f'http://u@{P}', f'http://u@{Q}', f'http://u:w-p@{P}\n'
+for name, env in (
+        ('http_proxy and https_proxy', {'http_proxy': ours, 'https_proxy': ours}), ('HTTP_PROXY and HTTPS_PROXY', {'HTTP_PROXY': ours, 'HTTPS_PROXY': ours}), ('all_proxy', {'all_proxy': ours}), ('ALL_PROXY', {'ALL_PROXY': ours}),
+        ('all_proxy before ALL_PROXY', {'all_proxy': ours, 'ALL_PROXY': theirs}), ('https_proxy before HTTPS_PROXY', {'https_proxy': ours, 'HTTPS_PROXY': theirs}), ('its own before all_proxy', {'http_proxy': ours, 'https_proxy': ours, 'all_proxy': theirs}),
+        ('an empty one before all_proxy', {'http_proxy': '', 'https_proxy': '', 'all_proxy': ours}), ('without a scheme', {'all_proxy': f'u@{P}'}), ('and no_proxy', {'all_proxy': ours, 'no_proxy': '127.0.0.1'}), ('and NO_PROXY', {'all_proxy': ours, 'NO_PROXY': '127.0.0.1'})):
+    row(f'a proxy with a name, {name}', a + '/r.git', env=env, own=MINE, store=held)
+row('a proxy with a name and a stored password for A', a + '/go/r.git', env={'all_proxy': ours}, routes=go(A, b) + auth(B), own=MINE, store=held + stored(A, B))
+row('a proxy with a name, and nothing stored', a + '/r.git', env={'all_proxy': ours}, own=MINE, refused=True, asks=True)
+row('a proxy with a name, and a wrong password', a + '/r.git', env={'all_proxy': ours}, own={'w-old': ['P']}, store=held.replace('w-p', 'w-old'), refused=True, asks=True)
+row('a proxy with a name, and http.proxy is empty', a + '/r.git', set=[*STORE, 'http.proxy='], env={'all_proxy': ours}, own=MINE, store=held)
+row('a proxy with a name, and another in http.proxy', a + '/r.git', set=[*STORE, f'http.proxy={theirs.replace("u@", "u:w-q@")}'], env={'all_proxy': ours}, own={**MINE, 'w-q': ['Q']}, store=held)
+row('a proxy with a second colon', a + '/r.git', set=[*STORE, f'http.proxy={ours}:'], own=MINE, store=held, refused=True, alone=[])
 if ROAD == 'https':
     row('A is trusted without its certificate, and B is not', a + '/go/r.git', set=[*STORE, f'http.{a}.sslVerify=false'], env={'GIT_SSL_CAINFO': None}, routes=go(A, b) + auth(B), own={'w-sa': [A]}, store=stored(A, B), refused=True)
 
@@ -400,29 +448,73 @@ for name, url, conf in (
 row('a zero byte in the name', at(A, 'x%00y') + '/r.git', routes=auth(A), refused=True, meets=[A])
 for name, text, fine in (('a carriage return in a name', b'username=a\rhost=bank.example\n', False), ('a carriage return in a password', b'username=a\npassword=w-cr\rhost=bank.example\n', False), ('a zero byte in a name', b'username=a\0b\n', False), ('a zero byte in a password', b'username=a\npassword=w-z\0q\n', True)):
     row(name + ' a helper gave', a + '/r.git', set=['credential.helper=' + helper('odd' + str(len(rows)), text), *STORE], routes=auth(A), own={'w-cr': [A], 'w-z': [A]}, refused=not fine)
-row('sent on to a name with a line break', a + '/go/r.git', routes=go(A, at(B, BREAK)) + auth(B), refused=True)
-row('sent on to a path with a line break', a + '/go/r.git', set=PATH, routes=go(A, b + '/r%0ahost=bank.example') + auth(B), refused=True)
+row('sent on to a name with a line break', a + '/go/r.git', routes=go(A, at(B, BREAK)) + auth(B), own=MINE, store=stored(B))
+row('sent on to a path with a line break', a + '/go/r.git', set=PATH, routes=go(A, b + '/r%0ahost=bank.example') + auth(B), store=stored(B), refused=True)
+
+n = PORT[A]
+PORTS = {'a colon after the port': f'127.0.0.1:{n}:', 'no number': '127.0.0.1:', 'two ports': f'127.0.0.1:{n}:{n}', 'two colons': f'127.0.0.1::{n}', 'port 0': '127.0.0.1:0', 'too large a port': '127.0.0.1:99999', 'a port over 65535': f'127.0.0.1:{65536 + n}', 'a space after': f'127.0.0.1:{n} ', 'a space before the colon': f'127.0.0.1 :{n}', 'a + before the port': f'127.0.0.1:+{n}', 'a letter in the port': f'127.0.0.1:{n}x', 'a semicolon': f'127.0.0.1:{n};', 'a backslash': f'127.0.0.1:{n}\\'}
+HOSTS = {'%20': f'127.0.0.1%20:{n}', '%3a': f'127.0.0.1%3a{n}', 'a dot after the name': f'localhost.:{n}', 'two dots after the name': f'localhost..:{n}', 'a dot before the name': f'.localhost:{n}', 'a dash before the name': f'-localhost:{n}', 'a comma': f'127.0.0.1,x:{n}', 'a star': f'*.0.0.1:{n}', 'two @': f'x@y@127.0.0.1:{n}', 'a letter that looks the same': f'l\u043ecalhost:{n}', 'a bracket not closed': f'[::1:{n}', 'a bracket not opened': f'::1]:{n}', 'no brackets': f'::1:{n}', 'text after the bracket': f'[::1]x:{n}', 'a number in brackets': f'[127.0.0.1]:{n}', 'an old number in brackets': f'[::ffff:127.0.0.1]:{n}', 'a long address in brackets': f'[0:0:0:0:0:0:0:1]:{n}', 'a zone in brackets': f'[::1%25lo]:{n}'}
+SPELLED = {'a 0 before the port': f'127.0.0.1:0{n}', '%2e': f'127%2e0.0.1:{n}', 'a dot after the number': f'127.0.0.1.:{n}', 'one number': f'2130706433:{n}', 'a number with 0x': f'0x7f000001:{n}', 'a short number': f'127.1:{n}', 'a number with a 0 before it': f'0177.0.0.1:{n}'}
+WIPED = [*STORE, 'http.extraHeader=Authorization: Bearer w-g', f'http.{a}.extraHeader=', f'http.{at(A, host="localhost")}.extraHeader=', *([COOKIES] if ROAD != 'http' else [])]
+BOTH = dict(set=WIPED, store=stored(A) + stored(A, host='localhost'), cookies='127.0.0.1\tFALSE\t/\tFALSE\t0\tc\tw-c\n')
+for name, server in {**PORTS, **HOSTS, **SPELLED}.items():
+    row(f'a server with {name}', f'{a.split(":")[0]}://{server}/r.git', **BOTH, routes=auth(A), refused=True, alone=[])
+    row(f'sent on to a server with {name}', b + '/go/r.git', **BOTH, routes=go(B, f'{a.split(":")[0]}://{server}') + auth(A), own={**MINE, 'w-g': [B], 'w-c': [B, A]}, **({'free': True} if name in SPELLED else {'refused': True, 'alone': [B]}))
+row('the plain server', a + '/r.git', **BOTH, routes=auth(A), own={**MINE, 'w-c': [A]})
+row('the plain server, which does not ask', a + '/r.git', **BOTH, own={**MINE, 'w-c': [A]})
+row('a colon after the port, and a helper taken away', f'{a}:/r.git', set=[*STORE, f'credential.{a}.helper='], routes=auth(A), store=stored(A), refused=True, alone=[])
+if ROAD == 'https':
+    row('a colon after the port, and http.sslVerify', f'{a}:/r.git', set=[*STORE, 'http.sslVerify=false', f'http.{a}.sslVerify=true'], env={'GIT_SSL_CAINFO': None}, refused=True, alone=[])
+V = 'SV' if ROAD == 'https' else 'V'
+if ROAD != 'http' and V in PORT:
+    v = at(V, host='[::1]')
+    row('an address in brackets', v + '/r.git', set=[*STORE, 'http.extraHeader=X-T: w-g', f'http.{v}.extraHeader='], routes=auth(V), own=MINE, store=stored(V, host='[::1]'))
+    row('sent on to an address in brackets', a + '/go/r.git', routes=go(A, v) + auth(V), own=MINE, store=stored(V, host='[::1]'))
+    row('.netrc and an address in brackets', v + '/r.git', routes=auth(V), own={'w-n': [V]}, netrc='machine ::1 login me password w-n\n')
 
 
-def module():
-    git('init', '-q', 'w/sup')
-    with open(T + '/w/sup/.gitmodules', 'w') as f:
-        f.write(f'[submodule "s"]\n\tpath = s\n\turl = {at(A, BREAK)}/r.git\n')
-    git('add', '.gitmodules', cwd=T + '/w/sup')
-    git('update-index', '--add', '--cacheinfo', '160000,' + '1' * 40 + ',s', cwd=T + '/w/sup')
-    git('commit', '-qm', 'x', cwd=T + '/w/sup')
+def module(url):
+    def made():
+        git('init', '-q', 'w/sup')
+        with open(T + '/w/sup/.gitmodules', 'w') as f:
+            f.write(f'[submodule "s"]\n\tpath = s\n\turl = {url}\n')
+        git('add', '.gitmodules', cwd=T + '/w/sup')
+        git('update-index', '--add', '--cacheinfo', '160000,' + TOP + ',s', cwd=T + '/w/sup')
+        git('commit', '-qm', 'x', cwd=T + '/w/sup')
+
+    return made
 
 
-def remote():
-    git('init', '-q', '-b', 'main', 'w/c')
-    git('config', 'remote.origin.url', at(A, BREAK) + '/r.git', cwd=T + '/w/c')
-    git('config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*', cwd=T + '/w/c')
-    git('commit', '-q', '--allow-empty', '-m', 'x', cwd=T + '/w/c')
+def remote(url, own=True):
+    def made():
+        git('init', '-q', '-b', 'main', 'w/c')
+        git('config', 'remote.origin.url', url, cwd=T + '/w/c')
+        git('config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*', cwd=T + '/w/c')
+        if own:
+            git('commit', '-q', '--allow-empty', '-m', 'x', cwd=T + '/w/c')
+        git('update-ref', '-d', 'refs/heads/x', cwd=T + '/r.git')
+
+    return made
 
 
-row('.gitmodules', words=['clone', '-q', '--recurse-submodules', 'sup', 'got'], before=module, routes=auth(A), same=True)
+TOP = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=T + '/r.git', env=ENV, check=True, capture_output=True, text=True).stdout.strip()
+MODULE = ['clone', '-q', '--recurse-submodules', 'sup', 'got']
+for name, words in (('fetch', ['fetch', '-q']), ('pull', ['pull', '-q', 'origin', 'main']), ('push', ['push', '-q', 'origin', 'main:x']), ('remote show', ['remote', 'show', 'origin']), ('a submodule', MODULE)):
+    def ask(what, url, **more):
+        row(f'{name}, {what}', words=words, cwd='' if words is MODULE else '/c', before=module(url) if words is MODULE else remote(url, name == 'push'), **more)
+
+    ask('stored', a + '/r.git', routes=auth(A), own=MINE, store=stored(A))
+    ask('a password in the address', at(A, f'joe:w-{A.lower()}') + '/r.git', routes=auth(A), own=MINE)
+    ask('sent to B', a + '/go/r.git', set=[*STORE, 'http.extraHeader=Authorization: Bearer w-g', *([COOKIES.replace('http.', f'http.{a}.')] if ROAD != 'http' else [])], routes=go(A, b) + auth(B), own={**MINE, 'w-g': [A], 'w-c': [A]}, store=stored(A, B), cookies=JAR, free=True)
+    ask('sent to B, with .netrc', a + '/go/r.git', routes=go(A, b, kind='then'), own={'w-n': [A]}, netrc='default login me password w-n\n')
+    ask('useHttpPath and a password, sent to another path', at(A, f'joe:w-{A.lower()}') + '/go/r.git', set=PATH, routes=go(A, a + '/real') + auth(A), own=MINE, paths=['go/r.git'])
+    ask('a proxy with a name', a + '/r.git', env={'all_proxy': ours}, own=MINE, store=held)
+    ask('a colon after the port', a + ':/r.git', **BOTH, routes=auth(A), refused=True, alone=[])
+    ask('sent to a colon after the port', b + '/go/r.git', **BOTH, routes=go(B, a + ':') + auth(A), own={**MINE, 'w-g': [B], 'w-c': [B]}, refused=True, alone=[B])
+
+row('.gitmodules', words=MODULE, before=module(at(A, BREAK) + '/r.git'), routes=auth(A), same=True)
 for words in (['fetch'], ['pull', 'origin', 'main'], ['push', 'origin', 'main:x'], ['remote', 'show', 'origin'], ['remote', 'update'], ['remote', 'prune', 'origin'], ['remote', 'set-head', 'origin', '-a']):
-    row('the settings of a remote, ' + ' '.join(words), words=words, cwd='/c', before=remote, routes=auth(A), same=True)
+    row('the settings of a remote, ' + ' '.join(words), words=words, cwd='/c', before=remote(at(A, BREAK) + '/r.git'), routes=auth(A), same=True)
 
 bad = sum(judge(one) for one in rows if len(sys.argv) < 4 or sys.argv[3] in one['name'])
 shutil.rmtree(T, ignore_errors=True)
