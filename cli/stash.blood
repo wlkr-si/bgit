@@ -391,33 +391,43 @@ pub fn chosen(repo: git.Repo, v: bgit.vault.Vault, mut r: bgit.vault.Reader, giv
     e
 }
 
-pub fn dropped(repo: git.Repo, n: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
-    let log = bgit.lock.take(bgit.refs.log_of(repo, REF))?
-    defer log.drop()
+pub fn dropped(repo: git.Repo, n: u64, id: bgit.Id) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
+    for _ in 0u64..1000u64 { if struck(repo, n, id)? { return } }
+    fail bgit.Refusal { code: "conflict", message: "the list of stashes kept changing while bgit was working; nothing was dropped" }
+}
+
+priv fn struck(repo: git.Repo, n: u64, id: bgit.Id) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, bgit.mark.Mark } fails { bgit.Refusal, std.sys.IoError } {
     let all = lines(repo)?
-    if n >= all.len() { fail bgit.Refusal { code: "conflict", message: "the list of stashes changed while bgit was working; nothing was dropped" } }
+    if n >= all.len() || all[n].new != id { fail bgit.Refusal { code: "conflict", message: "the list of stashes changed while bgit was working; nothing was dropped" } }
+    let seen = all.map { one => one.new }
     let _ = all.remove(n) ?? Line { new: bgit.NONE, rest: [] }
-    if all.len() == 0 {
-        log.drop()
-        return bgit.refs.move_all(repo, "", [bgit.refs.Change { name: REF, itself: true }])?
-    }
-    let out: Vec<u8> = []
-    let old = bgit.NONE
-    let i = all.len()
-    while i > 0 {
-        i -= 1
-        old.push_hex(mut out, 40)
-        out.push(' ')
-        all[i].new.push_hex(mut out, 40)
-        out.push_bytes(all[i].rest)
-        out.push('\n')
-        old = all[i].new
-    }
-    let held = bgit.refs.reserve(repo, "", [bgit.refs.Change { name: REF, new: .Some(all[0].new), quiet: true }])?
+    let held = bgit.refs.reserve(repo, "", [if all.len() == 0 { bgit.refs.Change { name: REF, itself: true } } else { bgit.refs.Change { name: REF, new: .Some(all[0].new), quiet: true } }])?
     errdefer held.drop()
-    log.fill(out)?
-    log.land()?
+    let now = lines(repo)?.map { one => one.new }
+    if now != seen {
+        held.drop()
+        return false
+    }
+    if all.len() > 0 {
+        let out: Vec<u8> = []
+        let old = bgit.NONE
+        let i = all.len()
+        while i > 0 {
+            i -= 1
+            old.push_hex(mut out, 40)
+            out.push(' ')
+            all[i].new.push_hex(mut out, 40)
+            out.push_bytes(all[i].rest)
+            out.push('\n')
+            old = all[i].new
+        }
+        let log = bgit.lock.take(bgit.refs.log_of(repo, REF))?
+        defer log.drop()
+        log.fill(out)?
+        log.land()?
+    }
     held.land()?
+    true
 }
 
 pub struct Put {
@@ -872,7 +882,7 @@ priv fn backed(at: bgit.view.look.Where, args: [str], pop: bool, tty: bool) -> u
     let p = put_back(repo, set, e, index, labels)?
     if !quiet { p.out.push_bytes(p.notes) }
     if !quiet && !p.blunt { p.out.push_bytes(stated(at, tty)?) }
-    if pop && p.clean { if e.at is .Some(n) { dropped(repo, n)? } }
+    if pop && p.clean { if e.at is .Some(n) { dropped(repo, n, e.id)? } }
     if !p.words.is_empty() { std.sys.Stdio.write_err_bytes(p.words) ?? () }
     if pop {
         if !p.clean { p.out.push_str("The stash entry is kept in case you need it again.\n") } else if !quiet { p.out.push_str("Dropped ${e.name} (${e.id.hex()})\n") }
@@ -936,7 +946,7 @@ pub fn run(at: bgit.view.look.Where, args: [str], tty: bool) -> u8 needs { std.s
             defer bgit.vault.close(move v)
             let r = bgit.vault.Reader.new()
             let e = chosen(repo, v, mut r, said.words.get_cloned(0), true)?
-            dropped(repo, e.at ?? 0)?
+            dropped(repo, e.at ?? 0, e.id)?
             if !said.has("-q") { bgit.out.put("Dropped ${e.name} (${e.id.hex()})\n")? }
             0
         },
@@ -991,7 +1001,7 @@ pub fn run(at: bgit.view.look.Where, args: [str], tty: bool) -> u8 needs { std.s
             p.out.push_bytes(p.notes)
             p.out.push_bytes(stated(at, tty)?)
             if p.clean && e.at is .Some(n) {
-                dropped(repo, n)?
+                dropped(repo, n, e.id)?
                 p.out.push_str("Dropped ${e.name} (${e.id.hex()})\n")
             }
             if !p.words.is_empty() { std.sys.Stdio.write_err_bytes(p.words) ?? () }
