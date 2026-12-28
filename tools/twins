@@ -6,9 +6,11 @@ import importlib.util
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'proof')
@@ -146,10 +148,19 @@ class Twins:
             return out + b'[timed out]\n'
         return out + (f'[exit {code}]\n'.encode() if merge else b'')
 
-    def query(self, repo, *args):
+    def queries(self, repo, wanted):
         env = dict(self.box.env, GIT_OPTIONAL_LOCKS='0')
-        code, out, _ = self.box.run(['git', *args], repo, env, timeout=120)
-        return out + f'[exit {code}]\n'.encode()
+        place = tempfile.mkdtemp(dir=os.path.join(self.box.root, 'out'))
+        lines = [f'{{ {shlex.join(["git", *args])}; echo "[exit $?]"; }} >{place}/{i} 2>&1 &' for i, args in enumerate(wanted)]
+        code, out, _ = self.box.run(['bash', '-c', '\n'.join([*lines, 'wait'])], repo, env, timeout=300)
+        found = []
+        for i in range(len(wanted)):
+            with open(os.path.join(place, str(i)), 'rb') as f:
+                found.append(f.read())
+        shutil.rmtree(place)
+        if code != 0 or out:
+            found[0] += out + f'[asking ended with {code}]\n'.encode()
+        return found
 
     def repositories(self, top):
         found = []
@@ -190,28 +201,37 @@ class Twins:
                     found.append(os.path.relpath(os.path.join(folder, name), repo))
         return ''.join(line + '\n' for line in sorted(found)).encode()
 
-    def state(self, top, name, names, files=True):
+    def state(self, top, name, names, files=True, fsck=True):
         repo = os.path.join(top, name)
         bare = not os.path.exists(os.path.join(repo, '.git'))
-        parts = {
-            'head': self.query(repo, 'rev-parse', 'HEAD') + self.query(repo, 'symbolic-ref', '-q', 'HEAD'),
-            'refs': self.query(repo, 'for-each-ref', '--format=%(refname) %(objectname) %(symref)'),
-            'reflog': self.query(repo, 'reflog', '--format=%H %gs'),
-            'branch reflogs': self.query(repo, 'log', '-g', '--all', '--format=%gD %H %gs'),
-            'settings': self.query(repo, 'config', '--local', '--list'),
-            'leftovers': self.left(repo, bare),
-        }
+        wanted = [
+            ('head', ['rev-parse', 'HEAD']),
+            ('head', ['symbolic-ref', '-q', 'HEAD']),
+            ('refs', ['for-each-ref', '--format=%(refname) %(objectname) %(symref)']),
+            ('reflog', ['reflog', '--format=%H %gs']),
+            ('branch reflogs', ['log', '-g', '--all', '--format=%gD %H %gs']),
+            ('settings', ['config', '--local', '--list']),
+        ]
         if not bare:
-            parts['index'] = self.query(repo, 'ls-files', '-s', '-v') + self.query(repo, 'ls-files', '--resolve-undo')
-            parts['status'] = self.query(repo, 'status', '--porcelain', '-b')
-            if files:
-                parts['files'] = self.files(repo, {os.path.join(top, n) for n in names if n != name})
+            wanted += [('index', ['ls-files', '-s', '-v']), ('index', ['ls-files', '--resolve-undo']), ('status', ['status', '--porcelain', '-b'])]
+        if fsck:
+            wanted.append(('fsck', ['fsck', '--full', '--strict']))
+        parts = {'leftovers': self.left(repo, bare)}
+        for (part, _), said in zip(wanted, self.queries(repo, [args for _, args in wanted])):
+            parts[part] = parts.get(part, b'') + said
+        if fsck:
+            parts['fsck'] = self.unsound(parts['fsck'])
+        if files and not bare:
+            parts['files'] = self.files(repo, {os.path.join(top, n) for n in names if n != name})
         return {k: v.replace(top.encode(), b'TWIN') for k, v in parts.items()}
 
     def fsck(self, repo):
-        code, out, _ = self.box.run(['git', 'fsck', '--full', '--strict'], repo, timeout=120)
-        bad = [line for line in out.decode(errors='replace').splitlines() if not line.startswith(('dangling', 'notice', 'Checking', 'warning in', 'Verifying'))]
-        return (bad or [f'git fsck exited {code}']) if code or bad else []
+        return self.unsound(self.queries(repo, [['fsck', '--full', '--strict']])[0])
+
+    def unsound(self, said):
+        *lines, code = said.decode(errors='replace').splitlines()
+        bad = [line for line in lines if not line.startswith(('dangling', 'notice', 'Checking', 'warning in', 'Verifying'))]
+        return '\n'.join(bad or ([] if code == '[exit 0]' else [f'git fsck: {code}'])).encode()
 
     def snapshot(self, top):
         writable(top)
@@ -221,7 +241,6 @@ class Twins:
         for name in names:
             for part, value in self.state(top, name, names, files=False).items():
                 parts[name, part] = value
-            parts[name, 'fsck'] = '\n'.join(self.fsck(os.path.join(top, name))).replace(top, 'TWIN').encode()
         return parts
 
     def differences(self, mine, theirs):
@@ -240,7 +259,7 @@ class Twins:
         if names != others:
             return ['repositories'], f'    git : {names}\n    bgit: {others}\n'
         for name in names:
-            mine, theirs = self.state(g, name, names), self.state(b, name, names)
+            mine, theirs = self.state(g, name, names, fsck=False), self.state(b, name, names)
             for part in mine:
                 differs = None if mine[part] == theirs.get(part) else (mine[part], theirs.get(part, b''))
                 if differs != seen.pop((name, part), None) and differs:
@@ -248,10 +267,9 @@ class Twins:
                     detail = detail or self.show(*differs)
                 if differs:
                     seen[name, part] = differs
-            bad = self.fsck(os.path.join(b, name))
-            if bad:
+            if theirs['fsck']:
                 problems.append(f'fsck of {name}')
-                detail += ''.join(f'    fsck: {line[:200]}\n' for line in bad[:5])
+                detail += ''.join(f'    fsck: {line[:200]}\n' for line in theirs['fsck'].decode().splitlines()[:5])
         return problems, detail
 
     def one(self, kind, flags, place, setup, body, when, seen):
@@ -385,14 +403,11 @@ class Twins:
         if code != 0 or not judged:
             self.result(name, [f'ended with exit {code}'], '', ''.join(f'    {line[:200]}\n' for line in lines[-self.lines:]))
 
-    def python(self, path, pool):
+    def module(self, path):
         spec = importlib.util.spec_from_file_location('case', path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        if hasattr(module, 'CHECKS'):
-            return self.scripts(module.CHECKS, pool)
-        module.run(self)
-        return None
+        return module
 
 
 def main():
@@ -434,16 +449,21 @@ def main():
     version = box.git_version()
     os.chdir(box.root)
     with concurrent.futures.ThreadPoolExecutor(twins.jobs) as pool:
-        later = []
+        later, last = [], []
         for number, path in sorted(enumerate(chosen), key=lambda item: not item[1].endswith('.py')):
             twins.file = os.path.splitext(os.path.basename(path))[0]
-            if path.endswith('.py'):
-                later.append(twins.python(path, pool))
-            else:
+            if not path.endswith('.py'):
                 later.append(twins.shell(path, number, pool))
+                continue
+            module = twins.module(path)
+            if hasattr(module, 'CHECKS'):
+                later.append(twins.scripts(module.CHECKS, pool))
+            else:
+                last.append((twins.file, module))
+        for twins.file, module in last:
+            module.run(twins)
         for collect in later:
-            if collect:
-                collect()
+            collect()
     if twins.skipped:
         reasons = {'slow': 'run only with --slow', 'mac': 'need a Mac', 'linux': 'need Linux', 'cc': 'need a C compiler', 'ns': 'need user namespaces', 'notroot': 'need a user who is not root'}
         print('left out: ' + ', '.join(f'{n} that {reasons[why]}' for why, n in sorted(twins.skipped.items())))
