@@ -197,6 +197,7 @@ def scenario(name,base,out,tool):
     if name=='gc': put(r+'/d0/f0','edited\n'); git(r,'add','-A'); git(r,'hash-object','-w','--stdin',input=b'nothing points here\n'); S['cmds']=[[P,'gc','-q']]; return S
     sys.exit('no such scenario '+name)
 ALL=['merge','merge-many','merge-ff','pick','picks','revert','rebase','stash','stash-pop','reset-hard','add-few','add-many','commit','commit-a','gc','init','clone-ssh','clone-local','clone-bare','clone-http','pull','pull-many','receive','receive-many','recover-many','push-u','push-u-many','send','send-many','save','save-many','restore','restore-staged','branch','branch-delete','branch-move','switch','switch-c','server-new','server-force','server-force-few','server-delete','server-branches','snapshot-first','snapshot-again']
+if only==['names']: print(*ALL); sys.exit()
 def one(name,tool,strict=False):
     W=f'{T}/{name}-{tool}{"-all" if strict else ""}'; base=W+'/base'; out=W+'/out'; mnt=W+'/mnt'; back=W+'/back'; log=W+'/log'; os.makedirs(base); os.makedirs(out); os.makedirs(mnt)
     env=dict(E); put(W+'/ssh','#!/bin/sh\nfor a; do l=$a; done\nexec sh -c "$l"\n'); os.chmod(W+'/ssh',0o755); env.update(GIT_SSH_COMMAND=W+'/ssh',GIT_SSH_VARIANT='ssh')

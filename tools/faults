@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import concurrent.futures
 import os
 import platform
 import re
@@ -59,6 +60,7 @@ def main():
     ap.add_argument('only', nargs='*', help='names of single commands, as the part prints them (default: all)')
     ap.add_argument('--bgit', help='the program to check (default: $BGIT, or build/bgit)')
     ap.add_argument('--keep', action='store_true', help='keep the temporary folder')
+    ap.add_argument('--jobs', '-j', type=int, default=max(2, (os.cpu_count() or 1) // 3), help='commands broken side by side, six steps of each at a time (default: a third of the cores)')
     a = ap.parse_args()
     need = missing(a.part)
     if need:
@@ -71,23 +73,36 @@ def main():
         print(f'NOT PROVEN: {source} did not compile; nothing was run')
         return 1
     env = dict(box.env, PROOF_DIR=os.path.join(box.root, 'tmp'), BGIT=box.bgit)
-    log = os.path.join(box.root, 'said')
-    with open(log, 'wb') as said:
-        p = box.spawn([sys.executable, os.path.join(HERE, 'faults', script), box.bgit, *([built] if a.part != 'signals' else []), *a.only], box.root, env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        bad = lines = 0
+    command = [sys.executable, os.path.join(HERE, 'faults', script), box.bgit, *([built] if a.part != 'signals' else [])]
+    code, out, _ = box.run([*command, 'names'], box.root, env)
+    names = a.only or out.decode(errors='replace').split()
+    if code != 0 or not names:
+        print(f'NOT PROVEN: {script} did not say what it breaks')
+        return 1
+
+    def one(name):
+        p = box.spawn([*command, name], box.root, env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
-            for line in p.stdout:
-                said.write(line)
-                text = line.decode(errors='replace').rstrip()
-                print(text, flush=True)
-                lines += 1
-                tally = re.search(r'(\d+) of (\d+) steps safe', text)
-                bad += text.startswith(('FAIL', 'WRONG')) or bool(tally and tally[1] != tally[2]) or bool(re.match(r'wrong: [1-9]', text))
-            code = p.wait()
+            out = p.stdout.read().decode(errors='replace')
+            return p.wait(), out
         finally:
             box.finish(p)
-    if code != 0 or bad or not lines:
-        print(f'NOT PROVEN: tools/faults {a.part} exited {code} with {bad} bad lines')
+
+    bad = 0
+    with concurrent.futures.ThreadPoolExecutor(max(a.jobs, 1)) as pool:
+        for name, (code, out) in zip(names, pool.map(one, names)):
+            lines = [x for x in out.splitlines() if not x.startswith('wrong: ')]
+            wrong = 0
+            for text in lines:
+                print(text, flush=True)
+                tally = re.search(r'(\d+) of (\d+) steps safe', text)
+                wrong += text.startswith(('FAIL', 'WRONG')) or bool(tally and tally[1] != tally[2])
+            if not wrong and (code != 0 or not lines or re.search(r'^wrong: [1-9]', out, re.M)):
+                wrong = 1
+                print(f'FAIL  {name}: ended with {code} after {len(lines)} lines', flush=True)
+            bad += wrong
+    if bad:
+        print(f'NOT PROVEN: tools/faults {a.part} found {bad} bad lines')
         return 1
     print(f'PROVEN: {about}: nothing bad found by {box.git_version()}, on made-up repositories.')
     return 0

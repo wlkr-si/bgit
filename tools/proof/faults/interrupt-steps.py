@@ -50,6 +50,7 @@ OPS = {
     'rebase': (MINE, 'rebase -q other', ''),
     'gc': ('for i in 1 2 3 4; do echo $i >> f; git commit -qam g$i; done', 'gc', ''),
 }
+if only == ['names']: print(*OPS); sys.exit()
 os.mkdir(f'{Z}/base'); code, out = sh(f'{Z}/base', 'set -e' + BASE)
 if code: sys.exit(out)
 

@@ -37,6 +37,7 @@ OPS = {
     'rebase': (FAR + MINE + 'echo o > o; git add o; git commit -qm o', 'rebase -q far'), 'rebase-stash': (FAR + MINE + 'echo more > keep', 'rebase -q --autostash far'),
     'fetch': ('', 'fetch -q -p'), 'pull': ('git reset -q --hard', 'pull -q'), 'push-new': ('git branch fresh', 'push -q -u origin fresh'), 'track': ('', 'branch t origin/main'), 'switch-c': ('', 'switch -q -c t2'),
 }
+if only == ['names']: print(*OPS); sys.exit()
 HELD = re.compile(r'(.*\.lock|gc\.pid|packed-refs\.new|logs/refs/\.tmp-renamed-log|objects/pack/pack-[0-9a-f]{40}\.keep)$')
 
 def held(r):
