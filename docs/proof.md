@@ -3,8 +3,9 @@
 This page is for deciding whether to trust bgit with your work: what was checked, how, what still differs from Git, what nobody has tried, and what was wrong before.
 
 - **0.3.0 and everything before it can lose work.** They were announced as safe, and they were not. If you have one, replace it. [What was wrong](#what-was-wrong-before) is at the end.
-- **0.4.0 can give a stored password to the wrong server,** and lose work in the rare cases [listed at the end](#what-was-wrong-in-040). Use 0.4.1.
-- 0.4.0 had more and harder checks than 0.3.0, and its last review found no way in which it loses work. Reading the whole program once more found some all the same, and a leak of passwords. The repairs in 0.4.1 went through five more reviews by a model of another company; three of them said no, and the last of each part found nothing that should hold it back. Read this page before you believe that, and keep a copy of anything you cannot replace.
+- **0.4.0 can give a stored password to the wrong server,** and lose work in the rare cases [listed at the end](#what-was-wrong-in-040). Use 0.4.2.
+- **0.4.1 can commit or unstage more than was named** when a list of names holds an empty line, and has [ten other faults](#what-was-wrong-in-041) that 0.4.2 repairs.
+- 0.4.0 had more and harder checks than 0.3.0, and its last review found no way in which it loses work. Reading the whole program once more found some all the same, and a leak of passwords. The repairs in 0.4.1 went through five more reviews by a model of another company; three of them said no, and the last of each part found nothing that should hold it back. The changes in 0.4.2 that write, delete or decide what is sent were read by such a model too. It sent five of them back, and they were repaired or made smaller. A sixth went in against its word: it feared a wrong answer about two commits of the same second, and 38,496 questions beside Git showed none. Read this page before you believe that, and keep a copy of anything you cannot replace.
 - No outside person has reviewed bgit. The author and the reviewers were AI models. The reviewers of 0.4.0 came from other companies than the author, and none had made the repairs it checked.
 - Git's suite, the tools and the times are from Linux, taken on 2026-12-27 with the program of commit `0dda5eb`, unless a line says otherwise. The last review and what it tried were at `a3fad6b`, before its two findings were repaired and `diff` learned to answer while a conflict is open. Those changes went through the tools and the suite, and nobody has reviewed them.
 
@@ -49,7 +50,7 @@ The pulls, the merges and the server were checked on the builds in which those p
 
 **On a Mac** with Apple's Git 2.54, the same build gave 57 of 59 in `tools/compare`, 1,513 of 1,514 in `tools/twins`, and nothing lost in 386 kills. The three that differ are `blame`, where [Git before 2.56 prints one more digit](#known-differences) of each id. Git's suite was not run there.
 
-**0.4.1** was checked again with the program of commit `8673c89`. Git's suite gives the same as before, 32,191 of 32,333, and the 142 that differ are the same ones. On Linux `tools/compare` gives 59 of 59, `tools/twins` 1,547 of 1,547, `tools/kill` 338 kills with nothing lost, and `tools/faults` found nothing bad. On the Mac it is 57 of 59, 1,543 of 1,544, the `blame` of before, and 401 kills with nothing lost. A table of 1,082 addresses, settings and redirects over http and https watches which server gets which password, header and cookie: no server got one that was not its own. The rest of this page and all times are from 0.4.0 and were not measured again.
+**0.4.1** was checked again with the program of commit `8673c89`. Git's suite gives the same as before, 32,191 of 32,333, and the 142 that differ are the same ones. On Linux `tools/compare` gives 59 of 59, `tools/twins` 1,547 of 1,547, `tools/kill` 338 kills with nothing lost, and `tools/faults` found nothing bad. On the Mac it is 57 of 59, 1,543 of 1,544, the `blame` of before, and 401 kills with nothing lost. A table of 1,082 addresses, settings and redirects over http and https watches which server gets which password, header and cookie: no server got one that was not its own.
 
 **The checks themselves were faulty until 2026-12-28.** Many could not fail, or did not look at what they are named after. Every number for `tools/twins` above, 1,547 of 1,547 too, was made with them and is worth less than it says:
 
@@ -60,7 +61,11 @@ The pulls, the merges and the server were checked on the builds in which those p
 
 We also broke bgit on purpose in 13 ways, such as a hook that is not run, a lock that stays or an edit that `switch` writes over. The old checks noticed 11 and the repaired ones notice 12. The last one takes out the second of two looks for a `.keep` file in `gc`, which matters only when that file appears while `gc` is at work.
 
-With the repaired checks, `tools/twins` gives 1,532 of 1,551 the same or refused where a refusal is expected, on Linux with Git 2.56.1 and the program as it is after 0.4.1. The other 19 differ in ways that [Known differences](#known-differences) describes, and the tool counts them apart. The repaired checks showed one fault that the old ones could not see, in 0.4.1 too: `pull`, `merge` and others took a link named `.gitmodules`, which Git refuses. It is repaired. `tools/compare` gives 59 of 59, `tools/kill` lost nothing in 383 kills, `tools/faults` found nothing bad at any step, signal or power cut, and Git's suite gives 32,192 of 32,333, or 32,191: `mergetool in subdir` in `t7610` changes a setting and then depends on whether a file and the index were written in the same tick of the clock. Where they were, Git stops there as well. With them came a second repair: a commit-graph in several parts that also lists changed paths was taken for a damaged one. The repaired checks have not been run on a Mac.
+**0.4.2** was checked with the program of commit `9c15bf99`, on Linux with Git 2.56.1. `tools/twins` gives 1,554 of 1,573 the same, or refused where a refusal is expected. The other 19 differ in ways that [Known differences](#known-differences) describes, and the tool counts them apart. `tools/compare` gives 59 of 59, `tools/kill` lost nothing in 358 and 383 kills, and `tools/faults` found nothing bad at any step, signal or power cut. Git's suite gives 32,191 of 32,333, and 32,192 in another run. One check there, `mergetool in subdir` in `t7610`, comes and goes: it changes a setting and then depends on whether a file and the index were written in the same tick of the clock, and Git stops there as well when they were. Beside Git also: 1,128 fetches and pushes over odd histories, 1,080 commands on named files and 38,496 questions about pairs of versions, none different.
+
+On a Mac with Apple's Git 2.54 the repaired checks ran for the first time: 57 of 59 in `tools/compare`, the two being `blame` as before, nothing lost in 399 kills, and in `tools/twins` 1,558 of 1,564 the same or known. Four of the six are words that changed between Git 2.54 and 2.56. The other two are Git's own tidying in the background, which got into the setup of a check; with it switched off both pass.
+
+The times on this page are from 0.4.0 and were not measured again.
 
 You can run `tools/compare`, `tools/twins` and `tools/kill` yourself. [CONTRIBUTING.md](../CONTRIBUTING.md#prove-it) says how.
 
@@ -156,6 +161,8 @@ Refusals are bgit's own words and exit codes. What it refuses is in the [README]
 - `gc` never removes anything, and packs what nothing points to as well. It makes no cruft pack, leaves empty folders and writes no dates of the second kind into the commit-graph. `clone --dissociate` may leave two packs. Git reads all of it.
 - A damaged piece that is about to be pushed is found before it is sent, and the push stops. Git sends it and the other side refuses.
 - Where a damaged piece has a good copy at hand, the answer is right and Git's complaint can be missing, or `show` and `gc` stop and name the damage. Git goes on with the good copy.
+- `add -N` of a link named `.gitmodules`, `mv` of a link to that name, and a merge conflict about one put it into the index, where Git refuses. No command writes such a link from somebody else's version into your folder.
+- `checkout --ours` with `--pathspec-from-file` is refused. Git takes the two together.
 - A piece the commit-graph names and the disk no longer has is always missed, as in Git with `GIT_COMMIT_GRAPH_PARANOIA`.
 - `clone` writes files that go through a filter, such as large file storage, as they are stored, and says how many.
 - When a server offers other addresses for parts of a clone, bgit takes everything from the server itself.
@@ -237,6 +244,22 @@ The merges above, with four jobs at once and both programs writing to memory: 26
 A small merge is slower because bgit waits until what it wrote is on the disk, and Git does not. Small commits can be slower for the same reason: with 0.3.0 `commit -a` of one file in the kernel took 143 ms against 115. Other commands that stop after a few results were up to 45 times slower than Git in 0.3.0. The worst of them is the second line here, twice as slow now. The rest have not been timed again.
 
 The tables for 0.2.3 and 0.3.0, with a commit-graph and on sixteen threads, are in [this page as it was](https://github.com/wlkr-si/bgit/blob/9f380f1/docs/proof.md#speed).
+
+## What was wrong in 0.4.1
+
+Found on 2026-12-28, by reading the program again and by checks that can fail, and repaired in 0.4.2.
+
+1. **`commit`, `reset`, `checkout` and `add` with `--pathspec-from-file`** took a list that holds only an empty line for "everything". `commit` committed all that was staged and `reset` unstaged all of it. Git refuses.
+2. **`pull`, `merge`, `rebase`, `cherry-pick`, `revert`, `stash apply` and `apply`** took a version in which `.gitmodules` is a link, in any of its spellings. Git refuses it, and so did bgit's `switch`, `reset` and `clone`.
+3. **A forced push of several branches to `bgit serve`** could replace a branch though the disk had refused to store the name that keeps the old version, and said that all was well.
+4. **`fetch` by Git from bgit** with `fetch.fsckObjects` could end with "appears twice in the pack": 15 of 1,200 fetches over odd histories. Nothing was stored.
+5. **Hooks that were turned off** with an empty `core.hooksPath` ran.
+6. **`recover VERSION a/b`** where `a` is a file now stored a damaged folder before it refused. The branch and the files stayed as they were.
+7. **`deploy/keep-out`** let a machine in again that was shut out before, each time another one was shut out. If you ran it more than once, run it again: without an address it prints who is shut out.
+8. **A healthy repository was called damaged** after Git had written its commit-graph in several parts with changed paths.
+9. **A stopped command** could make its lock again after taking it away, so that the next one was refused.
+10. **Twelve crashes** on odd dates, numbers and files. One, `commit --date` with a letter that does not belong there, left `index.lock` behind.
+11. **Another answer than Git:** `describe --tags` with merges between, `--stat` of a file that became a link, the first and not the last of a repeated flag, and `rebase --autosquash` with the name of a tag or a branch.
 
 ## What was wrong in 0.4.0
 

@@ -20,7 +20,7 @@ CHECKS = [
     ('reused-piece-editor', 'tidying/reused-piece-editor.sh', ''),
     ('reused-piece', 'tidying/reused-piece.sh', 'slow'),
     ('readers', 'reading/readers.py', 'slow cc'),
-    ('server-window', 'reading/server-window.sh', 'cc'),
+    ('server-window', 'reading/server-window.sh', 'cc linux'),
     ('pack-window', 'reading/pack-window.py', 'slow cc'),
     ('pack-taken', 'stops/pack-taken.sh', 'cc ns'),
 ]
