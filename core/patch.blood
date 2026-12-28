@@ -176,6 +176,18 @@ pub fn Press.shed(mut p: Press) {
 
 priv fn module_only(c: bgit.compare.Change) -> bool { (link(c.old_mode) || link(c.new_mode)) && (link(c.old_mode) || c.old_mode == 0) && (link(c.new_mode) || c.new_mode == 0) }
 
+priv fn Press.both(mut p: Press, c: bgit.compare.Change) -> (bgit.attrs.Kind, bgit.attrs.Kind) needs { std.sys.Fs } fails { bgit.Refusal } {
+    let now = p.marked(c.path, if c.new_mode != 0 { c.new_mode } else { c.old_mode })?
+    if c.old_mode == 0 || c.new_mode == 0 || (!c.renamed && !c.parted && (c.old_mode >> 12) == (c.new_mode >> 12)) { return (now, now) }
+    (p.marked(c.first(), c.old_mode)?, now)
+}
+
+priv fn Press.lopsided(mut p: Press, c: bgit.compare.Change) needs { std.sys.Fs } fails { bgit.Refusal } {
+    if !c.renamed { return }
+    let (was, now) = p.both(c)?
+    if was.outside != now.outside { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(c.path)} has a diff driver under only one of its two names, which bgit does not run; use git for this one" } }
+}
+
 pub fn Press.marked(mut p: Press, path: [u8], mode: u32) -> bgit.attrs.Kind needs { std.sys.Fs } fails { bgit.Refusal } {
     let kind = p.attrs.of(path)
     if kind.odd { fail bgit.attrs.oddly(path) }
@@ -432,7 +444,10 @@ pub fn Press.refine(mut p: Press, v: bgit.vault.Vault, show: Show, mut list: Vec
     if show.needle != "" {
         let kept: Vec<bgit.compare.Change> = []
         for c in move std.mem.take(mut list) {
-            if c.old == c.new && c.old_mode != 0 && c.new_mode != 0 { continue }
+            if c.old == c.new && c.old_mode != 0 && c.new_mode != 0 {
+                p.lopsided(c)?
+                continue
+            }
             p.load(v, c)?
             let was = p.marked(c.first(), c.old_mode)?
             let now = p.marked(c.path, c.new_mode)?
@@ -444,7 +459,10 @@ pub fn Press.refine(mut p: Press, v: bgit.vault.Vault, show: Show, mut list: Vec
     if show.grep is .Some(g) {
         let kept: Vec<bgit.compare.Change> = []
         for c in move std.mem.take(mut list) {
-            if c.old == c.new && c.old_mode != 0 && c.new_mode != 0 { continue }
+            if c.old == c.new && c.old_mode != 0 && c.new_mode != 0 {
+                p.lopsided(c)?
+                continue
+            }
             p.load(v, c)?
             let was = p.marked(c.first(), c.old_mode)?
             let now = p.marked(c.path, c.new_mode)?
@@ -640,15 +658,15 @@ pub fn Press.tally(mut p: Press, v: bgit.vault.Vault, c: bgit.compare.Change, sh
     let t = Tally { wide: columns(name), noted: name.len() - bare, name, added: 0, gone: 0, binary: false, clash: c.clash }
     if c.clash && ((c.old_mode == 0 && c.new_mode == 0) || (show.spread != BY_BYTES && show.spread != BY_FILES)) { return t }
     p.load(v, c)?
-    let kind = p.marked(c.path, if c.new_mode != 0 { c.new_mode } else { c.old_mode })?
+    let (was, kind) = p.both(c)?
     let same = c.old_mode != 0 && c.new_mode != 0 && p.a.view_of().eq(p.b)
     if show.spread == BY_BYTES || show.spread == BY_FILES {
         t.still = same
-        if !same || c.new.is_none() || c.old.is_none() { t.weight = if show.spread == BY_FILES { 1 } else { if c.old_mode == 0 { std.num.max(p.b.len(), 1) } else if c.new_mode == 0 { std.num.max(p.a.len(), 1) } else { std.num.max(bgit.renames.distance(p.a, p.b, p.marked(c.first(), c.old_mode)?.plainly(), kind.plainly()), 1) } } }
+        if !same || c.new.is_none() || c.old.is_none() { t.weight = if show.spread == BY_FILES { 1 } else { if c.old_mode == 0 { std.num.max(p.b.len(), 1) } else if c.new_mode == 0 { std.num.max(p.a.len(), 1) } else { std.num.max(bgit.renames.distance(p.a, p.b, was.plainly(), kind.plainly()), 1) } } }
         if c.clash || !(show.stat || show.numbers || show.short_stat) { return t }
     }
-    if kind.steered { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(c.path)} has a diff driver that changes how it is compared, which bgit does not follow; use git for this one" } }
-    if unsearched(kind, p.a) || unsearched(kind, p.b) {
+    if was.steered || kind.steered { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(c.path)} has a diff driver that changes how it is compared, which bgit does not follow; use git for this one" } }
+    if unsearched(was, p.a) || unsearched(kind, p.b) {
         t.binary = true
         if c.old == c.new && !c.new.is_none() { return t }
         t.added = p.b.len()
@@ -1494,7 +1512,7 @@ priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Sho
         push_path(mut out, "", to, show.quote)
         close(mut out, show)
     }
-    if same && c.stained == 0 { return }
+    if same && c.stained == 0 { return p.lopsided(c)? }
     if !same {
         meta(mut out, show, "index ")
         let digits = if show.whole_ids { 40 } else { show.digits }
@@ -1507,9 +1525,9 @@ priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Sho
         }
         close(mut out, show)
     }
-    let kind = p.marked(c.path, if c.new_mode != 0 { c.new_mode } else { c.old_mode })?
-    if kind.outside { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(c.path)} has a diff driver that changes what is shown, which bgit does not run; use git for this one" } }
-    if unsearched(kind, p.a, show.text) || unsearched(kind, p.b, show.text) {
+    let (first, kind) = p.both(c)?
+    if first.outside || kind.outside { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(c.path)} has a diff driver that changes what is shown, which bgit does not run; use git for this one" } }
+    if unsearched(first, p.a, show.text) || unsearched(kind, p.b, show.text) {
         if p.a.view_of().eq(p.b) { return }
         out.push_str("Binary files ")
         if c.old_mode == 0 { out.push_str("/dev/null") } else { push_path(mut out, before, was, show.quote) }
@@ -1522,13 +1540,9 @@ priv fn Press.one(mut p: Press, mut out: Vec<u8>, v: bgit.vault.Vault, show: Sho
     p.work.way = show.way
     p.work.ease = show.ease
     p.work.level = show.level
-    if show.parts() && !(kind.driver is .Plain) { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(c.path)} is split into words by a rule for its own kind of file, which bgit does not know; give --word-diff-regex, or use git for this one" } }
+    if show.parts() && !(first.driver is .Plain && kind.driver is .Plain) { fail bgit.Refusal { code: "unsupported", message: "${std.text.from_utf8_lossy(c.path)} is split into words by a rule for its own kind of file, which bgit does not know; give --word-diff-regex, or use git for this one" } }
     bgit.lines.compare(mut p.work, p.a, p.b)
-    let driver = kind.driver
-    if c.renamed || c.parted {
-        let first = p.marked(c.old_path, c.old_mode)?.driver
-        if !(first is .Plain) { driver = first }
-    }
+    let driver = if first.driver is .Plain { kind.driver } else { first.driver }
     let some = if c.spans.len() == 0 { blocks(p.work, p.a, p.b, show, driver, p.wide, show.whole) } else { asked(p.work, c.spans, show) }
     if some.len() == 0 {
         if show.lenient() && !c.renamed && c.old_mode == c.new_mode { out.truncate(began) }
