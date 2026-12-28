@@ -33,6 +33,10 @@ static int fault(const char *what, const char *a, const char *b) {
   if (at < 0) return 0;
   int k = atomic_fetch_add(&count, 1) + 1;
   if (logfd >= 0) { char s[900]; int n = snprintf(s, sizeof s, "%d %s %s %s\n", k, what, a ? a : "", b ? b : ""); syscall(SYS_write, logfd, s, n); }
+  const char *part = getenv("FAULT_NAME");
+  char line[900];
+  snprintf(line, sizeof line, "%s %s ", what, a ? a : "");
+  if (part && strstr(line, part)) { errno = EIO; return 1; }
   if (k != at) return 0;
   if (dies) { syscall(SYS_kill, getpid(), SIGKILL); for (;;) pause(); }
   errno = EIO;

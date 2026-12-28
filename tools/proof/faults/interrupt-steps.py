@@ -38,6 +38,7 @@ OPS = {
     'restore-staged': ('echo x > f; git add f', 'restore --staged f', ''),
     'pull': ('', 'pull -q', ''),
     'fetch': ('', 'fetch -q -p', ''),
+    'fetch-many': ('for i in $(seq 1 20); do git -C ../far branch many/b$i main; done', 'fetch -q', ''),
     'push': ('echo z > z; git add z; git commit -qm z; git fetch -q; git merge -q -m m origin/main', 'push -q origin main', ''),
     'branch-new': ('', 'branch a/b/c', ''),
     'branch-delete': ('', 'branch -D packed', ''),

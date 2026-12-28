@@ -35,7 +35,7 @@ OPS = {
     'stash': ('echo more > keep; echo n > n', 'stash push -q -u'), 'stash-pop': (FAR + 'echo more > keep; echo n > n; git stash -q -u', 'stash pop -q'),
     'picks': (FAR + MINE + 'git switch -q far; echo a > a; git add a; git commit -qm a; echo b > a; git commit -qam b; git switch -q main', 'cherry-pick far~2..far'),
     'rebase': (FAR + MINE + 'echo o > o; git add o; git commit -qm o', 'rebase -q far'), 'rebase-stash': (FAR + MINE + 'echo more > keep', 'rebase -q --autostash far'),
-    'fetch': ('', 'fetch -q -p'), 'pull': ('git reset -q --hard', 'pull -q'), 'push-new': ('git branch fresh', 'push -q -u origin fresh'), 'track': ('', 'branch t origin/main'), 'switch-c': ('', 'switch -q -c t2'),
+    'fetch': ('', 'fetch -q -p'), 'fetch-many': ('for i in $(seq 1 20); do git -C ../far branch many/b$i main; done', 'fetch -q'), 'pull': ('git reset -q --hard', 'pull -q'), 'push-new': ('git branch fresh', 'push -q -u origin fresh'), 'track': ('', 'branch t origin/main'), 'switch-c': ('', 'switch -q -c t2'),
 }
 if only == ['names']: print(*OPS); sys.exit()
 HELD = re.compile(r'(.*\.lock|gc\.pid|packed-refs\.new|logs/refs/\.tmp-renamed-log|objects/pack/pack-[0-9a-f]{40}\.keep)$')
