@@ -218,10 +218,10 @@ priv fn flushed(list: Vec<(str, str)>) needs { std.sys.Fs, std.tasks.Tasks } fai
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let hauls = std.tasks.run_workers(std.num.clamp(list.len(), 1, ABREAST)) { _w =>
         let wrong: Option<(u64, std.sys.IoError)> = .None
-        while wrong.is_none() {
+        while true {
             let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
             if i >= list.len() { break }
-            try { if list[i].1.is_empty() { settled(list[i].0)? } else { bgit.lock.Lock { path: list[i].0.clone(), at: list[i].0.clone() }.fill(list[i].1)? } } catch { e => { wrong = .Some((i, e)) } }
+            try { if list[i].1.is_empty() { settled(list[i].0)? } else { bgit.lock.Lock { path: list[i].0.clone(), at: list[i].0.clone() }.fill(list[i].1)? } } catch { e => if wrong.is_none() { wrong = .Some((i, e)) } }
         }
         wrong
     }
@@ -242,6 +242,13 @@ priv fn settled(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 priv fn rested(dir: str, sure: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     try { if sure { bgit.shelf.durable(dir)? } else { bgit.shelf.sync_dir(dir)? } } catch { std.sys.IoError { kind, path } => if !(kind is .NotFound | .NotDir) { fail std.sys.IoError { kind, path: path.clone() } } }
+}
+
+priv fn all_rested(mut dirs: Set<str>, sure: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first: Option<std.sys.IoError> = .None
+    for dir in dirs.items_view() { try { rested(dir, sure)? } catch { e => if first.is_none() { first = .Some(e) } } }
+    dirs.clear()
+    if first is .Some(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
 }
 
 priv fn Reserved.filled(r: Reserved) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -406,9 +413,10 @@ priv fn Later.jot(mut l: Later, path: str, bytes: [u8]) needs { std.sys.Fs, bgit
     l.logs.push((path.clone(), ""))
 }
 
-priv fn Later.settle(l: Later) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    if l.logs.len() > 0 { flushed(l.logs)? }
-    for dir in l.dirs.items_view() { rested(dir, false)? }
+priv fn Later.settle(mut l: Later) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let logs: Result<(), std.sys.IoError> = try { if l.logs.len() > 0 { flushed(l.logs)? } }
+    all_rested(mut l.dirs, false)?
+    logs?
 }
 
 priv fn jotted(path: str, bytes: [u8], sure: bool) -> bool needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
@@ -441,7 +449,16 @@ priv fn gone(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 priv fn Reserved.brought(r: Reserved, mut done: Vec<str>, mut later: Later, mut dirs: Set<str>) needs { std.sys.Fs, bgit.mark.Mark } fails { std.sys.IoError } {
     let many = r.slots.len() >= MANY
+    let owed = false
     for one in r.slots {
+        if one.what is .Same && is_kept(one.name) {
+            let _ = dirs.insert(std.path.parent(one.lock.path) ?? "/")
+            owed = true
+        }
+        if owed && (one.what is .Write) && one.was.is_some() {
+            all_rested(mut dirs, true)?
+            owed = false
+        }
         if r.tells(one) {
             let lines: Vec<u8> = []
             let was = one.was
@@ -455,6 +472,7 @@ priv fn Reserved.brought(r: Reserved, mut done: Vec<str>, mut later: Later, mut 
         if one.what is .Write {
             bgit.mark.Mark.settle(one.lock.at, one.lock.path)?
             done.push(one.name.clone())
+            if many && one.was.is_none() { owed = true }
             if many { let _ = dirs.insert(std.path.parent(one.lock.path) ?? "/") } else { rested(std.path.parent(one.lock.path) ?? "/", true)? }
         }
     }
@@ -464,12 +482,11 @@ priv fn Reserved.move_in(r: Reserved, mut done: Vec<str>) needs { std.sys.Fs, st
     let later = Later {}
     let raised: Set<str> = Set.new()
     let brought: Result<(), std.sys.IoError> = try r.brought(mut done, mut later, mut raised)
-    let kept: Result<(), std.sys.IoError> = try {
-        later.settle()?
-        for dir in raised.items_view() { rested(dir, true)? }
-    }
+    let kept: Result<(), std.sys.IoError> = try later.settle()
+    let safe: Result<(), std.sys.IoError> = try all_rested(mut raised, true)
     brought?
     kept?
+    safe?
     let dirs: Set<str> = Set.new()
     for one in r.slots {
         if !(one.what is .Drop) { continue }
@@ -483,7 +500,7 @@ priv fn Reserved.move_in(r: Reserved, mut done: Vec<str>) needs { std.sys.Fs, st
         done.push(one.name.clone())
         let _ = dirs.insert(std.path.parent(one.lock.path) ?? "/")
     }
-    for dir in dirs.items_view() { rested(dir, false)? }
+    all_rested(mut dirs, false)?
 }
 
 pub fn Reserved.land(r: Reserved) needs { std.tasks.Tasks, std.sys.Fs, bgit.mark.Mark } fails { bgit.Refusal } {
