@@ -7,6 +7,7 @@ pub const TAG: u8 = 4
 
 priv const SLOTS: u64 = 1024
 priv const SLOT_MOST: u64 = 4_194_304
+priv const LARGE: u64 = 1_048_576
 priv const HELD_MOST: u64 = 50_331_648
 priv const DEEPEST: u64 = 4096
 priv const HOPS: u32 = 64
@@ -65,6 +66,7 @@ priv struct Slot {
     key: u64 = 0xFFFF_FFFF_FFFF_FFFF
     kind: u8 = 0
     data: Vec<u8> = []
+    turn: u64 = 0
 }
 
 pub struct Reader {
@@ -73,6 +75,7 @@ pub struct Reader {
     priv held: u64
     priv most: u64
     priv sweep: u64
+    priv turn: u64
     priv chain: Vec<Link>
     priv delta: Vec<u8>
     priv spare: Vec<u8>
@@ -90,7 +93,7 @@ priv fn mended(path: str) -> bgit.Refusal { bgit.Refusal { code: "unsupported", 
 pub fn Reader.new() -> Reader {
     let slots: Vec<Slot> = Vec.with_capacity(SLOTS)
     for _ in 0..SLOTS { slots.push(Slot {}) }
-    Reader { scratch: std.compress.deflate.InflateScratch.new(), slots, held: 0, most: HELD_MOST, sweep: 0, chain: [], delta: [], spare: [], depth: 0, hops: 0, stuck: false, sure: false, data: [] }
+    Reader { scratch: std.compress.deflate.InflateScratch.new(), slots, held: 0, most: HELD_MOST, sweep: 0, turn: 0, chain: [], delta: [], spare: [], depth: 0, hops: 0, stuck: false, sure: false, data: [] }
 }
 
 pub fn Reader.modest(most: u64) -> Reader {
@@ -727,24 +730,35 @@ priv fn key_of(pack: u64, offset: u64) -> u64 { (pack << 44) | offset }
 @inline
 priv fn slot_of(key: u64) -> u64 { key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54 }
 
-priv fn Reader.keep(mut r: Reader, key: u64, kind: u8) {
-    if r.data.len() > SLOT_MOST { return }
+priv fn Reader.oldest(r: Reader, but: u64) -> u64 {
+    let found = but
+    for i in 0..SLOTS { if i != but && r.slots[i].data.len() > 0 && (found == but || r.slots[i].turn < r.slots[found].turn) { found = i } }
+    found
+}
+
+priv fn Reader.keep(mut r: Reader, key: u64, kind: u8, stay: bool) -> bool {
+    if r.data.len() > std.num.max(SLOT_MOST, r.most) { return false }
     let s = slot_of(key)
+    let large = r.data.len() > LARGE
     r.held = r.held - r.slots[s].data.len() + r.data.len()
     r.spare = std.mem.replace(mut r.slots[s].data, std.mem.take(mut r.data))
     r.slots[s].key = key
     r.slots[s].kind = kind
+    r.turn += 1
+    r.slots[s].turn = r.turn
     r.data = std.mem.take(mut r.spare)
     r.data.clear()
-    r.data.push_bytes(r.slots[s].data)
+    if !stay { r.data.push_bytes(r.slots[s].data) }
     let turns: u64 = 0
     while r.held > r.most && turns < SLOTS {
         turns += 1
-        r.sweep = (r.sweep + 1) % SLOTS
+        r.sweep = if large { r.oldest(s) } else { (r.sweep + 1) % SLOTS }
         if r.sweep == s { continue }
         r.held -= r.slots[r.sweep].data.len()
-        r.slots[r.sweep] = Slot {}
+        let old = std.mem.replace(mut r.slots[r.sweep], Slot {})
+        if large { r.spare = std.mem.take(mut old.data) }
     }
+    true
 }
 
 pub fn Vault.sound(v: Vault, pack: u64, offset: u64) -> bool { v.doubt(pack, offset) is .None }
@@ -797,6 +811,8 @@ priv fn Reader.walk(mut r: Reader, v: Vault, spot: Spot, careful: bool) -> u8 ne
         let s = slot_of(key)
         if r.slots[s].key == key {
             kind = r.slots[s].kind
+            r.turn += 1
+            r.slots[s].turn = r.turn
             from = s
             break
         }
@@ -807,7 +823,7 @@ priv fn Reader.walk(mut r: Reader, v: Vault, spot: Spot, careful: bool) -> u8 ne
             if other.spare_copy(v, id, spot.pack) is .Some(good) {
                 r.data = std.mem.take(mut other.data)
                 kind = good
-                r.keep(key, kind)
+                let _ = r.keep(key, kind, false)
                 break
             }
         }
@@ -837,7 +853,7 @@ priv fn Reader.walk(mut r: Reader, v: Vault, spot: Spot, careful: bool) -> u8 ne
         } else {
             unzip(body[h.body..end], h.size, mut r.scratch, mut r.data)?
             kind = h.code
-            if kind != BLOB || r.chain.len() > 0 { r.keep(key, kind) }
+            if (kind != BLOB || r.chain.len() > 0) && r.keep(key, kind, r.chain.len() > 0) && r.chain.len() > 0 { from = slot_of(key) }
             break
         }
     }
@@ -860,7 +876,8 @@ priv fn Reader.walk(mut r: Reader, v: Vault, spot: Spot, careful: bool) -> u8 ne
             patch(r.data, r.delta, mut r.spare)?
         }
         std.mem.swap(mut r.data, mut r.spare)
-        r.keep(key_of(spot.pack, link.offset), kind)
+        let key = key_of(spot.pack, link.offset)
+        if r.keep(key, kind, left > 0) && left > 0 { from = slot_of(key) }
     }
     kind
 }
