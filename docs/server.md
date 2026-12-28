@@ -55,7 +55,7 @@ Every clone, fetch and push is worked on by a process of its own, which is bgit 
 
 `tools/deploy HOST` builds bgit in Docker for older processors too, copies it to `/srv/bgit` on a Linux machine you can reach with `ssh` and starts it. The address goes in `/srv/bgit/.env` on the server and is never committed.
 
-If a machine inside Tailscale should not reach bgit, such as one that faces the internet, run `/srv/bgit/keep-out ADDRESS` on the server. It stays in force through later deploys.
+If a machine inside Tailscale should not reach bgit, such as one that faces the internet, run `/srv/bgit/keep-out ADDRESS` on the server. The address is added to those before, and each run prints the whole list. `keep-out --let-in ADDRESS` takes one back, and `keep-out` alone only prints. The list stays in force through later deploys.
 
 ## Tidy it
 
