@@ -89,3 +89,6 @@ seed; export B; hook post-commit "echo z>z; \$B add z && echo added"; echo n>f; 
 
 === check post-rewrite-while-rebasing
 seed; echo 1 >g; git add g; git commit -qm 1; echo 2 >g; git commit -qam 2; hook post-rewrite "echo post-rewrite \$1; cat"; GIT_SEQUENCE_EDITOR="sed -i.bak 1s/^pick/edit/" git rebase -q -i main~2 >/dev/null 2>&1; echo x>x; git add x; $G commit -q --amend -m ed 2>&1; git rebase --continue >/dev/null 2>&1; echo rc=$?
+
+=== check hooks-path-set-to-nothing
+seed; for h in pre-commit commit-msg post-commit post-checkout pre-merge-commit; do hook $h "echo ran $h"; done; export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=; echo n > f; $G commit -qam n; $G switch -qc other; $G commit -q --allow-empty -m o; $G switch -q main; $G commit -q --allow-empty -m m; $G merge -q --no-edit other; mkdir d; for a in hooks hooks/x hooks/; do $G rev-parse --git-path $a; $G rev-parse --path-format=absolute --git-path $a 2>&1; (cd d; $G rev-parse --git-path $a); done; echo rc=$?
