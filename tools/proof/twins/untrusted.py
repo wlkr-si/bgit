@@ -7,6 +7,7 @@ CHECKS = [
     ('config-reading', 'untrusted/config-reading.sh', ''),
     ('config-wiped', 'untrusted/config-wiped.sh', ''),
     ('hook-link', 'untrusted/hook-link.sh', ''),
+    ('keep-out', 'untrusted/keep-out.sh', 'linux'),
     ('local-clone', 'untrusted/local-clone.sh', ''),
     ('missing-pieces', 'untrusted/missing-pieces.sh', ''),
     ('redirect', 'untrusted/redirect.sh', ''),

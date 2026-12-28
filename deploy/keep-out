@@ -1,21 +1,60 @@
 #!/bin/bash
 set -euo pipefail
-[ $# -ge 1 ] || { echo "usage: keep-out ADDRESS..., the Tailscale addresses bgit must not answer" >&2; exit 2; }
-python3 -I - "$@" >/srv/bgit/keep-out.conf.new <<'EOF'
-import ipaddress, sys
-left = [ipaddress.ip_network("100.64.0.0/10")]
-for a in sys.argv[1:]:
-    out = ipaddress.ip_network(a)
-    if not any(out.subnet_of(n) for n in left):
-        sys.exit(f"{a} is not a Tailscale address")
-    left = [p for n in left for p in (n.address_exclude(out) if out.subnet_of(n) else [n])]
-print("[Service]\nIPAddressAllow=")
-print("IPAddressAllow=localhost " + " ".join(map(str, sorted(left))))
+usage() { echo "usage: keep-out [ADDRESS...], the Tailscale addresses bgit must not answer as well; keep-out --let-in ADDRESS... takes some back; with no address it only prints them" >&2; exit 2; }
+way=add
+case "${1:-}" in
+  --let-in) way=let-in; shift; [ $# -ge 1 ] || usage ;;
+  -*) usage ;;
+  '') [ $# = 0 ] || usage; way=print ;;
+esac
+cd /srv/bgit
+exec 9>>keep-out.lock
+flock 9
+trap 'rm -f keep-out.conf.new' EXIT
+list=$(python3 -I - "$way" "$@" <<'EOF'
+import ipaddress, os, sys
+way, words = sys.argv[1], sys.argv[2:]
+whole = ipaddress.ip_network("100.64.0.0/10")
+
+def network(text, wrong):
+    try:
+        got = ipaddress.ip_network(text)
+        if got.version == 4 and got.subnet_of(whole): return got
+    except ValueError: pass
+    sys.exit(f"{text} {wrong}, so nothing was changed")
+
+def without(nets, one):
+    return [p for n in nets for p in ([] if n.subnet_of(one) else n.address_exclude(one) if one.subnet_of(n) else [n])]
+
+shut = []
+if os.path.exists("keep-out.conf"):
+    answered = None
+    for line in open("keep-out.conf"):
+        key, _, value = line.strip().partition("=")
+        if key == "IPAddressAllow": answered = (answered or []) + value.split() if value else []
+    if not answered: sys.exit("keep-out.conf does not say who is answered, so nothing was changed")
+    shut = [whole]
+    for text in answered:
+        if text != "localhost": shut = without(shut, network(text, "in keep-out.conf is not a Tailscale address"))
+for text in words:
+    one = network(text, "is not a Tailscale address")
+    if way == "add": shut = list(ipaddress.collapse_addresses(shut + [one]))
+    elif any(one.subnet_of(n) for n in shut): shut = without(shut, one)
+    else: sys.exit(f"{text} is not kept out, so nothing was changed")
+shut = sorted(ipaddress.collapse_addresses(shut))
+if way != "print":
+    left = [whole]
+    for one in shut: left = without(left, one)
+    with open("keep-out.conf.new", "w") as f:
+        f.write("[Service]\nIPAddressAllow=\nIPAddressAllow=" + " ".join(["localhost"] + [str(n) for n in sorted(left)]) + "\n")
+print("bgit does not answer " + " ".join(str(n).removesuffix("/32") for n in shut) if shut else "bgit answers every Tailscale address")
 EOF
-chmod 600 /srv/bgit/keep-out.conf.new
-mv /srv/bgit/keep-out.conf.new /srv/bgit/keep-out.conf
-sudo mkdir -p /etc/systemd/system/bgit.service.d
-sudo ln -sfn /srv/bgit/keep-out.conf /etc/systemd/system/bgit.service.d/keep-out.conf
-sudo systemctl daemon-reload
-sudo systemctl restart bgit.service
-systemctl is-active bgit.service
+)
+if [ "$way" != print ]; then
+  chmod 600 keep-out.conf.new
+  mv keep-out.conf.new keep-out.conf
+  sudo mkdir -p /etc/systemd/system/bgit.service.d
+  sudo ln -sfn /srv/bgit/keep-out.conf /etc/systemd/system/bgit.service.d/keep-out.conf
+  { sudo systemctl daemon-reload && sudo systemctl restart bgit.service && systemctl is-active bgit.service; } || { echo "the list is written, but bgit.service did not start again with it, so it may not hold yet" >&2; exit 1; }
+fi
+echo "$list"
