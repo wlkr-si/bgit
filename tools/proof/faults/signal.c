@@ -30,8 +30,9 @@ static void step(const char *what, const char *a) {
   int k = atomic_fetch_add(&count, 1) + 1;
   if (logfd >= 0) { char s[900]; int n = snprintf(s, sizeof s, "%d %s %s\n", k, what, a ? a : ""); syscall(SYS_write, logfd, s, n); }
   if (k != at) return;
+  int held = a && access(a, F_OK) == 0;
   syscall(SYS_kill, getpid(), sig);
-  usleep(300000);
+  for (int i = 0; i < 3000 && !(held && access(a, F_OK)); i++) usleep(100);
 }
 
 #define REAL(f) static __typeof__(f) *real; if (!real) real = dlsym(RTLD_NEXT, #f)
