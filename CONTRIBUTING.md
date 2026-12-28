@@ -45,6 +45,7 @@ tools/compare ../some-repo log --oneline -20     # or just one command of yours
 tools/twins                                      # changes made through git and bgit in twin repositories
 tools/kill                                       # commands killed partway, checking nothing is lost
 tools/faults steps commit                        # one command broken at every single step (Linux)
+tools/round ../some-repo                         # your last commit, built in a fresh clone, through all of the above
 ```
 
 - bgit follows Git 2.56. Another `git` can differ in a few places on its own: with Git 2.55 and earlier, `blame` often shows ids one digit longer, and with Git 2.98 `tools/twins` ends `NOT PROVEN` on a few `status` and `clone` cases. [docs/proof.md](docs/proof.md#known-differences) lists them. If something differs, check `git --version` before the code.
@@ -52,6 +53,7 @@ tools/faults steps commit                        # one command broken at every s
 - It compares what is printed to standard output, and whether both succeed. It does not compare messages, so check those yourself.
 - `tools/twins` and `tools/kill` make their own throwaway repositories. Run them when your change writes anything: files, the index, objects or branches. If your command is new, give it steps of its own: a file in `tools/proof/twins/`, where `$G` stands for `git` or `bgit`. `tools/twins FILE` runs just yours, and `tools/twins --slow` adds the long cases. A check has to be able to fail: run it once with `--bgit` naming a program that does nothing.
 - `tools/faults` kills (`steps`), interrupts (`signals`) or cuts the power on (`power`) each writing command at every step. It needs Linux and a C compiler, no root; `power` also needs libfuse 3. `tools/faults --help` says what each part does.
+- `tools/round` runs `tools/check`, then the other checks side by side, and `compare` with `FRESH=1`. It prints how each ended and leaves the program and the logs in the folder it names. Point `TMPDIR` at memory if you can, with 3 GB free: `tools/faults` takes half as long there.
 - A speed claim comes from `tools/bench REPOSITORY` on a quiet machine, next to the numbers for `git`.
 
 ## Pieces to take on

@@ -25,4 +25,5 @@ tools/bench REPOSITORY       # times both and prints the table in the README
 tools/twins                  # the same writes through git and bgit in twin repositories
 tools/kill                   # kills bgit partway and checks nothing is lost
 tools/faults                 # Linux: breaks every step, sends signals, cuts the power
+tools/round REPOSITORY       # all of these on the last commit, from a fresh clone, side by side
 ```
