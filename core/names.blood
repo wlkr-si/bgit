@@ -595,21 +595,58 @@ priv fn doubtful(text: str) -> str {
     ""
 }
 
-pub fn upstream(repo: git.Repo, branch: str) -> Upstream needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+priv struct Lead {
+    remote: Option<str> = .None
+    merges: Vec<str> = []
+}
+
+pub struct Follow {
+    priv text: str
+    priv doubt: str
+    priv leads: Map<str, Lead>
+    priv addressed: Set<str>
+    priv rules: Map<str, Vec<bgit.refspec.Rule>>
+}
+
+pub fn follow(repo: git.Repo) -> Follow needs { std.sys.Fs, std.sys.Env } {
     let text = bgit.config.all(repo)
-    let doubt = doubtful(text)
-    if !doubt.is_empty() { return .Unsure { why: doubt } }
-    let .Some(remote) = bgit.config.get(text, "branch.$branch", "remote") else { return .Unset }
-    let merges = bgit.config.every(text, "branch.$branch", "merge")
-    if merges.len() == 0 { return .Unset }
-    let merge = merges[0].clone()
+    let list = bgit.config.entries(text)
+    let f = Follow { doubt: doubtful(text), leads: Map.new(), addressed: Set.new(), rules: Map.new(), text }
+    for l in list {
+        if l.section.starts_with("remote.") && l.key == "url" { let _ = f.addressed.insert(l.section[7..l.section.len()].clone()) }
+        if !l.section.starts_with("branch.") || (l.key != "remote" && l.key != "merge") { continue }
+        let name: str = l.section[7..l.section.len()].clone()
+        let lead = f.leads.remove(name) ?? Lead {}
+        if l.key == "remote" { lead.remote = .Some(l.value.clone()) } else { lead.merges.push(if l.bare { "" } else { l.value.clone() }) }
+        f.leads.insert(name, move lead)
+    }
+    f
+}
+
+pub fn upstream(repo: git.Repo, branch: str) -> Upstream needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
+    let f = follow(repo)
+    f.upstream(repo, branch)?
+}
+
+pub fn Follow.upstream(mut f: Follow, repo: git.Repo, branch: str) -> Upstream needs { std.sys.Fs } fails { bgit.Refusal } {
+    if !f.doubt.is_empty() { return .Unsure { why: f.doubt.clone() } }
+    let remote = ""
+    let merge = ""
+    if f.leads.get_view(branch) is .Some(lead) {
+        let .Some(to) = lead.remote else { return .Unset }
+        if lead.merges.len() == 0 { return .Unset }
+        remote = to.clone()
+        merge = lead.merges[0].clone()
+    } else { return .Unset }
     if merge.is_empty() || remote.is_empty() { return .Unsure { why: "branch.$branch.${if merge.is_empty() { "merge" } else { "remote" }} is empty" } }
-    if bgit.config.every(text, "remote.$remote", "url").len() == 0 {
+    if !f.addressed.contains(remote) {
         for old in ["remotes", "branches"] { if !remote.contains("/") && remote != "." && remote != ".." && bgit.disk.there("${repo.common_dir}/$old/$remote")? { return .Unsure { why: "$remote is described in .git/$old" } } }
     }
-    if bgit.refspec.placed(rules(text, remote)?, merge) is .Some(name) { return if name.is_empty() { .Unsure { why: "remote.$remote.fetch keeps $merge nowhere" } } else { .Known { name } } }
+    if !f.rules.contains(remote) { f.rules.insert(remote.clone(), rules(f.text, remote)?) }
+    let placed: Option<str> = if f.rules.get_view(remote) is .Some(list) { bgit.refspec.placed(list, merge) } else { .None }
+    if placed is .Some(name) { return if name.is_empty() { .Unsure { why: "remote.$remote.fetch keeps $merge nowhere" } } else { .Known { name } } }
     if remote != "." { return .Unset }
-    if merge.contains("@") || merge.starts_with("-") || merge == "HEAD" || !bgit.refspec.named(merge) || !bgit.config.yes(text, "core", "warnambiguousrefs", true) { return .Unsure { why: "branch.$branch.merge is $merge" } }
+    if merge.contains("@") || merge.starts_with("-") || merge == "HEAD" || !bgit.refspec.named(merge) || !bgit.config.yes(f.text, "core", "warnambiguousrefs", true) { return .Unsure { why: "branch.$branch.merge is $merge" } }
     .Known { name: only(repo, merge)? ?? merge }
 }
 
@@ -638,7 +675,14 @@ pub fn only(repo: git.Repo, short: str) -> Option<str> needs { std.sys.Fs } fail
 }
 
 pub fn tracked(repo: git.Repo, branch: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { bgit.Refusal } {
-    match upstream(repo, branch)? {
+    let f = follow(repo)
+    f.tracked(repo, branch)?
+}
+
+pub fn Follow.warns(f: Follow) -> bool { bgit.config.yes(f.text, "core", "warnambiguousrefs", true) }
+
+pub fn Follow.tracked(mut f: Follow, repo: git.Repo, branch: str) -> Option<str> needs { std.sys.Fs } fails { bgit.Refusal } {
+    match f.upstream(repo, branch)? {
         .Unset => .None,
         .Known { name } => .Some(name),
         .Unsure { why } => fail unread("what $branch follows is not certain ($why), so nothing was done; use git for this one"),
