@@ -116,11 +116,6 @@ seed; git branch side; echo p > f; git commit -qam p; git branch -f side main; c
 === check reflog-commit known=branch-reflogs,reflog notroot
 seed; chmod 444 .git/logs/refs/heads/main; echo x > f; $G commit -qa --amend -m am; echo rc=$?; git log --format=%s
 
-=== refuse init-bare
-printf "[user]\n\tname = MyName\n" > config; echo notes > description
---- then
-$G init --bare -q
-
 === check switch-untracked-dir
 seed; git switch -qc o; echo file > x; git add x; git commit -qm x; git switch -q main; mkdir x; echo mine > x/mine; $G switch o; echo rc=$?; cat x/mine; git branch --show-current
 

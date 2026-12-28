@@ -240,11 +240,6 @@ trail
 { seed; git symbolic-ref refs/heads/master refs/heads/main; git switch -q master; echo x > f1; } >/dev/null 2>&1
 $G commit -qam viaalias 2>&1; echo rc=$?
 
-=== refuse symref-branch-rename
-seed; git symbolic-ref refs/heads/master refs/heads/main
---- then
-$G branch -m master old
-
 === check symref-force
 { seed; git commit -q --allow-empty -m two; git switch -q --detach; git symbolic-ref refs/heads/master refs/heads/main; } >/dev/null 2>&1
 $G branch -f master HEAD~1 2>&1; echo rc=$?

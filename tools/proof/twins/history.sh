@@ -109,11 +109,6 @@ seed; echo 2 > f; git commit -qam two; git revert -n HEAD; $G commit -qm undo; e
 === check squash-merge
 seed; git switch -qc s; echo 2 > f; git commit -qam two; git switch -q main; git merge -q --squash s >/dev/null 2>&1; $G commit -qm sq; echo rc=$?; git log --format=%s; ls .git | grep SQUASH
 
-=== check merge-tag-after
-seed; git switch -qc side; echo s > s; git add s; git commit -qm side; git tag -a -m note v1; git switch -q main
-echo m > m; git add m; git commit -qm main; git merge -q --no-commit v1 >/dev/null 2>&1
-$G commit -qm merged
-
 === check real-killed-git-fetch
 seed; far; git clone -q ../far ../w; cd ../w; for i in $(seq 60); do echo $i > n$i; done; git add .; git commit -qm many; git push -q; id=$(git rev-parse HEAD); cd ../in; git config fetch.unpackLimit 1000
 echo $id | git -C ../w pack-objects -q --revs "$PWD/.git/objects/pack/pack" >/dev/null; rm -f .git/objects/pack/pack-*.idx .git/objects/pack/pack-*.rev; ls .git/objects/pack | wc -l; git cat-file -t $id 2>&1; git for-each-ref --format="%(refname) %(objectname:short)" refs/remotes

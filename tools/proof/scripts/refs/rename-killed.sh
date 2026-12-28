@@ -1,7 +1,7 @@
 #!/bin/bash
 . "$(dirname "$0")/lib.sh"
 shim=$Z/fault.so
-cc -shared -fPIC -o "$shim" "$(dirname "$0")/../broken/fault.c" -ldl || exit 1
+cc -shared -fPIC -o "$shim" "$(dirname "$0")/../../faults/fault.c" -ldl || exit 1
 make_it() {
   rm -rf "$Z/r"; mkdir -p "$Z/r"; cd "$Z/r"; seed
   for b in one a/two; do git branch $b; for i in 1 2 3; do git update-ref -m "$b step $i" refs/heads/$b "$(git commit-tree -m $b$i HEAD^{tree})"; done; done

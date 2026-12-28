@@ -13,21 +13,10 @@ chmod +x "$Z/slowssh"
 seed() { git init -q -b main .; echo base > f; git add f; git commit -qm base; }
 hook() { mkdir -p .git/hooks; printf '#!/bin/sh\n%s\n' "$2" > .git/hooks/$1; chmod +x .git/hooks/$1; }
 export -f seed hook
-state () 
-{ 
-    plain_state;
-    echo "--dir";
-    ls .git | grep -Ev '^(index|ORIG_HEAD|COMMIT_EDITMSG)$'
-}
-export -f state
 export count="GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.host:\$(dirname \"\$PWD\")/other.git.insteadOf GIT_CONFIG_VALUE_0=host:\$(dirname \"\$PWD\")/far.git"
 export params="GIT_CONFIG_PARAMETERS=\"'url.host:x.insteadOf'='host:'\""
 export there="git --git-dir=../far.git for-each-ref; echo ---; git --git-dir=../other.git for-each-ref"
-stops () 
-{ 
-    check "$1" "$2; modes=\$(find . -perm 000); [ -z \"\$modes\" ] || chmod u+rwX \$modes; unchanged > ../before; [ -z \"\$modes\" ] || chmod 000 \$modes; ! $B $3 > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z \"\$modes\" ] || chmod u+rwX \$modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }"
-}
-export -f stops
+stops() { local modes; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! "$@" > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }; }
 unchanged () 
 { 
     rm -rf ../copy;
@@ -154,42 +143,42 @@ seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other
 seed; git init -q --bare -b main ../far.git; git init -q --bare -b main ../other.git; git remote add origin "host:$(dirname "$PWD")/far.git"; git push -q origin main; git push -q "host:$(dirname "$PWD")/other.git" main; printf "[core]\n\tsshCommand = %s\n" "$GIT_SSH_COMMAND" > ../cfg; unset GIT_SSH_COMMAND; export GIT_CONFIG_GLOBAL=$(dirname "$PWD")/cfg; $G fetch -q; echo rc=$?
 
 === hold packed-latin1-branch linux
-seed; git branch loose; echo n > n; git add n; git update-ref refs/heads/$(printf "a\351b") HEAD; git pack-refs --all; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B branch > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
+seed; git branch loose; echo n > n; git add n; git update-ref refs/heads/$(printf "a\351b") HEAD; git pack-refs --all; stops $B branch
 
 === hold loose-latin1-branch linux
-seed; git branch loose; echo n > n; git add n; git update-ref refs/heads/$(printf "a\351b") HEAD; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B branch > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
+seed; git branch loose; echo n > n; git add n; git update-ref refs/heads/$(printf "a\351b") HEAD; stops $B branch
 
 === hold loose-latin1-commit linux
-seed; git branch loose; echo n > n; git add n; git update-ref refs/heads/$(printf "a\351b") HEAD; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B commit -qm n > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
+seed; git branch loose; echo n > n; git add n; git update-ref refs/heads/$(printf "a\351b") HEAD; stops $B commit -qm n
 
 === hold packed-unreadable notroot
-seed; git branch loose; echo n > n; git add n; git pack-refs --all; chmod 000 .git/packed-refs; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B commit -qm n > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
+seed; git branch loose; echo n > n; git add n; git pack-refs --all; chmod 000 .git/packed-refs; stops $B commit -qm n
 
 === hold packed-garbage
-seed; git branch loose; echo n > n; git add n; git pack-refs --all; echo nonsense >> .git/packed-refs; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B commit -qm n > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
+seed; git branch loose; echo n > n; git add n; git pack-refs --all; echo nonsense >> .git/packed-refs; stops $B commit -qm n
 
 === hold shallow-unreadable notroot
-seed; git branch loose; echo n > n; git add n; git rev-parse HEAD > .git/shallow; chmod 000 .git/shallow; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B log > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
+seed; git branch loose; echo n > n; git add n; git rev-parse HEAD > .git/shallow; chmod 000 .git/shallow; stops $B log
 
 === hold worktrees-unreadable notroot
 set +e
-seed; git branch loose; echo n > n; git add n; git worktree add -q ../w loose; chmod 000 .git/worktrees; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B branch -d loose > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
+seed; git branch loose; echo n > n; git add n; git worktree add -q ../w loose; chmod 000 .git/worktrees; stops $B branch -d loose
 
 === hold worktree-head-latin1
-seed; git branch loose; echo n > n; git add n; git worktree add -q ../w loose; printf 'ref: refs/heads/\351\n' > .git/worktrees/w/HEAD; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B branch -d loose > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
+seed; git branch loose; echo n > n; git add n; git worktree add -q ../w loose; printf 'ref: refs/heads/\351\n' > .git/worktrees/w/HEAD; stops $B branch -d loose
 
 === hold head-unreadable notroot
-seed; git branch loose; echo n > n; git add n; chmod 000 .git/HEAD; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B commit -qm n > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
+seed; git branch loose; echo n > n; git add n; chmod 000 .git/HEAD; stops $B commit -qm n
 
 === hold merge-message-latin1
-seed; git branch loose; echo n > n; git add n; printf 'caf\351\n' > .git/MERGE_MSG; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B commit -q --no-edit > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
+seed; git branch loose; echo n > n; git add n; printf 'caf\351\n' > .git/MERGE_MSG; stops $B commit -q --no-edit
 
 === hold alternates-unreadable notroot
-seed; git branch loose; echo n > n; git add n; mkdir -p .git/objects/info; echo /nowhere > .git/objects/info/alternates; chmod 000 .git/objects/info/alternates; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B log > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
+seed; git branch loose; echo n > n; git add n; mkdir -p .git/objects/info; echo /nowhere > .git/objects/info/alternates; chmod 000 .git/objects/info/alternates; stops $B log
 
 === hold pack-folder-unreadable notroot
 set +e
-seed; git branch loose; echo n > n; git add n; git repack -qad; chmod 000 .git/objects/pack; modes=$(find . -perm 000); [ -z "$modes" ] || chmod u+rwX $modes; unchanged > ../before; [ -z "$modes" ] || chmod 000 $modes; ! $B log > ../said 2>../err && grep -q '^bgit: ' ../err && { [ -z "$modes" ] || chmod u+rwX $modes; } && unchanged > ../after && cmp ../before ../after || { cat ../err; diff ../before ../after | head -5; false; }
+seed; git branch loose; echo n > n; git add n; git repack -qad; chmod 000 .git/objects/pack; stops $B log
 
 === hold fetch-head-is-a-name
 seed; git init -q --bare ../far; git push -q ../far main; git fetch -q ../far main; [ "$($B log -1 --format=%s FETCH_HEAD)" = base ]

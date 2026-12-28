@@ -1,7 +1,7 @@
 import sys, os, shlex
 from lib import *
 from concurrent.futures import ThreadPoolExecutor
-r = messy("m", extras=False)
+r = messy("m")
 git(r, "repack", "-adq")
 o = W + "/other"; subprocess.run(["cp", "-a", r, o], check=True)
 for i in range(40): commit(o, "news%d" % i)

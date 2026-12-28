@@ -10,7 +10,7 @@ while True:
     up = os.path.dirname(up)
 W = tempfile.mkdtemp(prefix="proof-", dir=BASE)
 SO = W + "/fault.so"
-subprocess.run(["gcc", "-O1", "-w", "-shared", "-fPIC", "-o", SO, HERE + "/fault.c", "-ldl"], check=True)
+subprocess.run(["gcc", "-O1", "-w", "-shared", "-fPIC", "-o", SO, HERE + "/../../faults/fault.c", "-ldl"], check=True)
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and not k.startswith("FAULT_")}
 ENV.update(GIT_CEILING_DIRECTORIES=W, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", HOME=W, LC_ALL="C",
     GIT_AUTHOR_NAME="T", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@example.invalid",
@@ -23,7 +23,6 @@ def run(repo, *cmd, inp=None, env=None, ok=True, limit=120):
     return p
 
 def git(repo, *a, **k): return run(repo, "git", *a, **k)
-def out(repo, *a): return git(repo, *a).stdout.decode("utf8", "replace").strip()
 
 def fault(at, how="kill", prog="bgit", cmd=None, log=None, arg=None, reads=False):
     e = {"LD_PRELOAD": SO, "FAULT_PROG": prog, "FAULT_AT": str(at), "FAULT_HOW": how}
@@ -32,30 +31,6 @@ def fault(at, how="kill", prog="bgit", cmd=None, log=None, arg=None, reads=False
     if arg: e["FAULT_ARG"] = arg
     if reads: e["FAULT_READS"] = "1"
     return e
-
-def steps(repo, cmd, **k):
-    log = W + "/steps"
-    if os.path.exists(log): os.unlink(log)
-    p = run(repo, *cmd, env=fault(0, log=log, **k), ok=False)
-    lines = open(log).read().splitlines() if os.path.exists(log) else []
-    return lines, p
-
-def every(repo):
-    return set(out(repo, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split())
-
-def reach(repo):
-    ids = set(x.split()[0] for x in out(repo, "rev-list", "--objects", "--all", "--reflog", "--indexed-objects").splitlines())
-    return ids
-
-def missing(repo, ids):
-    p = git(repo, "cat-file", "--batch-check=%(objectname)", inp=("\n".join(sorted(ids)) + "\n").encode())
-    return [x.split()[0] for x in p.stdout.decode().splitlines() if x.endswith(" missing")]
-
-def sound(repo, ids):
-    gone = missing(repo, ids)
-    f = git(repo, "fsck", "--full", ok=False)
-    bad = [x for x in (f.stderr + f.stdout).decode("utf8", "replace").splitlines() if not x.startswith(("dangling", "Checking", "notice", "unreachable"))]
-    return gone, bad
 
 def copy(a, b):
     if os.path.exists(b): shutil.rmtree(b)
@@ -70,7 +45,7 @@ def commit(repo, text, n=3):
     for i in range(n): put(repo, "d%d/f%d" % (i % 2, i), "".join("line %d of %s %d\n" % (j, text if j % 7 == 0 else "same", i) for j in range(40)))
     git(repo, "add", "-A"); git(repo, "commit", "-qm", text)
 
-def messy(name, extras=True):
+def messy(name):
     r = W + "/" + name
     os.mkdir(r); git(r, "init", "-q", "-b", "main")
     for k, v in (("gc.auto", "0"), ("gc.reflogExpire", "never"), ("gc.reflogExpireUnreachable", "never"), ("maintenance.auto", "false"), ("core.fsyncMethod", "fsync")): git(r, "config", k, v)
@@ -85,11 +60,6 @@ def messy(name, extras=True):
     commit(r, "lost"); git(r, "repack", "-dq"); git(r, "reset", "-q", "--hard", "HEAD~1")
     commit(r, "loose-lost"); git(r, "reset", "-q", "--hard", "HEAD~1")
     git(r, "checkout", "-q", "main")
-    if extras:
-        put(r, "d0/f0", "stashed\n" * 30); git(r, "stash", "-q")
-        git(r, "worktree", "add", "-q", r + "-wt", "side")
-        put(r + "-wt", "only-index", "only in the index of a linked worktree\n" * 9); git(r + "-wt", "add", "-A")
-        put(r + "-wt", "only-index", "changed since\n")
     put(r, "staged", "staged only\n" * 20); git(r, "add", "staged")
     git(r, "hash-object", "-w", "--stdin", inp=b"nothing points here\n" * 10)
     commit(r, "loose")

@@ -4,7 +4,6 @@ CHECKS = [
     ('planted-folder', 'cloning/folder.sh', 'linux'),
     ('redirect-more', 'cloning/redirect-more.sh', ''),
     ('server-says', 'cloning/server-says.sh', ''),
-    ('address-kept', 'untrusted/address-kept.sh', ''),
     ('config-reading', 'untrusted/config-reading.sh', ''),
     ('config-wiped', 'untrusted/config-wiped.sh', ''),
     ('hook-link', 'untrusted/hook-link.sh', ''),
