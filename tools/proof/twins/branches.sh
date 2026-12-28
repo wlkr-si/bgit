@@ -211,3 +211,16 @@ for w in 13 14 15 21 22 28 29 40 80; do echo "== $w"; COLUMNS=$w $G -c column.ui
 === check edit-description
 seed; git branch q; export GIT_EDITOR='sh -c "cat \$1; echo hello > \$1; echo two >> \$1" x'
 $G branch --edit-description; $G branch --edit-description; $G branch --edit-description q; GIT_EDITOR='sh -c ": > \$1" x' $G branch --edit-description; $G branch --edit-description nope 2>&1; echo rc=$?; git switch -q --detach; $G branch --edit-description 2>&1; echo rc=$?; cat .git/config
+
+=== check the-last-of-a-repeated-flag
+git init -q -b main .; for i in 1 2 3 4; do echo $i; done > f; echo '*.o' > .gitignore; git add .; git commit -qm one; git branch b1; git branch -q -u main b1; git tag v1; git commit -q --allow-empty -m two; echo o > x.o; echo n > new
+for a in '--track=direct --track=inherit' '--track=inherit --track=direct' '-t --track=inherit' '--track=inherit --track'; do $G branch $a new b1; git config branch.new.remote; git config branch.new.merge; git branch -q -D new; $G checkout -q -b new $a b1; git config branch.new.merge; git checkout -q main; git branch -q -D new; $G switch -c new $a b1; git config branch.new.merge; git checkout -q main; git branch -q -D new; done
+for a in '--ignored --ignored=no' '--ignored=no --ignored' '--ignored=matching --ignored=no' '-uno -uall' '-uall -uno'; do echo "== $a"; $G status --porcelain $a; done
+for a in '--abbrev=5 --abbrev=9' '--abbrev=9 --abbrev=5'; do $G blame $a f; done; for a in '--exact-match --candidates=1' '--candidates=1 --exact-match'; do $G describe --tags $a; echo rc=$?; done
+for a in '-a -u' '-u -a' '-u --no-include-untracked' '-a --no-include-untracked'; do echo e >> f; $G stash push $a; ls; $G status --show-stash --no-show-stash; $G status --no-show-stash --show-stash; git stash show --include-untracked --name-only; git reset -q --hard; git clean -fdxq; git stash drop -q; echo o > x.o; echo n > new; done
+
+=== check fixup-of-a-name
+git init -q -b main .; git commit -q --allow-empty -m base; git switch -qc work; n=0; add() { n=$((n + 1)); echo $n > f$n; git add .; GIT_COMMITTER_DATE="$((1700000000 + n)) +0000" git commit -qm "$1"; }
+add side; git tag mark; add topic; git branch topic; add 'side two'; git tag -a -m x note; add 'fixup! mark'; add 'squash! topic'; add 'fixup! note'; add 'amend! mark~1'; add 'fixup! HEAD~3'; add 'fixup! nothing'; add 'fixup! side'; add 'fixup! refs/tags/mark'; add "fixup! $(git rev-parse --short mark)"; add 'fixup! mark^{commit}'; add 'fixup! mark^{tree}'; add 'fixup! si'
+GIT_SEQUENCE_EDITOR='f() { grep -v "^#" "$1"; echo break > "$1"; }; f' $G rebase -i --autosquash main 2>/dev/null; git rebase --abort
+GIT_EDITOR=true GIT_SEQUENCE_EDITOR=true $G rebase -q -i --autosquash main 2>/dev/null; echo rc=$?; git log --format='%s%n%b' main..; git status --porcelain
