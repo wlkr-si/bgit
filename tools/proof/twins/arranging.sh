@@ -61,3 +61,6 @@ $G format-patch -1
 
 === check notes-kept-when-not-stored state
 seed; printf '#!/bin/sh\necho "typed by hand" > "$1"\n' > ../ed; chmod +x ../ed; export GIT_EDITOR=$PWD/../ed; mkdir -p .git/refs/notes; for c in edit add append "add -f"; do touch .git/refs/notes/commits.lock; $G notes $c >/dev/null 2>&1 && echo went; cat .git/NOTES_EDITMSG; rm .git/refs/notes/commits.lock; $G notes $c 2>/dev/null; ls .git | grep NOTES; git notes show; done
+
+=== check submodule-names-that-climb state
+git init -q -b main ../s; (cd ../s; echo x > x; git add x; git commit -qm s); n=0; for name in ../../../evil .. a/../b x/.. '' good; do for how in own kept; do for c in "rm sub" "rm -f sub" "rm --cached sub" "mv sub sub2" "mv sub d/" "rm -r ."; do n=$((n+1)); git init -q -b main ../r$n/r; cd ../r$n/r; mkdir d; echo q > d/q; git clone -q ../../s sub; printf '[submodule "%s"]\n\tpath = sub\n\turl = ../s\n' "$name" > .gitmodules; git add . 2>/dev/null; git commit -qm sub; [ $how = own ] || { mkdir -p .git/modules; mv sub/.git .git/modules/kk; echo 'gitdir: ../.git/modules/kk' > sub/.git; git -C .git/modules/kk config core.worktree ../../../sub; }; echo "$name $how $c"; $G $c 2>&1; echo rc=$?; git status -s 2>/dev/null; cat .gitmodules; ls ..; ls . .git/modules; cd ../../in; done; done; done
